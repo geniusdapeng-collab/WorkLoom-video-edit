@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { register } from "tsx/cjs/api";
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,6 +8,7 @@ import { WorkloomLLMEngine } from "./llm-adapter.js";
 import { promptFieldPolicy, SHOT_FIELD_SCHEMA_V2, type PromptModelCapabilities } from "./prompt-contract.js";
 import { compilePromptShot } from "./prompt-compiler.js";
 import { writeTimedPrompts } from "./happywan-timed-writing.js";
+import { VideoStudio, type StudioConfig } from "./studio.js";
 
 type Row = Record<string, unknown>;
 const scene = "video.preproduction.plan";
@@ -183,5 +185,84 @@ describe("HappyWan timed pre-G6 writing", () => {
     prompts[0]!.action = "changed";
     await expect(pending).rejects.toThrow("SOURCE_OR_ROUTE");
     expect(prompts[0]!.action).toBe("changed");
+  });
+});
+
+describe("historical draft inside the native Studio gate loop", () => {
+  // Match the service's tsx loader for the vendor's legacy CommonJS entry.
+  beforeAll(() => register());
+  function revision() {
+    const m = metadata(10);
+    Object.assign(m.brief, { audio: true, platform: "通用" });
+    Object.assign(m.brief.productionRequirements, { subtitleMode: "none", openWithCover: false, durationToleranceFrames: 1, coverIntroSeconds: 0 });
+    const a = answer("S1"), b = answer("S2", 6);
+    const { engine, fetchImpl } = engineFor(a, b);
+    const log: string[] = [];
+    const source = { shots: [draft("S1"), draft("S2", 6)], stages: {}, projectId: id, sourceAttempt: 2,
+      runId: "RUN-1", sourceStageRunId: "SR-1", sourceOutputSha256: "a".repeat(64),
+      reports: { G2_THEME: "原主题", G3_INSIGHT: "原需求", G4_PRD: "原策划" },
+      assertCurrent: vi.fn(async () => undefined) };
+    const cfg: StudioConfig = { llm: engine, narrativeDraft: source, workDir: root, deferRender: true,
+      portraits: { enabled: false }, onApproval: async req => {
+        log.push(req.gate);
+        return { approved: true };
+      } };
+    const run = () => new VideoStudio(cfg).runPreproduction({ projectId: id, metadata: m, intent: "灯光亮起" });
+    return { run, source, fetchImpl, log, cfg, m };
+  }
+  it("authors new text, retains cuts and submits the current original reports to all live callbacks", async () => {
+    const { run, source, fetchImpl, cfg } = revision();
+    const old = structuredClone(source.shots);
+    const content: Record<string, string> = {};
+    cfg.onApproval = async req => {
+      content[req.gate] = req.contentMd;
+      return { approved: true };
+    };
+    const result = await run();
+    expect(result.success).toBe(true);
+    expect(Object.keys(content)).toEqual(["G2_THEME", "G3_INSIGHT", "G4_PRD", "G6_PROMPT", "G7_FINAL"]);
+    for (const [key, body] of Object.entries(source.reports)) expect(content[key]).toContain(body);
+    expect(content.G6_PROMPT).toContain("暖光照亮石壁");
+    expect(content.G7_FINAL).toContain("10 秒");
+    expect(result.stages?.pipelineGuard).toMatchObject({ pass: true });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(JSON.stringify(fetchImpl.mock.calls[1]?.[1]?.body)).toContain("previousRevisedShot");
+    expect(source.shots).toEqual(old);
+  });
+  it.each(["G2_THEME", "G3_INSIGHT", "G4_PRD", "G6_PROMPT", "G7_FINAL"])("stops at an actual rejection from %s", async gate => {
+    const { run, cfg, fetchImpl, log } = revision();
+    cfg.onApproval = async req => {
+      log.push(req.gate);
+      return { approved: req.gate !== gate, reason: "rejected" };
+    };
+    const result = await run();
+    expect(result.success).toBe(false);
+    expect(result.shots).toBeUndefined();
+    expect(log.at(-1)).toBe(gate);
+    expect(fetchImpl).toHaveBeenCalledTimes(["G6_PROMPT", "G7_FINAL"].includes(gate) ? 2 : 0);
+  });
+  it.each(["project", "reports", "duplicate", "duration", "authorization", "changed", "title", "role", "scope"])(
+    "stops before creative calls on %s", async issue => {
+      const { run, cfg, source, fetchImpl, m } = revision();
+      if (issue === "project") source.projectId = "elsewhere";
+      if (issue === "reports") source.reports.G4_PRD = " ";
+      if (issue === "duplicate") source.shots[0]!.shotId = "S2";
+      if (issue === "duration") source.shots[0]!.duration = 3;
+      if (issue === "authorization") cfg.deferRender = false;
+      if (issue === "changed") source.assertCurrent.mockRejectedValueOnce(new Error("source mismatch"));
+      if (issue === "title") Object.assign(source.shots[0]!, { title: "title" });
+      if (issue === "role") m.builtinCharacterSelection.mode = "manual";
+      if (issue === "scope") vi.stubEnv("WORKLOOM_HAPPYWAN_TIMED_PROJECT", "other");
+      await expect(run()).rejects.toThrow();
+      expect(fetchImpl).not.toHaveBeenCalled();
+    });
+  it("stops on loss of authority between two shots", async () => {
+    const { run, source, fetchImpl } = revision();
+    source.assertCurrent.mockImplementation(async () => {
+      if (fetchImpl.mock.calls.length) throw new Error("source mismatch");
+      return undefined;
+    });
+    await expect(run()).rejects.toThrow("source mismatch");
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
 });

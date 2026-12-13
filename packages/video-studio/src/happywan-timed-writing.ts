@@ -71,6 +71,8 @@ const instructions = [
   "本镜一镜到底，只能有一种主运镜。机位、景别、焦点与构图互相吻合，保持主体清晰。无动作的相机用固定机位，有移动则不要写固定机位。运动轨迹只放在 beats。转场按原需求描述镜头边界，末镜自然结束。",
   "character 必须以 无人物出场， 开头，只写主体外形。consistency 只锁定材质、颜色、数量、形状等不变量，不能锁死物件位置、角度、运动、光线或水面。character_constraint 禁止出现人物、分身、克隆。bright_constraint 只写物件的可见性和曝光。",
   "全片在同一时空中。若初稿描述冲突，以影片原始要求和动作因果为准。audio 只描述真实同步的环境和动作原声，不写任何人声。director_instruction 写清本镜的叙事作用。不要使用占位符。",
+  "同一道具若前后稿外形不同，以首次清晰出镜时的材质、形状、色带和磨损特征为准。前镜已完成的变化不重复表演。相邻镜只在物理交接处延续，遵守上镜落幅，光线与物体状态若变化须有可见原因。",
+  "画面中的负面约束也须遵守。避免任何人像术语。禁止在字符串里出现引号、换行、方头括号、画幅、分辨率、帧率或秒数。本次只返回指定键。beats 必须是对象数组，每个元素只有 endSec 数字、action 和 camera 两个字符串。",
 ].join("\n");
 
 const references = /^(?:reference_?images?(?:_?urls?)?|portrait_?(?:paths?|bindings?|urls?)|(?:first|last)_?frame_?url|_workloomBoundCharacters|image_?urls?|character_ref)$/iu;
@@ -119,6 +121,7 @@ function checkDraft(shot: Row, aspect: string, limits: { min: number; max: numbe
 /** Opt-in creative pass on unapproved prompts only. Studio will review and compile these exact fields at G6. */
 export async function writeTimedPrompts(
   prompts: Row[], metadata: unknown, projectId: string, workDir: string, engine: WorkloomLLMEngine,
+  assertCurrent?: () => Promise<void>,
 ) {
   const selected = () => process.env.WORKLOOM_HAPPYWAN_TIMED_PROJECT === projectId
     && !!projectId.trim() && process.env.PROMPT_CONTRACT_V2 === "enforce";
@@ -144,10 +147,15 @@ export async function writeTimedPrompts(
   const validate = () => check(selected() && objectContext(metadata) && isDeepStrictEqual(brief, frozen)
     && (metadata as Row).brief === brief && isDeepStrictEqual(prompts, original)
     && receipts.every(r => nativeReasonCompleted(r) && nativeChatJsonObjectRouteCurrent(engine, r)), "SOURCE_OR_ROUTE_CHANGED");
-  const sequence = original.map(s => ({ shotId: s.shotId, duration: s.duration, action: (s.fields as Row).action }));
+  const sequence = original.map(s => ({ shotId: s.shotId, duration: s.duration,
+    subject: (s.fields as Row).character, action: (s.fields as Row).action }));
   for (const [index, shot] of original.entries()) {
+    if (assertCurrent) await assertCurrent();
     validate();
+    const previous = next.at(-1)?.fields as Row | undefined;
     const context = { description: frozen.description, requirements: frozen.requirements, sequence,
+      ...(previous ? { previousRevisedShot: { subject: previous.character, action: previous.action,
+        consistency: previous.consistency, transition: previous.transition } } : {}),
       shotId: shot.shotId, duration: shot.duration, fields: shot.fields };
     const shape = { shotId: shot.shotId, ...Object.fromEntries(creative.map(k => [k, ""])),
       beats: [{ endSec: shot.duration, action: "", camera: "" }] };
@@ -160,7 +168,9 @@ export async function writeTimedPrompts(
   }
   assertNarrativeTitleFree(next);
   assertNoSpokenPromptPackage(next, "PRE_G6");
+  if (assertCurrent) await assertCurrent();
   validate();
   save("candidate", next);
   prompts.splice(0, prompts.length, ...next);
+  return true;
 }

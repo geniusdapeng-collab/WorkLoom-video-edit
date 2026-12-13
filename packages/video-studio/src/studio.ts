@@ -37,6 +37,7 @@ import { assertNoSpokenPromptPackage } from "./frozen-speech-policy.js";
 import { castEnhancementOptions } from "./no-cast-projection.js";
 import { assertNarrativeTitleFree, bindNarrativeOpening, narrativePackageCheck } from "./narrative-opening.js";
 import { writeTimedPrompts } from "./happywan-timed-writing.js";
+import { reviseNarrativeDraft, type NarrativeDraft } from "./narrative-draft-revision.js";
 import { NarrativeTiming } from "./narrative-timing.js";
 import { narrativeProductionView, normalizeNarrativePrdContract } from "./narrative-prd-contract.js";
 import { creativeThemeInputView, normalizeCreativeThemeContract } from "./creative-theme-contract.js";
@@ -172,6 +173,8 @@ export type StudioPortraitConfig =
 
 export interface StudioConfig {
   llm: WorkloomLLMEngine;
+  /** Server-verified historical input. Never populated from HTTP metadata. */
+  narrativeDraft?: NarrativeDraft;
   /** 项目工作目录（checkpoints / characters / confirmations 等运行产物根） */
   workDir: string;
   onApproval: ApprovalCallback;
@@ -335,6 +338,11 @@ export class VideoStudio {
     const profile = prdAuthority?.profile ?? (declaredSpeech || titleDisabled || happyWanNarrative ? normalizePrdProductionProfile(metadata) : undefined);
     const titleFree = !input.isMarketing && profile?.titleCard === false;
     const silent = profile?.speechPolicy === "none";
+    if (cfg.narrativeDraft && (!happyWanNarrative || !titleFree || !silent || !noPeople
+      || cfg.deferRender !== true || cfg.portraits?.enabled !== false || cfg.dataMining
+      || profile?.resolution !== "480p" || profile?.frameRate !== 24)) {
+      throw new Error("NARRATIVE_REVISION_POLICY");
+    }
     const requestedDuration = Number(prdAuthority?.profile.targetDuration ?? brief.duration ?? 0);
     const frozenSegments = prdAuthority
       ? frozenSegmentContract((prdAuthority.metadata.brief ?? {}) as Record<string, unknown>, requestedDuration)
@@ -675,7 +683,9 @@ export class VideoStudio {
           ) {
             checkOpening?.();
             if (happyWanNarrative && titleFree && silent) {
-              await writeTimedPrompts(prompts, metadata, input.projectId, cfg.workDir, cfg.llm);
+              const written = await writeTimedPrompts(prompts, metadata, input.projectId, cfg.workDir, cfg.llm,
+                cfg.narrativeDraft?.assertCurrent);
+              if (cfg.narrativeDraft && written !== true) throw new Error("NARRATIVE_REVISION_WRITER_REQUIRED");
             }
             const placedPortraitReferences = bindApprovedPrdPortraitSelection(prompts);
             const report = this._generatePromptsReport!(prompts)
@@ -829,7 +839,10 @@ export class VideoStudio {
           log(`[studio] 定妆照真实出图已启用（${modelName}，产物根 ${charactersDir}）`);
         }
         const nativeResult = await withVendorDurationProjectionScope(projectionOptions, () => withPrdAuthorityScope(prdAuthority, () => withRequirementContractScope(metadata, () => withPortraitArchivePlan(portraitRuntime, () =>
-          system.create(input.intent, metadata, createOptions)
+          cfg.narrativeDraft
+            ? reviseNarrativeDraft({ source: cfg.narrativeDraft, projectId: input.projectId, metadata,
+                workDir: cfg.workDir, target: requestedDuration, min: minSingleShot, max: maxSingleShot, handler, system })
+            : system.create(input.intent, metadata, createOptions)
         ), prdAuthority ? { authority: prdAuthority, validateAuthority: validateRequirementAuthority!,
           approvedTheme: () => approvedRequirementTheme && structuredClone(approvedRequirementTheme) } : undefined), validateRequirementAuthority,
           prdAuthority ? () => approvedRequirementTheme && structuredClone(approvedRequirementTheme) : undefined));
