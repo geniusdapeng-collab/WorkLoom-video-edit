@@ -1,7 +1,7 @@
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, writeSync } from "node:fs";
 import { dirname } from "node:path";
 import {
-  approvedReservation, ARK_IMAGE_PATH, ARK_VIDEO_PATH, BudgetError, check, DEEPSEEK_CHAT_PATH, DEEPSEEK_RESPONSES_PATH,
+  approvedReservation, ARK_IMAGE_PATH, ARK_VIDEO_PATH, BudgetError, check, DEEPSEEK_CHAT_PATH, DEEPSEEK_MODEL, DEEPSEEK_RESPONSES_PATH,
   digest, exceededClaim, llmMicroCny, matchesSettlement, record, safeHash, safeInteger, safeTaskId, TASK_CAPS, WORKFLOW_TASK_CAPS_BY_PROFILE,
   type BudgetProfile, type BudgetScope, type Claim, type ImageProof, type Settlement, type TaskCaps,
   type WorkflowBudgetProfile, type WorkflowTaskCaps,
@@ -18,9 +18,30 @@ type BudgetLimits = { profile?: never; caps: TaskCaps }
   | { profile: WorkflowBudgetProfile; caps: WorkflowTaskCaps };
 type Header = { schema: typeof JOURNAL_SCHEMA | typeof BOUND_SCHEMA; type: "open"; task: string; port: number; at: number;
   scope: BudgetScope; approval?: Approval } & BudgetLimits;
-type Reserve = { type: "reserve"; hash: string; wireSha256: string; at: number; claim: Claim };
+// Only this reviewed price day is allowed. Never infer future tariffs from the clock.
+// https://api-docs.deepseek.com/zh-cn/quick_start/pricing/
+const WEEKEND_RATE = Object.freeze({ day: "2026-12-13", model: "deepseek-flash",
+  cnyPerMillionMiss: 1, cnyPerMillionHit: 0.02, cnyPerMillionOutput: 4 });
+const WEEKEND_START = Date.parse(WEEKEND_RATE.day + "T00:00:00+08:00");
+const WEEKEND_CUTOFF = WEEKEND_START + 23 * 3_600_000;
+const WEEKEND_TIMEOUT_MS = 300_000;
+function weekendAdmission(at: number): boolean {
+  const weekday = new Date(at + 8 * 3_600_000).getUTCDay();
+  return safeInteger(at, WEEKEND_START) && at < WEEKEND_CUTOFF && (weekday === 0 || weekday === 6)
+    && at + WEEKEND_TIMEOUT_MS < WEEKEND_START + 86_400_000;
+}
+
+function weekendReceipt(begin: number, at: number): boolean {
+  return weekendAdmission(begin) && safeInteger(at, begin) && at <= begin + WEEKEND_TIMEOUT_MS;
+}
+
+// Integer ceiling composes: ceil(ceil(peak micro-CNY) / 2) = ceil(peak / 2).
+const costAtRate = (peak: number, weekend: boolean) => weekend ? Math.ceil(peak / 2) : peak;
+
+type Reserve = { hash: string; wireSha256: string; at: number; claim: Claim } &
+  ({ type: "reserve" } | { type: "reserve-weekend"; rate: typeof WEEKEND_RATE });
 type Ack = { type: "ack"; hash: string; at: number; taskId: string };
-type Settle = { type: "settle"; hash: string; at: number; usage: Settlement };
+type Settle = { type: "settle" | "settle-weekend"; hash: string; at: number; usage: Settlement };
 type Freeze = { type: "freeze"; hash: string; at: number; reason: string };
 const RETAIN_SCHEMA = "workloom.retain-unknown-llm-cost/v1";
 type RetentionDecision = { schema: typeof RETAIN_SCHEMA; task: string; hash: string; journalSha256: string;
@@ -70,6 +91,7 @@ export interface Reservation {
   readonly hash: string;
   readonly wireSha256: string;
   readonly claim: Claim;
+  readonly weekendAt?: number;
   taskId?: string;
   usage?: Settlement;
 }
@@ -83,11 +105,11 @@ function validateClaim(claim: unknown, capped: boolean): claim is Claim {
     && (claim.resolution === "720p" || claim.resolution === "1080p") && typeof claim.ratio === "string";
 }
 
-function validateSettlement(usage: unknown, capped: boolean): usage is Settlement {
+function validateSettlement(usage: unknown, capped: boolean, weekend: boolean): usage is Settlement {
   if (!record(usage) || !safeInteger(usage.microCny)) return false;
   if (usage.kind === "llm") return safeInteger(usage.inputTokens, 1) && safeInteger(usage.outputTokens)
     && (usage.cachedInputTokens === undefined || (capped && safeInteger(usage.cachedInputTokens) && usage.cachedInputTokens <= usage.inputTokens))
-    && usage.microCny === llmMicroCny(usage.inputTokens, usage.outputTokens, usage.cachedInputTokens);
+    && usage.microCny === costAtRate(llmMicroCny(usage.inputTokens, usage.outputTokens, usage.cachedInputTokens), weekend);
   if (usage.kind === "image") return record(usage.image) && safeHash(usage.image.urlHash)
     && safeInteger(usage.image.width, 1) && safeInteger(usage.image.height, 1);
   return usage.kind === "video" && typeof usage.status === "string" && ["succeeded", "failed", "cancelled", "expired"].includes(usage.status);
@@ -114,11 +136,22 @@ function existingCaps(value: unknown, profile: BudgetProfile | undefined): TaskC
 function parseEvent(raw: string, capped: boolean): Event {
   const row: unknown = JSON.parse(raw);
   check(record(row) && safeHash(row.hash) && safeInteger(row.at, 1), "BUDGET_JOURNAL_INVALID", 503);
-  if (row.type === "reserve" && safeHash(row.wireSha256) && validateClaim(row.claim, capped)) {
+  if (row.type === "reserve-weekend") {
+    check(capped && safeHash(row.wireSha256) && validateClaim(row.claim, true) && row.claim.kind === "llm"
+      && Object.keys(row.claim).length === 4 && weekendAdmission(row.at) && JSON.stringify(row.rate) === JSON.stringify(WEEKEND_RATE)
+      && Object.keys(row).length === 6 && JSON.stringify(row) === raw, "BUDGET_JOURNAL_INVALID", 503);
+    return { type: row.type, hash: row.hash, wireSha256: row.wireSha256, at: row.at, claim: row.claim, rate: WEEKEND_RATE };
+  }
+  if (row.type === "reserve" && row.rate === undefined && safeHash(row.wireSha256) && validateClaim(row.claim, capped)) {
     return { type: row.type, hash: row.hash, wireSha256: row.wireSha256, at: row.at, claim: row.claim };
   }
   if (row.type === "ack" && safeTaskId(row.taskId)) return { type: row.type, hash: row.hash, at: row.at, taskId: row.taskId };
-  if (row.type === "settle" && validateSettlement(row.usage, capped)) return { type: row.type, hash: row.hash, at: row.at, usage: row.usage };
+  if ((row.type === "settle" || row.type === "settle-weekend") && validateSettlement(row.usage, capped, row.type === "settle-weekend")) {
+    if (row.type === "settle-weekend") check(capped && row.usage.kind === "llm" && Object.keys(row).length === 4
+      && Object.keys(row.usage).length === (row.usage.cachedInputTokens === undefined ? 4 : 5)
+      && JSON.stringify(row) === raw, "BUDGET_JOURNAL_INVALID", 503);
+    return { type: row.type, hash: row.hash, at: row.at, usage: row.usage };
+  }
   if (row.type === "retain") {
     const { type, at, ...decision } = row;
     check(validDecision(decision) && Object.keys(decision).length === 6 && JSON.stringify(row) === raw,
@@ -143,10 +176,14 @@ export class BudgetJournal {
   private writeFailed = false;
 
   private constructor(private readonly fd: number, private readonly header: Header, private readonly now: () => number,
-    private readonly path: string, private journalSize: number) {}
+    private readonly path: string, private journalSize: number, private readonly weekend: boolean) {}
 
   static open(path: string, port: number, task: string, scope: BudgetScope, now: () => number, profile: BudgetProfile = "case",
-    approvedMicroCny: number | null = null, textOnly = false, retainUnknownCostPath?: string): BudgetJournal {
+    approvedMicroCny: number | null = null, textOnly = false, retainUnknownCostPath?: string, flashWeekendCst?: string): BudgetJournal {
+    const weekend = flashWeekendCst !== undefined;
+    if (weekend) check(flashWeekendCst === WEEKEND_RATE.day && DEEPSEEK_MODEL === WEEKEND_RATE.model
+      && profile === "workflow-v2" && textOnly && approvedMicroCny !== null && weekendAdmission(now()),
+      "BUDGET_FLASH_WEEKEND_INVALID", 503);
     check(approvedMicroCny === null || safeInteger(approvedMicroCny, 1), "BUDGET_APPROVED_CNY_INVALID", 503);
     const approval = approvedMicroCny === null && !textOnly ? undefined : { approvedMicroCny, textOnly };
     const schema = approval ? BOUND_SCHEMA : JOURNAL_SCHEMA;
@@ -172,7 +209,7 @@ export class BudgetJournal {
       if (created) {
         const header: Header = { schema, type: "open", task, port, at: now(), scope, ...limits, approval };
         check(safeInteger(header.at, 1), "BUDGET_CLOCK_INVALID", 503);
-        const journal = new BudgetJournal(fd, header, now, path, 0);
+        const journal = new BudgetJournal(fd, header, now, path, 0, weekend);
         journal.append(header);
         const parent = openSync(dirname(path), constants.O_RDONLY | constants.O_DIRECTORY);
         try { fsyncSync(parent); } finally { closeSync(parent); }
@@ -193,17 +230,19 @@ export class BudgetJournal {
       const journal = new BudgetJournal(fd, {
         schema, type: "open", task, port, at: header.at, scope, approval,
         ...(limits.profile === undefined ? { caps: caps as TaskCaps } : { profile: limits.profile, caps: caps as WorkflowTaskCaps }),
-      }, now, path, stat.size);
+      }, now, path, stat.size, weekend);
       let prefixLength = Buffer.byteLength(first!) + 1;
       for (const line of rest) {
         const event = parseEvent(line, approvedMicroCny !== null);
-        if (approval && event.type === "reserve") {
+        if (event.type === "reserve-weekend") check(profile === "workflow-v2" && textOnly && event.at >= header.at,
+          "BUDGET_JOURNAL_INVALID", 503);
+        if (approval && (event.type === "reserve" || event.type === "reserve-weekend")) {
           check(!journal.frozen && (!textOnly || event.claim.kind === "llm") && matchesRequest(event, profile, scope),
             "BUDGET_JOURNAL_INVALID", 503);
-          if (approvedMicroCny !== null) check(event.claim.microCny === approvedReservation(event.claim)
+          if (approvedMicroCny !== null) check(event.claim.microCny === costAtRate(approvedReservation(event.claim), event.type === "reserve-weekend")
             && event.claim.microCny <= approvedMicroCny - journal.counters().usage.microCny, "BUDGET_JOURNAL_INVALID", 503);
         }
-        if (approval && event.type === "settle") {
+        if (approval && (event.type === "settle" || event.type === "settle-weekend")) {
           const entry = journal.find(event.hash);
           check(entry && matchesSettlement(entry.claim, event.usage)
             && (!exceededClaim(entry.claim, event.usage) || journal.frozen), "BUDGET_JOURNAL_INVALID", 503);
@@ -268,9 +307,10 @@ export class BudgetJournal {
   private apply(event: Event): void {
     const previous = this.byHash.get(event.hash);
     const valid = (condition: unknown) => check(condition, "BUDGET_JOURNAL_INVALID", 503);
-    if (event.type === "reserve") {
+    if (event.type === "reserve" || event.type === "reserve-weekend") {
       valid(!previous);
-      this.byHash.set(event.hash, { hash: event.hash, wireSha256: event.wireSha256, claim: event.claim });
+      this.byHash.set(event.hash, { hash: event.hash, wireSha256: event.wireSha256, claim: event.claim,
+        ...(event.type === "reserve-weekend" ? { weekendAt: event.at } : {}) });
       return;
     }
     check(previous, "BUDGET_JOURNAL_INVALID", 503);
@@ -278,7 +318,9 @@ export class BudgetJournal {
       valid(previous.claim.kind === "video" && !previous.taskId && !previous.usage && !this.byTask.has(event.taskId));
       previous.taskId = event.taskId;
       this.byTask.set(event.taskId, previous);
-    } else if (event.type === "settle") {
+    } else if (event.type === "settle" || event.type === "settle-weekend") {
+      valid(previous.weekendAt === undefined ? event.type === "settle"
+        : event.type === "settle-weekend" && weekendReceipt(previous.weekendAt, event.at));
       valid(event.hash !== this.retained?.hash && !previous.usage && previous.claim.kind === event.usage.kind && (previous.claim.kind !== "video" || previous.taskId));
       previous.usage = event.usage;
       if (event.usage.kind === "image") this.byImage.set(event.usage.image.urlHash, event.usage.image);
@@ -287,7 +329,7 @@ export class BudgetJournal {
       // bound. Neither replay nor a later settlement can turn it into credit.
       this.retained = event;
       this.freezeEvent = undefined;
-    } else {
+    } else if (event.type === "freeze") {
       valid(!this.freezeEvent && this.retained?.hash !== event.hash);
       this.freezeEvent = event;
     }
@@ -303,6 +345,10 @@ export class BudgetJournal {
     return this.header.caps.windowMs === null ? null : this.header.at + this.header.caps.windowMs;
   }
   get expired(): boolean {
+    if (this.weekend) {
+      const at = this.now();
+      if (!weekendAdmission(at) || at < this.header.at) return true;
+    }
     const deadline = this.deadline;
     return deadline !== null && (this.now() < this.header.at || this.now() >= deadline);
   }
@@ -320,7 +366,7 @@ export class BudgetJournal {
     const approved = this.header.approval?.approvedMicroCny ?? null;
     if (this.header.approval?.textOnly) check(claim.kind === "llm", "BUDGET_MEDIA_DISABLED", 403);
     if (approved !== null) {
-      const microCny = approvedReservation(claim);
+      const microCny = costAtRate(approvedReservation(claim), this.weekend);
       check(safeInteger(microCny, 1) && microCny <= approved - usage.microCny, "BUDGET_CNY_EXCEEDED", 429);
       claim = { ...claim, microCny };
     }
@@ -349,7 +395,21 @@ export class BudgetJournal {
     } else if (this.header.caps.microCny !== null) {
       check(usage.microCny + claim.microCny <= this.header.caps.microCny, "BUDGET_CNY_EXCEEDED", 429);
     }
-    this.write({ type: "reserve", hash, wireSha256, at: this.now(), claim });
+    const at = this.now();
+    if (this.weekend) {
+      check(at >= this.header.at && weekendAdmission(at), "BUDGET_FLASH_WEEKEND_EXPIRED", 423);
+      this.write({ type: "reserve-weekend", hash, wireSha256, at, claim, rate: WEEKEND_RATE });
+    } else this.write({ type: "reserve", hash, wireSha256, at, claim });
+  }
+
+  // Re-check after fsync. The provider timeout is bounded by the original reservation time.
+  dispatchTimeout(hash: string, requestedMs: number): number {
+    const begin = this.find(hash)?.weekendAt;
+    if (begin === undefined) return requestedMs;
+    const now = this.now();
+    check(weekendAdmission(now) && now >= begin && now < begin + WEEKEND_TIMEOUT_MS,
+      "BUDGET_FLASH_WEEKEND_EXPIRED", 423);
+    return Math.min(requestedMs, begin + WEEKEND_TIMEOUT_MS - now);
   }
 
   accept(hash: string, taskId: string): void {
@@ -359,7 +419,14 @@ export class BudgetJournal {
 
   settle(hash: string, usage: Settlement): void {
     check(this.retained?.hash !== hash, "BUDGET_COST_PERMANENTLY_HELD", 409);
-    this.write({ type: "settle", hash, usage, at: this.now() });
+    const at = this.now();
+    const entry = this.find(hash);
+    if (entry?.weekendAt !== undefined) {
+      check(weekendReceipt(entry.weekendAt, at), "BUDGET_FLASH_WEEKEND_EXPIRED", 502);
+      check(usage.kind === "llm" && validateSettlement(usage, true, true) && matchesSettlement(entry.claim, usage),
+        "BUDGET_UPSTREAM_USAGE_UNVERIFIED", 502);
+      this.write({ type: "settle-weekend", hash, usage, at });
+    } else this.write({ type: "settle", hash, usage, at });
   }
 
   freeze(hash: string, reason: string): void {
@@ -410,6 +477,7 @@ export class BudgetJournal {
     const holds = requests.filter((entry) => !entry.usage);
     const approvedMicroCny = this.header.approval?.approvedMicroCny ?? null;
     return { schema: JOURNAL_SCHEMA, task: this.header.task, openedAt: this.header.at, deadlineAt: this.deadline,
+      ...(this.weekend ? { flashWeekendCst: WEEKEND_RATE.day, flashWeekendCutoffAt: WEEKEND_CUTOFF } : {}),
       ...(this.header.approval ? { journalSchema: this.header.schema, textOnly: this.header.approval.textOnly, approvedMicroCny,
         remainingMicroCny: approvedMicroCny === null ? null : Math.max(0, approvedMicroCny - usage.microCny) } : {}),
       state: frozen ? "frozen" : expired ? "expired" : holds.length ? "held" : "live",

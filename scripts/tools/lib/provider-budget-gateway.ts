@@ -28,6 +28,7 @@ interface GatewayOptions {
   journalPath: string;
   /** Explicit operator decision, accepted only while reopening the original journal. */
   retainUnknownCostPath?: string;
+  flashWeekendCst?: string;
   clientToken: string;
   deepSeekApiKey: string;
   arkApiKey?: string;
@@ -135,6 +136,24 @@ async function safeUpstreamErrorCode(response: Response): Promise<string | null>
   return typeof candidate === "string" && /^[A-Za-z0-9._:-]{1,128}$/.test(candidate)
     ? candidate
     : null;
+}
+
+// Verify any redundant accounting fields against the provider-specific usage
+// parser. A missing cache count earns no discount. Conflicts retain the hold.
+function weekendUsage(usage: Settlement, raw: unknown): Settlement {
+  check(usage.kind === "llm" && record(raw) && !Object.hasOwn(raw, "server_tool_use"),
+    "BUDGET_UPSTREAM_USAGE_UNVERIFIED", 502);
+  const hit = usage.cachedInputTokens ?? 0;
+  const matches = (field: unknown, value: number) => field === undefined || field === value;
+  for (const details of [raw.prompt_tokens_details, raw.input_tokens_details]) {
+    check(details === undefined || record(details) && matches(details.cached_tokens, hit),
+      "BUDGET_UPSTREAM_USAGE_UNVERIFIED", 502);
+  }
+  check(matches(raw.input_tokens, usage.inputTokens) && matches(raw.prompt_tokens, usage.inputTokens)
+    && matches(raw.output_tokens, usage.outputTokens) && matches(raw.completion_tokens, usage.outputTokens)
+    && matches(raw.prompt_cache_hit_tokens, hit) && matches(raw.prompt_cache_miss_tokens, usage.inputTokens - hit),
+  "BUDGET_UPSTREAM_USAGE_UNVERIFIED", 502);
+  return { ...usage, microCny: Math.ceil(usage.microCny / 2) };
 }
 
 function ensureLocalToken(input: string | undefined, expected: Buffer): void {
@@ -284,7 +303,7 @@ export async function startProviderBudgetGateway(options: GatewayOptions) {
     try {
       const maxDuration = claim.kind === "video" ? VIDEO_ACK_TIMEOUT_MS : SYNCHRONOUS_TIMEOUT_MS;
       const remaining = store.deadline === null ? maxDuration : Math.min(maxDuration, store.deadline - now());
-      const upstream = await forward("POST", path, remaining, bytes);
+      const upstream = await forward("POST", path, store.dispatchTimeout(hash, remaining), bytes);
       if (claim.kind === "video") {
         check(safeTaskId(upstream.value.id), "BUDGET_UPSTREAM_TASK_UNVERIFIED", 502);
         store.accept(hash, upstream.value.id);
@@ -293,7 +312,7 @@ export async function startProviderBudgetGateway(options: GatewayOptions) {
           : settlementFor(claim, upstream.value, undefined, approvedMicroCny !== null);
         const entry = store.find(hash);
         check(entry && usage, "BUDGET_UPSTREAM_USAGE_UNVERIFIED", 502);
-        settle(store, entry, usage);
+        settle(store, entry, entry.weekendAt === undefined ? usage : weekendUsage(usage, upstream.value.usage));
       }
       sendUpstream(response, upstream);
     } catch (error) {
@@ -365,7 +384,7 @@ export async function startProviderBudgetGateway(options: GatewayOptions) {
   const port = (server.address() as AddressInfo).port;
   try {
     journal = BudgetJournal.open(options.journalPath, port, options.task, scope, now, profile, approvedMicroCny, textOnly,
-      options.retainUnknownCostPath);
+      options.retainUnknownCostPath, options.flashWeekendCst);
   } catch (error) {
     server.close();
     throw error;
