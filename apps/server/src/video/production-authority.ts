@@ -296,7 +296,8 @@ async function sourceForShot(
       fail("PREPRODUCTION_ADOPTION_UNVERIFIED", "G6没有绑定本次采用的原G4完整已审计划");
     }
     const g7Contract = g7.promptContract;
-    if (canonicalRenderJson(g7Contract) !== canonicalRenderJson(summaries)) {
+    if (!Array.isArray(g7Contract) || summaries.some(item => typeof item?.shotId !== "string")
+      || canonicalRenderJson(g7Contract) !== canonicalRenderJson(summaries)) {
       fail("PREPRODUCTION_GATES_UNVERIFIED", "G7 未绑定与 G6 相同的字段合同");
     }
     const summary = (summaries as JsonRecord[]).find((item) => item.shotId === shot.shotId);
@@ -314,7 +315,13 @@ async function sourceForShot(
     let contract: PromptContract;
     try { contract = JSON.parse(contractBytes.toString("utf8")) as PromptContract; }
     catch { fail("PREPRODUCTION_GATES_UNVERIFIED", "G6 字段合同不是合法 JSON"); }
-    const validation = validatePromptContract(contract);
+    // 归档 JSON 可能语法有效却缺失绑定项或请求子结构。仅转换合同校验中的类型错误。
+    let validation: ReturnType<typeof validatePromptContract>;
+    try { validation = validatePromptContract(contract); }
+    catch (error) {
+      if (!(error instanceof TypeError)) throw error;
+      fail("PREPRODUCTION_GATES_UNVERIFIED", "G6 字段合同结构无效");
+    }
     if (!validation.valid || contract.shotId !== shot.shotId || contract.prompt !== shot.prompt) {
       fail("PREPRODUCTION_GATES_UNVERIFIED", "G6 字段合同与当前镜头字节或绑定矩阵不一致");
     }

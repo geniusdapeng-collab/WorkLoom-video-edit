@@ -169,7 +169,36 @@ describe.runIf(RUN_DB)("正式生成资格活库契约", () => {
     const bytes = JSON.stringify(output);
     await writeFile(outputFile, bytes);
     await owner.query("UPDATE production_stage_runs SET output_sha256=$2 WHERE id=$1", [sourceId, renderSha256(bytes)]);
+    return { contractFile, outputFile, output };
   }
+
+  it.each(["空合同", "缺绑定", "空绑定项", "缺消费渠道", "缺请求", "缺参数", "空摘要项", "缺 G7 摘要"])(
+    "HappyWan 合同结构异常（%s）在审核前返回预生产门错误", async defect => {
+      const { contractFile, outputFile, output } = await installWanSource();
+      const g6 = output.productionEvidence.gates[4], g7 = output.productionEvidence.gates[5];
+      let contract = JSON.parse(await readFile(contractFile, "utf8"));
+      switch (defect) {
+        case "空合同": contract = null; break;
+        case "缺绑定": delete contract.bindings; break;
+        case "空绑定项": contract.bindings[0] = null; break;
+        case "缺消费渠道": delete contract.bindings[0].channels; break;
+        case "缺请求": delete contract.request; break;
+        case "缺参数": delete contract.request.parameters; break;
+        case "空摘要项": g6.promptContract = g7.promptContract = [null]; break;
+        case "缺 G7 摘要": delete g7.promptContract; break;
+      }
+      // 同步归档摘要，确保触发结构校验而非文件字节漂移。
+      const bytes = JSON.stringify(contract);
+      await writeFile(contractFile, bytes);
+      g6.evidence.find((item: { path: string }) => item.path === contractFile).sha256 = renderSha256(bytes);
+      const outputBytes = JSON.stringify(output);
+      await writeFile(outputFile, outputBytes);
+      await owner.query("UPDATE production_stage_runs SET output_sha256=$2 WHERE id=$1", [sourceId, renderSha256(outputBytes)]);
+      await expect(qualifyProductionShot(wanRequest())).rejects.toMatchObject({ code: "PREPRODUCTION_GATES_UNVERIFIED" });
+      expect(calls).toHaveLength(0);
+      expect(providerCalls).toBe(0);
+    },
+  );
 
   it("与默认输出帧率不符的 HappyWan 合同在签发前拒绝，零审核和提交", async () => {
     await installWanSource(30);
