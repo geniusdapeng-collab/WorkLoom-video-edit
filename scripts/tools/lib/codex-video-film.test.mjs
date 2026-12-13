@@ -6,6 +6,7 @@ import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { continueNativeFilm, readFilmContinuation, verifyStudioHandoff } from "./codex-video-film.mjs";
+import { filmCoverProof } from "./film-cover-proof.mjs";
 import { admitFilmBudget } from "./codex-video-film-admission.mjs";
 import { startProviderBudgetGateway } from "./provider-budget-gateway.ts";
 
@@ -19,6 +20,65 @@ const fileHash = (file) => hash(readFileSync(file));
 const profile = { resolution: "1080p", frameRate: 25, subtitleMode: "both", nativeAudio: true,
   openWithCover: false, titleCard: false, durationToleranceFrames: 1,
   sidecarPolicy: "dialogue-and-composite-ass", persistentSubtitleText: "须保持完整的原始持续字幕" };
+
+function writePlan(file, layer) {
+  put(file, { headline: "雨后回家", layout: "person-right", background: { shotId: "s1", atSec: layer ? 0 : 0.2, treatment: "scrim" },
+    typography: { fontId: "source-han-heavy", headlineSizeRatio: 0.08, sublineSizeRatio: 0.035,
+      color: "#FFFFFF", accentColor: "#FF3B30", align: "left" },
+    person: { enabled: false, widthRatio: 0.42 }, rationale: "在雨后的路灯下给主角留出画面",
+    copyCandidates: ["雨后回家", "小路灯光", "放晴了", "雨停时", "灯下归途"].map(text => ({
+      text, hookFormula: "场景", fact: "雨后", reason: "对应第一镜", total: 8,
+    })), copySelfCheck: { passed: true, forbiddenExamplesHit: [] },
+    ...(layer ? { titleLayerSha256: fileHash(layer) } : {}) });
+}
+
+// Unit fixture for the Agent and real cover-proof reader. Media decoding is
+// stubbed by the injected quality function, as is the provider dispatch.
+function publication(file, sourceShotlistSha256, contract, args, options) {
+  const root = dirname(file);
+  const option = name => args.includes(name) ? args[args.indexOf(name) + 1] : undefined;
+  const planFile = option("--cover-plan"), title = option("--cover-title-layer");
+  const mode = contract?.coverDelivery === "none" ? "none" : !planFile ? "draft"
+    : contract?.openWithCover === false ? "standalone" : title ? "overlay" : "prepend";
+  const fps = contract?.frameRate ?? 30;
+  const frames = Math.round((contract?.coverIntroSeconds ?? 0.6) * fps);
+  const introSeconds = mode === "prepend" ? frames / fps : 0;
+  const master = { id: "master", path: "film.mp4", fps, sha256: hash("test video " + mode) };
+  writeFileSync(join(root, master.path), "test video " + mode);
+  const quality = { artifacts: [master], processing: [] };
+  const record = (id, execution, inputs, outputs) => {
+    const path = id + ".json";
+    put(join(root, path), { stage: "cover", id, status: "completed", inputs, outputs, execution: { ...execution, exitCode: 0 } });
+    quality.processing.push({ stage: "cover", id, path, sha256: fileHash(join(root, path)) });
+  };
+  if (planFile) {
+    const cover = { id: "cover:master", path: "film.png", sha256: hash("fixture PNG") };
+    writeFileSync(join(root, cover.path), "fixture PNG");
+    quality.artifacts.push(cover);
+    const designSha256 = fileHash(planFile);
+    writeFileSync(join(root, "design.json"), readFileSync(planFile));
+    const layer = title ? [{ path: "type.png", sha256: fileHash(title) }] : [];
+    if (title) writeFileSync(join(root, "type.png"), readFileSync(title));
+    record("cover", { designVia: "cover-designer", designSha256, plan: JSON.parse(readFileSync(planFile)),
+      coverKb: { applied: true, hints: ["保留顶部留白"], trace: [{ kbId: "PLAT-001", section: "标题安全区" }] } },
+    [{ path: "design.json", sha256: designSha256 }, ...layer], [cover]);
+    if (mode === "prepend" || mode === "overlay") {
+      const intro = { ...master, id: "cover-intro" };
+      quality.artifacts.push(intro);
+      record("cover-intro", { mode, sourceFrames: fps * 18, outputFrames: fps * 18 + (mode === "prepend" ? frames : 0),
+        introSeconds, coverFrames: frames, ...(title ? { titleLayerSha256: fileHash(title) } : {}) }, [cover, ...layer], [intro]);
+    }
+  }
+  const proof = filmCoverProof({ root, quality, profile: contract, shotlistSha256: sourceShotlistSha256 });
+  assert.equal(proof.mode, mode, JSON.stringify(proof));
+  const recommended = mode === "draft" ? [] : [{ file: master.path, sha256: master.sha256, completeVideo: true }];
+  const manifest = { schemaVersion: "workloom.generation-delivery/v1", projectId, sourceShotlistSha256,
+    deliverable: { path: join(root, master.path), sha256: master.sha256 }, generationQuality: quality,
+    coverProof: proof, publish: { completeVideo: mode !== "draft", recommended } };
+  if (options.legacy) delete manifest.coverProof;
+  put(file, manifest);
+  return options.duration ?? (18 + introSeconds);
+}
 
 function fixture(t, options = {}) {
   const job = realpathSync(mkdtempSync(join(tmpdir(), "edit-film-continuation-")));
@@ -34,11 +94,13 @@ function fixture(t, options = {}) {
     { shotId: "s1", duration: 9, prompt: "当前运行原件一" },
     { shotId: "s2", duration: 9, prompt: "当前运行原件二" },
   ];
+  if (options.dialogue) shots[0].dialogue = [{ speaker: "旁白", text: options.dialogue }];
   const shotlistPath = join(stageRoot, "attempt-2.shotlist.json");
+  const contract = options.profile === true ? profile : options.profile;
   put(shotlistPath, { schemaVersion: "workloom.preproduction-cli-handoff/v1", projectId, source, shots, characters: [],
     metadata: { platform: "douyin", platformSelection: { aspectRatio: "9:16" }, builtinCharacterSelection: {
       schemaVersion: "workloom.video-character-selection/v1", mode: "none", characters: [] },
-      brief: { duration: 18, ...(options.profile ? { productionRequirements: profile } : {}) } }, draft: true });
+      brief: { duration: 18, ...(contract ? { productionRequirements: contract } : {}) } }, draft: true });
   const promptsSha256 = hash("fixture prompt bytes");
   const outputPath = join(stageRoot, "attempt-2.output.json");
   put(outputPath, { success: true, promptsSha256, cliShotlistRef: relative(archiveRoot, shotlistPath), cliShotlistSha256: fileHash(shotlistPath),
@@ -52,7 +114,13 @@ function fixture(t, options = {}) {
   put(receiptPath, receipt);
   const manifest = join(job, "delivery", projectId + "-delivery-manifest.json");
   const args = [];
+  const coverPlan = join(job, "定稿 cover-plan.json");
+  const coverTitleLayer = options.layer ? join(job, "cover-title-layer.png") : undefined;
+  if (coverTitleLayer) writeFileSync(coverTitleLayer, Buffer.from("89504e470d0a1a0a00000000", "hex"));
+  writePlan(coverPlan, coverTitleLayer);
+  let videoDuration = 18;
   const input = { receipt, receiptPath, archiveReceipt, archive, production, service, sourceCommit, root: repo,
+    ...(!options.defer && contract?.coverDelivery !== "none" ? { coverPlan, coverTitleLayer } : {}),
     env: { WORKLOOM_ACCESS_TOKEN: "fixture-member-secret", GH_TOKEN: "fixture-owner-secret", FILM_WORKER_MODE: "worker",
       VOLCENGINE_ARK_API_KEY: "not-the-budget-token", DEEPSEEK_API_KEY: "not-the-budget-token" },
     admission: async () => ({ evidence: { task: "fixture-budget" },
@@ -63,22 +131,25 @@ function fixture(t, options = {}) {
       assert.equal(env.GH_TOKEN, undefined);
       assert.equal(env.FILM_WORKER_MODE, undefined);
       assert.equal(env.DEEPSEEK_API_KEY, undefined);
-      assert.equal(env.VOLCENGINE_ARK_API_KEY, "fixture-loopback-relay");
+      assert.equal(env.VOLCENGINE_ARK_API_KEY, args.length === 1 ? "fixture-loopback-relay" : undefined);
+      assert.equal(env.WORKLOOM_FILM_BUDGET_RELAY, "1");
       assert.equal(env.WORKLOOM_VIDEO_ARTIFACT_ROOT, job);
       assert.equal(fileHash(argv[argv.indexOf("--shots") + 1]), fileHash(shotlistPath));
       assert.equal(JSON.parse(readFileSync(join(job, "film-continuation.json"))).shotlistSha256, fileHash(shotlistPath));
       if (options.loseWorker) throw new Error("worker exited with unknown acknowledgement");
-      mkdirSync(dirname(manifest));
-      put(manifest, { projectId, sourceShotlistSha256: fileHash(shotlistPath) });
+      mkdirSync(dirname(manifest), { recursive: true });
+      mkdirSync(join(job, "film-work"), { recursive: true });
+      videoDuration = publication(manifest, fileHash(shotlistPath), contract, argv, options);
       return { code: 0, signal: null };
     },
     quality: async ({ projectId: id, outDir }) => {
       assert.equal(id, projectId);
       assert.equal(outDir, "delivery");
-      return { complete: true, projectId, technicalQuality: "passed", manifestPath: relative(job, manifest),
-        manifestSha256: fileHash(manifest), report: { assets: [{ id: "master", probe: { videoDuration: options.duration ?? 18 } }] } };
+      return { complete: options.complete ?? true, inspectionKind: options.kind ?? "generation",
+        projectId, technicalQuality: "passed", manifestPath: relative(job, manifest),
+        manifestSha256: fileHash(manifest), report: { assets: [{ id: "master", probe: { videoDuration } }] } };
     } };
-  return { input, args, manifest, outputPath, shotlistPath };
+  return { input, args, manifest, outputPath, shotlistPath, job, coverPlan, coverTitleLayer };
 }
 
 test("same-run native narrative continuation binds manifest, duration and canonical default stages", async (t) => {
@@ -86,7 +157,9 @@ test("same-run native narrative continuation binds manifest, duration and canoni
   const done = await continueNativeFilm(f.input);
   assert.equal(done.state, "finished");
   assert.equal(done.delivered, true);
-  assert.equal(done.delivery.durationSeconds, 18);
+  assert.equal(done.delivery.durationSeconds, 18.6);
+  assert.equal(done.delivery.coverMode, "prepend");
+  assert.equal(done.delivery.coverVerified, true);
   assert.equal(done.shotlistSha256, fileHash(f.shotlistPath));
   assert.equal(f.args.length, 1);
   assert.ok(!f.args[0].some((value) => /(?:^|,)mux(?:,|$)/.test(value)));
@@ -96,9 +169,10 @@ test("same-run native narrative continuation binds manifest, duration and canoni
 });
 
 test("marketing continuation honors frozen 25 fps, native audio and both subtitle forms", async (t) => {
-  const f = fixture(t, { pipeline: "marketing", profile: true, duration: 18.04 });
+  const f = fixture(t, { pipeline: "marketing", profile: true, duration: 18.04, dialogue: "回家了" });
   const done = await continueNativeFilm(f.input);
   assert.equal(done.state, "finished");
+  assert.equal(done.delivery.coverMode, "standalone");
   const argv = f.args[0];
   for (const [key, value] of [["--route-kind", "marketing"], ["--fps", "25"], ["--native-audio", "1"],
     ["--subtitle-mode", "both"], ["--subtitle-persistent-text", profile.persistentSubtitleText]]) {
@@ -107,6 +181,167 @@ test("marketing continuation honors frozen 25 fps, native audio and both subtitl
   assert.match(argv[argv.indexOf("--stages") + 1], /,mux,master$/);
   assert.ok(argv.includes("--no-open-with-cover"));
   assert.ok(argv.includes("--no-title-card"));
+});
+
+test("[CoverAgent] a silent film with persistent text retains the ASS and omits the non-existent dialogue track", async t => {
+  const f = fixture(t, { profile: true, dialogue: "  " });
+  const done = await continueNativeFilm(f.input);
+  assert.equal(done.state, "finished");
+  const argv = f.args[0], stages = argv[argv.indexOf("--stages") + 1].split(",");
+  assert.ok(stages.includes("subtitle"));
+  assert.ok(!stages.includes("mux"));
+  assert.equal(argv[argv.indexOf("--subtitle-persistent-text") + 1], profile.persistentSubtitleText);
+});
+
+test("[CoverAgent] a legacy clean master without any cover proof is not a delivery", async t => {
+  const f = fixture(t, { legacy: true, defer: true });
+  const result = await continueNativeFilm(f.input);
+  assert.equal(result.delivered, false);
+  assert.equal(result.state, "delivery_unverified");
+  assert.equal(result.errorCode, "DELIVERY_COVER_UNVERIFIED");
+  const original = fileHash(f.manifest);
+  assert.deepEqual(await continueNativeFilm({ ...f.input, coverPlan: f.coverPlan }), result);
+  assert.equal(fileHash(f.manifest), original);
+  assert.equal(f.args.length, 1);
+});
+
+test("[CoverAgent] an explicit clean-master exception is honored only from the frozen sheet", async t => {
+  const f = fixture(t, { profile: { ...profile, coverDelivery: "none", coverIntroSeconds: 0 } });
+  const result = await continueNativeFilm(f.input);
+  assert.equal(result.delivered, true);
+  assert.equal(result.delivery.coverMode, "none");
+  assert.ok(!f.args[0][f.args[0].indexOf("--stages") + 1].split(",").includes("cover"));
+  const other = fixture(t, { defer: true });
+  await continueNativeFilm(other.input);
+  const copied = JSON.parse(readFileSync(f.manifest));
+  copied.sourceShotlistSha256 = fileHash(other.shotlistPath);
+  copied.coverProof.shotlistSha256 = copied.sourceShotlistSha256;
+  copied.deliverable.path = join(dirname(other.manifest), "film.mp4");
+  cpSync(join(dirname(f.manifest), "film.mp4"), copied.deliverable.path);
+  put(other.manifest, copied);
+  assert.equal((await readFilmContinuation(other.input)).errorCode, "DELIVERY_COVER_UNVERIFIED");
+  put(join(other.job, "system-shotlist.json"), JSON.parse(readFileSync(f.shotlistPath)));
+  assert.equal((await readFilmContinuation(other.input)).errorCode, "DELIVERY_SOURCE_CHANGED");
+});
+
+test("[CoverAgent] overlay keeps the exact contract duration and freezes the matching title layer", async t => {
+  const f = fixture(t, { profile: { ...profile, openWithCover: true, coverIntroSeconds: 1.2 }, layer: true });
+  const done = await continueNativeFilm(f.input);
+  assert.equal(done.delivery.coverMode, "overlay");
+  assert.equal(done.delivery.durationSeconds, 18);
+  assert.equal(f.args[0][f.args[0].indexOf("--cover-intro-seconds") + 1], "1.2");
+  for (const [name, path] of [["--cover-plan", f.coverPlan], ["--cover-title-layer", f.coverTitleLayer]]) {
+    const snapshot = f.args[0][f.args[0].indexOf(name) + 1];
+    assert.equal(dirname(snapshot), f.job);
+    assert.notEqual(snapshot, path);
+    assert.equal(fileHash(snapshot), fileHash(path));
+    writeFileSync(path, "an unrelated later edit");
+    assert.notEqual(fileHash(snapshot), fileHash(path));
+  }
+  assert.equal((await readFilmContinuation(f.input)).delivered, true);
+  writeFileSync(join(dirname(f.manifest), "cover-intro.json"), "{}");
+  assert.equal((await readFilmContinuation(f.input)).errorCode, "DELIVERY_COVER_UNVERIFIED");
+});
+
+test("[CoverAgent] a layer larger than the JSON limit survives a stop before admission", async t => {
+  const f = fixture(t, { profile: { ...profile, openWithCover: true, coverIntroSeconds: 1.2 }, layer: true });
+  writeFileSync(f.coverTitleLayer, Buffer.concat([readFileSync(f.coverTitleLayer), Buffer.alloc(8 * 1024 * 1024)]));
+  writePlan(f.coverPlan, f.coverTitleLayer);
+  await assert.rejects(continueNativeFilm({ ...f.input, admission: async () => { throw new Error("STOP"); } }), /STOP/);
+  assert.equal(f.args.length, 0);
+  const done = await continueNativeFilm(f.input);
+  assert.equal(f.args.length, 1);
+  assert.equal(done.delivery.coverMode, "overlay");
+});
+
+test("[CoverAgent] prepend adds only its measured frame duration, with the original frame tolerance", async t => {
+  const contract = { ...profile, openWithCover: true, coverIntroSeconds: 1.2 };
+  const good = fixture(t, { profile: contract, duration: 19.24 });
+  assert.equal((await continueNativeFilm(good.input)).delivered, true);
+  const wrong = fixture(t, { profile: contract, duration: 18 });
+  assert.equal((await continueNativeFilm(wrong.input)).errorCode, "DELIVERY_DURATION_OUT_OF_CONTRACT");
+});
+
+test("[CoverAgent] the same verified draft resumes only local Film stages, preserving dispatch and budget", async t => {
+  const options = { defer: true, complete: false, duration: 18.6 };
+  const f = fixture(t, options);
+  const draft = await continueNativeFilm(f.input);
+  assert.equal(draft.state, "delivery_unverified");
+  assert.equal(draft.errorCode, "DELIVERY_COVER_DRAFT");
+  assert.equal(draft.delivered, false);
+  assert.equal(draft.delivery, null);
+  assert.equal(draft.draftManifestSha256, fileHash(f.manifest));
+  const journal = join(f.job, "film-continuation.json"), original = fileHash(journal);
+  const stopped = join(f.job, "film-process-result.json"), exit = fileHash(stopped);
+  f.input.admission = async () => { throw new Error("new admission forbidden"); };
+  assert.deepEqual(await continueNativeFilm(f.input), draft);
+  assert.equal(f.args.length, 1);
+  f.input.coverPlan = f.coverPlan;
+  options.complete = true;
+  const calls = await Promise.allSettled([continueNativeFilm(f.input), continueNativeFilm(f.input)]);
+  assert.ok(calls.some(call => call.status === "fulfilled" && call.value.delivered));
+  assert.ok(calls.every(call => call.status === "fulfilled" || call.reason.code === "FILM_ALREADY_RUNNING"));
+  assert.equal(f.args.length, 2);
+  const argv = f.args[1];
+  assert.equal(argv[argv.indexOf("--stages") + 1], "voice,compose,color,subtitle,bgm,cover,master");
+  assert.ok(!argv.includes("--assembly-mode") && !argv.includes("--narration-unified"));
+  for (const option of ["--shots", "--brief", "--work-dir", "--project", "--out"]) {
+    assert.equal(argv[argv.indexOf(option) + 1], f.args[0][f.args[0].indexOf(option) + 1]);
+  }
+  assert.equal(fileHash(journal), original);
+  assert.equal(fileHash(stopped), exit);
+  assert.equal((await continueNativeFilm(f.input)).delivered, true);
+  assert.equal(f.args.length, 2);
+});
+
+test("[CoverAgent] a changed draft source or stale approval cannot resume processing", async t => {
+  const f = fixture(t, { defer: true });
+  await continueNativeFilm(f.input);
+  f.input.coverPlan = f.coverPlan;
+  writeFileSync(join(f.job, "film-brief.json"), "{}");
+  await assert.rejects(continueNativeFilm(f.input), { code: "FILM_COVER_SOURCE_CHANGED" });
+  f.input.archive.pendingApprovalId = "APP-current";
+  await assert.rejects(continueNativeFilm(f.input), { code: "CURRENT_PREPRODUCTION_NOT_VERIFIED" });
+  assert.equal(f.args.length, 1);
+});
+
+for (const [name, alter] of [
+  ["the post-only inspection kind", f => { f.options.kind = "post"; }],
+  ["an overwritten image", f => writeFileSync(join(dirname(f.manifest), "film.png"), "unrelated")],
+  ["an overwritten video", f => writeFileSync(join(dirname(f.manifest), "film.mp4"), "unrelated")],
+  ["a missing recommended master", f => {
+    const doc = JSON.parse(readFileSync(f.manifest)); doc.publish.recommended = []; put(f.manifest, doc);
+  }],
+  ["a stale release pointer", f => put(join(dirname(f.manifest), "current.json"), {
+    schemaVersion: "workloom.uhd-release/v1", releaseId: "old", releaseDir: join(f.job, "delivery/releases/old"),
+    manifest: f.manifest, manifestSha256: fileHash(f.manifest),
+  })],
+  ["a missing worker acknowledgement", f => rmSync(join(f.job, "film-process-result.json"))],
+]) test("[CoverAgent] refuse " + name + " without dispatching another Film worker", async t => {
+  const options = {}, f = fixture(t, options);
+  assert.equal((await continueNativeFilm(f.input)).delivered, true);
+  alter({ ...f, options });
+  assert.equal((await continueNativeFilm(f.input)).delivered, false);
+  assert.equal(f.args.length, 1);
+});
+
+for (const [name, alter, code] of [
+  ["relative path", f => { f.input.coverPlan = "plan.json"; }, "FILM_COVER_INPUT_INVALID"],
+  ["nested archive path", f => { f.input.coverPlan = f.shotlistPath; }, "FILM_COVER_INPUT_INVALID"],
+  ["symlink", f => { f.input.coverPlan = join(f.job, "linked.json"); symlinkSync(f.coverPlan, f.input.coverPlan); }, "FILM_COVER_INPUT_INVALID"],
+  ["invalid JSON", f => writeFileSync(f.coverPlan, "{"), "FILM_COVER_PLAN_INVALID"],
+  ["an unreviewed title", f => {
+    const plan = JSON.parse(readFileSync(f.coverPlan)); plan.copyCandidates = []; put(f.coverPlan, plan);
+  }, "FILM_COVER_PLAN_INVALID"],
+  ["a missing layer", f => { delete f.input.coverTitleLayer; }, "FILM_COVER_TITLE_LAYER_INVALID"],
+  ["a modified layer", f => writeFileSync(f.coverTitleLayer, "changed"), "FILM_COVER_TITLE_LAYER_INVALID"],
+]) test("[CoverAgent] reject " + name + " before admission", async t => {
+  const f = fixture(t, { layer: true });
+  alter(f);
+  f.input.admission = async () => { throw new Error("admission forbidden"); };
+  await assert.rejects(continueNativeFilm(f.input), { code });
+  assert.equal(f.args.length, 0);
+  assert.equal(await readFilmContinuation(f.input), null);
 });
 
 for (const [name, alter, reason] of [

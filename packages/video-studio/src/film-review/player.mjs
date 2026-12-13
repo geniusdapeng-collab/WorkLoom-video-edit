@@ -21,7 +21,8 @@ export function validateCuts(rows, duration, tolerance = 0.05) {
   for (const row of rows) {
     if (!row || !Number.isFinite(row.start) || row.start < 0 || Math.abs(row.start-next)>0.001
       || !seconds(row.end) || row.end<=next || row.end<=row.start || next>=duration) return [];
-    result.push({start:next, end:row.end, title:clean(row.title,64), note:clean(row.note,160)});
+    result.push({start:next, end:row.end, title:clean(row.title,64), note:clean(row.note,160),
+      ...(row.silentIntro===true && !result.length ? {silentIntro:true} : {})});
     next = row.end;
   }
   if (Math.abs(next-duration)>tolerance) return [];
@@ -33,7 +34,9 @@ export function measureCuts(power, cuts) {
   // Compare equal windows. A silent window has no finite relative dB value.
   return cuts.slice(1).map(({start}, idx) => {
     const mid = Math.round(start*100);
-    if (!power || mid<25 || power.length-mid<25 || cuts[idx].end-cuts[idx].start<0.25
+    // A silent opening can contain AAC pre-echo at the first non-silent frame.
+    // The authored transition has no valid before/after ratio in that case.
+    if (cuts[idx].silentIntro===true || !power || mid<25 || power.length-mid<25 || cuts[idx].end-cuts[idx].start<0.25
       || cuts[idx+1].end-start<0.25) return null;
     let l=0, r=0;
     for (let i=0; i<25; i++) { l+=power[mid-1-i]; r+=power[mid+i]; }
@@ -367,7 +370,8 @@ export function mountFilmReview(host, input) {
       const desc=node("span",null,"row");
       desc.append(node("strong",row.title||"进入第 "+(i+1)+" 镜"));
       if(db!==null) {
-        desc.append(node("span",(db>0?"+":"")+db.toFixed(1)+" dB","mono"));
+        const level=Number(db.toFixed(1));
+        desc.append(node("span",(level>0?"+":"")+level.toFixed(1)+" dB","mono"));
         if(Math.abs(db)>=10)b.className="strong";
         if(biggest<0 || Math.abs(db)>Math.abs(deltas[biggest]))biggest=i-1;
       }

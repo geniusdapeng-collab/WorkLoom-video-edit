@@ -62,6 +62,14 @@ test("电平差使用相邻 250 ms 的均方能量，弱声和静音分开处理
   assert.deepEqual(measureCuts(bins.slice(0,95),cuts),[null]);
   assert.deepEqual(measureCuts(bins,[{start:0,end:0.2},{start:0.2,end:2}]),[null]);
 });
+test("静音封面尾帧出现 AAC 编码残差时不显示虚假的巨大电平跳变", () => {
+  const rows=validateCuts(offsetReviewCuts(cuts,1.5),3.5);
+  const bins=[...Array(149).fill(0),1e-10,...Array(80).fill(0.25),...Array(120).fill(1)];
+  const delta=measureCuts(bins,rows);
+  assert.equal(delta[0],null);
+  assert.ok(Math.abs(delta[1]!-6.0206)<0.001);
+  assert.ok(measureCuts(bins,rows.map(r=>({...r,silentIntro:undefined})))[0]!>80);
+});
 test("浏览器检测丢弃近邻和弱变化，稳定画面不凭空拆镜", () => {
   const samples = Array.from({length:28},(_,i)=>({time:i/4,delta:1}));
   assert.deepEqual(estimateCuts(samples,7),[]);

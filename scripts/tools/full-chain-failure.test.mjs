@@ -1,4 +1,5 @@
 import { assertDefaultAiColors } from './ai-color-cli-assertions.mjs';
+import { assertFilmCoverProof } from './lib/film-cover-proof.mjs';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -38,7 +39,7 @@ function preserve(f, result, name) {
     error: result.error?.message ?? null, actualArgv: f.lastArgs, sourceCliSha256: fileHash(CLI),
     sourceFiles, files: archivedFiles }, null, 2));
 }
-function fixture(t, { audio = false, seconds = 1.1, nominal = 30, color = 'black', dialogue = '原片台词，不触发语音复核' } = {}) {
+function fixture(t, { audio = false, seconds = 1.1, nominal = 30, color = 'black', productionRequirements, dialogue = '原片台词，不触发语音复核' } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'growth 正式后期 中文 空格-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const project = 'OFFLINE-P1', work = join(root, 'work'), out = join(root, 'out');
@@ -56,6 +57,7 @@ function fixture(t, { audio = false, seconds = 1.1, nominal = 30, color = 'black
     bpm: 120, durationSec: 90, license: 'workloom-self-generated' }] }));
   const shots = join(root, 'shots.json');
   writeFileSync(shots, JSON.stringify({ title: '完整作品', durationSeconds: nominal, aspect: '9:16', resolution: '720p',
+    ...(productionRequirements ? { metadata: { brief: { productionRequirements } } } : {}),
     eraProfile: { storyDate: '2026-10-07' }, shots: [{ shotId: 'S1', duration: nominal, dialogue: [{speaker:'原片人物',text:dialogue}],
       motion: '旧稿动作意图', scene: '旧稿场景', wardrobe: '旧稿衣服' }] }));
   const keys = join(root, 'empty.env'); writeFileSync(keys, '');
@@ -87,12 +89,32 @@ function fixture(t, { audio = false, seconds = 1.1, nominal = 30, color = 'black
   return { root, work, out, logs, clips, clip, bed, prompt, project, shots, keys, danmaku, network, env, history,
     oldHistory: readFileSync(history), oldClip: fileHash(clip), oldPrompt: fileHash(prompt) };
 }
+function writeDesignerPlan(f) {
+  const file = join(f.root, '封面设计稿.json');
+  const copyCandidates = [
+    { text: '一镜三色', hookFormula: 'data-shock', fact: '一个镜头导出三版', total: 10, reason: '点明对比数量' },
+    { text: '原色还是暖色', hookFormula: 'question', fact: '有原色版和暖色版', total: 9, reason: '邀请比较' },
+    { text: '同镜不同调', hookFormula: 'contrast', fact: '共用未调色母片', total: 8, reason: '强调同源' },
+    { text: '换色不换镜', hookFormula: 'conflict', fact: '复用同一原片', total: 8, reason: '解释差异来源' },
+    { text: '三版对照', hookFormula: 'value-preview', fact: '三个发布文件', total: 7, reason: '明确交付形式' },
+  ];
+  writeFileSync(file, JSON.stringify({
+    headline: copyCandidates[0].text, subline: '同一镜头三种处理', layout: 'person-right',
+    background: { shotId: 'S1', atSec: .2, treatment: 'scrim' },
+    person: { enabled: false, widthRatio: .42 },
+    typography: { fontId: 'source-han-heavy', headlineSizeRatio: .08, sublineSizeRatio: .035,
+      color: '#FFFFFF', accentColor: '#FFD166', align: 'left' },
+    rationale: '直接在同一镜头的干净底图上标出对比内容，避免盖住正文字幕。',
+    copyCandidates, copySelfCheck: { passed: true, forbiddenExamplesHit: [] },
+  }));
+  return file;
+}
 function run(f, args = [], stages = 'compose,master') {
   f.lastArgs = ['--import', 'tsx', CLI, '--shots', f.shots, '--project', f.project,
     '--work-dir', f.work, '--out', f.out, '--keys-file', f.keys, '--resolution', '720p', '--route-kind', 'narrative',
     '--allow-reframe', '--reframe-reason', 'explicit test fixture exports original 2:3 into requested 9:16',
     '--stages', stages, '--xfade', '0', '--cut-transition', '', '--review-policy', 'blocking',
-    '--bgm-track', f.bed, '--danmaku', f.danmaku, '--no-open-with-cover', '--no-cover-kb', '--cover-hero', 'scenery',
+    '--bgm-track', f.bed, '--danmaku', f.danmaku, '--no-open-with-cover', '--cover-hero', 'scenery',
     '--no-title-card', ...args];
   const result = spawnSync(process.execPath, f.lastArgs, { cwd: ROOT, env: f.env, encoding: 'utf8', timeout: 120000, maxBuffer: 16 * 1024 * 1024 });
   writeFileSync(join(f.root, 'stdout.log'), result.stdout || ''); writeFileSync(join(f.root, 'stderr.log'), result.stderr || '');
@@ -128,7 +150,8 @@ test('语音产物检查只匹配作业内的实际文件，忽略临时父目�
 });
 
 test('真实全链CLI接收黑屏、无音轨、17FPS、旧品质失败与30秒名义稿：正式后期和3变体完成，旧字节/原记录不改，外呼0', { timeout: 150000 }, (t) => {
-  const f = fixture(t); const result = run(f, ['--subtitle-mode', 'both'], 'videos,voice,compose,color,subtitle,danmaku,bgm,sfx,cover,mux,master,deliver');
+  const f = fixture(t), plan = writeDesignerPlan(f);
+  const result = run(f, ['--subtitle-mode', 'both', '--cover-plan', plan], 'videos,voice,compose,color,subtitle,danmaku,bgm,sfx,cover,mux,master,deliver');
   preserve(f, result, 'full-post-black-silent');
   assert.equal(result.status, 0, result.stdout + result.stderr); assertOriginal(f);
   for (const stage of ['shot', 'voice', 'compose', 'color', 'subtitle', 'danmaku', 'bgm', 'sfx', 'cover', 'mux', 'master', 'deliver']) {
@@ -138,6 +161,13 @@ test('真实全链CLI接收黑屏、无音轨、17FPS、旧品质失败与30秒�
   }
   const pointer = JSON.parse(readFileSync(join(f.out, 'current.json')));
   const manifest = JSON.parse(readFileSync(pointer.manifest));
+  const design = rows(f).findLast(row => row.stage === 'cover').evidence;
+  assert.equal(design.designVia, 'cover-designer');
+  assert.equal(design.designFile, plan);
+  assert.equal(design.coverKb.applied, true);
+  assert.ok(design.coverKb.trace.length > 0);
+  assert.deepEqual(design.copyCandidates, JSON.parse(readFileSync(plan)).copyCandidates);
+  assert.equal(manifest.publish.completeVideo, true);
   assert.equal(manifest.qualityReviewed, false); assert.equal(manifest.distinctness, null); assert.deepEqual(manifest.samples, []);
   assert.equal(manifest.variants.length, 3);
   assertDefaultAiColors(manifest, rows(f));
@@ -152,13 +182,84 @@ test('真实全链CLI接收黑屏、无音轨、17FPS、旧品质失败与30秒�
     assert.ok(existsSync(file), entry.file);
     assert.equal(fileHash(file), entry.sha256);
     assert.ok(entry.durationSec > 0);
+    const form = manifest.coverIntro.forms.find(item => item.variantId === entry.variantId);
+    assert.equal(form.sha256, entry.sha256);
+    assert.ok(form.introSeconds > 0);
+    assert.equal(form.introAudio, 'silent');
+    const first = spawnSync(FFMPEG, ['-v', 'error', '-i', file, '-frames:v', '1', '-vf', 'format=gray',
+      '-f', 'rawvideo', 'pipe:1'], { timeout: 20000, maxBuffer: 4 * 1024 * 1024 });
+    assert.equal(first.status, 0, first.stderr.toString());
+    assert.ok(first.stdout.some(pixel => pixel > 230), 'a black source must open with visible cover text');
   }
 });
 
+for (const coverDelivery of ['standalone', 'none']) {
+  test(`真实CLI冻结需求明确关闭片头，--no-bgm 下母版与三个变体均保留原片时钟和原声，封面选项 ${coverDelivery}`, { timeout: 150000 }, (t) => {
+    const requirements = { openWithCover: false, coverDelivery, coverIntroSeconds: 0 };
+    const f = fixture(t, { audio: true, seconds: 2, nominal: 2, productionRequirements: requirements });
+    const standalone = coverDelivery === 'standalone';
+    const result = run(f, ['--no-bgm', '--no-danmaku', ...(standalone ? ['--cover-plan', writeDesignerPlan(f)] : [])],
+      standalone ? 'compose,bgm,cover,master,deliver' : 'compose,master,deliver');
+    preserve(f, result, `no-cover-intro-${coverDelivery}`);
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assertOriginal(f);
+    assert.equal(rows(f).some(row => row.stage === 'cover' && row.invoked && row.ok), standalone);
+    const pointer = JSON.parse(readFileSync(join(f.out, 'current.json')));
+    const manifest = JSON.parse(readFileSync(pointer.manifest));
+    assert.equal(manifest.coverProof.mode, coverDelivery);
+    assert.equal(manifest.coverProof.introSeconds, 0);
+    assert.equal(manifest.coverIntro, undefined);
+    assert.equal(manifest.publish.completeVideo, true);
+    assert.equal(manifest.publish.recommended.length, 3);
+    assert.equal(manifest.variants.length, 3);
+    assert.deepEqual(manifest.bgm, { layer: 'off', declaredOff: true, via: 'explicit-opt-out' });
+    assert.equal(rows(f).some(row => row.stage === 'bgm' && row.invoked), false);
+    assert.equal(manifest.generationQuality.processing.some(row => row.stage === 'bgm'), false);
+    const root = dirname(pointer.manifest);
+    assert.deepEqual(assertFilmCoverProof({ root, manifest, profile: requirements }), manifest.coverProof);
+    for (const video of [manifest.deliverable, ...manifest.variants]) {
+      // Decode the centre second. A graded variant may re-encode AAC without changing the programme.
+      const audio = spawnSync(FFMPEG, ['-v', 'error', '-i', video.path, '-map', '0:a:0', '-ac', '1',
+        '-ar', '8000', '-f', 's16le', 'pipe:1'], { timeout: 20000, maxBuffer: 512 * 1024 });
+      assert.equal(audio.status, 0, audio.stderr.toString());
+      assert.ok(Math.abs(audio.stdout.length / 16000 - 2) < .08, '音轨须覆盖 2 秒正片');
+      const amplitude = hz => {
+        let real = 0, imaginary = 0;
+        for (let i = 0; i < 8000; i++) {
+          const angle = (2 * Math.PI * hz * i) / 8000;
+          const sample = audio.stdout.readInt16LE(2 * (4000 + i)) / 32768;
+          real += sample * Math.cos(angle);
+          imaginary += sample * Math.sin(angle);
+        }
+        return Math.hypot(real, imaginary) / 4000;
+      };
+      assert.ok(amplitude(411) > .02, '保留 411Hz 原声');
+      assert.ok(amplitude(701) < .001, '禁用配乐不得混入 701Hz 测试曲');
+      const probe = spawnSync(FFPROBE, ['-v', 'error', '-count_frames', '-select_streams', 'v:0',
+        '-show_entries', 'stream=nb_read_frames', '-of', 'json', video.path], { encoding: 'utf8', timeout: 20000 });
+      assert.equal(probe.status, 0, probe.stderr || String(probe.error));
+      assert.equal(Number(JSON.parse(probe.stdout).streams[0].nb_read_frames), 60, video.path);
+      const first = spawnSync(FFMPEG, ['-v', 'error', '-i', video.path, '-frames:v', '1', '-vf', 'format=gray',
+        '-f', 'rawvideo', 'pipe:1'], { timeout: 20000, maxBuffer: 4 * 1024 * 1024 });
+      assert.equal(first.status, 0, first.stderr.toString());
+      assert.ok(first.stdout.length > 0 && !first.stdout.some(pixel => pixel > 230), '黑色源片首帧不得含封面文案');
+    }
+    for (const variant of manifest.variants) {
+      assert.ok(!variant.bgm);
+      assert.equal(Boolean(variant.cover), standalone);
+      assert.ok(!variant.complete);
+      const item = manifest.publish.recommended.find(row => row.variantId === variant.id);
+      assert.equal(item.file, relative(root, variant.path));
+      assert.equal(item.sha256, fileHash(variant.path));
+    }
+  });
+}
+
 test('真实CLI先显式调色再默认恢复：变体始终独立取未调色母片，原色零调色且旧调色缓存不复用', { timeout: 240000 }, (t) => {
   const f = fixture(t, { audio: true, seconds: 2.4, nominal: 2.4, color: '0x587c9b' });
+  const plan = writeDesignerPlan(f);
   const stages = 'videos,voice,compose,color,subtitle,danmaku,bgm,sfx,cover,mux,master,deliver';
-  const first = run(f, ['--color-mode', 'grade', '--color-profile', 'warm-film', '--color-intensity', '0.8', '--subtitle-mode', 'sidecar'], stages);
+  const first = run(f, ['--color-mode', 'grade', '--color-profile', 'warm-film', '--color-intensity', '0.8', '--subtitle-mode', 'sidecar', '--cover-plan', plan], stages);
   preserve(f, first, 'explicit-master-grade');
   assert.equal(first.status, 0, first.stdout + first.stderr);
   const firstPointer = JSON.parse(readFileSync(join(f.out, 'current.json')));
@@ -172,7 +273,7 @@ test('真实CLI先显式调色再默认恢复：变体始终独立取未调色�
   assert.ok(explicitColor.lineage.inputs.some(input => input.path === join(f.work, 'post', f.project, 'master-danmaku.mp4') && input.sha256 === sourceSha), 'explicit grade must bind the actual common ungraded program bytes');
   const oldGrade = join(f.work, 'post', f.project, 'master-graded.mp4'), oldGradeSha = fileHash(oldGrade);
   assert.notEqual(oldGradeSha, sourceSha, 'nonblack source must actually change under explicit master grade');
-  const second = run(f, ['--subtitle-mode', 'sidecar'], stages);
+  const second = run(f, ['--subtitle-mode', 'sidecar', '--cover-plan', plan], stages);
   preserve(f, second, 'default-preserve-resume');
   assert.equal(second.status, 0, second.stdout + second.stderr);
   const pointer = JSON.parse(readFileSync(join(f.out, 'current.json')));
@@ -183,10 +284,16 @@ test('真实CLI先显式调色再默认恢复：变体始终独立取未调色�
   assertOriginal(f);
 });
 
-test('真实CLI原声镜头复用保留，后期仅compose/master也能正式产出，不触发自动配音', { timeout: 60000 }, (t) => {
+test('真实CLI原声镜头复用保留，后期仅compose/master保留工作稿，不冒充成片或触发自动配音', { timeout: 60000 }, (t) => {
   const f = fixture(t, { audio: true }); const result = run(f);
   preserve(f, result, 'native-audio'); assert.equal(result.status, 0, result.stdout + result.stderr); assertOriginal(f);
   const actual = rows(f).findLast((entry) => entry.stage === 'master'); assert.ok(actual?.ok);
+  const pointer = JSON.parse(readFileSync(join(f.out, 'current.json')));
+  const manifest = JSON.parse(readFileSync(pointer.manifest));
+  assert.equal(manifest.coverProof?.mode, 'draft');
+  assert.equal(manifest.publish.completeVideo, false);
+  assert.deepEqual(manifest.publish.recommended, []);
+  assert.equal(fileHash(manifest.deliverable.path), manifest.deliverable.sha256);
   const streams = JSON.parse(spawnSync(FFPROBE, ['-v', 'error', '-show_streams', '-of', 'json', actual.artifact], { encoding: 'utf8' }).stdout);
   assert.ok(streams.streams.some((stream) => stream.codec_type === 'audio'));
 });

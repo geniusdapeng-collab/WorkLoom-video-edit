@@ -9,6 +9,8 @@ import { AI_PRODUCTION_DEFAULT_STAGES } from "./ai-production-defaults.ts";
 import { normalizePrdProductionProfile } from "../../../packages/video-studio/src/prd-authority.ts";
 import { admitFilmBudget, FilmContinuationError, filmRuntimeEnv } from "./codex-video-film-admission.mjs";
 import { HAPPY_WAN_REQUIRED, requiresHappyWanService } from "./codex-video-route.mjs";
+import { assertFilmCoverProof } from "./film-cover-proof.mjs";
+import { validateCoverCopyDeck } from "./cover-delivery-policy.mjs";
 export { FilmContinuationError };
 
 const HASH = /^[a-f0-9]{64}$/u;
@@ -45,7 +47,7 @@ function freezeFile(file, bytes) {
 }
 
 function prepareFile(file, bytes) {
-  if (existsSync(file)) requireMatch(readRegular(file).equals(bytes), "FILM_PREPARED_INPUT_CHANGED");
+  if (existsSync(file)) requireMatch(readRegular(file, Math.max(MAX_BYTES, bytes.length)).equals(bytes), "FILM_PREPARED_INPUT_CHANGED");
   else freezeFile(file, bytes);
 }
 
@@ -155,27 +157,38 @@ export function verifyStudioHandoff({ archive, production, studio, studioRoot, r
     && Array.isArray(shotlist.characters) && casting.characters.length === shotlist.characters.length
     && casting.characters.every((character, index) => safeId(character.id) && character.id === shotlist.characters[index]?.id),
   "SYSTEM_CAST_SOURCE_INVALID");
-  return { bytes, shotDurations: shotlist.shots.map((shot) => shot.duration), platform: metadata.platform, aspect: shotlist.aspect ?? metadata.platformSelection?.aspectRatio,
+  const hasDialogue = shotlist.shots.some(shot => Array.isArray(shot.dialogue)
+    && shot.dialogue.some(line => String(line?.text ?? "").trim()));
+  return { bytes, hasDialogue, shotDurations: shotlist.shots.map((shot) => shot.duration), platform: metadata.platform, aspect: shotlist.aspect ?? metadata.platformSelection?.aspectRatio,
     brief: metadata.brief ?? {}, usePortraitRefs: casting.mode === "builtin" || casting.mode === "mixed", source: { runId: studio.runId, attempt: stage.attempt, stageRunId: production.sourceStageRunId,
       outputSha256: stage.outputSha256, promptsSha256: production.promptsSha256, shotlistSha256: output.cliShotlistSha256, durationSeconds: total, ...adoptedSource } };
 }
 
-function filmOptions(handoff) {
+// Existing generated clips retain their original receipt checks. Do not use
+// --assembly-mode post-only here, which would permit external unreceipted clips.
+const LOCAL_STAGES = new Set(["voice", "compose", "color", "subtitle", "bgm", "cover", "mux", "master"]);
+function filmOptions(handoff, local = false) {
   const profile = normalizePrdProductionProfile({ brief: handoff.brief });
   const aspect = profile.aspectRatio ?? handoff.aspect;
   requireMatch(["16:9", "9:16", "1:1", "4:3"].includes(aspect) && safeId(handoff.platform), "SYSTEM_DELIVERY_PROFILE_INVALID");
   const resolution = profile.resolution === "4K" ? "2160p" : profile.resolution ?? "1080p";
   const subtitleMode = profile.subtitleMode === "burned" ? "burn" : profile.subtitleMode ?? "burn";
   requireMatch(!(profile.titleCard === true && (subtitleMode === "none" || subtitleMode === "sidecar" || profile.openWithCover === true))
-    && !(profile.coverDelivery === "none" && profile.openWithCover === true), "SYSTEM_DELIVERY_PROFILE_UNSUPPORTED");
+    && !(profile.coverDelivery === "none" && profile.openWithCover !== false)
+    && !(profile.coverIntroSeconds === 0 && profile.openWithCover === true)
+    && !(profile.coverIntroSeconds > 0 && profile.openWithCover === false), "SYSTEM_DELIVERY_PROFILE_UNSUPPORTED");
   const stages = AI_PRODUCTION_DEFAULT_STAGES.filter((stage) =>
-    (stage !== "subtitle" || subtitleMode !== "none")
-    && (stage !== "mux" || ["both", "sidecar"].includes(subtitleMode))
+    (!local || LOCAL_STAGES.has(stage))
+    && (stage !== "subtitle" || subtitleMode !== "none")
+    // The complete ASS can consist only of the persistent title. In that
+    // case there is no dialogue SRT to attach as a separate soft track.
+    && (stage !== "mux" || (["both", "sidecar"].includes(subtitleMode)
+      && (!profile.persistentSubtitleText || handoff.hasDialogue)))
     && (stage !== "cover" || profile.coverDelivery !== "none" || profile.openWithCover === true));
   const persistent = profile.persistentSubtitleText;
   requireMatch(!persistent?.startsWith("--"), "SYSTEM_DELIVERY_PROFILE_INVALID");
   return {
-    resolution, aspect, frameRate: profile.frameRate ?? 30, durationToleranceFrames: profile.durationToleranceFrames ?? null,
+    profile, resolution, aspect, frameRate: profile.frameRate ?? 30, durationToleranceFrames: profile.durationToleranceFrames ?? null,
     options: ["--stages", stages.join(","), "--aspect", aspect, "--resolution", resolution,
       ...(profile.frameRate ? ["--fps", String(profile.frameRate)] : []),
       ...(subtitleMode !== "none" ? ["--subtitle-mode", subtitleMode] : []),
@@ -185,6 +198,45 @@ function filmOptions(handoff) {
       ...(profile.coverIntroSeconds === undefined ? [] : ["--cover-intro-seconds", String(profile.coverIntroSeconds)]),
       ...(profile.nativeAudio === undefined ? [] : ["--native-audio", profile.nativeAudio ? "1" : "0"])],
   };
+}
+
+function coverInput(job, file, maxBytes) {
+  try {
+    requireMatch(typeof file === "string" && isAbsolute(file) && resolve(file) === file && dirname(file) === job
+      && realpathSync(file) === file, "FILM_COVER_INPUT_INVALID");
+    return readRegular(file, maxBytes);
+  } catch { throw new FilmContinuationError("FILM_COVER_INPUT_INVALID"); }
+}
+
+/** The designer supplies files beside the private receipt. Freeze the exact
+ * bytes so a later edit to the working copy cannot change the Film input. */
+function prepareCover(job, profile, planFile, layerFile) {
+  if (planFile === undefined && layerFile === undefined) return [];
+  requireMatch(profile.coverDelivery !== "none" && planFile !== undefined, "FILM_COVER_INPUT_CONFLICT");
+  const bytes = coverInput(job, planFile, MAX_BYTES);
+  let plan;
+  try { plan = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); }
+  catch { throw new FilmContinuationError("FILM_COVER_PLAN_INVALID"); }
+  requireMatch(object(plan) && typeof plan.headline === "string" && plan.headline.trim()
+    && object(plan.background) && safeId(plan.background.shotId), "FILM_COVER_PLAN_INVALID");
+  try {
+    validateCoverCopyDeck({ variants: { master: {
+      chosen: plan.headline, candidates: plan.copyCandidates, copySelfCheck: plan.copySelfCheck,
+    } } }, ["master"]);
+    requireMatch(new Set(plan.copyCandidates.map(row => row.text.trim().replace(/\s+/gu, ""))).size >= 5,
+      "FILM_COVER_PLAN_INVALID");
+  } catch { throw new FilmContinuationError("FILM_COVER_PLAN_INVALID"); }
+  const expected = plan.titleLayerSha256;
+  const layer = layerFile === undefined ? null : coverInput(job, layerFile, 64 * 1024 * 1024);
+  requireMatch(layer ? profile.openWithCover !== false && HASH.test(expected ?? "") && hash(layer) === expected
+    && layer.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex")) : expected === undefined,
+  "FILM_COVER_TITLE_LAYER_INVALID");
+  const snapshot = join(job, "film-cover-plan-" + hash(bytes) + ".json");
+  prepareFile(snapshot, bytes);
+  if (!layer) return ["--cover-plan", snapshot];
+  const image = join(job, "film-cover-title-" + expected + ".png");
+  prepareFile(image, layer);
+  return ["--cover-plan", snapshot, "--cover-title-layer", image];
 }
 
 function child({ command, args, root, env, logFile, input }) {
@@ -235,19 +287,62 @@ function childEnv(env, job) {
   return { ...filmRuntimeEnv(env), WORKLOOM_VIDEO_ARTIFACT_ROOT: job };
 }
 
+function currentManifest(job, journal, file, digest) {
+  const out = join(job, journal.outDir);
+  const pointer = join(out, "current.json");
+  const name = journal.projectId + "-delivery-manifest.json";
+  if (!existsSync(pointer)) return file === join(out, name);
+  const current = JSON.parse(readRegular(pointer, 65_536));
+  return current?.schemaVersion === "workloom.uhd-release/v1" && safeId(current.releaseId)
+    && current.releaseDir === join(out, "releases", current.releaseId)
+    && file === join(current.releaseDir, name) && current.manifest === file && current.manifestSha256 === digest;
+}
+
+function frozenProfile(job, journal) {
+  const bytes = readRegular(join(job, "system-shotlist.json"));
+  requireMatch(hash(bytes) === journal.shotlistSha256, "DELIVERY_SOURCE_CHANGED");
+  const sheet = JSON.parse(bytes);
+  requireMatch(sheet?.schemaVersion === "workloom.preproduction-cli-handoff/v1" && sheet.projectId === journal.projectId
+    && sheet.source?.projectId === journal.projectId && sheet.source.runId === journal.runId
+    && sheet.source.attempt === journal.attempt && object(sheet.metadata?.brief), "DELIVERY_SOURCE_CHANGED");
+  // Neither a mutable Film manifest nor a free-form agent plan can waive the original cover requirement.
+  const profile = normalizePrdProductionProfile({ brief: sheet.metadata.brief });
+  requireMatch(profile.targetDuration === journal.targetDuration && (profile.frameRate ?? 30) === journal.frameRate
+    && (profile.durationToleranceFrames ?? null) === journal.durationToleranceFrames, "DELIVERY_SOURCE_CHANGED");
+  return profile;
+}
+
 async function inspect(journal, { root, env, logFile, job, delivery, quality }) {
   const report = await quality({ root, env, logFile, projectId: journal.projectId, outDir: journal.outDir });
-  requireMatch(report?.complete === true && report.technicalQuality === "passed" && report.projectId === journal.projectId
+  requireMatch(report?.inspectionKind === "generation" && report.technicalQuality === "passed" && report.projectId === journal.projectId
     && HASH.test(report.manifestSha256 ?? "") && typeof report.manifestPath === "string", "DELIVERY_EVIDENCE_UNVERIFIED");
   const file = resolve(job, report.manifestPath);
-  requireMatch(inside(delivery, file) && realpathSync(file) === file, "DELIVERY_PATH_OUT_OF_SCOPE");
+  requireMatch(inside(delivery, file) && realpathSync(file) === file && relative(job, file) === report.manifestPath
+    && currentManifest(job, journal, file, report.manifestSha256), "DELIVERY_PATH_OUT_OF_SCOPE");
   const bytes = readRegular(file);
-  requireMatch(hash(bytes) === report.manifestSha256 && JSON.parse(bytes).sourceShotlistSha256 === journal.shotlistSha256,
-    "DELIVERY_SOURCE_CHANGED");
+  const manifest = JSON.parse(bytes);
+  requireMatch(hash(bytes) === report.manifestSha256 && manifest?.projectId === journal.projectId
+    && manifest.sourceShotlistSha256 === journal.shotlistSha256, "DELIVERY_SOURCE_CHANGED");
+  requireMatch(manifest.schemaVersion === "workloom.generation-delivery/v1", "DELIVERY_EVIDENCE_UNVERIFIED");
+  const profile = frozenProfile(job, journal);
   const duration = report.report?.assets?.find((asset) => asset.id === "master")?.probe?.videoDuration;
   const tolerance = journal.durationToleranceFrames === null ? 1 : (journal.durationToleranceFrames + 0.01) / journal.frameRate;
-  requireMatch(Number.isFinite(duration) && Math.abs(duration - journal.targetDuration) <= tolerance, "DELIVERY_DURATION_OUT_OF_CONTRACT");
-  return { manifestPath: relative(job, file), manifestSha256: report.manifestSha256, technicalQuality: "passed", durationSeconds: duration };
+  const mode = manifest.coverProof?.mode;
+  if (mode === "draft" && manifest.coverProof.schemaVersion === "workloom.film-cover/v1"
+      && manifest.publish?.completeVideo === false && Array.isArray(manifest.publish.recommended)
+      && manifest.publish.recommended.length === 0 && Number.isFinite(duration) && duration > 0) {
+    const error = new FilmContinuationError("DELIVERY_COVER_DRAFT");
+    error.draftManifestSha256 = report.manifestSha256;
+    throw error;
+  }
+  const added = mode === "prepend" ? manifest.coverProof.introSeconds : 0;
+  requireMatch(Number.isFinite(duration) && Number.isFinite(added)
+    && Math.abs(duration - journal.targetDuration - added) <= tolerance, "DELIVERY_DURATION_OUT_OF_CONTRACT");
+  try { assertFilmCoverProof({ manifest, profile, root: dirname(file) }); }
+  catch { throw new FilmContinuationError("DELIVERY_COVER_UNVERIFIED"); }
+  requireMatch(report.complete === true && manifest.publish?.completeVideo === true, "DELIVERY_EVIDENCE_UNVERIFIED");
+  return { manifestPath: relative(job, file), manifestSha256: report.manifestSha256, technicalQuality: "passed",
+    durationSeconds: duration, coverMode: mode, coverVerified: true };
 }
 
 export async function readFilmContinuation({ receipt, receiptPath, root, env = process.env, quality = nativeQuality }) {
@@ -261,6 +356,8 @@ export async function readFilmContinuation({ receipt, receiptPath, root, env = p
     && Number.isFinite(journal.targetDuration) && [24, 25, 30, 60].includes(journal.frameRate)
     && [null, 0, 1].includes(journal.durationToleranceFrames), "FILM_RECEIPT_MISMATCH");
   try {
+    const stopped = join(run.job, "film-process-result.json");
+    requireMatch(existsSync(stopped) && JSON.parse(readRegular(stopped, 4096)).exitCode === 0, "FILM_PROCESS_UNVERIFIED");
     const delivery = await inspect(journal, { ...run, root, env: childEnv(env, run.job), quality });
     return { ...journal, state: "finished", delivered: true, delivery };
   } catch (error) {
@@ -268,14 +365,18 @@ export async function readFilmContinuation({ receipt, receiptPath, root, env = p
     const worker = existsSync(stopped) ? JSON.parse(readRegular(stopped, 4096)) : null;
     return { ...journal, state: !worker ? "film_dispatch_unknown" : worker.exitCode === 0 ? "delivery_unverified" : "film_interrupted",
       delivered: false, delivery: null,
+      ...(error instanceof FilmContinuationError && error.code === "DELIVERY_COVER_DRAFT"
+        ? { draftManifestSha256: error.draftManifestSha256 } : {}),
       errorCode: error instanceof FilmContinuationError ? error.code : "DELIVERY_INSPECTION_FAILED" };
   }
 }
 
 export async function continueNativeFilm({ receipt, receiptPath, archiveReceipt, archive, production, service,
-  sourceCommit, root, refreshSource, env = process.env, admission = admitFilmBudget, film = nativeFilm, quality = nativeQuality }) {
+  sourceCommit, root, refreshSource, coverPlan, coverTitleLayer, resumeCover = false,
+  env = process.env, admission = admitFilmBudget, film = nativeFilm, quality = nativeQuality }) {
   const prior = await readFilmContinuation({ receipt, receiptPath, root, env, quality });
-  if (prior) return prior;
+  if (prior && !(prior.state === "delivery_unverified" && prior.errorCode === "DELIVERY_COVER_DRAFT" && coverPlan)) return prior;
+  requireMatch(!resumeCover || prior, "FILM_COVER_DRAFT_REQUIRED");
   const job = realpathSync(dirname(receiptPath));
   const sourceRoot = realpathSync(root);
   requireMatch(job !== sourceRoot && !inside(sourceRoot, job), "FILM_PRIVATE_JOB_OUTSIDE_CHECKOUT_REQUIRED");
@@ -300,14 +401,21 @@ export async function continueNativeFilm({ receipt, receiptPath, archiveReceipt,
     requestedDuration: receipt.durationSeconds, archiveReceipt });
   requireMatch(Number.isFinite(receipt.durationSeconds) && receipt.durationSeconds >= 5 && receipt.durationSeconds <= 180
     && Number(handoff.brief.duration) === receipt.durationSeconds, "STUDIO_DURATION_CONTRACT_MISMATCH");
-  const { options, resolution, aspect, frameRate, durationToleranceFrames } = filmOptions(handoff);
+  const { options, profile, resolution, aspect, frameRate, durationToleranceFrames } = filmOptions(handoff, Boolean(prior));
   const run = paths(receiptPath, resolution);
   const lock = join(run.job, ".film-continuation.lock");
   try { mkdirSync(lock, { mode: 0o700 }); }
   catch (error) { if (error.code === "EEXIST") throw new FilmContinuationError("FILM_ALREADY_RUNNING"); throw error; }
   try {
-    requireMatch(!existsSync(run.journal) && !existsSync(run.work) && !existsSync(run.delivery), "FILM_JOB_ALREADY_USED");
-    const budget = await admission({ env, shotDurations: handoff.shotDurations, aspect, resolution });
+    if (prior) {
+      requireMatch(prior.sourceCommit === sourceCommit && prior.outDir === run.outDir
+        && Object.entries(handoff.source).every(([key, value]) => isDeepStrictEqual(prior[key], value))
+        && realpathSync(run.work) === run.work && realpathSync(run.delivery) === run.delivery, "FILM_COVER_SOURCE_CHANGED");
+      const current = await readFilmContinuation({ receipt, receiptPath, root, env, quality });
+      requireMatch(isDeepStrictEqual(current, prior), "FILM_COVER_DRAFT_CHANGED");
+    } else requireMatch(!existsSync(run.journal) && !existsSync(run.work) && !existsSync(run.delivery), "FILM_JOB_ALREADY_USED");
+    const design = prepareCover(job, profile, coverPlan, coverTitleLayer);
+    const budget = prior ? null : await admission({ env, shotDurations: handoff.shotDurations, aspect, resolution });
     if (refreshSource) {
       const current = await refreshSource();
       const fresh = verifyStudioHandoff({ ...current, studio: receipt, studioRoot,
@@ -316,18 +424,27 @@ export async function continueNativeFilm({ receipt, receiptPath, archiveReceipt,
     }
     const shotlist = join(run.job, "system-shotlist.json");
     const brief = join(run.job, "film-brief.json");
-    prepareFile(shotlist, handoff.bytes);
-    prepareFile(brief, bytesOf(handoff.brief));
-    const journal = { schemaVersion: SCHEMA, projectId: receipt.projectId, runId: receipt.runId,
-      requestSha256: receipt.requestSha256, outDir: run.outDir, sourceCommit,
-      targetDuration: receipt.durationSeconds, frameRate, durationToleranceFrames, budget: budget.evidence,
-      ...handoff.source, startedAt: new Date().toISOString() };
-    freezeFile(run.journal, bytesOf(journal));
+    if (prior) {
+      requireMatch(readRegular(shotlist).equals(handoff.bytes) && readRegular(brief).equals(bytesOf(handoff.brief)),
+        "FILM_COVER_SOURCE_CHANGED");
+    } else {
+      prepareFile(shotlist, handoff.bytes);
+      prepareFile(brief, bytesOf(handoff.brief));
+      const journal = { schemaVersion: SCHEMA, projectId: receipt.projectId, runId: receipt.runId,
+        requestSha256: receipt.requestSha256, outDir: run.outDir, sourceCommit,
+        targetDuration: receipt.durationSeconds, frameRate, durationToleranceFrames, budget: budget.evidence,
+        ...handoff.source, startedAt: new Date().toISOString() };
+      freezeFile(run.journal, bytesOf(journal));
+    }
     const args = ["--shots", shotlist, "--brief", brief, "--project", receipt.projectId, "--route-kind", receipt.pipeline,
       "--platform", handoff.platform, "--work-dir", run.work, "--out", run.delivery, "--strict-source-cast",
-      ...(handoff.usePortraitRefs ? ["--use-portrait-refs"] : []), ...options];
-    const result = await film({ args, root, env: { ...childEnv(env, run.job), ...budget.environment }, logFile: run.logFile });
-    freezeFile(join(run.job, "film-process-result.json"), bytesOf({ exitCode: result.code, signal: result.signal ?? null }));
+      ...(handoff.usePortraitRefs ? ["--use-portrait-refs"] : []), ...options, ...design];
+    // The relay flag prevents Film loading ambient .env files. A cover-only
+    // continuation receives neither provider credentials nor a budget relay.
+    const environment = prior ? { WORKLOOM_FILM_BUDGET_RELAY: "1" } : budget.environment;
+    const result = await film({ args, root, env: { ...childEnv(env, run.job), ...environment }, logFile: run.logFile });
+    if (!prior) freezeFile(join(run.job, "film-process-result.json"), bytesOf({ exitCode: result.code, signal: result.signal ?? null }));
+    else requireMatch(result.code === 0 && !result.signal, "FILM_COVER_POST_FAILED");
     return readFilmContinuation({ receipt, receiptPath, root, env, quality });
   } finally { rmSync(lock, { recursive: true }); }
 }

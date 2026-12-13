@@ -1,6 +1,6 @@
 # WorkLoom Video Edit 视频调用指南：AI 工作台先读，再执行
 
-> guideVersion: 2026-12-13.1
+> guideVersion: 2026-12-14.1
 > 适用仓库：`workloom-ai/WorkLoom-video-edit`。本版增加 Codex、Qoder 和其他本机 AI 办公 Agent 的原生 CLI/MCP 引导，保留从失败处接着修、已审材料承接、修复片单核验，以及使用原 Studio 回执接续 Film。实际源码 SHA 以本次运行记录为准。
 > 读者：Codex、Qoder、DeepSeek Harness 及能调用本仓 CLI / stdio MCP 的 AI 工作台。
 
@@ -36,10 +36,11 @@ node scripts/edit-agent.mjs invoke growth.video.workbench.guide
 | 时长 | 目标秒数、允许误差、分镜时长之和、口播长度 | 不以文件名里的“30s”代替实测，不擅自加速声音凑时长 |
 | 账号调性 | 账号 ID/已批准档案、受众、语气、视觉、开场和 CTA | 不把通用“爆款”风格套到指定账号上 |
 | 声音 | 原生音频、指定声音/音色、对白原文、允许的旁白/BGM、音频保留边界 | 禁止用另一音色、TTS 或换词代替用户指定声音 |
+| 封面 | 是否在开头展示、独立图片、标题与画面限制、允许的展示时长、是否必须保持总时长 | 缺省按正式封面流程执行，不凭一张独立图宣称已经入片 |
 | 特殊要求 | 必须保留/禁止出现的内容、镜头顺序、商品露出、参考用途、验收条件 | 执行器不支持时记为阻塞，不能悄悄删要求 |
 | 费用与恢复 | 允许的生成范围、已有 project/run/job、供应商任务与已生成素材 | 先查回执和现有产物，不能为“试一下”重复付费 |
 
-该合同是 AI 的作业纪律；本次指南不新增生产硬闸或自动验证所有字段的能力。新生成的需求、角色/商品绑定、字段、授权、资金和素材用途检查继续按实际代码执行；已成功原片只核对真实任务、作用域、来源及当前文件字节，不重新打开旧卡、定妆照或品质意见。
+工作台负责逐项核对合同。原生 Film 接续单独验证封面交付凭据。新生成的需求、角色/商品绑定、字段、授权、资金和素材用途检查继续按实际代码执行。已成功原片只核对真实任务、作用域、来源及当前文件字节，不重新打开旧卡、定妆照或品质意见。
 
 ## 3. 按系统官方流程推进
 
@@ -71,7 +72,7 @@ Codex、Qoder 和其他本机 Agent 接入后，优先使用 `scripts/edit-agent
 | 4 | `edit.video.workflow.start` | 已有本次文字前期授权时，发送同一原话/Brief、稳定 `idempotencyKey`、`authorization:{textGeneration:true}`，保留返回的 `jobId` |
 | 5 | `edit.video.workflow.status` | 输入 `{jobId}`；持续读取同一作业，处理正式审批与原始失败，不因客户端超时、取消等待或重启换键重提 |
 | 6 | `edit.video.workflow.continue` | 当前前期来源、G7、需求合同和媒体预算授权齐备后，发送同一 `jobId` 与 `authorization:{mediaGeneration:true}`；进入本仓已有 Film、后期、技术质检 |
-| 7 | `edit.video.workflow.status` | 回读当前产物和技术质检；只有实际 `delivered:true`、当前文件及必需回执齐备，才对用户报告交付 |
+| 7 | `edit.video.workflow.status` | 回读当前产物、技术质检和封面。遇到 `DELIVERY_COVER_DRAFT` 时按 §3.3.1 补交设计稿，在同一作业内执行本地后期。只有实际 `delivered:true`、`delivery.coverVerified:true`、当前文件及必需回执齐备，才对用户报告交付 |
 
 实际 JSON Schema 用 `describe` 或 MCP `tools/list` 读取。CLI 只接受 JSON 文件或标准输入，不拼接 shell 命令执行用户原话。以下计划读取只产生本地计划，不发送付费生成请求：
 
@@ -263,7 +264,35 @@ node --import tsx scripts/tools/codex-video-workflow.mjs --status \
 `--continue` 会消费授权范围内的资源。Film 子进程只使用经核验的本轮用量网关。
 用量网关按本轮任务和范围逐请求记录预占并结算真实 usage，价格口径为估算，真实费用以账单为准。若本轮已有前期费用，
 还需核对前期的原用量台账。等待审批、来源变更、冻结账本或服务目录不符时不会派发 Film。Film 启动回执先于执行落盘，退出或 ACK 丢失后使用原回执对账。
-`finished` 表示当前交付文件经过技术质检，且清单绑定本轮镜头摘要、实测正片时长符合本轮合同。
+`finished` 表示当前交付文件经过技术质检，清单绑定本轮镜头摘要，实测时长和封面凭据符合原合同。
+
+### 3.3.1 设计封面并在原作业完成后期
+
+普通生成任务默认交付独立封面 PNG，并将封面放进视频开头。封面设计师先看本轮已授权镜头与干净母版，依据真实内容写至少五条标题候选，逐条核对事实、评分和禁用词，再选定标题、镜号、取帧时间、字体、颜色与版式。按实际画幅检查安全区、主体遮挡和首帧可读性。封面设计稿用 UTF-8 JSON 保存，保留候选、自检和选择理由。不得把临时截帧、文件名、自动占位标题或前期标题卡当作设计稿。
+
+在本仓 `CoverPlan` 的根对象中填写 `copyCandidates`。每条包含 `text`、`hookFormula`、`fact`、`reason` 与至少 6 分的 `total`。去掉空白后须有至少五条不同的文案，`headline` 必须选自其中一条。实际完成自检且禁用词零命中后，记录 `copySelfCheck.passed=true` 和 `copySelfCheck.forbiddenExamplesHit=[]`。填入 `background.shotId`、`background.atSec`、`typography`、`layout`、`person` 和 `rationale`。保留平台封面知识库的匹配记录，不得禁用或伪造。
+
+| 原合同 | 交付与时长核对 |
+|---|---|
+| 未指定封面方式，或 `openWithCover:true` | 默认前插静音封面（`prepend`），总长为正片实测长度加实际插入时长。若总长必须保持不变，使用同画布透明标题层叠在首镜（`overlay`），保留原声与正片长度 |
+| `openWithCover:false`，未明确免封面 | 保留无封面片头的母版，另交与本轮视频绑定的独立 PNG（`standalone`） |
+| `openWithCover:false` 且 `coverDelivery:"none"` | 按明确授权交付无封面母版（`none`），不得为省步骤改写原任务 |
+
+原生接续从冻结的 `productionRequirements.coverIntroSeconds` 取得片头显示秒数，直接调用 Film 时对应 `--cover-intro-seconds`。默认 0.6 秒。使用透明标题层时在设计稿根对象中写入 PNG 的实际 `titleLayerSha256`，两件同时提交。透明层只在需要片头的作业中使用。设计稿与 PNG 均须为原回执同目录的普通文件，不能使用链接或借用其他作业路径。
+
+**终端接续**可在首轮资料齐备时传入稿件，也可在取得镜头后补交。使用原回执，设计稿路径须为真实绝对路径。使用透明层时在同一命令追加 `--cover-title-layer "$EDIT_RUN_ROOT/cover-title-layer.png"`。
+
+```bash
+node --import tsx scripts/tools/codex-video-workflow.mjs --continue \
+  --receipt "$EDIT_RUN_ROOT/studio-start.json" \
+  --cover-plan "$EDIT_RUN_ROOT/cover-plan.json"
+node --import tsx scripts/tools/codex-video-workflow.mjs --status \
+  --receipt "$EDIT_RUN_ROOT/studio-start.json"
+```
+
+**CLI 或 MCP 的 `edit.video.workflow.continue`** 只在 `WORKLOOM_EDIT_JOBS_ROOT/<jobId>/` 读取固定文件 `cover-plan.json` 和可选 `cover-title-layer.png`，工具输入不接受路径。需要先取得镜头时，保留首次生成后技术合格的母版草稿。只在 `delivery_unverified` 且错误码为 `DELIVERY_COVER_DRAFT` 时，完成设计后用同一 `jobId` 和原有媒体授权再次调用 `continue`。工作台重新核对服务、当前审批、源码、片单和原始 Brief。补稿只使用原任务的 Film 工作目录与原有来源回执做本地后期，无需另领生成预算，不重新生成或自动替声。并发调用只登记一个补稿 worker。中断、来源变化、历史缺证和未知结果须保留原件并查明原因，禁止重投。
+
+**交付前**打开 `current.json` 所指的发布清单，核对 `coverProof.mode`、`publish.completeVideo` 和 `publish.recommended`，再对照 `delivery.coverMode`、当前成片的摘要、实际首帧、封面结束位置、总长和原声音轨。若 `coverProof.mode="draft"`、`publish.completeVideo=false`、缺证或质检未通过，只能说明目前有工作稿。独立 PNG、可播放的干净母版、技术检查通过或进程退出成功，均不足以证明封面已经入片。
 
 ### 3.4 读取并核验同一轮正式片单
 
@@ -581,7 +610,7 @@ G6 在原有五项语义评审之外，从同一当前冻结计划与同版字�
 
 | 优先级 | 固化的具体行为 | 对用户的作用 |
 |---|---|---|
-| P0，本次已内置 | 同一固定指南与 doctor；原生六个 workflow 工具 `plan/start/status/continue/repair_plan/repair`；完整原话与 Brief；文字/媒体授权分开；只由当前媒体质检成立交付 | 能在对话中按正式流程启动、恢复和接续，保留用户固定项与失败事实，不把后台受理或前期归档说成成片 |
+| P0，本次已内置 | 固定指南与 doctor、原生六个 workflow 工具 `plan/start/status/continue/repair_plan/repair`、完整原话与 Brief、文字与媒体分别授权、当前媒体质检及封面凭据核验 | 能在对话中按正式流程启动、恢复和接续，保留用户固定项与失败事实，不把后台受理或草稿说成成片 |
 | P1，本次已内置 | Codex/Qoder/通用 stdio 配置生成与显式安全安装；根 AGENTS、AGENTS.repo 和 runbook 引导先读；异步 job、稳定幂等键、同 job 回读与未知状态防重；原有只读指南载荷继续保留 | 新工作台能核对实际产品、目录和认证，保留现有设置与秘密边界，超时或重启后不会因丢失等待而重复付费 |
 | P2，后续独立任务 | 增加本仓从指令到交付的完整正常耗时实测；新增生产机制后更新能力边界 | 用本仓证据给排期，不误用缓存重跑或跨仓成绩 |
 

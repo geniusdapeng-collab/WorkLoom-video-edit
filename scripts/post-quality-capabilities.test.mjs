@@ -98,11 +98,26 @@ test('external generation acceptance reads the current HD/UHD release and reject
     requirements,resolution:[160,90],sourceResolution:[160,90],variantIds:[],requiredOutputIds:['master']});
   assert.equal(accepted.report.passed,true);
   const manifestFile=path.join(release,'P-GEN-delivery-manifest.json'),manifest={projectId:'P-GEN',scope:'master',variants:[],generationQuality:accepted.manifest};
+  const {filmCoverProof}=await import('./tools/lib/film-cover-proof.mjs');
+  const coverProfile={openWithCover:false,coverDelivery:'none',coverIntroSeconds:0};
+  const deliverable={path:'master.mp4',sha256:digest(master)};
+  const sourceShotlistSha256=createHash('sha256').update(JSON.stringify({project:'P-GEN',productionRequirements:coverProfile})).digest('hex');
+  Object.assign(manifest,{sourceShotlistSha256,coverProfile,deliverable,
+    coverProof:filmCoverProof({root:release,profile:coverProfile,quality:accepted.manifest,shotlistSha256:sourceShotlistSha256}),
+    publish:{completeVideo:true,recommended:[{completeVideo:true,file:deliverable.path,sha256:deliverable.sha256}]}});
   fs.writeFileSync(manifestFile,JSON.stringify(manifest));
   const pointerFile=path.join(publicRoot,'current.json'),writePointer=()=>fs.writeFileSync(pointerFile,JSON.stringify({schemaVersion:'workloom.uhd-release/v1',releaseId,releaseDir:release,manifest:manifestFile,manifestSha256:digest(manifestFile)}));
   writePointer();const pointerBytes=fs.readFileSync(pointerFile),manifestBytes=fs.readFileSync(manifestFile),sourceHash=digest(source),input={projectId:'P-GEN',outDir:'generation',kind:'generation'};
   const pass=await deliveryQuality(input);assert.equal(pass.complete,true,JSON.stringify(pass.report.checks.filter(row=>row.hard&&!row.ok)));assert.equal(pass.inspectionKind,'generation');
   assert.equal(pass.paidCalls,0);assert.equal(pass.artisticQuality,'unverified');assert.equal(pass.report.generationQuality.currentFileInspection,true);
+  assert.deepEqual(pass.coverStatus,{verified:true,mode:'none'});
+  for (const patch of [{coverProof:undefined},{coverProfile:{openWithCover:true}},{publish:{completeVideo:true,recommended:[]}}]) {
+    fs.writeFileSync(manifestFile,JSON.stringify({...manifest,...patch}));writePointer();
+    const draft=await deliveryQuality(input);
+    assert.equal(draft.technicalQuality,'passed');assert.equal(draft.complete,false);assert.equal(draft.coverStatus.verified,false);
+    assert.equal(draft.coverStatus.mode,'draft');assert.equal(draft.paidCalls,0);
+  }
+  fs.writeFileSync(manifestFile,manifestBytes);writePointer();
   const bytes=fs.readFileSync(master);fs.writeFileSync(master,'changed master');assert.equal((await deliveryQuality(input)).complete,false);
   fs.writeFileSync(master,bytes);assert.equal((await deliveryQuality(input)).complete,true);
   fs.writeFileSync(manifestFile,JSON.stringify({...manifest,generationQuality:{...manifest.generationQuality,processing:[]},postQuality:{passed:true}}));writePointer();

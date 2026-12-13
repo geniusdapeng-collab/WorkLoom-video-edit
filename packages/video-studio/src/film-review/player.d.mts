@@ -4,6 +4,7 @@ export interface ReviewCut {
   end: number;
   title?: string;
   note?: string;
+  silentIntro?: true;
 }
 export interface FilmReviewInput {
   src: string;
