@@ -26,6 +26,8 @@ interface GatewayOptions {
   port: number;
   task: string;
   journalPath: string;
+  /** Explicit operator decision, accepted only while reopening the original journal. */
+  retainUnknownCostPath?: string;
   clientToken: string;
   deepSeekApiKey: string;
   arkApiKey?: string;
@@ -362,7 +364,8 @@ export async function startProviderBudgetGateway(options: GatewayOptions) {
   });
   const port = (server.address() as AddressInfo).port;
   try {
-    journal = BudgetJournal.open(options.journalPath, port, options.task, scope, now, profile, approvedMicroCny, textOnly);
+    journal = BudgetJournal.open(options.journalPath, port, options.task, scope, now, profile, approvedMicroCny, textOnly,
+      options.retainUnknownCostPath);
   } catch (error) {
     server.close();
     throw error;

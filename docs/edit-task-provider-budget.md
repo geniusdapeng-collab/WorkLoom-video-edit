@@ -40,3 +40,26 @@
 仅 `workflow-v2` 的正式 Studio 冻结分段作业可使用受控的 `POST /responses`。场景使用 `workloom_scene_architect` JSON Schema。对采用该场景格式、明确冻结分段且无对白的作业，可以在本次 Studio 进程显式设置 `WORKLOOM_VIDEO_RISK_RESPONSE_FORMAT=json_schema`，使风险工位使用 `workloom_risk_assessor` 的固定 JSON Schema。启用方舟媒体时，网关仅在每镜 10 秒、9:16、1080p 的范围内接受该风险请求。纯文字模式允许以实际声明的前期范围核验同一固定结构。未设置时风险工位沿用原有 Chat 输出。风险工位仍读取同一次已校验场景全文和客户原始材料。本地校验完整正文，后续 G3 独立判断内容是否可执行。仅完整且已计量的无效结果可以使用原有一次纠正机会。未知回执不会触发新的请求。
 
 两种受控 Schema 请求均使用完整输入和 `deepseek-flash` 高档思考，按完整原生窗口核验 `max_output_tokens`。请求为非流式，不传工具、图片或跨轮状态。网关持久化预占后原样转发，按供应商返回的输入、输出和总 token 对账。同一账本同时计算 Chat Completions 和 Responses 调用。计量完整的失败或未完成响应仍结算真实用量。无法核实用量时保留预占并关闭新增提交。参见 [DeepSeek Responses API](https://api-docs.deepseek.com/api/create-response/)。
+
+## 文字请求超时后按最高额永久预留
+
+默认仍冻结所有新提交。先查供应商原始回执和账单。仅在**操作人另行明确授权该笔按最高额永久预留、继续同一作业的新内容**后，才可使用下述启动参数。原始总预算、模型、端口、任务号和范围保持不变。总额授权本身不包含这一决定。不得把同一请求改写后重投。
+
+适用范围仅为纯文字、已明确设置金额上限的 `workflow-v2` 原账本。必须恰有一笔未结算的文字请求，冻结原因为 `BUDGET_UPSTREAM_TRANSPORT_UNKNOWN`，该作业此前没有使用过本措施。媒体、进程中断、其他冻结原因、实测用量超出预占、多笔未知或之后再次冻结时均不可使用。
+
+1. 停止该任务的调用方与网关，确认原账本写入结束。保留原始账本和专项人工决定证据。记录完整账本原始字节的 SHA-256，包含末尾换行。
+2. 将以下六个字段写入当前用户独有、权限为 `0600` 的普通文件，使用单行 `JSON.stringify` 格式，末尾可带一个 LF。禁止软链接、硬链接、重复键、额外字段及任何密钥。保留决定原件供独立核验。网关只校验本地声明及其与账本的绑定，无法替代人工核对决定来源。
+
+| 字段 | 取值 |
+| --- | --- |
+| `schema` | `workloom.retain-unknown-llm-cost/v1` |
+| `task` | 原账本的任务号 |
+| `hash` | 本次冻结记录的 `hash`，与该笔预占记录相同 |
+| `journalSha256` | 追加记录前完整账本原始字节的 SHA-256，小写十六进制 |
+| `maxMicroCny` | 该笔 `reserve.claim.microCny` 原整数金额，网关按原窗口再次计算并核对 |
+| `decisionSha256` | 专项人工决定证据原始字节的 SHA-256，小写十六进制 |
+
+3. 使用原启动参数和原限额，明确提供 `--task`、`--scope`、`--profile workflow-v2`，仅本次启动追加 `--retain-unknown-cost <上述私有文件路径>`。网关验证原件并追加一条 `retain` 事件，保留原有 `freeze` 与 `reserve`。禁止修改此前任何字节。以后正常重启须去掉该参数。
+4. 在任何新调用前回读 `GET /budget/status`。核对 `retained.hash` 和 `retained.maxMicroCny`，`usageVerified` 应为 `false`，该笔状态应为 `retained_unknown`。此时 `live=true`、`held=true`、`frozen=null`，原预占保留在 `reserved` 中，`remainingMicroCny` 与处理前一致。该笔用量仍未知，不能声称已结算、未扣费或提供了真实生成结果。账本拒绝对此笔追加结算、恢复可用额度或重发相同请求。新增请求仍需在剩余额度内完成预占，并遵循原有业务审批和审核。
+
+本地回归见 [永久预留专项测试](../scripts/tools/provider-budget-retention.test.ts) 和 [网关原有测试](../scripts/tools/provider-budget-gateway.test.ts)。
