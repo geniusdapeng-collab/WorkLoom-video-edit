@@ -41,6 +41,7 @@ import { assertFrozenProductionTiming, bindFrozenScreenplayPrompt } from "./froz
 import { bindSilentScreenplayPrompt, bindSilentScreenplaySystemPrompt, hasExplicitSilentScreenplay,
   negatedNarrationScanView, SilentScreenplayError } from "./silent-screenplay.js";
 import { bindSilentNarrativeFusion } from "./silent-fusion.js";
+import { runSilentAudioPhase } from "./silent-audio-design.js";
 import { assertNoSpokenPromptPackage, FROZEN_NO_SPEECH_AUDIO_DISCIPLINE } from "./frozen-speech-policy.js";
 import type { FrozenSegmentContract } from "./requirement-contract.js";
 import { REQUIRED_ANGLES, type PortraitIndex, type PortraitIndexEntry } from "./portrait-runtime.js";
@@ -2271,6 +2272,14 @@ export function installVendorPhase3FusionBridge(options: { log?: (line: string) 
       VisualLanguageAgent: { prototype: FusionRecord };
     };
     const visual = VisualLanguageAgent.prototype;
+    const { Phase2VisualAudio } = vendorRequire(resolvePath(vendorRoot, "engines/production-engine/phases/phase-2-visual-audio.js")) as {
+      Phase2VisualAudio: { prototype: { execute: (state: FusionRecord) => Promise<FusionRecord> } };
+    };
+    const phase2 = Phase2VisualAudio.prototype;
+    const executePhase2 = phase2.execute;
+    if (typeof executePhase2 !== "function") {
+      throw new CinematicSkillError("AUDIO_DESIGN_PHASE_INVALID", "原生音频设计阶段接口不可用", "unverified");
+    }
     const processVisual = visual.process;
     if (typeof processVisual !== "function" || typeof visual._buildPrompt !== "function") {
       throw new CinematicSkillError("NARRATIVE_CAMERA_BRIDGE_UNAVAILABLE", "原生视觉设计接口不可用", "unverified");
@@ -2287,6 +2296,12 @@ export function installVendorPhase3FusionBridge(options: { log?: (line: string) 
       return Reflect.apply(processVisual, scoped, [shots, ...rest]);
     };
 
+    phase2.execute = function (this: FusionRecord, state: FusionRecord) {
+      const policy = durationProjectionOptions({});
+      return policy.narrative && policy.speechPolicy === "none" && noCastNarrative(options.currentMetadata?.())
+        ? runSilentAudioPhase(this, executePhase2, state)
+        : Reflect.apply(executePhase2, this, [state]);
+    };
     prototype.execute = async function executeHostPhase3(this: FusionPhase, state: FusionRecord): Promise<FusionRecord> {
       const start = Date.now();
       const result = fusionRecord(state.result, "result");
@@ -2492,12 +2507,14 @@ export function installVendorPhase3FusionBridge(options: { log?: (line: string) 
     };
     try { options.log?.("[vendor-compat] Phase3 宿主融合桥已安装（预算、路由、融合与文本 QC 不通过即停止）"); }
     catch (error) {
+      phase2.execute = executePhase2;
       visual.process = processVisual;
       prototype.execute = originalExecute;
       enginePrototype.produce = originalProduce;
       throw error;
     }
     return () => {
+      phase2.execute = executePhase2;
       visual.process = processVisual;
       prototype.execute = originalExecute;
       enginePrototype.produce = originalProduce;

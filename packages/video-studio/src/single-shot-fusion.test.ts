@@ -1,5 +1,7 @@
 import { createRequire } from "node:module";
 import { describe, expect, it, vi } from "vitest";
+import { resetCircuit } from "@workloom/base/model-router";
+import { WorkloomLLMEngine } from "./llm-adapter.js";
 import { bindSingleShotFusion, singleShotRequest } from "./single-shot-fusion.js";
 import { bindSilentNarrativeFusion } from "./silent-fusion.js";
 import { bindNoCastFusion } from "./no-cast-projection.js";
@@ -31,6 +33,53 @@ async function fixture() {
 }
 
 describe("private serial fusion envelope", () => {
+  it("aligns the sole output template with the numbered fields without rewriting customer examples or camera facts", async () => {
+    const { request, prompt, schema } = await fixture();
+    const declared = Array.from(prompt.matchAll(/^\d+\. ([a-z_]+): /gmu), match => match[1]);
+    expect(Object.keys(request.schema)).toEqual(["shotId", ...declared]);
+    for (const part of [source, "SC-06", "光带左移", "scene≥120", "lighting≥150", "timeline≥200", "共 26 个键"]) {
+      expect(request.prompt).toContain(part);
+    }
+    expect(request.prompt).not.toMatch(/"scale":|"movement":|"description":|按标准字段输出|仅返回本镜原格式|lighting ≥ 100/u);
+    for (const fragment of ["23. bright_constraint:", "24. character_constraint:", "按标准字段输出", "lighting ≥ 100"]) {
+      expect(() => singleShotRequest(prompt.replace(fragment, "changed"), schema)).toThrow("FUSION_SINGLE_");
+    }
+  });
+
+  it.each([
+    ['{"shotId":"SC-05" "scene":"雨"}', "FUSION_SINGLE_JSON_SYNTAX"],
+    ["   ", "FUSION_SINGLE_BLANK_JSON"],
+    [null, "FUSION_SINGLE_UNAVAILABLE"],
+    ['{"shotId":"SC-05","scale":"MS"}', "FUSION_SINGLE_EXTRA_KEY"],
+    ['{"shotId":"SC-05","scene":"雨","scene":"晴"}', "FUSION_SINGLE_RAW_MISMATCH"],
+  ])("stops after one native adapter request for %j, retaining only the safe failure code", async (content, expected) => {
+    const { prompt, schema, request, view } = await fixture();
+    const model = "deepseek-flash", scene = "video.preproduction.plan";
+    const fetchImpl = vi.fn<typeof fetch>(async () => new Response(JSON.stringify({
+      id: "offline-fusion", object: "chat.completion", model,
+      choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content } }],
+      usage: { prompt_tokens: 70, completion_tokens: 40, total_tokens: 110,
+        completion_tokens_details: { reasoning_tokens: 30 } },
+    })));
+    const adapter = new WorkloomLLMEngine({ baseUrl: "https://offline.invalid", apiKey: "fixture", model, fetchImpl });
+    view._getLLMEngine = () => adapter;
+    view.process = async () => {
+      for (let i = 0; i < 2; i++) {
+        const failure = await view._getLLMEngine().reasonStructured(prompt, schema, {});
+        expect(failure).toEqual({ success: false, retryable: false, error: expected + ": 单镜生成未核实，停止本批后续请求" });
+      }
+    };
+    bindSingleShotFusion(view);
+    try {
+      await expect(view.process()).rejects.toThrow(expected);
+      expect(fetchImpl).toHaveBeenCalledOnce();
+      const body = JSON.parse(String(fetchImpl.mock.calls[0]![1]?.body));
+      expect(body).toMatchObject({ model, response_format: { type: "json_object" } });
+      const message = body.messages[1].content;
+      expect(message).toContain(source);
+      expect(JSON.parse(message.split("【目标JSON结构示例】\n").at(-1))).toEqual(request.schema);
+    } finally { resetCircuit(scene); }
+  });
   it("preserves native 25 string values and caller material without hidden control keys", async () => {
     const { request, values } = await fixture();
     expect(request.prompt).toContain(source);
@@ -134,6 +183,7 @@ describe("partial single-shot completion", () => {
     expect(text).toContain(source);
     expect(text).toContain(values.scene);
     expect(text).toContain("只输出缺少的字段");
+    expect(text).not.toContain("共 26 个键");
     expect(options).toMatchObject({ timeoutMs: 9000, maxRetries: 1 });
   });
   it("requires exact scope and strict raw JSON on a single extra response", async () => {

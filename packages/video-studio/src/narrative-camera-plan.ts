@@ -147,8 +147,14 @@ export function bindNarrativeFusionCamera(receiver: Shot, shots: readonly Shot[]
     const i = single.length === 1 ? indexes.get(key(single[0]!)) : undefined;
     if (i === undefined) throw new Error("NARRATIVE_CAMERA_ID_INVALID: 无法对应逐镜融合镜号");
     const previous = actual[i - 1], current = actual[i]!, next = actual[i + 1];
-    const describe = (item: typeof current) => JSON.stringify({ ...item,
-      scale: item.scale ? item.scale + " " + SCALE_NAMES[item.scale] : "未提供可识别的主景别" });
+    // Neighbor facts are input only. Avoid supplying three competing JSON
+    // objects with their own shot IDs and a different set of field names.
+    const describe = (item: typeof current) => [
+      "镜号" + JSON.stringify(item.shotId),
+      "景别" + (item.scale ? item.scale + " " + SCALE_NAMES[item.scale] : "未提供可识别的主景别"),
+      "运镜" + JSON.stringify(item.movement), "摄影说明" + JSON.stringify(item.description),
+      "动作" + JSON.stringify(item.action),
+    ].join("，");
     const difference = previous?.scale && current.scale ? judgeTransition(previous.scale, current.scale).diff : null;
     const incoming = !previous ? "首镜没有前镜，不虚构入镜转场。"
       : difference === null ? "相邻镜缺少可靠景别，不猜测级差或补写跳切动机。"
@@ -163,7 +169,7 @@ export function bindNarrativeFusionCamera(receiver: Shot, shots: readonly Shot[]
       "本镜 " + describe(current),
       ...(next ? ["下一镜 " + describe(next)] : []),
       "transition 只描述从上一镜进入本镜的方式、时长、方向。下一镜只用于安排落幅，不把出镜动机写到本镜。",
-      incoming, "仅返回本镜原格式 JSON。",
+      incoming, "摄影衔接仅供构图、运镜及转场取材，不新增输出键。",
     ].join("\n"));
   };
 }
