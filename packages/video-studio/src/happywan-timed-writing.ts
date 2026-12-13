@@ -7,6 +7,7 @@ import { loadModelDurationLimits } from "./duration-rules.js";
 import { negativePortrait, noCastNarrative } from "./no-cast-projection.js";
 import { assertNoSpokenPromptPackage } from "./frozen-speech-policy.js";
 import { assertNarrativeTitleFree } from "./narrative-opening.js";
+import type { CutDirection } from "./narrative-draft-revision.js";
 
 type Row = Record<string, unknown>;
 const row = (v: unknown): v is Row => !!v && typeof v === "object" && !Array.isArray(v);
@@ -124,7 +125,7 @@ function checkDraft(shot: Row, aspect: string, limits: { min: number; max: numbe
 /** Opt-in creative pass on unapproved prompts only. Studio will review and compile these exact fields at G6. */
 export async function writeTimedPrompts(
   prompts: Row[], metadata: unknown, projectId: string, workDir: string, engine: WorkloomLLMEngine,
-  assertCurrent?: () => Promise<void>,
+  assertCurrent?: () => Promise<void>, direction?: CutDirection,
 ) {
   const selected = () => process.env.WORKLOOM_HAPPYWAN_TIMED_PROJECT === projectId
     && !!projectId.trim() && process.env.PROMPT_CONTRACT_V2 === "enforce";
@@ -145,13 +146,13 @@ export async function writeTimedPrompts(
   const dir = mkdtempSync(join(root, "draft-"));
   const save = (name: string, v: unknown) =>
     writeFileSync(join(dir, name + ".json"), JSON.stringify(v), { flag: "wx", mode: 0o600 });
-  save("source", { projectId, brief: frozen, prompts: original });
+  save("source", { projectId, brief: frozen, prompts: original, direction });
   const next: Row[] = [], receipts: LLMReasonResult[] = [];
   const validate = () => check(selected() && objectContext(metadata) && isDeepStrictEqual(brief, frozen)
     && (metadata as Row).brief === brief && isDeepStrictEqual(prompts, original)
     && receipts.every(r => nativeReasonCompleted(r) && nativeChatJsonObjectRouteCurrent(engine, r)), "SOURCE_OR_ROUTE_CHANGED");
-  const sequence = original.map(s => ({ shotId: s.shotId, duration: s.duration,
-    subject: (s.fields as Row).character, action: (s.fields as Row).action }));
+  const sequence = original.map((s, i) => ({ shotId: s.shotId, duration: s.duration,
+    action: direction ? direction.cuts[i]!.note : (s.fields as Row).action }));
   for (const [index, shot] of original.entries()) {
     if (assertCurrent) await assertCurrent();
     validate();
@@ -160,13 +161,18 @@ export async function writeTimedPrompts(
     // cast templates. Keep it in the source archive, out of the new brief.
     const f = shot.fields as Row;
     const context = { description: frozen.description, requirements: frozen.requirements, sequence,
+      ...(direction ? { continuity: direction.continuity, thisCut: direction.cuts[index]!.note,
+        establishedSubjects: next.map(prev => (prev.fields as Row).consistency) } : {}),
       ...(previous ? { previousRevisedShot: { subject: previous.character, action: previous.action,
         consistency: previous.consistency, transition: previous.transition } } : {}),
       shotId: shot.shotId, duration: shot.duration, sceneType: shot.sceneType,
-      fields: { scene: f.scene, character: f.character, props: f.props, action: f.action, mood: f.mood, negative: f.negative } };
+      fields: direction ? { props: f.props, mood: f.mood, negative: f.negative }
+        : { scene: f.scene, character: f.character, props: f.props, action: f.action, mood: f.mood, negative: f.negative } };
     const shape = { shotId: shot.shotId, ...Object.fromEntries(creative.map(k => [k, ""])),
       beats: [{ endSec: shot.duration, action: "", camera: "" }] };
-    const request = instructions + "\n" + JSON.stringify(context);
+    const request = instructions + (direction
+      ? "\n本轮已审连戏资料中，continuity 规定全片不变的形状和时空，thisCut 给出本镜起止及动作，sequence 仅为全片定位。遵守原始需求；只拍本镜。已完成的事不要重拍，取景范围外的物体不要写。只在本镜起幅静态构图上安排运动，运镜不穿透实体。每段摄影和动作一一同步。亮度用清晰可见的物体说明。简洁写实，每字段只用一个短句。"
+      : "") + "\n" + JSON.stringify(context);
     const answer = await engine.reasonStructured(request, shape, { timeoutMs: 180_000 });
     receipts.push(answer);
     validate();

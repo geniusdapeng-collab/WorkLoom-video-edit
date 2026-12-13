@@ -37,7 +37,7 @@ import { assertNoSpokenPromptPackage } from "./frozen-speech-policy.js";
 import { castEnhancementOptions } from "./no-cast-projection.js";
 import { assertNarrativeTitleFree, bindNarrativeOpening, narrativePackageCheck } from "./narrative-opening.js";
 import { writeTimedPrompts } from "./happywan-timed-writing.js";
-import { reviseNarrativeDraft, type NarrativeDraft } from "./narrative-draft-revision.js";
+import { reviseNarrativeDraft, type CutDirection, type NarrativeDraft } from "./narrative-draft-revision.js";
 import { NarrativeTiming } from "./narrative-timing.js";
 import { narrativeProductionView, normalizeNarrativePrdContract } from "./narrative-prd-contract.js";
 import { creativeThemeInputView, normalizeCreativeThemeContract } from "./creative-theme-contract.js";
@@ -680,11 +680,13 @@ export class VideoStudio {
           structuredSystem._confirmPrompts = async function confirmPromptsWithStructuredPackage(
             this: typeof structuredSystem,
             prompts: Record<string, unknown>[],
+            direction?: CutDirection, validateRevision?: () => Promise<void>,
           ) {
             checkOpening?.();
             if (happyWanNarrative && titleFree && silent) {
               const written = await writeTimedPrompts(prompts, metadata, input.projectId, cfg.workDir, cfg.llm,
-                cfg.narrativeDraft?.assertCurrent);
+                cfg.narrativeDraft ? validateRevision ?? cfg.narrativeDraft.assertCurrent : undefined,
+                cfg.narrativeDraft ? direction : undefined);
               if (cfg.narrativeDraft && written !== true) throw new Error("NARRATIVE_REVISION_WRITER_REQUIRED");
             }
             const placedPortraitReferences = bindApprovedPrdPortraitSelection(prompts);

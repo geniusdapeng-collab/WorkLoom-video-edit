@@ -290,4 +290,62 @@ describe("historical draft inside the native Studio gate loop", () => {
     await expect(run()).rejects.toThrow("source mismatch");
     expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
+
+  function withDirection() {
+    const ctx = revision();
+    const pin = "T/W/" + id + "/2/" + ctx.source.sourceOutputSha256 + "/4";
+    const notes = { pin, continuity: "唯一一只方形青铜灯罩，保持棱角。", cuts: [
+      { shotId: "S1", note: "链条抬起灯罩，升到一半，停在齿轮声中。" },
+      { shotId: "S2", note: "从半开处继续，暖光落在左侧石壁。" },
+    ] };
+    ctx.source.shots[1]!.fields.character = "无人物出场，旧稿三角形红色灯罩";
+    vi.stubEnv("WORKLOOM_HAPPYWAN_REVISION", pin);
+    vi.stubEnv("WORKLOOM_HAPPYWAN_CUT_NOTES", JSON.stringify(notes));
+    return { ...ctx, notes };
+  }
+  it("submits the exact cut notes for review and keeps discarded designs out of both model contexts", async () => {
+    const { run, source, notes, cfg, fetchImpl } = withDirection();
+    const original = structuredClone(source.shots), reviews: string[] = [];
+    cfg.onApproval = async req => {
+      if (["G2_THEME", "G3_INSIGHT", "G4_PRD"].includes(req.gate)) reviews.push(req.contentMd);
+      return { approved: true };
+    };
+    const result = await run();
+    expect(result.success).toBe(true);
+    expect(reviews).toHaveLength(3);
+    for (const report of reviews) for (const item of notes.cuts) expect(report).toContain(item.note);
+    expect(result.stages?.narrativeRevision).toMatchObject({ direction: notes });
+    expect(source.shots).toEqual(original);
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    const bodies = fetchImpl.mock.calls.map(c => String(c[1]!.body));
+    for (const [i, body] of bodies.entries()) {
+      expect(body).toContain(notes.continuity);
+      expect(body).toContain(notes.cuts[i]!.note);
+      expect(body).not.toContain("三角形红色灯罩");
+      expect(body).not.toContain(notes.pin);
+    }
+    expect(bodies[1]).toContain("establishedSubjects");
+  });
+  it.each(["pin", "extra", "missing", "order", "duplicate", "empty", "asset", "time", "long", "syntax", "duplicate-key", "changed"])(
+    "requires a stable, source-bound, reviewed list before authoring %s", async mode => {
+      const { run, cfg, notes, fetchImpl } = withDirection();
+      if (mode === "pin") notes.pin += "0";
+      if (mode === "extra") Object.assign(notes.cuts[0]!, { duration: 12 });
+      if (mode === "missing") notes.cuts.pop();
+      if (mode === "order") notes.cuts.reverse();
+      if (mode === "duplicate") notes.cuts[1]!.shotId = "S1";
+      if (mode === "empty") notes.continuity = " ";
+      if (mode === "asset") notes.cuts[1]!.note = "image://override";
+      if (mode === "time") notes.cuts[0]!.note = "改为20秒";
+      if (mode === "long") notes.continuity = "甲".repeat(601);
+      const json = JSON.stringify(notes);
+      vi.stubEnv("WORKLOOM_HAPPYWAN_CUT_NOTES", mode === "duplicate-key" ? '{"pin":"fake",' + json.slice(1)
+        : mode === "syntax" ? json.slice(1) : json);
+      if (mode === "changed") cfg.onApproval = async () => {
+        vi.stubEnv("WORKLOOM_HAPPYWAN_CUT_NOTES", undefined);
+        return { approved: true };
+      };
+      await expect(run()).rejects.toThrow("NARRATIVE_REVISION_");
+      expect(fetchImpl).not.toHaveBeenCalled();
+    });
 });
