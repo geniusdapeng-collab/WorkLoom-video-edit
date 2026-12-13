@@ -15,6 +15,7 @@ import { marketingPrdReferenceView, normalizeMarketingPrdContract } from "./mark
 import { marketingDeliveryCanvas } from "./marketing-prompt-contract.js";
 import { preparePrdPortraitReferenceSelection, verifyPrdPortraitSources } from "./prd-portrait-source.js";
 import { assertNoSpokenPromptPackage } from "./frozen-speech-policy.js";
+import { bindSilentFusionBatch, bindSilentFusionFill, bindSilentFusionSystem, bindSilentSemanticHeader } from "./silent-fusion.js";
 import { isNoSpeechDeclaration } from "./dialogue-contract.js";
 import { acquireVendorRequirementEntry } from "./vendor-requirement-entry.js";
 import { parseStrictSceneJsonObject } from "./scene-json-comma-recovery.js";
@@ -1188,23 +1189,6 @@ const productionInstalls = new WeakMap<object, { changes: Array<{ owner: Require
 const RETIRED_TITLES = ["title", "subtitle", "title_content", "subtitle_content", "title_animation", "title_font_design", "opening_audio_design"];
 const RETIRED_TITLE_LABELS = ["【主标题内容】", "【副标题内容】", "【标题动画设计】", "【标题字体设计】", "【开场音频设计】"];
 
-const FROZEN_FUSION_SPEECH_RULE = "禁止可辨识人声，包括对白、独白、口播、旁白、画外音及可辨识的背景话语。按原制作要求保留实际环境声和动作声。";
-
-function bindFusionSpeechRule(prompt: string, native: string, scoped: string): string {
-  const pieces = prompt.split(native);
-  if (pieces.length !== 2) prdFail("PRD_VENDOR_UNAVAILABLE", "原生提示词声音策略模板边界已经变化");
-  return pieces.join(scoped);
-}
-
-function fusionSpeechTemplate(value: unknown, boundary: string): [string, string] {
-  if (typeof value !== "string") prdFail("PRD_VENDOR_UNAVAILABLE", "原生提示词不是文本");
-  // Native creative and source context can contain any user-provided wording.
-  // Bind only the suffix after the final pinned template boundary.
-  const split = value.lastIndexOf(boundary);
-  if (split < 0) prdFail("PRD_VENDOR_UNAVAILABLE", "原生提示词声音策略模板缺少边界");
-  return [value.slice(0, split), value.slice(split)];
-}
-
 function productionScope(receiver: RequirementRecord, required = true): Scope | undefined {
   const scope = current(), bound = productionOwners.get(receiver) ?? systems.get(receiver);
   if (bound && bound !== scope) {
@@ -1893,11 +1877,7 @@ export function installPrdProductionBridge(deps: ProductionDependencies): () => 
         if (typeof prompt !== "string") prdFail("PRD_VENDOR_UNAVAILABLE", "PromptFusion 系统提示词不是文本");
         const rival = rivalProduction.getStore();
         const identity = rival?.scope === scope && rival.receiver === this ? rival.identity : undefined;
-        const fields = bindFusionSpeechRule(identity ? bindRivalFusionIdentity(prompt, identity) : prompt,
-          "\n15. dialogue: 角色台词(纯台词,不要旁白)\n",
-          '\n15. dialogue: 固定输出"无台词"。\n');
-        return bindFusionSpeechRule(fields, "\n- 台词必须是角色直接对话,不要画外音/旁白\n",
-          `\n- ${FROZEN_FUSION_SPEECH_RULE}\n`);
+        return bindSilentFusionSystem(identity ? bindRivalFusionIdentity(prompt, identity) : prompt);
       });
     });
     add(fusionPrototype, "_buildBatchPrompt", original => function (...args) {
@@ -1916,16 +1896,7 @@ export function installPrdProductionBridge(deps: ProductionDependencies): () => 
           prompt = prompt.replace(native, `constraint 固定为"${aspectRatio}画幅，${resolution}分辨率，${frameRate}fps，MP4格式"（帧率为最终交付要求）`);
         }
         if (speechPolicy !== "none") return prompt;
-        const [source, template] = fusionSpeechTemplate(prompt, "\n【字段最低字符数 - 硬性要求");
-        const min = bindFusionSpeechRule(template, "\n 其余字段 ≥ 30 字符\n",
-          '\n dialogue 固定为"无台词"，该字段不计入字符下限；其余字段 ≥ 30 字符\n');
-        const dialogue = bindFusionSpeechRule(min,
-          "\n5. dialogue 字段只放角色嘴里的台词（原样保留钉子台词），情绪用副词，触发用物理动作；旁白出现即废稿。\n",
-          `\n5. dialogue 固定为"无台词"。已授权的叙事信息通过物理动作、画面或后期画面文字传达。${FROZEN_FUSION_SPEECH_RULE}\n`);
-        const example = bindFusionSpeechRule(dialogue, '示例角色站立讲台前,自然手势讲解',
-          "示例角色站立讲台前,转身提起道具并示意");
-        const fused = source + bindFusionSpeechRule(example, '\n3. 【台词】字段必须独立,角色直接对镜头说话,不要写"画外音""旁白"\n',
-          '\n3. 【台词】字段必须独立，值为"无台词"，其余字段同样不得安排说话或口型同步。\n');
+        const fused = bindSilentFusionBatch(prompt);
         if (!Array.isArray(args[0]) || args[0].length !== 1) return fused;
         const shot = args[0][0] as RequirementRecord;
         const owner = frozenFieldScope(this, shot);
@@ -1948,11 +1919,7 @@ export function installPrdProductionBridge(deps: ProductionDependencies): () => 
       return guard(scope, () => {
         check(scope);
         assertNoSpokenPromptPackage([args[0], { fields: args[2] }], "PromptFusion.fill");
-        const [source, template] = fusionSpeechTemplate(Reflect.apply(original, this, args), "\n## 本次只补齐以下字段");
-        const fields = Array.isArray(args[1]) && args[1].includes("dialogue")
-          ? bindFusionSpeechRule(template, "\n- dialogue:string,台词/旁白原文\n", '\n- dialogue:string,固定为"无台词"\n')
-          : template;
-        return source + fields + `\n${FROZEN_FUSION_SPEECH_RULE}`;
+        return bindSilentFusionFill(Reflect.apply(original, this, args), args[1]);
       });
     });
   }
@@ -1972,11 +1939,7 @@ export function installPrdProductionBridge(deps: ProductionDependencies): () => 
       if (titleCard === false) header = header.replace("，片头 5 个专属字段保留", "")
         + "\n- 本次私有 titleCard=false：生成侧七个标题项 not_applicable，不生成、不补占位；保留实际 opening 场景身份及其他 25 个内容字段。";
       if (speechPolicy === "none") {
-        const nativeDialogue = header.includes("【台词】字段逐字保留，时间戳不动。")
-          ? "【台词】字段逐字保留，时间戳不动。" : "【台词】字段不存在则禁止虚构添加。";
-        header = bindFusionSpeechRule(header, nativeDialogue,
-          `【台词】字段若存在则保留"无台词"原值，缺省时不得虚构。${FROZEN_FUSION_SPEECH_RULE}`);
-        header = bindFusionSpeechRule(header, "（如台词引号缺失、半句话）", "（如可见物件描述被截断）");
+        header = bindSilentSemanticHeader(header);
       }
       return header + value.slice(boundary);
     });

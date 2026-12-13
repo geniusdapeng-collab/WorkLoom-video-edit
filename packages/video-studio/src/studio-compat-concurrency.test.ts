@@ -131,3 +131,111 @@ describe("VideoStudio real compatibility prototype lifecycle", () => {
     }
   });
 });
+
+describe("explicit narrative speech policy", () => {
+  const silent = { brief: { duration: 30, videoModelId: "happywan", aspectRatio: "16:9", platform: "通用",
+    productionRequirements: { resolution: "480p", frameRate: 24, subtitleMode: "none", speechPolicy: "none",
+      nativeAudio: true, openWithCover: false, titleCard: false, durationToleranceFrames: 1, coverIntroSeconds: 0 } } };
+  const start = (metadata: Record<string, unknown> = silent, id = "silent") => new VideoStudio({
+    llm: new WorkloomLLMEngine({ baseUrl: "https://example.invalid", apiKey: "test-only", model: "deepseek-flash" }),
+    workDir: "/unused/no-speech", onApproval: async () => ({ approved: true }), log: () => undefined,
+  }).runPreproduction({ projectId: id, intent: id, metadata });
+  const shots = () => [4, 4, 5, 8, 4, 5].map((duration, index) => ({
+    shotId: `SC-${index + 1}`, duration,
+    dialogue: ["无对白（本片无人物出场，仅原生环境音与机械拟音）", "无（本镜无人物，无对白）。"][index] ?? "无对白",
+    dialogueBlocks: [], fields: { dialogue: "无对白", audio: "雨点击打金属；无配乐" },
+  }));
+  const timeShots = (items: unknown[]) => phase._checkDialogueTiming.call({ log: vi.fn() }, items, { config: { target_duration: 30 } });
+  it("preserves all six lengths and original negative declarations without charging voice time", async () => {
+    const items = shots(), before = structuredClone(items);
+    runtime.create.mockImplementation(async () => {
+      await timeShots(items);
+      return { success: true, stages: {} };
+    });
+    await start();
+    expect(items.map(({ duration }) => duration)).toEqual([4, 4, 5, 8, 4, 5]);
+    expect(items.map(({ dialogue }) => dialogue)).toEqual(before.map(({ dialogue }) => dialogue));
+  });
+
+  it.each([
+    { dialogue: "无对白（本片无人物出场，仅原生环境音与机械拟音，旁白：返航）" },
+    { dialogue: "无对白", fields: { voiceOver: "回港" } },
+    { dialogue: "无对白", dialogueBlocks: [{ text: "回港" }] },
+    { dialogue: "无对白", fields: { audio: "人声对话清晰可辨，雨点击打金属；无配乐" } },
+  ])("stops contradictions before timing can adjust or shorten them (%j)", async (conflict) => {
+    const items = shots().map((shot, i) => ({ ...shot, ...(i ? { dialogue: "无对白" } : conflict) }));
+    const before = structuredClone(items);
+    runtime.create.mockImplementation(async () => {
+      await timeShots(items);
+      return { success: true, stages: {} };
+    });
+    await expect(start()).rejects.toThrow("PRD_SPEECH_CONFLICT");
+    expect(items).toEqual(before);
+  });
+
+  it("keeps the spoken hard floor for ordinary runs", async () => {
+    runtime.create.mockImplementation(async () => {
+      await timeShots(shots().map(row => ({ ...row, dialogue: "我们要在涨潮之前赶回港口。".repeat(5) })));
+      return { success: true, stages: {} };
+    });
+    await expect(start({})).rejects.toThrow("voice-floor-exceeds-target");
+  });
+
+  it("keeps the native audio and dialogue checks active inside simultaneous silent and ordinary runs", async () => {
+    const network = vi.fn(async () => { throw new Error("Unexpected paid/network path"); });
+    vi.stubGlobal("fetch", network);
+    const ready = deferred(), finish = deferred();
+    const agent = new fusion.constructor({});
+    const originalChecker = agent.consistencyChecker;
+    const originalSystem = agent._getSystemPrompt;
+    const audio = "雨点击打金属；无配乐；背景音乐渐强；低频引擎声";
+    const receipts = new Map<string, Record<string, string>>();
+    agent._callLLM = undefined;
+    agent.process = async function (input: Array<Record<string, unknown>>) {
+      const shot = input[0]!, id = String(shot.shotId);
+      const fields = { dialogue: id === "silent" ? "无对白" : "准备返航。", audio };
+      const system = this._getSystemPrompt();
+      const batch = this._buildBatchPrompt(input, "16:9", [], {});
+      const fill = this._buildFillPrompt(shot, ["dialogue", "audio"], {}, "16:9", []);
+      const semantic = this._semanticPass._buildPrompt("【音频】实际雨声", shot);
+      const check = this.consistencyChecker._checkDialogueAudio(fields);
+      if (check.length) Object.assign(fields, check[0].fix(fields));
+      const expanded = { ...fields };
+      const prompt = this._assembleStandardPrompt(shot, fields, "16:9");
+      receipts.set(id, { system, batch, fill, semantic, prompt, audio: fields.audio });
+      return { shots: [{ ...shot, ...expanded, fields, prompt }] };
+    };
+    runtime.create.mockImplementation(async (id: string) => {
+      if (id === "silent") { ready.resolve(); await finish.promise; }
+      const output = await phase.execute.call({
+        agents: { promptFusion: agent }, budgetRemaining: () => 90000, checkBudget: () => true,
+        cloneShots: structuredClone, mergeShots: (_base: unknown, next: unknown) => next,
+        _checkDialogueTiming: phase._checkDialogueTiming, saveCheckpoint: vi.fn(), log: vi.fn(),
+      }, { result: {}, shots: [{ shotId: id, duration: 5 }], adaptedBlueprint: { targetDuration: 5 } });
+      if (id === "silent") expect(output.shots[0].audio).toBe(output.shots[0].fields.audio);
+      return { success: true, stages: {} };
+    });
+    const first = start();
+    try {
+      await ready.promise;
+      await start({}, "spoken");
+    } finally { finish.resolve(); await first; }
+    const yes = receipts.get("spoken")!, no = receipts.get("silent")!;
+    expect(yes.audio).toContain("人声对话清晰可辨");
+    expect(yes.system).toContain("角色台词");
+    for (const text of [no.system, no.batch, no.fill, no.semantic]) expect(text).toContain("禁止可辨识人声");
+    expect(no.system).not.toContain("音乐风格+BPM");
+    expect(no.fill).not.toContain("环境音/配乐");
+    for (const text of [no.prompt, no.audio]) {
+      expect(text).toContain("雨点击打金属");
+      expect(text).toContain("低频引擎声");
+      expect(text).toContain("无配乐");
+      expect(text).not.toMatch(/人声对话清晰可辨|台词人声|背景音乐渐强/u);
+    }
+    expect(no.prompt).toContain("禁止可辨识人声");
+    expect(agent.consistencyChecker).toBe(originalChecker);
+    expect(agent._getSystemPrompt).toBe(originalSystem);
+    expect(network).not.toHaveBeenCalled();
+    expect(listSharedBridges()).toEqual([]);
+  });
+});

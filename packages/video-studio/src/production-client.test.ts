@@ -24,6 +24,9 @@ function fixture(hook?: Hook) {
     const shot = String(call.body.shotId ?? "S1");
     const defaults: Record<string, unknown> = {
       "video.production.shots": structuredClone(source),
+      "video.production.g8Status": {contract:{modelId:"model",aspectRatio:"16:9",resolution:"480p",generateAudio:true},
+        ticket:{approvalId:"apr-1234567890abcdef1234",status:"approved",shotId:shot,modelId:"model",durationSec:6,
+          estimatedCny:2.5,allowOverage:false,requestHash:digest("request"),expiresAt:"2100-01-01T00:00:00Z",jobId:null}},
       "video.gen.estimate": { allowed: true, estimate: { cny: 2.5 } },
       "video.production.qualifyShot": { qualificationId: `Q-${shot}`, qualificationToken, scriptId: `SCRIPT-${shot}`, scriptVersion: 1,
         modelId: "model", params: call.body.params, mode: "auto", requestHash: digest("request"), payloadHash: digest("payload"), promptSha256: source.shots.find(s => s.shotId === shot)?.promptSha256, expiresAt: "2100-01-01T00:00:00Z" },
@@ -47,6 +50,45 @@ function fixture(hook?: Hook) {
 const run = (f: ReturnType<typeof fixture>, options: Partial<Parameters<typeof renderServiceProject>[0]> = {}) => renderServiceProject({ client: f.client, projectId: "P", modelId: "model", pollRounds: 1, pollIntervalMs: 0, wait: async () => undefined, ...options });
 
 describe("service production client", () => {
+  it("publishes a safe pending ticket and resumes the exact approved script without qualifying again", async () => {
+    let approved = false;
+    const f = fixture((call, value) => {
+      if (call.route.endsWith("submit") && !approved) return new Response(JSON.stringify({error:{message:"G8_HUMAN_APPROVAL_REQUIRED:apr-1234567890abcdef1234"}}), { status: 412 });
+      return value;
+    });
+    const pending = await run(f);
+    expect(pending.shots[0]).toMatchObject({ status: "awaiting_approval", approvalId: "apr-1234567890abcdef1234" });
+    expect(pending.status).toBe("unverified");
+    expect(JSON.stringify(pending)).not.toContain(qualificationToken);
+    approved = true;
+    const result = await run(f, { only: ["S1"], resumeG8: pending, maxEstimatedCny: 2.5 });
+    expect(result.status).toBe("done");
+    expect(f.calls.filter(c => c.route.endsWith("qualifyShot"))).toHaveLength(1);
+    expect(f.calls.filter(c => c.route.endsWith("submit")).at(-1)?.body).toEqual({
+      g8ApprovalId: "apr-1234567890abcdef1234", modelId: "model", mode: "auto", durationSec: 6, scriptId: "SCRIPT-S1",
+    });
+  });
+  it.each(["status","requestHash","approvalId","estimatedCny","durationSec","expiresAt","modelId","allowOverage","shotId"])("does not requalify or submit if the G8 ticket changed: %s", async key => {
+    const f = fixture((call, value) => {
+      if (call.route.endsWith("g8Status")) (value as {ticket: Record<string,unknown>}).ticket[key] = "changed";
+      return value;
+    });
+    const pending = await run(f);
+    Object.assign(pending.shots[0]!, {status:"awaiting_approval",approvalId:"apr-1234567890abcdef1234",jobId:undefined,taskId:undefined});
+    f.calls.length=0;
+    const r = await run(f,{only:["S1"],resumeG8:pending,maxEstimatedCny:2.5});
+    expect(r.status).toBe("unverified");
+    expect(f.calls.at(-1)?.route).toBe("video.production.g8Status");
+    expect(f.calls.every(c=>c.method==="GET")).toBe(true);
+  });
+  it("rejects isolated approval IDs, batch resumption and missing budgets before contacting the service", async () => {
+    const f=fixture();
+    await expect(run(f,{g8ApprovalId:"apr-any"})).rejects.toThrow("G8_RESUME");
+    await expect(run(f,{resumeG8:{} as ProductionProjectResult})).rejects.toThrow("G8_RESUME");
+    await expect(run(f,{only:["S1"],resumeG8:{} as ProductionProjectResult})).rejects.toThrow("G8_RESUME");
+    expect(f.calls).toHaveLength(0);
+  });
+
   it("accepts authenticated service contract defaults while preserving every explicit caller parameter", async () => {
     const defaults = { aspectRatio: "9:16", resolution: "1080p", generateAudio: true,
       cameraFixed: true, referenceImageUrls: ["data:image/png;base64,YXBwcm92ZWQ="] };
@@ -218,6 +260,15 @@ describe("real render-project CLI over authenticated HTTP", () => {
       expect(result.code, result.output).toBe(0);
       const saved = readFileSync(summary, "utf8"); expect(JSON.parse(saved).status).toBe("done"); expect(saved).not.toContain(qualificationToken); expect(result.output).not.toContain(token);
       expect(f.calls.find(c => c.route.endsWith("submit"))!.body).toEqual({ qualificationToken });
+      const beforeResume = f.calls.length;
+      const resume = ["--project","P","--model","model","--resume-g8-from",summary,"--max-estimated-cny","2.5","--only","S1"];
+      const overwrite = await command([...resume,"--summary-out",summary],api);
+      expect(overwrite.code).not.toBe(0);
+      expect(readFileSync(summary,"utf8")).toBe(saved);
+      expect(f.calls).toHaveLength(beforeResume);
+      const done = await command([...resume,"--summary-out",join(dir,"resume.json")],api);
+      expect(done.code).not.toBe(0);
+      expect(f.calls.slice(beforeResume).every(c => c.method === "GET")).toBe(true);
       const count = f.calls.length;
       const rejected = await command(["--project", "P", "--model", "model", "--shots", "local.json"], api);
       expect(rejected.code).not.toBe(0); expect(rejected.output).toContain("LOCAL_PRODUCTION_OVERRIDE_REJECTED"); expect(f.calls).toHaveLength(count);

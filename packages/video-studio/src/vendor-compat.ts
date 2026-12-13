@@ -32,7 +32,8 @@ import {
 import { assertFrozenProductionTiming, bindFrozenScreenplayPrompt } from "./frozen-production-duration.js";
 import { bindSilentScreenplayPrompt, bindSilentScreenplaySystemPrompt, hasExplicitSilentScreenplay,
   negatedNarrationScanView, SilentScreenplayError } from "./silent-screenplay.js";
-import { FROZEN_NO_SPEECH_AUDIO_DISCIPLINE } from "./frozen-speech-policy.js";
+import { bindSilentNarrativeFusion } from "./silent-fusion.js";
+import { assertNoSpokenPromptPackage, FROZEN_NO_SPEECH_AUDIO_DISCIPLINE } from "./frozen-speech-policy.js";
 import type { FrozenSegmentContract } from "./requirement-contract.js";
 import { REQUIRED_ANGLES, type PortraitIndex, type PortraitIndexEntry } from "./portrait-runtime.js";
 import {
@@ -1400,6 +1401,7 @@ export interface DurationProjectionBridgeOptions {
   maxShotSeconds?: number;
   frozenSegments?: FrozenSegmentContract;
   speechPolicy?: "none";
+  narrative?: boolean;
 }
 
 const durationProjectionScopes = new AsyncLocalStorage<{ options: DurationProjectionBridgeOptions; active: boolean }>();
@@ -1534,6 +1536,8 @@ export function installVendorDurationProjectionBridge(options: DurationProjectio
     planningMode = false
   ): boolean => {
     const current = durationProjectionOptions(options);
+    const silent = current.speechPolicy === "none";
+    if (silent) assertNoSpokenPromptPackage(records, source);
     const minShot = current.minShotSeconds ?? 4;
     const maxShot = current.maxShotSeconds ?? 30;
     if (current.frozenSegments) {
@@ -1550,7 +1554,7 @@ export function installVendorDurationProjectionBridge(options: DurationProjectio
       assertFrozenProductionTiming(records, contract, source, true);
       const shots = records.map((record, index) => {
         const voiceFloorSeconds = computeVoiceFloor({ shotId: idOf(record, `${kindLabel}-${index + 1}`),
-          dialogue: spokenDialogue(record, index), emotion: record.emotion as string | undefined, mood: record.mood as string | undefined }).seconds;
+          dialogue: silent ? [] : spokenDialogue(record, index), emotion: record.emotion as string | undefined, mood: record.mood as string | undefined }).seconds;
         return { shotId: idOf(record, `${kindLabel}-${index + 1}`), planSeconds: contract.secondsPerSegment,
           seconds: contract.secondsPerSegment, voiceFloorSeconds, raised: false, lowered: false };
       });
@@ -1575,7 +1579,7 @@ export function installVendorDurationProjectionBridge(options: DurationProjectio
       shotId: idOf(record, `${kindLabel}-${index + 1}`),
       duration: durationOf(record),
       timing: record.timing as { start?: number; duration?: number; end?: number } | undefined,
-      dialogue: record.dialogue,
+      dialogue: silent ? [] : record.dialogue,
       emotion: (record.emotion as string | undefined) ?? (record.mood as string | undefined),
       mood: record.mood as string | undefined,
       sceneType: (record.sceneType ?? record.scene_type) as string | undefined,
@@ -1883,6 +1887,9 @@ export function installVendorDurationProjectionBridge(options: DurationProjectio
       shots: Recordish[],
       blueprint: Recordish
     ): Promise<Recordish[]> {
+      if (durationProjectionOptions(options).speechPolicy === "none") {
+        assertNoSpokenPromptPackage(shots, "phase-3.beforeTiming");
+      }
       const after = await original.call(this, shots, blueprint);
       const config = (blueprint?.config ?? {}) as Recordish;
       const meta = (blueprint?.meta ?? {}) as Recordish;
@@ -2155,6 +2162,9 @@ export function installVendorPhase3FusionBridge(options: { log?: (line: string) 
         evidence.budget = { initialMs: initialBudget, minimumNeedMs, deadline };
         evidence.blueprintHash = cinematicSkillHash(blueprint);
         const scoped = scopedFusionAgent(agent, remaining, deadline);
+        const policy = durationProjectionOptions({});
+        const silentNarrative = policy.narrative && policy.speechPolicy === "none";
+        if (silentNarrative) bindSilentNarrativeFusion(scoped);
         if (this.healthMonitor) {
           this.healthMonitor.setLongTaskMode("ProductionEngine", true, remaining());
           healthEnabled = true;
@@ -2178,13 +2188,15 @@ export function installVendorPhase3FusionBridge(options: { log?: (line: string) 
           ...entry, injection: entry.matched.length ? "pre" : "none",
         }));
         requireBudget();
-        const blueprintHash = cinematicSkillHash({ policy: PHASE3_FUSION_POLICY_VERSION, blueprint, registryHash, shots });
+        const blueprintHash = cinematicSkillHash({ policy: PHASE3_FUSION_POLICY_VERSION, blueprint, registryHash, shots,
+          ...(silentNarrative ? { speechPolicy: "none" } : {}) });
         const pfResult = await scoped.process(this.cloneShots(shots), blueprint, { checkpointManager: this.checkpointManager, blueprintHash });
         if (remaining() <= 0) throw new CinematicSkillError("PHASE3_BUDGET_EXHAUSTED", "融合返回时阶段预算已耗尽");
         const updated = pfResult.shots;
         if (!Array.isArray(updated) || updated.length !== shots.length || pfResult.degraded === true || Number((pfResult.stats as FusionRecord | undefined)?.failed ?? 0) > 0) {
           throw new CinematicSkillError("PHASE3_FUSION_UNVERIFIED", "融合返回缺镜头或包含降级/失败，不接受规则兜底", "unverified");
         }
+        if (silentNarrative) assertNoSpokenPromptPackage(updated, "phase-3.fusion");
         const expectedIds = new Set(shots.map((shot) => String(shot.shotId ?? shot.shot_id)));
         const outputIds = new Set<string>();
         const normalizedUpdated = updated.map((row, index) => {
@@ -2214,7 +2226,11 @@ export function installVendorPhase3FusionBridge(options: { log?: (line: string) 
             );
           }
           outputIds.add(id);
-          return { ...shot, shotId: id, prompt, degraded: false };
+          // The native expander snapshots audio before the authoritative
+          // assembly step. Keep the final structured audio on both surfaces.
+          const finalAudio = silentNarrative && isPlainObject(shot.fields) ? shot.fields.audio : undefined;
+          return { ...shot, shotId: id, prompt, degraded: false,
+            ...(typeof finalAudio === "string" && finalAudio.trim() ? { audio: finalAudio } : {}) };
         });
         const merged = this.mergeShots(shots, normalizedUpdated, FUSION_MERGE_FIELDS);
         const timed = await this._checkDialogueTiming(merged, blueprint);

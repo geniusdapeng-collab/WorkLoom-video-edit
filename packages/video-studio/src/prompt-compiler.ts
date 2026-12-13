@@ -17,6 +17,7 @@ import {
   type PromptModelCapabilities,
   type ShotFieldSchemaVersion,
 } from "./prompt-contract.js";
+import { marketingDeliveryCanvas } from "./marketing-prompt-contract.js";
 import { isNoSpeechDeclaration, noSpeechClause } from "./dialogue-contract.js";
 import { FROZEN_NO_SPEECH_AUDIO_DISCIPLINE } from "./frozen-speech-policy.js";
 import { AUDIO_DISCIPLINE_CLAUSE } from "./shot-spec.js";
@@ -188,6 +189,11 @@ function timelineBounds(text: string): number[] {
   return values.filter(Number.isFinite);
 }
 
+function happyWanPreview(options: PromptCompileOptions): boolean {
+  return options.model.provider === "happywan" && options.model.providerModel === "happywan"
+    && options.model.modelId === "happywan" && options.delivery.resolution === "480p" && options.delivery.fps === 24;
+}
+
 function validateCrossFields(shot: PromptCompileShot, fields: Map<string, string>, options: PromptCompileOptions): string[] {
   const errors: string[] = [];
   const timeline = fields.get("timeline") || "";
@@ -206,6 +212,13 @@ function validateCrossFields(shot: PromptCompileShot, fields: Map<string, string
     : null;
   const declaredPixels = resolution ? `${resolution[1]}x${resolution[2]}` : null;
   if (requestedPixels && declaredPixels && requestedPixels !== declaredPixels) errors.push("HARD_CONSTRAINT_RESOLUTION_CONFLICT");
+  if (happyWanPreview(options) && (
+    /(?:[248]k|(?<!\d)(?!480p)\d{3,4}p)(?![a-z0-9])/iu.test(constraint)
+    || (declaredPixels && options.model.aspectRatios.includes(options.delivery.aspectRatio)
+      && declaredPixels !== marketingDeliveryCanvas("480p", options.delivery.aspectRatio))
+  )) {
+    errors.push("HARD_CONSTRAINT_RESOLUTION_CONFLICT");
+  }
   const fps = /(\d{1,3})\s*fps/i.exec(constraint)?.[1];
   if (fps && Number(fps) !== options.delivery.fps) errors.push("HARD_CONSTRAINT_FPS_CONFLICT");
   return errors;
@@ -255,14 +268,17 @@ export function compilePromptShot(
   }
   const fieldValues = new Map<string, unknown>();
   const fieldText = new Map<string, string>();
+  const nativePreview = happyWanPreview(options);
   const explicitNoPeople = shot.noPeople === true
+    || (nativePreview && /^(?:本镜|画面|全片)?无(?:人类)?角色出场/u.test(readable(fieldValue(shot, "character"))))
     || /全片无人|无人物|无角色|no\s+(?:people|person|characters?)|product[- ]only/i.test(
       `${readable(shot.character)} ${readable((shot.fields as Record<string, unknown> | undefined)?.character)}`,
     );
   const noSpeech = isNoSpeechDeclaration(fieldValue(shot, "dialogue"));
   for (const definition of policy.fields) {
     let value = fieldValue(shot, definition.key);
-    if (definition.key === "constraint" && options.applyFrozenDelivery && typeof value === "string"
+    if (definition.key === "constraint" && (options.applyFrozenDelivery || nativePreview) && typeof value === "string"
+      && (!nativePreview || value.trimStart().startsWith(options.delivery.aspectRatio + "画幅"))
       && /^\s*\d+:\d+画幅[，,]\s*(?:4K|8K)分辨率[，,]\s*24fps[，,]\s*MP4格式[。.]?\s*$/iu.test(value)) {
       const { aspectRatio, resolution, fps } = options.delivery;
       value = `${aspectRatio}画幅，${resolution}分辨率，${fps}fps，MP4格式`;
@@ -287,8 +303,10 @@ export function compilePromptShot(
         add("HARD_DIALOGUE_AUDIO_CONFLICT", "audio", "无台词镜头的音频字段要求清晰人声对话");
       }
     }
+    // Native negative declarations are equivalent only as a whole field, never as a prefix to a path.
     if (definition.key === "portraits" && explicitNoPeople
-      && (value === undefined || (Array.isArray(value) && value.length === 0) || isNotApplicablePortrait(value))) {
+      && (value === undefined || (Array.isArray(value) && value.length === 0) || isNotApplicablePortrait(value)
+        || (nativePreview && typeof value === "string" && /^无角色出场[，,]不适用(?:[，,]无定妆照路径)?[。.]?$/u.test(value.trim())))) {
       fieldValues.set("portraits", "NONE");
       fieldText.set("portraits", "NONE（本镜明确无人物，不绑定参考图）");
       continue;

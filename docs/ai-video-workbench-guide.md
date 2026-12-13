@@ -400,7 +400,7 @@ Edit 提供分流、正式前期、全链 CLI、阶段账本和交付核验入�
 要测试低成本纯文生视频，明确指定 `brief.videoModelId=happywan`、`character=none`、画幅、完整制作要求，分辨率用 `480p`、帧率用 24。不要携带人物、素材引用、首帧或种子。保留真实原生声音时让 `audio` 和 `productionRequirements.nativeAudio` 都为 true。时长仍由原生管线拆分，每个请求只接受 2 至 45 整秒。其他模型的原有默认规格不变。
 
 1. 仅在服务进程提供 `DASHSCOPE_API_KEY` 与 `HAPPYWAN_WORKSPACE_ID`。使用北京业务空间的按量密钥。核对[官方请求格式](https://help.aliyun.com/zh/model-studio/happywan-video-generation-api-reference)和[计费](https://help.aliyun.com/zh/model-studio/happywan)。当前目录为人民币 0.30 元每输出秒，30 秒纯文本视频估价 9 元。文字与审核另外核算。
-2. 运行原生 plan、start、status。保持 `HR_DEFER_RENDER=1`，禁用人物出图。当前接续工具遇到此档会停止方舟 Film，给出 `RENDER_PROJECT_MODEL_HAPPYWAN_REQUIRED`。在原项目上核验正式镜头、总秒数、预算与审批后，用 `scripts/tools/render-project.mts` 的服务生产模式，显式传入 `--model happywan`、`--resolution 480p`、`--aspect`、`--project` 和实际获批的 `--max-estimated-cny`。这一上限只校验本批报价，需单独控制前期费用。不能将其他供应商的合同改成 HappyWan 直接发送。G8 待人审时按原审批单处理。
+2. 运行原生 plan、start、status。保持 `HR_DEFER_RENDER=1`，禁用人物出图。当前接续工具遇到此档会停止方舟 Film，给出 `RENDER_PROJECT_MODEL_HAPPYWAN_REQUIRED`。在原项目上核验正式镜头、总秒数、预算与审批后，用 `scripts/tools/render-project.mts` 的服务生产模式，显式传入 `--model happywan`、`--resolution 480p`、`--aspect`、`--project` 和实际获批的 `--max-estimated-cny`。这一上限只校验本批报价，需单独控制前期费用。不能将其他供应商的合同改成 HappyWan 直接发送。G8 待人审时按原审批单处理。建议用 `--only` 逐镜保存 `--summary-out`。收到 `awaiting_approval` 代表服务已建单，尚未提交供应商。人工批准后，指定原项目和模型，加 `--resume-g8-from <原汇总路径> --only <该镜头编号> --max-estimated-cny <本镜上限> --summary-out <新汇总路径>`。服务端从现有审批恢复原资格。过期、已消费、来源变化、费用变化或结果未知时不可借此再次派单。
 3. 完整镜头卡保存在原稿。仅当字段边界明确时，发送前合并逐字相同的静态值，保留字段标签、所有不同值、动作、时间、台词及编译纪律。多行歧义保留原文。审核和实际请求绑定同一份字节。超长或不支持的字段须回到原稿处理。
 4. 查询短时断线、网关超时与下载滞后时，在现有轮询次数内继续核对原任务。后续镜头提交结果未知就停止新提交，同时回收之前已受理的片段。仅凭供应商成功不能判定入库成功。服务提交所得为片段，普通 Film 自动接续仍限其原有供应商。完成本地正式后期、完整解码与交付清单核验后才能报告成片。
 

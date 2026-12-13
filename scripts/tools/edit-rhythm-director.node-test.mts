@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import type { RhythmMusic } from '../../packages/video-studio/src/edit/rhythm-director.js';
-import { compileRhythmDirection, assertRhythmDirection, timelineRhythmDigest, mapRhythmCaptionCues } from '../../packages/video-studio/src/edit/rhythm-director.js';
+import { compileRhythmDirection, assertRhythmDirection, timelineRhythmDigest, mapRhythmCaptionCues, reserveRhythmShots } from '../../packages/video-studio/src/edit/rhythm-director.js';
 import { validateEditTimeline, type EditTimeline } from '../../packages/video-studio/src/edit/timeline.js';
 const sha = 'a'.repeat(64);
 export function fixture() {
@@ -163,6 +163,89 @@ test('measured beat search escapes the nearest dead end without inventing cuts',
   const y=compileRhythmDirection({...x,music:measured([0.5,0.8,1,1.5])});
   assert.deepEqual(y.rhythmDirection.regions[0]!.cutTimesSeconds,[0.5,1,1.5]);
   assert.throws(()=>compileRhythmDirection({...x,music:measured([0.8,1,1.5])}),/RHYTHM_DIRECTION_UNAVAILABLE/);
+});
+
+function narrowBeatFixture() {
+  const x=fixture();
+  x.timeline.audioDesign.bgm={needed:true};
+  x.timeline.target.durationSeconds=7.6;
+  const shots=x.analyses[0]!.shots;
+  shots.length=2;
+  shots[0]!.editing.rhythm.safeRanges[0]!.outSeconds=0.6;
+  shots[1]!.editing.rhythm.safeRanges[0]!.outSeconds=6;
+  const story={rhythm:{mode:'opening' as const,clipCount:2,beatSync:true,durationBand:{minSeconds:7.6,maxSeconds:7.6}}};
+  return {...x,story};
+}
+
+test('an extra measured onset cannot displace the only source-safe path to the same frame',()=>{
+  const x=narrowBeatFixture();
+  for(const times of [[0.6,1.6],[0.6,0.8,1.6]]){
+    const y=compileRhythmDirection({...x,music:measured(times)});
+    assert.equal(y.rhythmDirection.expectedOutputSeconds,7.6);
+    assert.deepEqual(y.rhythmDirection.regions[0]!.cutTimesSeconds,[0.6,1.6]);
+    assert.deepEqual(y.rhythmDirection.selections.map(s=>[s.shotId,s.sourceIn,s.sourceOut]),[['shot0',0,0.6],['shot1',5,6]]);
+    assertRhythmDirection(y);
+  }
+  assert.throws(()=>compileRhythmDirection({...x,music:measured([0.8,1.6])}),/RHYTHM_DIRECTION_UNAVAILABLE/);
+});
+
+test('auto reservation also recovers the source-safe path behind a cheaper timing path',()=>{
+  const x=narrowBeatFixture();
+  const result=reserveRhythmShots(x.timeline.sources,x.analyses,x.story.rhythm,['opening'],30,measured([0.6,0.8,1.6]));
+  assert.equal(result.reservedSeconds,1.6);
+  assert.deepEqual(result.reserved.src,['shot0','shot1']);
+});
+
+test('a locally feasible prefix must not consume the only long shot needed after a shared endpoint',()=>{
+  const x=fixture(),shots=x.analyses[0]!.shots;
+  shots.length=3;
+  for(const [i,duration] of [0.6,1,0.8].entries())shots[i]!.editing.rhythm.safeRanges[0]!.outSeconds=i*5+duration;
+  x.timeline.audioDesign.bgm={needed:true};
+  x.timeline.target.durationSeconds=8.4;
+  Object.assign(x.story.rhythm,{mode:'opening',clipCount:3,beatSync:true,durationBand:{minSeconds:8.4,maxSeconds:8.4}});
+  const y=compileRhythmDirection({...x,music:measured([0.6,0.8,1.6,2.4])});
+  assert.deepEqual(y.rhythmDirection.regions[0]!.cutTimesSeconds,[0.6,1.6,2.4]);
+});
+
+test('same-frame alternatives also work after the opening and the body offset',()=>{
+  const x=fixture(),shots=x.analyses[0]!.shots;
+  shots.length=4;
+  for(const [i,duration] of [0.8,0.8,0.6,1].entries()){
+    shots[i]!.editing.rhythm.safeRanges[0]!.outSeconds=i*5+duration;
+    shots[i]!.editing.rhythm.eligibleFor=[i<2?'opening':'ending'];
+  }
+  x.timeline.audioDesign.bgm={needed:true};
+  x.timeline.target.durationSeconds=9.2;
+  Object.assign(x.story.rhythm,{mode:'bookends',clipCount:2,clipSeconds:0.8,beatSync:true,durationBand:{minSeconds:9.2,maxSeconds:9.2}});
+  const y=compileRhythmDirection({...x,music:measured([0.8,1.6,6.2,6.4,7.2])});
+  assert.deepEqual(y.rhythmDirection.regions.map(r=>r.cutTimesSeconds),[[0.8,1.6],[6.2,7.2]]);
+});
+
+test('dense measured 120fps grid handles the maximum clip and source-range counts without enumerating paths',()=>{
+  const x=fixture(),a=x.analyses[0]!;
+  x.timeline.target.fps=120;
+  x.timeline.audioDesign.bgm={needed:true};
+  x.timeline.target.durationSeconds=25.2;
+  x.timeline.sources[0]!.durationSeconds=4200;
+  const stamp=(seconds:number)=>new Date(seconds*1000).toISOString().slice(11,-1);
+  a.shots=Array.from({length:1000},(_,i)=>{
+    const shot=structuredClone(a.shots[0]!),t=100+4*i;
+    shot.shotId='candidate'+i;
+    shot.inTimecode=stamp(t);shot.outTimecode=stamp(t+3);shot.evidence=[{t}];
+    shot.editing.rhythm.safeRanges=[{inSeconds:t,outSeconds:t+1.2,reason:'动态稳定'}];
+    return shot;
+  });
+  Object.assign(x.story.rhythm,{mode:'bookends',clipCount:12,beatSync:true,durationBand:{minSeconds:25.2,maxSeconds:25.2}});
+  const music=measured(Array.from({length:4200},(_,i)=>i/120));
+  music.durationSeconds=60;music.source.sectionEndSeconds=60;
+  const y=compileRhythmDirection({...x,music});
+  assert.equal(y.rhythmDirection.expectedOutputSeconds,25.2);
+  assert.equal(new Set(y.rhythmDirection.selections.map(s=>s.shotId)).size,24);
+  for(const shot of a.shots){
+    const range=shot.editing.rhythm.safeRanges[0]!;
+    range.outSeconds=range.inSeconds+0.6;
+  }
+  assert.throws(()=>compileRhythmDirection({...x,music}),/RHYTHM_DIRECTION_UNAVAILABLE/);
 });
 
 test('joint music search accounts for body time and the requested final band',()=>{

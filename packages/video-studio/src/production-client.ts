@@ -8,7 +8,7 @@ export interface QualifiedShot {
   promptContractSha256?: string | null; expiresAt: string;
 }
 export interface ProductionShotResult {
-  shotId: string; seconds: number; status: "ready" | "submitted" | "rendering" | "done" | "failed" | "unknown" | "unverified";
+  shotId: string; seconds: number; approvalId?: string; status: "ready" | "awaiting_approval" | "submitted" | "rendering" | "done" | "failed" | "unknown" | "unverified";
   sourceStageRunId: string; sourceAttempt: number; promptSha256: string;
   scriptId?: string; scriptVersion?: number; qualificationId?: string; requestHash?: string; payloadHash?: string;
   jobId?: string; taskId?: string; assetId?: string | null; localPath?: string | null; resultUrl?: string | null;
@@ -47,7 +47,7 @@ export class ProductionClient {
     return message.slice(0, 1200);
   }
   async request<T>(route: string, input: unknown, method: "GET" | "POST" = "POST"): Promise<T> {
-    if (!/^video\.(production|render|gen)\.[A-Za-z]+$/.test(route)) throw new ProductionClientError("ROUTE_INVALID", "Only production service routes are permitted");
+    if (!(route === "video.production.g8Status" && method === "GET") && !/^video\.(production|render|gen)\.[A-Za-z]+$/.test(route)) throw new ProductionClientError("ROUTE_INVALID", "Only production service routes are permitted");
     const suffix = method === "GET" ? `?input=${encodeURIComponent(JSON.stringify(input))}` : "";
     let response: Response, bytes: string;
     try {
@@ -98,11 +98,38 @@ export class ProductionClient {
   }
 }
 
+/** Only the server can reconstruct the signed qualification. Never transmit an archived token. */
+async function resumeApproval(client: ProductionClient, previous: ProductionProjectResult, source: ServiceShotList,
+  modelId: string, row: ProductionShotResult, params: Record<string, unknown>) {
+  const saved = Array.isArray(previous?.shots) ? previous.shots.filter(s => s?.shotId === row.shotId) : [];
+  const prior = saved[0];
+  const invalid = () => new ProductionClientError("G8_RESUME_INVALID", "Check the current approval, source, quote and original pending receipt");
+  if (previous?.mode !== "service-production" || previous.projectId !== source.projectId || previous.modelId !== modelId
+    || previous.sourceStageRunId !== source.sourceStageRunId || previous.sourceAttempt !== source.sourceAttempt
+    || !prior || saved.length !== 1 || prior.status !== "awaiting_approval" || prior.taskId || prior.jobId
+    || prior.promptSha256 !== row.promptSha256 || prior.seconds !== row.seconds || prior.estimatedCny !== row.estimatedCny
+    || typeof prior.approvalId !== "string" || !/^apr-[a-f0-9]{20}$/.test(prior.approvalId)
+    || typeof prior.scriptId !== "string" || !prior.scriptId || !Number.isSafeInteger(prior.scriptVersion) || !(prior.scriptVersion! > 0)
+    || typeof prior.qualificationId !== "string" || !prior.qualificationId || !hash(prior.requestHash) || !hash(prior.payloadHash)) throw invalid();
+  const status = await client.request<unknown>("video.production.g8Status", {projectId:source.projectId,shotId:row.shotId}, "GET");
+  if (!obj(status) || !obj(status.ticket) || !obj(status.contract)) throw invalid();
+  const {contract, ticket} = status;
+  if (ticket.status !== "approved" || ticket.approvalId !== prior.approvalId || ticket.modelId !== modelId
+    || contract.modelId !== modelId || ticket.shotId !== row.shotId || ticket.requestHash !== prior.requestHash
+    || ticket.allowOverage !== false || ticket.jobId !== null || ticket.durationSec !== row.seconds || ticket.estimatedCny !== row.estimatedCny
+    || typeof ticket.expiresAt !== "string" || !(Date.parse(ticket.expiresAt) > Date.now())
+    || Object.entries(params).some(([k,v]) => !["aspectRatio","resolution","generateAudio"].includes(k) || v !== contract[k])) throw invalid();
+  Object.assign(row, {scriptId:prior.scriptId,scriptVersion:prior.scriptVersion,requestHash:prior.requestHash,
+    payloadHash:prior.payloadHash,approvalId:prior.approvalId,qualificationId:prior.qualificationId});
+  return {g8ApprovalId:prior.approvalId, scriptId:prior.scriptId, modelId, mode:"auto", durationSec:row.seconds};
+}
+
 /** No automatic re-submit after timeout, rejection or malformed response; resume through the same service archive. */
 export async function renderServiceProject(input: {
   client: ProductionClient; projectId: string; modelId: string; only?: string[]; params?: Record<string, unknown>;
   maxEstimatedCny?: number; pollRounds?: number; pollIntervalMs?: number;
-  /** G8 human ticket for PROMPT_CONTRACT_V2=enforce; omitted on the first request to create one. */
+  /** A bare ID cannot prove the approved script revision. Use the credential-free pending receipt. */
+  resumeG8?: ProductionProjectResult;
   g8ApprovalId?: string;
   onProgress?: (result: ProductionProjectResult) => void | Promise<void>; wait?: (ms: number) => Promise<void>;
 }): Promise<ProductionProjectResult> {
@@ -111,6 +138,10 @@ export async function renderServiceProject(input: {
   if (!Number.isInteger(rounds) || rounds < 0 || rounds > 240 || !Number.isFinite(interval) || interval < 0 || interval > 60_000
     || (input.maxEstimatedCny !== undefined && (!Number.isFinite(input.maxEstimatedCny) || input.maxEstimatedCny < 0))) throw new ProductionClientError("LIMIT_INVALID", "Polling and budget limits are invalid");
   if (input.params?.durationSec !== undefined) throw new ProductionClientError("DURATION_SOURCE_REQUIRED", "Duration is loaded from the service archive");
+  if (input.g8ApprovalId !== undefined || (input.resumeG8 !== undefined && (!obj(input.resumeG8)
+    || input.only?.length !== 1 || input.maxEstimatedCny === undefined))) {
+    throw new ProductionClientError("G8_RESUME_SCOPE_INVALID", "Resume exactly one shot with its pending receipt and an explicit budget");
+  }
   const source = await input.client.shots(input.projectId);
   const only = input.only ?? [];
   if (new Set(only).size !== only.length || only.some(id => !source.shots.some(shot => shot.shotId === id))) throw new ProductionClientError("SHOT_SCOPE_INVALID", "Selected shots are missing or repeated");
@@ -139,15 +170,21 @@ export async function renderServiceProject(input: {
   for (const [index, shot] of shots.entries()) {
     const row = result.shots[index]!; let submitting = false;
     try {
-      const q = await input.client.qualify(input.projectId, shot, input.modelId, input.params ?? {});
+      let submission: Record<string, unknown>;
+      if (input.resumeG8) {
+        submission = await resumeApproval(input.client, input.resumeG8, source, input.modelId, row, input.params ?? {});
+      } else {
+        const q = await input.client.qualify(input.projectId, shot, input.modelId, input.params ?? {});
+        Object.assign(row, { scriptId: q.scriptId, scriptVersion: q.scriptVersion, qualificationId: q.qualificationId, requestHash: q.requestHash, payloadHash: q.payloadHash });
+        submission = { qualificationToken: q.qualificationToken };
+      }
       const current = await input.client.shots(input.projectId);
       if (current.sourceStageRunId !== source.sourceStageRunId || current.sourceAttempt !== source.sourceAttempt || current.promptsSha256 !== source.promptsSha256
         || stable(current.shots) !== stable(source.shots)) throw new ProductionClientError("SOURCE_CHANGED", "Service preproduction changed after the batch was quoted; no new generation was submitted");
-      Object.assign(row, { scriptId: q.scriptId, scriptVersion: q.scriptVersion, qualificationId: q.qualificationId, requestHash: q.requestHash, payloadHash: q.payloadHash });
       await persist(); submitting = true;
       const reply = await input.client.request<{ jobId: string; taskId: string; mock: boolean; durationSec: number }>(
         "video.render.submit",
-        { qualificationToken: q.qualificationToken, ...(input.g8ApprovalId ? { g8ApprovalId: input.g8ApprovalId } : {}) },
+        submission,
       );
       if (!reply || typeof reply.jobId !== "string" || !reply.jobId || typeof reply.taskId !== "string" || !reply.taskId
         || typeof reply.mock !== "boolean" || reply.durationSec !== shot.durationSec) throw new ProductionClientError("SUBMISSION_RECEIPT_INVALID", "Submission receipt is incomplete or duration changed");
@@ -155,7 +192,16 @@ export async function renderServiceProject(input: {
       if (reply.mock) { row.error = "MOCK_RESULT: no real generation was accepted"; result.status = "unverified"; await persist(); break; }
       await persist();
     } catch (error) {
-      row.status = submitting ? "unknown" : "unverified"; row.error = input.client.safeError(error); result.status = "unverified";
+      const pending = submitting && !input.resumeG8 && error instanceof ProductionClientError && error.code === "SERVICE_REJECTED"
+        ? /^SERVICE_REJECTED: G8_HUMAN_APPROVAL_REQUIRED:(apr-[a-f0-9]{20})$/.exec(error.message) : null;
+      if (pending) {
+        row.status = "awaiting_approval";
+        row.approvalId = pending[1]!;
+      } else {
+        row.status = submitting ? "unknown" : "unverified";
+        row.error = input.client.safeError(error);
+      }
+      result.status = "unverified";
       // Stop dispatching, but keep collecting receipts for earlier, accepted shots.
       await persist(); break;
     }

@@ -9,7 +9,8 @@ export const FROZEN_NO_SPEECH_AUDIO_DISCIPLINE =
 const GENERIC_POSITIVE_AUDIO_DISCIPLINE = "【音频纪律】本镜头音频仅允许：台词人声";
 
 function hasGenericSpeechDiscipline(value: unknown): boolean {
-  return typeof value === "string" && value.includes(GENERIC_POSITIVE_AUDIO_DISCIPLINE);
+  return typeof value === "string" && (value.includes(GENERIC_POSITIVE_AUDIO_DISCIPLINE)
+    || /(?:^|【音频】)\s*人声对话清晰可辨[，,]/u.test(value));
 }
 
 function noSpokenContent(value: unknown): boolean {
@@ -35,10 +36,10 @@ export function assertNoSpokenPromptPackage(value: unknown, gate: string, prompt
   for (const [i, raw] of value.entries()) {
     const row = requirementRecord(raw, "当前正式逐镜字段");
     const fields = row.fields === undefined ? {} : requirementRecord(row.fields, "当前逐镜子字段");
-    if ([row.audio, row.prompt, fields.audio, fields.prompt].some(hasGenericSpeechDiscipline)) {
+    if ([row.audio, row.prompt, row.enhanced_prompt, fields.audio, fields.prompt, fields.enhanced_prompt].some(hasGenericSpeechDiscipline)) {
       throw new Error(`PRD_SPEECH_CONFLICT: ${gate} 第 ${i + 1} 镜含允许台词人声的通用宿主音频纪律`);
     }
-    const keys = ["dialogue", "dialogueText", "dialogueBlocks", "dialogue_blocks", "dialogues", "narration", "voice_over", "voiceover"];
+    const keys = ["dialogue", "dialogueText", "dialogueBlocks", "dialogue_blocks", "dialogues", "narration", "voice_over", "voiceover", "voiceOver", "monologue", "spoken_dialogue"];
     if (keys.some(key => !noSpokenContent(row[key]) || !noSpokenContent(fields[key]))) {
       throw new Error(`PRD_SPEECH_CONFLICT: ${gate} 第 ${i + 1} 镜包含与本次明确无人声台词要求冲突的字段`);
     }

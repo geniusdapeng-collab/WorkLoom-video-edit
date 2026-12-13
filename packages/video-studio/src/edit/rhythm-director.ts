@@ -232,11 +232,25 @@ function clipSlots(request:RhythmRequest, ends:RhythmEnd[], fps:number, uniform=
   });
 }
 
-/** Retain the least timing error for each reachable frame. The body adds an offset,
- *  so the ending starts at the actual output time including the opening and overlaps. */
-function beatSchedules(slots:ClipSlot[], music:RhythmMusic, fps:number, bodySeconds=0,
-  beforeLanding=0, band?:RhythmDirection['durationBand']):ClipSlot[][] {
+/** A frame can be reached with different source requirements. Keep a compact timing
+ *  table, then recover other predecessors lazily if the preferred cuts cannot be placed. */
+function* beatSchedules(slots:ClipSlot[], music:RhythmMusic, fps:number, candidates:Candidate[], bodySeconds=0,
+  beforeLanding=0, band?:RhythmDirection['durationBand']):Generator<ClipSlot[]> {
   const min=minClipFrames(fps),max=maxClipFrames(fps);
+  // One shot can supply at most one slot, even if it has several safe ranges.
+  // Ignore overlap and protection here: this is an optimistic upper bound only.
+  const capacity=new Map<string,number>();
+  for(const c of candidates){
+    if(!slots.some(slot=>c.eligibleFor.includes(slot.end)))continue;
+    const frames=Math.min(max,Math.floor((c.range.outSeconds-c.range.inSeconds+1e-7)*fps));
+    if(frames<min||frames/fps<c.readingSeconds-1e-6)continue;
+    const id=JSON.stringify([c.sourceId,c.shotId]);
+    capacity.set(id,Math.max(capacity.get(id)??0,frames));
+  }
+  if(capacity.size<slots.length)return;
+  const longest=[...capacity.values()].sort((a,b)=>b-a).slice(0,slots.length);
+  const maxTotal=longest.reduce((sum,n)=>sum+n,0);
+  if(band&&bodySeconds+maxTotal/fps<band.minSeconds-1/fps-1e-6)return;
   const onsets=new Map<RhythmEnd,Map<number,{first:number;last:number}>>();
   for(const end of new Set(slots.map(slot=>slot.end))){
     const offset=end==='opening'?0:beforeLanding;
@@ -249,31 +263,72 @@ function beatSchedules(slots:ClipSlot[], music:RhythmMusic, fps:number, bodySeco
     }
     onsets.set(end,grid);
   }
-  type Path={cost:number; clips:ClipSlot[]};
-  let paths=new Map<number,Path>([[0,{cost:0,clips:[]}]]);
+  // Use exactly the same measured-onset test on the forward and backward passes.
+  const measured=(end:RhythmEnd,spent:number,frames:number)=>{
+    if(frames>longest[0]!)return false;
+    const grid=onsets.get(end)!,at=spent+frames;
+    // At 24fps the last legal frame for 1.2s is 28, while the closest is 29.
+    return grid.has(at)
+      ||frames===max&&(grid.get(at+1)?.first??Infinity)<=spent+1.201*fps
+      ||frames===min&&(grid.get(at-1)?.last??-Infinity)>=spent+0.399*fps;
+  };
+  type Path={cost:number; previous:number};
+  const layers=[new Map<number,Path>([[0,{cost:0,previous:0}]])];
   for(const slot of slots){
-    const next=new Map<number,Path>(),grid=onsets.get(slot.end)!;
-    for(const [spent,path] of paths){
+    const next=new Map<number,Path>();
+    for(const [spent,path] of layers.at(-1)!){
       for(let frames=min;frames<=max;frames++){
-        const at=spent+frames;
-        // At 24fps the last legal frame for 1.2s is 28, while the closest is 29.
-        // Only clamp a measured onset inside the declared time range.
-        if(!grid.has(at)
-          &&!(frames===max&&(grid.get(at+1)?.first??Infinity)<=spent+1.201*fps)
-          &&!(frames===min&&(grid.get(at-1)?.last??-Infinity)>=spent+0.399*fps))continue;
-        const cost=path.cost+(frames-slot.frames)**2;
+        if(!measured(slot.end,spent,frames))continue;
+        const at=spent+frames,cost=path.cost+(frames-slot.frames)**2;
         if(cost<(next.get(at)?.cost??Infinity)){
-          next.set(at,{cost,clips:[...path.clips,{end:slot.end,frames}]});
+          next.set(at,{cost,previous:spent});
         }
       }
     }
-    if(!next.size)return [];
-    paths=next;
+    if(!next.size)return;
+    layers.push(next);
   }
-  return [...paths].filter(([spent])=>{
+  const targets=[...layers.at(-1)!].filter(([spent])=>{
     const total=bodySeconds+spent/fps;
     return !band||total>=band.minSeconds-1/fps-1e-6&&total<=band.maxSeconds+1/fps+1e-6&&music.durationSeconds>=total+0.5-1e-6;
-  }).sort(([,a],[,b])=>a.cost-b.cost).map(([,path])=>path.clips);
+  }).sort(([,a],[,b])=>a.cost-b.cost);
+  // Preserve the original first choices. No alternative is expanded if any of them fits.
+  for(const [target] of targets){
+    let at=target;
+    const clips:ClipSlot[]=[];
+    for(let i=slots.length;i>0;i--){
+      const previous=layers[i]!.get(at)!.previous;
+      clips[i-1]={end:slots[i-1]!.end,frames:at-previous};
+      at=previous;
+    }
+    yield clips;
+  }
+  // A dense 24-cut grid can have exponentially many paths. Visit only a bounded
+  // number of predecessor states and keep at most one active branch per depth.
+  let remaining=8192;
+  const alternative:ClipSlot[]=[];
+  function* recover(i:number,at:number,changed:boolean):Generator<ClipSlot[]> {
+    if(i===0){
+      if(changed)yield alternative.slice();
+      return;
+    }
+    if(remaining<=0)return;
+    remaining--;
+    const slot=slots[i-1]!,preferred=layers[i]!.get(at)!.previous;
+    const choices:Path[]=[];
+    for(let frames=min;frames<=max;frames++){
+      const previous=at-frames,prefix=layers[i-1]!.get(previous);
+      if(prefix&&measured(slot.end,previous,frames)){
+        choices.push({previous,cost:prefix.cost+(frames-slot.frames)**2});
+      }
+    }
+    for(const {previous} of choices.sort((a,b)=>a.cost-b.cost)){
+      if(i>1&&remaining<=0)return;
+      alternative[i-1]={end:slot.end,frames:at-previous};
+      yield* recover(i-1,previous,changed||previous!==preferred);
+    }
+  }
+  for(const [target] of targets)yield* recover(slots.length,target,false);
 }
 
 function safeStart(candidate:Candidate,duration:number,fps:number,used:UsedSpan[]):number|undefined {
@@ -344,12 +399,15 @@ export function reserveRhythmShots(sources:EditTimeline['sources'], analyses:Rhy
   const candidates=gather({sources},analyses).candidates.filter(c=>!c.neededInBody);
   const options=ends.length===2&&request.mode!=='bookends'?[ends,...ends.map(end=>[end])]:[ends];
   for(const option of options){
-    let schedules=defaultSchedules(request,option,fps);
+    const defaults=defaultSchedules(request,option,fps);
+    let schedules:Iterable<ClipSlot[]>=defaults;
     // The opening has a known time origin before body planning. The ending depends on that body.
     if(request.beatSync&&option.includes('opening')&&validateMusic(music)){
-      const opening=beatSchedules(clipSlots(request,['opening'],fps),music,fps);
-      const endings=schedules.map(slots=>slots.filter(slot=>slot.end==='ending'));
-      schedules=opening.flatMap(start=>endings.map(end=>[...start,...end]));
+      const opening=beatSchedules(clipSlots(request,['opening'],fps),music,fps,candidates);
+      const endings=option.includes('ending')?defaults.map(slots=>slots.filter(slot=>slot.end==='ending')):[[]];
+      schedules=(function*(){
+        for(const start of opening)for(const end of endings)yield [...start,...end];
+      })();
     }
     for(const slots of schedules){
       const placement=placeClips(candidates,slots,fps,[]);
@@ -424,7 +482,7 @@ export function compileRhythmDirection({timeline,story={},analyses=[],music}: {t
     if(body.length+ends.length*count>2000||data.candidates.length<ends.length*count)return null;
     const used=body.map(s=>({sourceId:s.sourceId,inSeconds:s.sourceIn,outSeconds:s.sourceOut}));
     const schedules=beats
-      ?beatSchedules(clipSlots(request,ends,fps),music!,fps,bodyClock.at(-1)!.endSeconds,bodyClock.at(-2)?.endSeconds??0,band)
+      ?beatSchedules(clipSlots(request,ends,fps),music!,fps,data.candidates,bodyClock.at(-1)!.endSeconds,bodyClock.at(-2)?.endSeconds??0,band)
       :defaultSchedules(request,ends,fps);
     for(const slots of schedules){
       const placements=placeClips(data.candidates,slots,fps,used);

@@ -27,7 +27,7 @@ import {
   installVendorRequirementContractBridge,
   withRequirementContractScope,
 } from "./requirement-contract-bridge.js";
-import { preparePrdAuthority, type PrdAuthority, type PrdMarketingAuthority } from "./prd-authority.js";
+import { normalizePrdProductionProfile, preparePrdAuthority, type PrdAuthority, type PrdMarketingAuthority } from "./prd-authority.js";
 import { assertPrdAuthorityBridge, bindApprovedPrdPortraitSelection, installVendorPrdAuthorityBridge, installVendorPrdProductionBridge, withPrdAuthorityScope } from "./prd-authority-bridge.js";
 import { preparePrdPortraitReferenceSelection, preparePrdPortraitSources } from "./prd-portrait-source.js";
 import { captureRequirementTheme, requirementThemeApprovalPayload, requirementThemeUsageBoundary, type RequirementApprovedTheme } from "./requirement-authority.js";
@@ -322,6 +322,11 @@ export class VideoStudio {
     const brief = metadata.brief && typeof metadata.brief === "object"
       ? metadata.brief as Record<string, unknown>
       : {};
+    // Only a validated, explicit policy may change narrative speech handling.
+    // Capture it from the private copy before the first vendor call.
+    const requirements = brief.productionRequirements;
+    const declaredSpeech = requirements && typeof requirements === "object" && Object.hasOwn(requirements, "speechPolicy");
+    const silent = (prdAuthority?.profile ?? (declaredSpeech ? normalizePrdProductionProfile(metadata) : undefined))?.speechPolicy === "none";
     const requestedDuration = Number(prdAuthority?.profile.targetDuration ?? brief.duration ?? 0);
     const frozenSegments = prdAuthority
       ? frozenSegmentContract((prdAuthority.metadata.brief ?? {}) as Record<string, unknown>, requestedDuration)
@@ -342,7 +347,7 @@ export class VideoStudio {
       if (frozenSegments && (gate === "G6_PROMPT" || gate === "G7_FINAL")) {
         assertFrozenProductionTiming(req.structured, frozenSegments, gate, false);
       }
-      if (prdAuthority?.profile.speechPolicy === "none" && (gate === "G6_PROMPT" || gate === "G7_FINAL")) {
+      if (silent && (gate === "G6_PROMPT" || gate === "G7_FINAL")) {
         assertNoSpokenPromptPackage(req.structured, gate, req.content);
       }
       const normalizedPrompt = input.isMarketing && gate === "G6_PROMPT"
@@ -471,7 +476,7 @@ export class VideoStudio {
          * 全部收敛到宿主投影器；`WORKLOOM_DURATION_PROJECTION=off` 可一键回到原行为（回滚开关）。
          */
         const projectionEnabled = (process.env.WORKLOOM_DURATION_PROJECTION ?? "on") !== "off";
-        if ((frozenSegments || prdAuthority?.profile.speechPolicy === "none") && !projectionEnabled) {
+        if ((frozenSegments || silent) && !projectionEnabled) {
           throw new Error("FROZEN_PRODUCTION_CONTRACT_UNVERIFIED: 本次明确剧本要求须启用原生制作检查");
         }
         let lastProjectedTarget: number | null = null;
@@ -479,7 +484,7 @@ export class VideoStudio {
           minShotSeconds: minSingleShot,
           maxShotSeconds: maxSingleShot,
           ...(frozenSegments ? { frozenSegments } : {}),
-          ...(prdAuthority?.profile.speechPolicy === "none" ? { speechPolicy: "none" as const } : {}),
+          ...(silent ? { speechPolicy: "none" as const, narrative: !prdAuthority } : {}),
           log,
           onEvent: (event) => {
             if (typeof event.targetSeconds === "number" && event.targetSeconds > 0) {
@@ -566,7 +571,7 @@ export class VideoStudio {
               totalDeadlineMs: cfg.totalDeadlineMs ?? 3_600_000,
               promptFusionConcurrency: 1,
               checkpointDir: path.join(cfg.workDir, "checkpoints", input.projectId),
-              enableResume: !prdAuthority
+              enableResume: !prdAuthority && !silent
             }
           },
           scriptEngine: { charactersDir },

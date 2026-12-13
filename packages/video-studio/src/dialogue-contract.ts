@@ -49,6 +49,7 @@ export function isNoSpeechDeclaration(value: unknown): boolean {
   if (!/^(?:(?:本镜|全片)?无(?:台词|对白|口播|旁白|人声)?|NONE)$/iu.test(clauses[0] ?? "")) return false;
   return clauses.slice(1).every(clause => {
     if (/^(?:本镜|全片)?无(?:台词|对白|口播|旁白|人声)$/u.test(clause)) return true;
+    if (/^(?:(?:本片|本镜)无人物(?:出场)?|仅原生环境音与机械拟音)$/u.test(clause)) return true;
     const subject = /^本镜([\p{L}]{1,8})不开口$/u.exec(clause)?.[1];
     if (subject && !/说|念|唱|读|喊|开口/u.test(subject)) return true;
     return /^(?:仅|只)保留/u.test(clause)
