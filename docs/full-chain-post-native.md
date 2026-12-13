@@ -28,3 +28,5 @@ WORKLOOM_FILM_BUDGET_RELAY=1 node --import tsx scripts/tools/full-chain-film.mts
 - 缺本地生成回执时，`$WORK/logs/$PROJECT/stages.jsonl` 保留降级记录。核对 `$DELIVERY/current.json`、对应发布目录的 `<project>-delivery-manifest.json`、`assembly.mode`、`assembly.reason`、`assembly.shotReceiptsMissing`、片单哈希及当前媒体技术质检。服务原始回执需单独留存。外部组装声明不能代替服务审批、正式自动接续回执或观影验收。
 
 离线回归使用 `node --import tsx --test scripts/tools/full-chain-post-native.test.mjs`，覆盖参数、错误分支、尺寸校验和单母版外部来源声明。
+
+交付清单另列出 [逐镜验片页](film-review.md) 和对应 MP4 的摘要。用同目录的网页对照实际切点、画面和原声。

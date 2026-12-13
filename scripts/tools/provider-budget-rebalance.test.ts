@@ -1,4 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { chmodSync, existsSync, linkSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -17,7 +18,7 @@ const hold = 4_456_448, paid = 2_402_000, spent = hold + 3 * paid, remaining = p
 const exact = spent + hold;
 const reason = "BUDGET_UPSTREAM_TRANSPORT_UNKNOWN";
 const now = () => Date.parse("2026-12-13T12:00:00+08:00");
-const token = "isolated_rebalance_fixture_0123456789";
+const token = randomBytes(24).toString("hex");
 const headers = { authorization: "Bearer " + token, "content-type": "application/json" };
 const claim: Claim = { kind: "llm", inputTokens: 1000, maxOutputTokens: 393_216, microCny: 3_147_728 };
 const receipt = { kind: "llm", inputTokens: 1000, outputTokens: 300_000, microCny: paid } as const;

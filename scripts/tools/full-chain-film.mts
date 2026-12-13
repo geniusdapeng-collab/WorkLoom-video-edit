@@ -1848,6 +1848,8 @@ const totalSeconds = Number(shotlist.durationSeconds ?? shots.reduce((sum, s) =>
  */
 let expectedMasterSeconds = Number(Math.max(1, totalSeconds - transitionLoss).toFixed(3));
 /** 剪辑网格（真实切点，秒）：配乐卡点与 BPM 反推的事实依据（去掉片尾那一个点） */
+let reviewCuts: ReturnType<typeof import("./lib/film-review.mts").composedReviewCuts> = [];
+let reviewMasterIntro = 0;
 let CUT_GRID: number[] = (() => {
   /**
    * 2026-09-25 南昌片真机修正：早先这里只是"各镜时长累加"，**没有扣逐刀转场的重叠**。
@@ -5759,6 +5761,13 @@ if (STAGES.has("compose") && !DRY_RUN) {
       // Downstream quality gates must bind the composer's realized timeline. Source
       // probes include the final frame's duration and can differ by one cadence step
       // per shot after 24→30 fps conversion.
+      try {
+        const receipt = JSON.parse(readFileSync(master.replace(/\.mp4$/i, "") + ".av-sync.json", "utf8"));
+        const { composedReviewCuts } = await import("./lib/film-review.mts");
+        reviewCuts = composedReviewCuts(receipt, await sha256UhdAsset(master), requestedOrder, shots);
+      } catch (error) {
+        log("⚠ 未取得合成切点，验片页将使用整片播放。"+(error instanceof Error ? error.message : String(error)));
+      }
       expectedMasterSeconds = Number(composedTimelineSeconds.toFixed(6));
     }
     record({
@@ -5857,7 +5866,7 @@ async function readPersistentSubtitleProof(reportFile: string | undefined, input
     const text = readFileSync(ass, "utf8"), events = parseAssEvents(text).filter((event: { style: string }) => event.style === "Title");
     const { name: _name, ...style } = proof.style;
     const binding = createHash("sha256").update(STABLE_JSON({ event: events[0], style })).digest("hex");
-    if (events.length !== 1 || events[0].start !== proof.start || events[0].end !== proof.end || events[0].text !== proof.assText
+    if (events.length !== 1 || !events[0] || events[0].start !== proof.start || events[0].end !== proof.end || events[0].text !== proof.assText
       || !text.split(/\r?\n/u).includes(styleLine("Title", style)) || binding !== proof.compositionSha256
       || sha256FileSync(ass) !== proof.assSha256) throw new Error("persistent ASS event/style/SHA differs");
     return { ok: true, detail: `实际视频0–${videoSeconds}s持续文字层与ASS事件、样式、SHA一致`, proof, ass };
@@ -6818,6 +6827,7 @@ if (STAGES.has("cover") && existsSync(colored)) {
       if (Number(withCoverInfo.width) !== OUTPUT_SIZE.width || Number(withCoverInfo.height) !== OUTPUT_SIZE.height) {
         throw new Error(`片头合成尺寸 ${withCoverInfo.width}x${withCoverInfo.height}，要求 ${OUTPUT_SIZE.width}x${OUTPUT_SIZE.height}`);
       }
+      reviewMasterIntro = Number(cardInfo.videoDuration ?? cardInfo.duration ?? COVER_INTRO_SECONDS);
       scored = withCover;
       expectedMasterSeconds = Number(withCoverInfo.duration ?? expectedMasterSeconds + COVER_INTRO_SECONDS);
       log(`  ⇢ 封面已合成进片头：${withCover}（封面卡 ${COVER_INTRO_SECONDS.toFixed(2)}s + 正片，总时长 ${Number(probe(withCover).duration ?? 0).toFixed(2)}s）`);
@@ -6975,6 +6985,45 @@ if (STAGES.has("master") && !DRY_RUN) {
   log(`✅ 候选母版通过当前字节与实际加工回执检查：${finalPath}`);
 }
 
+// Publish the review page beside the matching, final MP4. A player failure is
+// ancillary and never re-enters the provider workflow or relaxes a quality gate.
+async function stageFilmReviews(masterPath: string, variants: Array<{
+  id: string; label: string; path: string; complete?: { path: string; introSeconds: number } | null;
+}> = []) {
+  const brief = sourceMetadata.brief as Record<string, unknown> | undefined;
+  const source = sourceDocument.source as Record<string, unknown> | undefined;
+  const attempt = Number(source?.attempt);
+  const title = typeof brief?.title === "string" && brief.title.trim() ? brief.title : shotlist.title || PROJECT;
+  const model = typeof brief?.videoModelId === "string" && /^[a-z0-9_-]+$/iu.test(brief.videoModelId)
+    ? (brief.videoModelId === "happywan" ? "HappyWan" : brief.videoModelId) : "AI 视频";
+  const sourceLabel = model + (Number.isSafeInteger(attempt) && attempt>0 ? " · 第 "+attempt+" 版" : "");
+  const files: string[] = [];
+  const warnings: string[] = [];
+  const items: Array<import("./lib/film-review.mts").FilmReviewReceipt & { file:string; scope:string }> = [];
+  const forms = [{ scope:"master", file:masterPath, edition:"母版", intro:reviewMasterIntro },
+    ...variants.map(v => ({scope:v.id, file:v.complete?.path ?? v.path, edition:v.label,
+      intro:v.complete?.introSeconds ?? 0}))];
+  for (const form of forms) {
+    try {
+      const { writeFilmReview, offsetReviewCuts } = await import("./lib/film-review.mts");
+      const receipt = await writeFilmReview({ file:form.file, title, sourceLabel, edition:form.edition,
+        cuts:offsetReviewCuts(reviewCuts,form.intro), ffmpeg:FFMPEG, ffprobe:FFPROBE });
+      if (receipt.videoSha256 !== await sha256UhdAsset(form.file) || receipt.sha256 !== await sha256UhdAsset(receipt.path)) {
+        throw new Error("FILM_REVIEW_CONTENT_CHANGED");
+      }
+      items.push({ ...receipt, scope:form.scope, file:publicDeliveryPath(form.file), path:publicDeliveryPath(receipt.path) });
+      files.push(receipt.path);
+      warnings.push(...receipt.warnings.map(warning => form.scope+" · "+warning));
+    } catch (error) {
+      warnings.push(form.scope+" 逐镜验片页生成失败，仍可打开 MP4。");
+      log("⚠ "+warnings[warnings.length-1]+" "+(error instanceof Error ? error.message : String(error)));
+    }
+  }
+  const path = items.find(item => item.scope === "master")?.path ?? items[0]?.path ?? null;
+  return {files, review:{path,items,warnings}};
+}
+
+
 if (STAGES.has("master") && !STAGES.has("deliver") && !DRY_RUN) {
   if (!masterGenerationQuality || !existsSync(deliverablePath)) throw new Error("GENERATION_MASTER_CANDIDATE_UNVERIFIED");
   const sidecars: string[] = [];
@@ -6988,9 +7037,11 @@ if (STAGES.has("master") && !STAGES.has("deliver") && !DRY_RUN) {
   }
   const accepted = await inspectCurrentGeneration("master-release", "master", deliverablePath, [], sidecars);
   const media = generationArtifacts("master", deliverablePath, [], sidecars).map(row => resolve(OUT_DIR, row.path));
-  const content = [...new Set([...media.filter(file => file.startsWith(OUT_DIR + sep)), ...sidecars, ...accepted.files])];
+  const {files:reviewFiles, review} = await stageFilmReviews(deliverablePath);
+  const content = [...new Set([...media.filter(file => file.startsWith(OUT_DIR + sep)), ...sidecars, ...accepted.files, ...reviewFiles])];
   const manifestFile = join(OUT_DIR, `${PROJECT}-delivery-manifest.json`);
   const manifest = { schemaVersion: "workloom.generation-delivery/v1", projectId: PROJECT, scope: "master",
+    review,
     masterOnly: true, deliveryPolicy: "single-master", variants: [], sourceShotlistSha256: sourceFileHash,
     ...(NATIVE_480P_ASSEMBLY ? { assembly: { mode: "post-only", reason: POST_ONLY_REASON, shotReceiptsMissing: postOnlyMissingReceipts } } : {}),
     productionIntent: {
@@ -7294,17 +7345,18 @@ if (STAGES.has("deliver") && !DRY_RUN && (QUALITY !== "uhd" || masterApprovedFor
   const renderLedger = buildRenderLedger(readStageHistory());
   const renderLedgerFile = join(OUT_DIR, `${PROJECT}-render-ledger.md`);
   writeFileSync(renderLedgerFile, renderLedgerMarkdown(renderLedger), "utf8");
+  const deliveryGenerationQuality = await inspectCurrentGeneration("delivery", "delivery", deliverablePath, variantManifest, stagedSubtitles);
+  const {files:reviewFiles, review} = await stageFilmReviews(deliverablePath, variantManifest);
   const stagedContentAssets = [...new Set([deliverablePath, ...stagedSubtitles,
     ...variantManifest.flatMap((variant) => [variant.path, ...(variant.cover ? [variant.cover.path] : []), ...(variant.complete ? [variant.complete.path] : [])]),
     ...(existsSync(coverFile) ? [coverFile] : []),
     ...(softsubFile ? [softsubFile] : []),
     ...(existsSync(withCover) && stageApproved("cover-intro") ? [withCover] : []),
-    renderLedgerFile,
+    renderLedgerFile, ...reviewFiles,
   ])];
   const assetHashes = QUALITY === "uhd"
     ? await Promise.all(stagedContentAssets.map(async (path) => ({ path: publicDeliveryPath(path), sha256: await sha256UhdAsset(path) })))
     : stagedContentAssets.map((path) => ({ path: publicDeliveryPath(path), sha256: sha256FileSync(path) }));
-  const deliveryGenerationQuality = await inspectCurrentGeneration("delivery", "delivery", deliverablePath, variantManifest, stagedSubtitles);
   for (const file of deliveryGenerationQuality.files) {
     if (!stagedContentAssets.includes(file)) { stagedContentAssets.push(file); assetHashes.push({ path: publicDeliveryPath(file), sha256: await sha256UhdAsset(file) }); }
   }
@@ -7343,7 +7395,7 @@ if (STAGES.has("deliver") && !DRY_RUN && (QUALITY !== "uhd" || masterApprovedFor
     distinctness: null,
     samples: [],
     at: stamp()
-  }), assets: assetHashes, sourceShotlistSha256: sourceFileHash, generationQuality: deliveryGenerationQuality.manifest,
+  }), review, assets: assetHashes, sourceShotlistSha256: sourceFileHash, generationQuality: deliveryGenerationQuality.manifest,
   productionIntent: {
     schemaVersion: PRODUCTION_INTENT.schemaVersion,
     contractSha256: PRODUCTION_INTENT.contractSha256,

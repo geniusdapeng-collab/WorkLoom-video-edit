@@ -1,4 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { appendFileSync, chmodSync, existsSync, linkSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -206,7 +207,7 @@ describe("one separately approved text budget increase", () => {
 
   it.each(["increase", "allocation"])("requires a separate %s pin on the CLI and replays under the original environment amount", async mode => {
     const unique = fixture();
-    const token = "isolated_test_only_1234567890123456789";
+    const token = randomBytes(24).toString("hex");
     const server = await startProviderBudgetGateway({ task, port: 0, scope, journalPath: unique.path + ".port",
       clientToken: token, profile: "workflow-v2", deepSeekApiKey: "fake-provider", approvedMicroCny: limit });
     await server.close();

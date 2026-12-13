@@ -26,6 +26,7 @@ import {
   inferEditIntent, planAutoCaptions, planAutoRhythm, planAutoTimeline, assertRhythmStory, type IntentAnalysisDoc, type RhythmStory, type RhythmAnalysis, type EditTimeline,
 } from "../../packages/video-studio/src/edit/index.js";
 
+import type { EditReview } from "./lib/edit-film-review.mts";
 import { prepareRhythmMusic, rhythmMusicLibraryRoots, assertRhythmOutputOutsideMusicLibraries, assertRhythmFreshWorkspace, claimRhythmWorkspace } from "./lib/edit-rhythm-media.mts";
 
 const REPO_ROOT = resolve(import.meta.dirname ?? process.cwd(), "../..");
@@ -61,10 +62,10 @@ function runTool(script: string, args: string[]): { stdout: string; stderr: stri
 /** 从执行器 `--json` 输出里取最后一个 JSON 对象（用于把关键结论写进总回执） */
 function lastJson(stdout: string): unknown {
   const start = stdout.lastIndexOf("\n{");
-  if (start < 0) return null;
   try {
-    return JSON.parse(stdout.slice(start + 1));
-  } catch {
+    return JSON.parse(stdout.slice(start + 1).trim());
+  } catch (error) {
+    console.warn(`⚠ 无法解析后期摘要，${error instanceof Error ? error.message : String(error)}`);
     return null;
   }
 }
@@ -241,6 +242,7 @@ async function main(): Promise<void> {
 
   // ⑦ 正式后期（调色/字幕/配乐/封面/多变体；可跳过）
   let deliveryDir: string | null = null;
+  let review: EditReview | null = null;
   if (!flag("--skip-post")) {
     deliveryDir = join(outDir, "delivery");
     const variants = arg("--variants", "warm-story,clean-tech");
@@ -263,16 +265,20 @@ async function main(): Promise<void> {
       coverAtSource?: unknown;
       segmentColor?: unknown;
       bgmPlacement?: unknown;
+      review?: EditReview;
     } | null;
+    review = postSummary?.review ?? { path: null, items: [], warnings: ["后期未返回逐镜验片回执"] };
+    for (const warning of review.warnings) console.warn(`⚠ ${warning}`);
     step({
       step: "post",
       ok: true,
-      outputs: [deliveryDir, join(deliveryDir, "delivery-manifest.json")],
+      outputs: [deliveryDir, join(deliveryDir, "delivery-manifest.json"), ...review.items.map(item => item.path)],
       summary: postSummary
         ? {
           coverAtSource: postSummary.coverAtSource ?? null,
           segmentColor: postSummary.segmentColor ?? null,
           bgmPlacement: postSummary.bgmPlacement ?? null,
+          review,
         }
         : null,
     });
@@ -293,6 +299,7 @@ async function main(): Promise<void> {
     subtitle: { cues: captionPlan.cues, silentSegments: captionPlan.gaps, report: subtitleReportPath },
     roughcut: roughcutPath,
     deliveryDir,
+    review,
     steps,
     notes: [
       "自动粗剪不含镜头理解/创意评审：要更懂内容的版本，请先跑 understand/highlight/creative 再用 edit:post 出片",
@@ -310,6 +317,7 @@ async function main(): Promise<void> {
     console.log(`  平台「${intent.platform}」· 节奏 ${intent.pacingProfile} · 字幕 ${captionPlan.cues} 条（${captionPlan.gaps.length} 段无语音留空）`);
     if (roughcutPath) console.log(`  粗剪：${roughcutPath}`);
     if (deliveryDir) console.log(`  交付包：${deliveryDir}（含多变体/封面/调色/配乐/软字幕轨）`);
+    for (const item of review?.items ?? []) console.log(`  逐镜验片（${item.scope}） ${item.path}`);
     for (const note of plan.notes) console.log(`  · ${note}`);
     console.log(`  回执：${receiptPath}`);
   }
