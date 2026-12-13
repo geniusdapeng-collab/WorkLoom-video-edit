@@ -18,7 +18,7 @@ import { existsSync, readFileSync, lstatSync, realpathSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { bindSingleShotFusion } from "./single-shot-fusion.js";
-import { bindNoCastFusion, noCastFormatView, noCastNarrative } from "./no-cast-projection.js";
+import { bindNoCastFusion, missingObjectBrightness, noCastFormatView, noCastNarrative, objectLightingIssues } from "./no-cast-projection.js";
 import { bindNarrativeFusionCamera, bindNarrativeVisualPrompt } from "./narrative-camera-plan.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { dirname, isAbsolute, join, relative, sep, resolve as resolvePath } from "node:path";
@@ -576,10 +576,23 @@ export function installVendorFieldQualityBridge(options: { log?: (line: string) 
       const format = rule._checkFormat;
       const phrase = repair._prdAnchorPhrase;
       rule._checkFormat = function(this: unknown, shot: unknown) {
-        const view = noCastNarrative(options.currentMetadata?.()) ? noCastFormatView(shot) : shot;
+        const metadata = options.currentMetadata?.();
+        const view = noCastNarrative(metadata) ? noCastFormatView(shot) : shot;
         if (view !== shot) log("[vendor-compat] 无人物声明不作为图片路径修复，保留原字段送审");
-        return Reflect.apply(format, this, [view]);
+        const issues = Reflect.apply(format, this, [view]);
+        return view === shot ? issues : objectLightingIssues(metadata, shot, issues);
       };
+      if (typeof repair._generateDefault === "function") {
+        const generate = repair._generateDefault;
+        repair._generateDefault = function(this: unknown, ...args: unknown[]) {
+          if (args[0] === "bright_constraint") {
+            const value = missingObjectBrightness(options.currentMetadata?.(), args[2]);
+            if (value) return value;
+          }
+          return Reflect.apply(generate, this, args);
+        };
+        restores.push(() => { repair._generateDefault = generate; });
+      }
       repair._prdAnchorPhrase = function(this: unknown, prd: { scenes?: unknown[] }) {
         // Native anchor generation slices the first 30 characters. A structured
         // scene cannot be sliced mid-JSON and spliced into unrelated shots.
@@ -2349,7 +2362,7 @@ export function installVendorPhase3FusionBridge(options: { log?: (line: string) 
         requireBudget();
         const blueprintHash = cinematicSkillHash({ policy: PHASE3_FUSION_POLICY_VERSION, blueprint, registryHash, shots,
           ...(silentNarrative ? { speechPolicy: "none" } : {}),
-          ...(evidence.actorRefinement ? { noCastFusion: "v2" } : {}) });
+          ...(evidence.actorRefinement ? { noCastFusion: "v3" } : {}) });
         const pfResult = await scoped.process(this.cloneShots(shots), blueprint, { checkpointManager: this.checkpointManager, blueprintHash });
         if (remaining() <= 0) throw new CinematicSkillError("PHASE3_BUDGET_EXHAUSTED", "融合返回时阶段预算已耗尽");
         const updated = pfResult.shots;

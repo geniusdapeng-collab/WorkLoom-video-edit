@@ -32,6 +32,113 @@ export function noCastFormatView(shot: unknown): unknown {
   return { ...shot, portraits: undefined };
 }
 
+const noActor = /^(?:本镜|画面|全片)?无(?:任何|人类)?(?:人物|角色)(?:出场|出镜)(?:[，,。；;]|$)/u;
+const noClothes = /^(?:无角色|无人物)(?:出场|出镜)[，,](?:本字段)?不适用[。.]?$/u;
+const denial = /无(?:任何|人类)?(?:人物|角色)(?:出场|出镜|入镜)/gu;
+const castConflict = /演员|真人|男子|女子|男人|女人|人脸|身穿|身着|人物(?:入镜|出镜|出场)|\b(?:actor|actress|person)\b/iu;
+const pending = /^([^:/\\\n;]+):\s*PENDING_GENERATION$/u;
+
+function objectLightingContext(metadata: unknown): boolean {
+  if (!noCastNarrative(metadata) || !object(metadata) || !object(metadata.builtinCharacterSelection)
+    || metadata.hasPerson === true || metadata.noCharacters === false) return false;
+  const selected = metadata.builtinCharacterSelection.characters;
+  return selected === undefined || Array.isArray(selected) && selected.length === 0;
+}
+
+// _buildMinimalAnchor defaults the species of any prop to "human". Accept
+// that generated label only alongside its matching unresolved reference and
+// one ID. A person or an actual asset takes precedence over the placeholder.
+function pendingAnchor(shot: Row, name: string): boolean {
+  const unbound = (value: unknown) => value == null || (Array.isArray(value) ? value.length === 0
+    : object(value) && Object.keys(value).length === 0);
+  if (!Array.isArray(shot.characters) || shot.characters.length !== 1
+    || typeof shot.characters[0] !== "string" || !shot.characters[0].trim()) return false;
+  if (object(shot._blueprint) && Array.isArray(shot._blueprint.characters)) {
+    const id = shot.characters[0];
+    const matches = shot._blueprint.characters.filter(c => object(c) && c.character_id === id);
+    const c = matches[0];
+    if (matches.length !== 1 || !c || c.name !== name || c.gender || c.species || c.race
+      || !unbound(c.portraits) || !unbound(c.portraitPaths) || !unbound(c.visual_anchor?.reference_images)) return false;
+  }
+  const anchor = shot.characterDescs ?? shot.character;
+  return typeof anchor === "string" && anchor.startsWith(name + ": human, ") && !castConflict.test(anchor);
+}
+
+function objectShot(fields: Row, shot: Row): boolean {
+  if (typeof fields.character !== "string" || !noActor.test(fields.character.trim())
+    || typeof fields.costume !== "string" || !noClothes.test(fields.costume.trim())
+    || !negativePortrait(fields.portraits)) return false;
+  const brightness = fields.bright_constraint ?? fields.brightConstraint;
+  const name = typeof shot.characterRef === "string" && pending.exec(shot.characterRef)?.[1];
+  const placeholder = !!name && pendingAnchor(shot, name);
+  for (const source of [fields, shot, shot.fields]) {
+    if (source === undefined) continue;
+    if (!object(source)) return false;
+    const role = source.character;
+    if (role && role !== "NONE" && !(source === shot && placeholder && role === (shot.characterDescs ?? role))
+      && (typeof role !== "string" || !noActor.test(role.trim()) || castConflict.test(role.replace(denial, "")))) return false;
+    if (source.portraits && !negativePortrait(source.portraits)) return false;
+    for (const value of [source.costume, source.makeup]) {
+      if (value && (typeof value !== "string" || !noClothes.test(value.trim()))) return false;
+    }
+    for (const ref of [source.characterRef, source.character_ref]) {
+      if (ref && ref !== "NONE" && !(typeof ref === "string" && pending.test(ref))) return false;
+    }
+    if (source.portraitBindings || source.referenceImageUrls || source.portraitPath
+      || source.portrait_bindings || source.reference_image_urls || source.portrait_path
+      || source.portraitPaths || source.referenceImages || source._workloomBoundCharacters
+      || (source.characters && !(Array.isArray(source.characters) && !source.characters.length)
+        && !(source === shot && placeholder))) return false;
+    for (const value of [source.bright_constraint, source.brightConstraint]) {
+      if (value !== undefined && (typeof value !== "string" || value !== brightness)) return false;
+    }
+  }
+  return true;
+}
+
+/** Phase 3 assembles temporary fields before shot.fields necessarily exists.
+ * The native refiner receives only the brightness body. Scope the exception
+ * to this assembly, keeping native deduplication, closure and length checks. */
+function bindObjectLighting(scoped: Row): void {
+  const refiner = scoped._contentRefiner, assemble = scoped._assembleStandardPrompt;
+  if (!object(refiner) || typeof refiner._normalizeBrightConstraint !== "function" || typeof assemble !== "function") {
+    throw new Error("NARRATIVE_NO_CAST_TEMPLATE_CHANGED: 明亮约束精炼器不可用");
+  }
+  scoped._assembleStandardPrompt = function(this: Row, shot: unknown, fields: unknown, ...rest: unknown[]) {
+    const args = [shot, fields, ...rest];
+    if (!object(shot) || !object(fields) || !objectShot(fields, shot)) return Reflect.apply(assemble, this, args);
+    const receiver = Object.create(this) as Row;
+    const local = Object.create(refiner) as Row;
+    local._normalizeBrightConstraint = (body: string) => body;
+    receiver._contentRefiner = local;
+    return Reflect.apply(assemble, receiver, args);
+  };
+}
+
+/** Phase 3.5. Keep the native check on the actual text. The only
+ * inapplicable requirement is a lit face. Unknown diagnostics stay intact. */
+export function objectLightingIssues(metadata: unknown, shot: unknown, issues: unknown): unknown {
+  if (!objectLightingContext(metadata)) return issues;
+  if (!object(shot) || !object(shot.fields) || !objectShot(shot.fields, shot) || !Array.isArray(issues)) return issues;
+  return issues.flatMap(issue => {
+    if (issue?.fieldEn !== "bright_constraint" || issue.fieldCn !== "明亮约束" || issue.issueType !== "incomplete" || issue.severity !== "major"
+      || typeof issue.description !== "string") return [issue];
+    const missing = /^明亮约束缺少要素：((?:亮度要求、)?(?:可见性、)?)面部明亮$/u.exec(issue.description);
+    if (!missing) return [issue];
+    if (!missing[1]) return [];
+    return [Object.assign(Object.create(Object.getPrototypeOf(issue)), issue, {
+      description: "明亮约束缺少要素：" + missing[1].slice(0, -1),
+      suggestion: "明亮约束须注明物件或环境的亮度和可见性，保持本镜的光源与明暗关系。",
+    })];
+  });
+}
+
+export function missingObjectBrightness(metadata: unknown, shot: unknown): string | undefined {
+  if (!objectLightingContext(metadata) || !object(shot) || !object(shot.fields) || !objectShot(shot.fields, shot)) return;
+  const value = shot.fields.bright_constraint ?? shot.fields.brightConstraint;
+  if (value === undefined || typeof value === "string" && !value.trim()) return "主体轮廓明亮清晰，阴影保留可见层次。";
+}
+
 /** Keep cast-dependent decoration local to the verified production instance.
  * Neither system contributes physical motion or continuity for objects. */
 export function castEnhancementOptions(metadata: unknown) {
@@ -67,6 +174,7 @@ export function bindNoCastFusion(scoped: Row, metadata: unknown): void {
     refiner.constraintTemplate = ratio + "画幅，480p分辨率，24fps，MP4格式";
     scoped._contentRefiner = refiner;
   }
+  if (objectLightingContext(metadata)) bindObjectLighting(scoped);
   if (!object(scoped.consistencyChecker) || typeof scoped.consistencyChecker._checkCharacterCostume !== "function") {
     throw new Error("NARRATIVE_NO_CAST_TEMPLATE_CHANGED: 服装校验器不可用");
   }
