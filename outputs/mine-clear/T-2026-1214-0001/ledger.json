@@ -1,0 +1,438 @@
+{
+  "schema": "workloom.mine-clear/ledger@1",
+  "task_id": "T-2026-1214-0001",
+  "repo": "WorkLoom-video-edit",
+  "title": "Edit 封面岗位与成片验收",
+  "created_at": "2026-12-13T16:12:51.987Z",
+  "updated_at": "2026-12-13T16:58:26.156Z",
+  "baseline": {
+    "audit": {
+      "commit": "a72b184ea0fe177d4b107284719a79434f9c8add",
+      "branch": "task/T-2026-1214-0001",
+      "remote": "github",
+      "fetched_at": null,
+      "fetch_status": "skipped",
+      "notes": ""
+    },
+    "repair": {
+      "commit": "fd636f37a428ffe92c752f7936ac22b718505ad2",
+      "reverified_problem_ids": []
+    },
+    "acceptance": {
+      "commit": null,
+      "is_descendant_of_repair": null
+    }
+  },
+  "environment": {
+    "kind": "local-preview",
+    "notes": ""
+  },
+  "invariants": [
+    {
+      "id": "INV-1",
+      "text": "租户边界覆盖数据库 RLS、运行时上下文、事件、缓存和外部连接器。",
+      "source": "AGENTS.md#4.1"
+    },
+    {
+      "id": "INV-2",
+      "text": "经营事件、审批和关键回执只增不改；纠正通过新事件表达，不静默覆盖证据。",
+      "source": "AGENTS.md#4.2"
+    },
+    {
+      "id": "INV-3",
+      "text": "所有外部或变更性动作及其子调用，统一经过权限、PII、围栏和审批链路。",
+      "source": "AGENTS.md#4.3"
+    },
+    {
+      "id": "INV-4",
+      "text": "涉钱、敏感数据、群发、公开发布、交易和破坏性变更必须按高风险处理并由人审批。",
+      "source": "AGENTS.md#4.4"
+    },
+    {
+      "id": "INV-5",
+      "text": "没有真实回执就不能标记完成；mock、模拟和体验模式在数据结构与界面上都要明确区分。",
+      "source": "AGENTS.md#4.5"
+    },
+    {
+      "id": "INV-6",
+      "text": "客户原始经营数据不得上行；蜂群只接受白名单化、最小化、匿名化且可审计的元数据或派生经验。",
+      "source": "AGENTS.md#4.6"
+    },
+    {
+      "id": "INV-7",
+      "text": "租户覆盖层只能收紧围栏，不能放宽平台不可变红线。",
+      "source": "AGENTS.md#4.7"
+    },
+    {
+      "id": "INV-8",
+      "text": "模型、提示词、技能、bundle、策略和热更新必须先评测再灰度，且始终可回滚。",
+      "source": "AGENTS.md#4.8"
+    },
+    {
+      "id": "INV-9",
+      "text": "platform-ops、平台账户运营和平台秘密只属于 Andromeda。",
+      "source": "AGENTS.md#4.9"
+    },
+    {
+      "id": "INV-10",
+      "text": "Tiger 在获得单独的合规审查和用户明确授权前，只能模拟或纸面交易。",
+      "source": "AGENTS.md#4.10"
+    },
+    {
+      "id": "INV-11",
+      "text": "令牌、密码、API key、私钥、客户凭证和私密客户数据不得进入源码、文档、上下文、提示词、日志或提交。",
+      "source": "AGENTS.md#4.11"
+    },
+    {
+      "id": "INV-12",
+      "text": "个性化与行业扩展不得形成公共机制的第二事实源。",
+      "source": "AGENTS.md#4.12"
+    }
+  ],
+  "cards": [
+    {
+      "id": "MC-001",
+      "kind": "problem",
+      "level": "L3",
+      "severity": "P1",
+      "state": "fixed",
+      "batch": 1,
+      "title": "854×480 封面拼接遇到 SAR 不符，片头帧数和叠层音频缺少校验",
+      "evidence": [
+        {
+          "type": "code",
+          "ref": "scripts/tools/full-chain-film.mts:6823@a72b184ea0fe177d4b107284719a79434f9c8add",
+          "sha256": "e6d87c6b055243a4215e115657f66bf7f844264d060445a75922c25a7fa3297b",
+          "note": "两段视频直接拼接，SAR 不同导致合成失败。"
+        },
+        {
+          "type": "code",
+          "ref": "scripts/tools/full-chain-film.mts:6814@a72b184ea0fe177d4b107284719a79434f9c8add",
+          "sha256": "e6d87c6b055243a4215e115657f66bf7f844264d060445a75922c25a7fa3297b",
+          "note": "缩放和 zoompan 后未统一为方形像素。"
+        },
+        {
+          "type": "code",
+          "ref": "scripts/tools/full-chain-film.mts:7259@a72b184ea0fe177d4b107284719a79434f9c8add",
+          "sha256": "e6d87c6b055243a4215e115657f66bf7f844264d060445a75922c25a7fa3297b",
+          "note": "变体输出检查画幅，未核对实际解码帧数。"
+        }
+      ],
+      "root_cause": {
+        "file": "scripts/tools/full-chain-film.mts",
+        "line": 6823,
+        "commit": "a72b184ea0fe177d4b107284719a79434f9c8add",
+        "symbol": "cover-intro / complete video"
+      },
+      "trigger_path": "在 854×480 的 24 fps 母版前插入 1.5 秒封面，静音卡和原片的 SAR 不同。变体拼接还需检查时基和音轨。",
+      "fix_plan": "母版和变体调用同一烧录函数。统一 SAR、按帧计时并复核解码帧。显式透明图层叠加只淡出标题，音轨包不变。",
+      "blast_radius": "影响片头与正片切点、字幕偏移、静音片段、变体音轨时基和源文件保护。",
+      "conflict_paths": [
+        "scripts/tools/full-chain-film.mts",
+        "scripts/tools/lib/film-cover-burn.mts"
+      ],
+      "assertions": [
+        {
+          "kind": "sample",
+          "given": "本地合成 854×480、24 fps、异时基 72 帧正片，1.5 秒前插和 2.5 秒叠层。",
+          "expect": "前插后 108 帧且 SAR 1:1，正文从第 37 帧开始。叠层保持 72 帧，45 帧显示、15 帧淡出，原 AAC 时间戳与包摘要不变。错误图层及路径冲突拒绝。",
+          "exec": {
+            "file": "node",
+            "args": [
+              "--import",
+              "tsx",
+              "--test",
+              "--test-concurrency=1",
+              "scripts/tools/film-cover-burn.node-test.mts"
+            ]
+          },
+          "command": "node --import tsx --test --test-concurrency=1 scripts/tools/film-cover-burn.node-test.mts",
+          "last_result": "pass",
+          "run": {
+            "path": "runs/MC-001-0-1797181074025.json",
+            "sha256": "7ee1c5ca383c066032deb4c966aed92c21df24b05e04d007d582518f945f6574",
+            "commit": "fd636f37a428ffe92c752f7936ac22b718505ad2"
+          },
+          "evidence": {
+            "path": "evidence/MC-001-0-1797181074025.txt",
+            "sha256": "d6de253a4b32b62629808fa5aa7032e4bdacb8d56aebc1a075d4824d8269763e",
+            "commit": "fd636f37a428ffe92c752f7936ac22b718505ad2"
+          }
+        }
+      ],
+      "implementation_owner": "scopefinal",
+      "regression": {
+        "command": "node --import tsx --test --test-concurrency=1 scripts/tools/film-cover-burn.node-test.mts"
+      },
+      "rollback": "通过任务分支另开回退变更，保留源片、当前发布指针、原始质检与失败历史。回退后重新执行本卡断言，未通过前停止宣告交付。",
+      "notes": "历史故障的两端 SAR 是 1:1、28235:28229，详见 MC-001 发现记录。",
+      "verified_by": null,
+      "verified_at": null,
+      "verification_evidence": null,
+      "last_assertion_attempt": {
+        "actor": "repair14",
+        "role": "repair",
+        "result": "pass",
+        "at": "2026-12-13T16:57:54.022Z",
+        "commit": "fd636f37a428ffe92c752f7936ac22b718505ad2",
+        "finished_at": "2026-12-13T16:58:13.233Z"
+      },
+      "fixed_by": "repair14"
+    },
+    {
+      "id": "MC-002",
+      "kind": "problem",
+      "level": "L4",
+      "severity": "P1",
+      "state": "fixed",
+      "batch": 0,
+      "title": "缺设计稿或未烧录的原色母版被当作正式交付",
+      "evidence": [
+        {
+          "type": "code",
+          "ref": "bundles/geo-growth/capabilities/post-quality.mjs:97@a72b184ea0fe177d4b107284719a79434f9c8add",
+          "sha256": "0a60deb4f0a7dd5b45afe7bbbf9958de5fd77e98efdbaa12c2f02534c5a3d05b",
+          "note": "生成清单仅凭通用技术检查通过即可完成。"
+        },
+        {
+          "type": "code",
+          "ref": "scripts/tools/full-chain-film.mts:6519@a72b184ea0fe177d4b107284719a79434f9c8add",
+          "sha256": "e6d87c6b055243a4215e115657f66bf7f844264d060445a75922c25a7fa3297b",
+          "note": "未提供设计师方案时采用确定性回退。"
+        },
+        {
+          "type": "code",
+          "ref": "scripts/tools/full-chain-film.mts:6446@a72b184ea0fe177d4b107284719a79434f9c8add",
+          "sha256": "e6d87c6b055243a4215e115657f66bf7f844264d060445a75922c25a7fa3297b",
+          "note": "知识库注入可被关闭或降级。"
+        },
+        {
+          "type": "code",
+          "ref": "scripts/tools/full-chain-film.mts:7045@a72b184ea0fe177d4b107284719a79434f9c8add",
+          "sha256": "e6d87c6b055243a4215e115657f66bf7f844264d060445a75922c25a7fa3297b",
+          "note": "单母版清单未提供封面交付凭据。"
+        }
+      ],
+      "root_cause": {
+        "file": "bundles/geo-growth/capabilities/post-quality.mjs",
+        "line": 97,
+        "commit": "a72b184ea0fe177d4b107284719a79434f9c8add",
+        "symbol": "deliveryQuality / master-release"
+      },
+      "trigger_path": "沿既有仅后期参数合成视频，生成清单将封面视为未请求。外部质检据技术通过给出 complete=true。",
+      "fix_plan": "区分草稿、片头、叠字、单独封面和明确免封面。绑定设计岗方案、KB 足迹、当前图片和视频、烧录阶段及交付清单，旧件回读按凭据状态返回。",
+      "blast_radius": "影响默认单母版、显式多版本发布推荐、原参数的草稿，以及确有合法例外的交付。",
+      "conflict_paths": [
+        "scripts/tools/full-chain-film.mts",
+        "bundles/geo-growth/capabilities/post-quality.mjs",
+        "scripts/tools/lib/film-cover-proof.mjs"
+      ],
+      "assertions": [
+        {
+          "kind": "property",
+          "given": "默认交付、设计师输入、KB、加工清单和显式封面例外。",
+          "expect": "缺证据、内容变更或声明冲突不能签出。满足证据约束的交付保留，并区分无封面和独立封面请求。",
+          "exec": {
+            "file": "node",
+            "args": [
+              "--import",
+              "tsx",
+              "--test",
+              "--test-concurrency=1",
+              "scripts/tools/film-cover-proof.node-test.mjs"
+            ]
+          },
+          "command": "node --import tsx --test --test-concurrency=1 scripts/tools/film-cover-proof.node-test.mjs",
+          "last_result": "pass",
+          "run": {
+            "path": "runs/MC-002-0-1797181093940.json",
+            "sha256": "5bc64782e9d4ba94c56608785b19002bd23979fbf77cce72f4ed6cd50ced4131",
+            "commit": "fd636f37a428ffe92c752f7936ac22b718505ad2"
+          },
+          "evidence": {
+            "path": "evidence/MC-002-0-1797181093940.txt",
+            "sha256": "0efe1ec36d45cad3a14d1dfda6f8995686204301e6c63640d59c8f75f3bb35e1",
+            "commit": "fd636f37a428ffe92c752f7936ac22b718505ad2"
+          }
+        },
+        {
+          "kind": "sample",
+          "given": "生成式与既有素材的本机质检、媒体改动和发布指针。",
+          "expect": "原条件下未带默认封面凭据的母版不得以 complete=true 返回。已满足对应合同的交付可回读，损坏文件或指针不能通过。",
+          "exec": {
+            "file": "node",
+            "args": [
+              "--import",
+              "tsx",
+              "--test",
+              "--test-concurrency=1",
+              "scripts/post-quality-capabilities.test.mjs"
+            ]
+          },
+          "command": "node --import tsx --test --test-concurrency=1 scripts/post-quality-capabilities.test.mjs",
+          "last_result": "pass",
+          "run": {
+            "path": "runs/MC-002-1-1797181095048.json",
+            "sha256": "9294e5f348f141aadc0918026295805b4a369ff208ec4a0d4e4a720453373ef3",
+            "commit": "fd636f37a428ffe92c752f7936ac22b718505ad2"
+          },
+          "evidence": {
+            "path": "evidence/MC-002-1-1797181095048.txt",
+            "sha256": "75e471d4022088b392e0f1b3cea48a0b776ec1752b4722f9ac4cea8ce57190f1",
+            "commit": "fd636f37a428ffe92c752f7936ac22b718505ad2"
+          }
+        }
+      ],
+      "implementation_owner": "root",
+      "regression": {
+        "command": "node --import tsx --test --test-concurrency=1 scripts/tools/film-cover-proof.node-test.mjs && node --import tsx --test --test-concurrency=1 scripts/post-quality-capabilities.test.mjs"
+      },
+      "rollback": "通过任务分支另开回退变更，保留源片、当前发布指针、原始质检与失败历史。回退后重新执行本卡断言，未通过前停止宣告交付。",
+      "notes": "复验原件散列 102d6a9023834dab99be2f203bb065663dc2b20e4985afa75cac53265c82289c，未授权重新渲染。",
+      "verified_by": null,
+      "verified_at": null,
+      "verification_evidence": null,
+      "last_assertion_attempt": {
+        "actor": "repair14",
+        "role": "repair",
+        "result": "pass",
+        "at": "2026-12-13T16:58:13.939Z",
+        "commit": "fd636f37a428ffe92c752f7936ac22b718505ad2",
+        "finished_at": "2026-12-13T16:58:21.669Z"
+      },
+      "fixed_by": "repair14"
+    },
+    {
+      "id": "MC-003",
+      "kind": "problem",
+      "level": "L4",
+      "severity": "P1",
+      "state": "fixed",
+      "batch": 2,
+      "title": "Agent 对缺封面证明的旧清单返回已交付",
+      "evidence": [
+        {
+          "type": "code",
+          "ref": "scripts/tools/lib/codex-video-film.mjs:245@a72b184ea0fe177d4b107284719a79434f9c8add",
+          "sha256": "174825f18729844f3f87211934251988c49fdbe730083ad88f886e4f4cb5b8d4",
+          "note": "仅验通用技术结果、清单摘要、镜头表摘要和时长。"
+        },
+        {
+          "type": "code",
+          "ref": "scripts/tools/lib/codex-video-film.mjs:265@a72b184ea0fe177d4b107284719a79434f9c8add",
+          "sha256": "174825f18729844f3f87211934251988c49fdbe730083ad88f886e4f4cb5b8d4",
+          "note": "旧路径将通用回读直接映射为已交付。"
+        },
+        {
+          "type": "code",
+          "ref": "scripts/tools/lib/codex-video-film.test.mjs:72@a72b184ea0fe177d4b107284719a79434f9c8add",
+          "sha256": "88d1c5973fe2f303361cc4119388e6ae979090ee098030dd989c43a5f76123ac",
+          "note": "原测试夹具的交付清单只有项目和镜头表摘要。"
+        },
+        {
+          "type": "code",
+          "ref": "scripts/tools/lib/codex-video-film.test.mjs:88@a72b184ea0fe177d4b107284719a79434f9c8add",
+          "sha256": "88d1c5973fe2f303361cc4119388e6ae979090ee098030dd989c43a5f76123ac",
+          "note": "旧断言接受该薄清单。"
+        },
+        {
+          "type": "code",
+          "ref": "docs/ai-video-workbench-guide.md:607@a72b184ea0fe177d4b107284719a79434f9c8add",
+          "sha256": "1cf8110180e83dadd30440547ef7798de4370cb5722d3227887041c71a4146ba",
+          "note": "工作台的默认用户承诺包括烧录封面。"
+        }
+      ],
+      "root_cause": {
+        "file": "scripts/tools/lib/codex-video-film.mjs",
+        "line": 245,
+        "commit": "a72b184ea0fe177d4b107284719a79434f9c8add",
+        "symbol": "inspect / readFilmContinuation"
+      },
+      "trigger_path": "在原单状态回读中传入项目、清单摘要、原镜头表摘要和时长正确但无封面凭据的成功技术结果。",
+      "fix_plan": "以冻结制作合同和当前交付版本校验封面。缺证据不得返回已交付。保留明确例外，并在固定工作台指南声明当次补交路径。",
+      "blast_radius": "影响原单继续、旧记录、离线草稿状态和 CLI/MCP 工作台说明。不得追加媒体付费请求。",
+      "conflict_paths": [
+        "scripts/tools/lib/codex-video-film.mjs",
+        "scripts/tools/lib/film-cover-proof.mjs",
+        "docs/ai-video-workbench-guide.md"
+      ],
+      "assertions": [
+        {
+          "kind": "property",
+          "given": "同一原单回读无封面旧件、未完成草稿及正常或明确例外交付。",
+          "expect": "旧件不能凭通用技术通过标记 delivered。合同、当前源和交付证据必须一致，允许按明确例外交付。",
+          "exec": {
+            "file": "node",
+            "args": [
+              "--import",
+              "tsx",
+              "--test",
+              "--test-concurrency=1",
+              "--test-name-pattern=CoverAgent",
+              "scripts/tools/lib/codex-video-film.test.mjs"
+            ]
+          },
+          "command": "node --import tsx --test --test-concurrency=1 --test-name-pattern=CoverAgent scripts/tools/lib/codex-video-film.test.mjs",
+          "last_result": "pass",
+          "run": {
+            "path": "runs/MC-003-0-1797181102331.json",
+            "sha256": "05d70b7a9713641d96a8f2ae1baead80ac28e3ed03e0bc830880ec96c890746d",
+            "commit": "fd636f37a428ffe92c752f7936ac22b718505ad2"
+          },
+          "evidence": {
+            "path": "evidence/MC-003-0-1797181102331.txt",
+            "sha256": "3f5544e081a503d95eb64e9ca14d9457afc8c200fdc1c9f360482ab3d08ba17f",
+            "commit": "fd636f37a428ffe92c752f7936ac22b718505ad2"
+          }
+        },
+        {
+          "kind": "sample",
+          "given": "固定指南、CLI/MCP、产物根、非法替换和缺件夹具。",
+          "expect": "工作台读到同一份固定说明、字节摘要和仓库身份，缺件或篡改路径拒绝。",
+          "exec": {
+            "file": "node",
+            "args": [
+              "--import",
+              "tsx",
+              "--test",
+              "--test-concurrency=1",
+              "--test-name-pattern=^(本仓固定指南|指南锚定|指南拒绝|清单只读|实际CLI异cwd|实际MCP发现|缺件、空文档|指南文件和docs|缺指南的真实CLI)",
+              "scripts/ai-video-workbench-guide.test.mjs"
+            ]
+          },
+          "command": "node --import tsx --test --test-concurrency=1 '--test-name-pattern=^(本仓固定指南|指南锚定|指南拒绝|清单只读|实际CLI异cwd|实际MCP发现|缺件、空文档|指南文件和docs|缺指南的真实CLI)' scripts/ai-video-workbench-guide.test.mjs",
+          "last_result": "pass",
+          "run": {
+            "path": "runs/MC-003-1-1797181104487.json",
+            "sha256": "103fac8dee33a1e90fb9955a4e50795368e0651e2dc9be2c735e06551c3d3a42",
+            "commit": "fd636f37a428ffe92c752f7936ac22b718505ad2"
+          },
+          "evidence": {
+            "path": "evidence/MC-003-1-1797181104487.txt",
+            "sha256": "865114d9f5612122ec9e1cef5a0400ac42e94a69ad0ec85c7611cfbbc44ee239",
+            "commit": "fd636f37a428ffe92c752f7936ac22b718505ad2"
+          }
+        }
+      ],
+      "implementation_owner": "independent",
+      "regression": {
+        "command": "node --import tsx --test --test-concurrency=1 --test-name-pattern=CoverAgent scripts/tools/lib/codex-video-film.test.mjs && node --import tsx --test --test-concurrency=1 '--test-name-pattern=^(本仓固定指南|指南锚定|指南拒绝|清单只读|实际CLI异cwd|实际MCP发现|缺件、空文档|指南文件和docs|缺指南的真实CLI)' scripts/ai-video-workbench-guide.test.mjs"
+      },
+      "rollback": "通过任务分支另开回退变更，保留源片、当前发布指针、原始质检与失败历史。回退后重新执行本卡断言，未通过前停止宣告交付。",
+      "notes": "仅本机离线夹具。Agent 回读不能替代真实供应商任务、生产准入或艺术复核。",
+      "verified_by": null,
+      "verified_at": null,
+      "verification_evidence": null,
+      "last_assertion_attempt": {
+        "actor": "repair14",
+        "role": "repair",
+        "result": "pass",
+        "at": "2026-12-13T16:58:22.329Z",
+        "commit": "fd636f37a428ffe92c752f7936ac22b718505ad2",
+        "finished_at": "2026-12-13T16:58:26.156Z"
+      },
+      "fixed_by": "repair14"
+    }
+  ],
+  "gates": []
+}
