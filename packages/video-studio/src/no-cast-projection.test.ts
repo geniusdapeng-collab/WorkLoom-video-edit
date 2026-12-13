@@ -121,6 +121,8 @@ describe("explicit no-cast production", () => {
     expect(batch).toContain(scene);
     expect(batch).toContain(ratio + "画幅，480p分辨率，24fps");
     expect(batch).not.toContain("示例角色站立");
+    expect(batch).toContain("主体轮廓明亮，阴影细节清晰可见");
+    expect(batch).not.toContain("无人物面部入画");
     expect(batch).toContain("无台词");
     expect(batch).toContain("A(5s)");
     const fill = view._buildFillPrompt(shot, ["character", "costume", "makeup", "portraits", "action", "audio", "dialogue"], {}, ratio, []);

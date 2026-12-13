@@ -220,7 +220,7 @@ export function bindNoCastFusion(scoped: Row, metadata: unknown): void {
     out = replaceOnce(out, "示例角色站立讲台前,转身提起道具并示意", "镜内物体受力转动后缓慢停下");
     out = replaceOnce(out, "咬绳→穿引→回绕→收紧→手腕一翻", "松弛→绷直→带动负载→回落");
     out = replaceOnce(out, "手背老年斑与旧茧", "物件独特的磨损和材质");
-    out = replaceOnce(out, "主体面部明亮,阴影不死黑", "主体轮廓明亮，阴影细节清晰可见，无人物面部入画");
+    out = replaceOnce(out, "主体面部明亮,阴影不死黑", "主体轮廓明亮，阴影细节清晰可见");
     if (fixed) out = replaceOnce(out, "技术参数如8K/MP4/24fps/5600K等除外", "技术参数如480p/MP4/24fps/5600K等除外");
     if (fixed) out = replaceOnce(out, 'constraint 固定为"16:9画幅，4K分辨率，24fps，MP4格式"(竖屏项目为9:16)',
       'constraint 固定为"' + ratio + '画幅，480p分辨率，24fps，MP4格式"');

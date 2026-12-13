@@ -72,6 +72,9 @@ const instructions = [
   "character 必须以 无人物出场， 开头，只写主体外形。consistency 只锁定材质、颜色、数量、形状等不变量，不能锁死物件位置、角度、运动、光线或水面。character_constraint 禁止出现人物、分身、克隆。bright_constraint 只写物件的可见性和曝光。",
   "全片在同一时空中。若初稿描述冲突，以影片原始要求和动作因果为准。audio 只描述真实同步的环境和动作原声，不写任何人声。director_instruction 写清本镜的叙事作用。不要使用占位符。",
   "同一道具若前后稿外形不同，以首次清晰出镜时的材质、形状、色带和磨损特征为准。前镜已完成的变化不重复表演。相邻镜只在物理交接处延续，遵守上镜落幅，光线与物体状态若变化须有可见原因。",
+  "给出的是故事素材。重写摄影方案，别复述初稿。每镜先选唯一主要拍摄对象，构图、视距和景深对准同一处。以明确的一种机位运动或全程静止跟随主动作。只用可见物体、光线与受力表述。禁止在亮度中提到任何人物，连否定句也不要。",
+  "原要求与上镜终态优先。本镜动作若与上镜结尾重叠，从已经达成的状态接下去；别让已绷紧的物件重新松紧，已完成的动作再来一遍。镜头内没有转场。转场只交代切点两侧对应的物态，禁止叠化或附加黑场。",
+  "精简到能直接拍摄的程度，删掉同义句和抽象形容。把所有变化只写在 beats。其他字段各写一句，交代单一职责。consistency 不写姿态、角度、位置或变化。始终以原始要求限定的拍摄风格为准。",
   "画面中的负面约束也须遵守。避免任何人像术语。禁止在字符串里出现引号、换行、方头括号、画幅、分辨率、帧率或秒数。本次只返回指定键。beats 必须是对象数组，每个元素只有 endSec 数字、action 和 camera 两个字符串。",
 ].join("\n");
 
@@ -153,10 +156,14 @@ export async function writeTimedPrompts(
     if (assertCurrent) await assertCurrent();
     validate();
     const previous = next.at(-1)?.fields as Row | undefined;
+    // Past direction can contain competing clocks, obsolete pose locks and
+    // cast templates. Keep it in the source archive, out of the new brief.
+    const f = shot.fields as Row;
     const context = { description: frozen.description, requirements: frozen.requirements, sequence,
       ...(previous ? { previousRevisedShot: { subject: previous.character, action: previous.action,
         consistency: previous.consistency, transition: previous.transition } } : {}),
-      shotId: shot.shotId, duration: shot.duration, fields: shot.fields };
+      shotId: shot.shotId, duration: shot.duration, sceneType: shot.sceneType,
+      fields: { scene: f.scene, character: f.character, props: f.props, action: f.action, mood: f.mood, negative: f.negative } };
     const shape = { shotId: shot.shotId, ...Object.fromEntries(creative.map(k => [k, ""])),
       beats: [{ endSec: shot.duration, action: "", camera: "" }] };
     const request = instructions + "\n" + JSON.stringify(context);

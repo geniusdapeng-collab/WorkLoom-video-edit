@@ -70,6 +70,7 @@ export async function reviseNarrativeDraft(input: {
   const started = Date.now();
   const header = "本轮为镜头提示词修订。沿用原剧本与原剪辑时长，重审以下完整原件和修订边界。"
     + "修订聚焦同一主体外观、空间焦点、动作和运镜时段、原声的连续性，不新增镜头或人物。\n"
+    + "本次从剧本动作与物件重做曝光、构图与镜内切分。先锁定首个清晰外观，再从上一镜终态向前推进；原稿的控制参数和通用人像模板均不作新镜头指令。请核验前后镜是否有相互冲突的物理要求。\n"
     + "原分镜时长（秒）：" + JSON.stringify(shots.map(s => [s.shotId, s.duration]));
   for (const [gate, type, key] of reviews) {
     await current();

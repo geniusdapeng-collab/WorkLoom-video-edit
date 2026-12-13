@@ -61,6 +61,31 @@ afterEach(() => {
 });
 
 describe("HappyWan timed pre-G6 writing", () => {
+  it.each(["无人物面部入画", "面部无阴影明亮清晰", "人脸带有高光"])(
+    "separates old exposure and competing camera notes from new directions %s", async legacy => {
+      const s = draft();
+      Object.assign(s.fields, { bright_constraint: legacy, camera_movement: "T00:10-00:14 后拉",
+        timeline: "T00:00-00:05 推近", consistency: "物件不得转动", action: "灯罩转动一周" });
+      const original = structuredClone(s);
+      const { engine } = engineFor({ ...answer(), bright_constraint: "黄铜轮廓明亮，暗部层次清晰可见" });
+      await writeTimedPrompts([s], metadata(), id, root, engine);
+      const dir = join(root, "timed-writing");
+      const files = join(dir, readdirSync(dir)[0]!);
+      const { request } = JSON.parse(readFileSync(join(files, "0.json"), "utf8"));
+      expect(request).not.toContain(legacy);
+      expect(request).not.toMatch(/T00:|物件不得转动/u);
+      expect(request).toContain("灯罩转动一周");
+      expect(request).toContain("no people, no text, no music");
+      expect(JSON.parse(readFileSync(join(files, "source.json"), "utf8")).prompts[0]).toEqual(original);
+      expect(s).toEqual(original);
+    });
+  it.each(["无人物面部入画", "面部无阴影明亮清晰", "人脸带有高光"])(
+    "never edits a new exposure field to pass enforcement %s", async bright_constraint => {
+      const prompts = [draft()], old = structuredClone(prompts);
+      const { engine } = engineFor({ ...answer(), bright_constraint });
+      await expect(writeTimedPrompts(prompts, metadata(), id, root, engine)).rejects.toThrow("TEXT_bright_constraint");
+      expect(prompts).toEqual(old);
+    });
   it("keeps the draft, all six locked fields and each cut, including non-ASCII IDs and a pending object", async () => {
     const prompts = [draft(), draft("第二镜", 6)], before = structuredClone(prompts);
     const { engine, fetchImpl } = engineFor(answer(), answer("第二镜", 6));
