@@ -763,7 +763,9 @@ export class VideoStudio {
             discoveryResult: Record<string, unknown>,
           ): Promise<Record<string, unknown>> {
             const scopedMetadata = currentRequirementMetadata() ?? metadata;
-            const receiver = narrativeProductionView(this, scopedMetadata);
+            const receiver = narrativeProductionView(this, scopedMetadata, {
+              minShotSeconds: minSingleShot, maxShotSeconds: maxSingleShot,
+            });
             const generated = await Reflect.apply(originalGenerate, receiver, [discoveryResult]);
             const normalized = normalizeNarrativePrdContract(generated, scopedMetadata);
             if (normalized.changes.length > 0) {

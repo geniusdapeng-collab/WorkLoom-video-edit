@@ -241,6 +241,32 @@ describe("HappyWan scenes and synchronous sound", () => {
     expect(generator.agent3._buildPrompt(data)).toEqual(JSON.stringify(initial.sceneStructure));
     expect(narrativeProductionView(generator,metadata)).toBe(generator);
   });
+  it("uses the active model limits in PRD estimates before asking the writer to cut", () => {
+    const data = { sceneStructure: {} };
+    const base = { agent3: { _buildPrompt: (row: any) => JSON.stringify(row.sceneStructure) } };
+    const show = (seconds: number[], minShotSeconds: number, maxShotSeconds: number) => {
+      const scenes = seconds.map((duration, i) => ({ ...metadata._workloomRequirementContract.scenes[i % 4], duration }));
+      const current = { ...ctx, brief: { ...brief, duration: seconds.reduce((a,b) => a+b,0) }, _workloomRequirementContract: { scenes } };
+      const view = narrativeProductionView(base, current, { minShotSeconds, maxShotSeconds }) as typeof base;
+      return view.agent3._buildPrompt(data);
+    };
+    const original = [3,5,5,8,5,4];
+    const active = show(original, 2, 45);
+    expect(active).toContain("全片独立镜头可行范围 1–15");
+    expect(active).toContain("[SC01] 独立拆镜容量 1–1");
+    expect(active).toContain("[SC04] 独立拆镜容量 1–4");
+    const narrower = show(original, 3, 6);
+    expect(narrower).toContain("全片独立镜头可行范围 5–10");
+    expect(narrower).toContain("[SC04] 独立拆镜容量 2–2");
+    expect(show([1, 4, 5.5, 4.5], 2, 4)).toContain("[SC01] 不足独立拆镜");
+    expect(show([1, 4, 5.5, 4.5], 2, 4)).toContain("[SC03] 独立拆镜容量 2–2");
+    expect(show(original, 2, 45)).toEqual(active);
+    expect(() => show(original, 4, 2)).toThrow("DURATION_POLICY_INVALID");
+    expect(() => show([3], 2, 2)).toThrow("PRD_PROFILE_INVALID");
+    expect(() => show([5], 2, 2)).toThrow("DURATION_TARGET_UNREACHABLE");
+    expect(show([5.5], 2, 2)).toContain("全片独立镜头可行范围 3–3");
+    expect(base.agent3._buildPrompt(data)).toEqual("{}");
+  });
   it("keeps real beat names in the model input and blocks native generic fallbacks", () => {
     const base = {agent3:{_buildPrompt: (row: any) => JSON.stringify(row.sceneStructure),
       fallback: () => ({ audioSpecification: {musicStyle:"氛围音乐"} })}};
