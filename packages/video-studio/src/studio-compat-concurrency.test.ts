@@ -18,6 +18,8 @@ vi.mock("./vendor-requirement-entry.js", () => ({
     prdGenerator = { generate: async () => ({}) };
     durationConstraintManager = {};
     productionEngine = {
+      assemblePromptFromFields: engine.assemblePromptFromFields,
+      agents: { promptFusion: new fusion.constructor({}) },
       phase1: new (require(resolve(root, vendor, "engines/production-engine/phases/phase-1-scene-design.js")).Phase1SceneDesign)({}),
       qualityGate: new (require(resolve(root, vendor, "engines/production-engine/utils/quality-gate.js")).QualityGate)(),
     };

@@ -603,7 +603,7 @@ export class VideoStudio {
           charactersDir,
           durationConstraint: { maxSingleShot, minSingleShot }
         });
-        const checkOpening = titleFree ? bindNarrativeOpening(system) : undefined;
+        const checkOpening = titleFree ? bindNarrativeOpening(system, metadata) : undefined;
         if (input.isMarketing && noPeople && isAbstractMarketingIntent(input.intent)) {
           const guard = (system as unknown as { pipelineGuard?: { check?: unknown } }).pipelineGuard;
           if (!guard || typeof guard.check !== "function") {

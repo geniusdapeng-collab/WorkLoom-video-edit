@@ -4,6 +4,8 @@ import { assertNarrativeTitleFree, bindNarrativeOpening, narrativePackageCheck }
 
 const native = createRequire(import.meta.url);
 const { Phase1SceneDesign } = native("../../../vendor/supermickey/hyperreality-system/engines/production-engine/phases/phase-1-scene-design.js");
+const { ProductionEngine } = native("../../../vendor/supermickey/hyperreality-system/engines/production-engine/production-engine.js");
+const { PromptFusionAgent } = native("../../../vendor/supermickey/hyperreality-system/engines/production-engine/agents/prompt-fusion-agent.js");
 const { QualityGate } = native("../../../vendor/supermickey/hyperreality-system/engines/production-engine/utils/quality-gate.js");
 const { FieldGuard } = native("../../../vendor/supermickey/hyperreality-system/engines/field-guard.js");
 const { CRITICAL_FIELDS } = native("../../../vendor/supermickey/hyperreality-system/engines/field-standardizer.js");
@@ -15,7 +17,9 @@ function setup() {
     cloneShots: structuredClone,
     agents: { sceneDesign: { process: async (shots: unknown) => ({ shots }) }, openingDesign: { process: design } },
   });
-  return { design, productionEngine: { phase1, qualityGate: new QualityGate() }, fieldGuard: new FieldGuard({ strict: true }),
+  const productionEngine = { phase1, qualityGate: new QualityGate(), agents: { promptFusion: new PromptFusionAgent({}) },
+    assemblePromptFromFields: ProductionEngine.prototype.assemblePromptFromFields };
+  return { design, productionEngine, fieldGuard: new FieldGuard({ strict: true }),
     _shouldUseTitleCard: () => true, _optimizeOpeningTitle: vi.fn(async (_input: unknown) => "原生标题"),
     _generatePromptsReport: (_input: unknown) => "原生报告" };
 }
@@ -23,8 +27,8 @@ function setup() {
 function shot(shotId = "SC01", sceneType = "opening") {
   const fields = Object.fromEntries(["p0", "p1", "p2", "p3"].flatMap(group =>
     CRITICAL_FIELDS[group].map((key: string) => [key, "本镜真实内容"])));
-  return { ...fields, shotId, sceneType, duration: 5, action: "铜环旋转", negative: "no text", dialogue: "无台词",
-    timeline: "0-5秒铜环转过半周", prompt: "【动作】铜环旋转\n【情绪】克制\n【时间轴】0-5秒铜环转过半周" };
+  Object.assign(fields, { action: "铜环旋转", negative: "no text", dialogue: "无台词", timeline: "0-5秒铜环转过半周" });
+  return { ...fields, fields, shotId, sceneType, duration: 5, prompt: "【动作】铜环旋转\n【情绪】克制\n【时间轴】0-5秒铜环转过半周" };
 }
 
 describe("narrative opening policy", () => {
@@ -56,11 +60,61 @@ describe("narrative opening policy", () => {
     for (const stage of ["Layer2-Production", "Final-Export"]) {
       const result = system.fieldGuard.normalizeAndValidate([structuredClone(original)], stage);
       expect(result.report).toMatchObject({ passed: true, errors: [], summary: { fixedShots: 0 } });
-      expect(result.shots[0]).toMatchObject({ action: original.action, sceneType: "opening", shotId: id,
-        timeline: original.timeline, duration: 5, degraded: false });
+      expect(result.shots[0]).toMatchObject({ action: original.fields.action, sceneType: "opening", shotId: id,
+        timeline: original.fields.timeline, duration: 5, degraded: false });
     }
     expect(() => system.fieldGuard.normalizeAndValidate([{ ...original, scene: "" }])).toThrow("CONTENT_INVALID");
   });
+  it.each(["16:9", "9:16"])("binds raw field data to each shot through native %s reassembly, review and final export", async ratio => {
+    const system = setup(), engine = system.productionEngine;
+    const source = [shot("opening", "hook"), shot("S02", "action")].map((row, i) => {
+      const fields = { ...row.fields, constraint: ratio + "画幅，480p分辨率，24fps，MP4格式",
+        scene: i ? "铜环滑入浅水" : "铜环挂在礁石", action: i ? "铜环落水" : "铜环旋转",
+        costume: "无角色出场，不适用", character: "无人物出场，铜环上带着锈迹", portraits: "无角色出场，不适用" };
+      return { ...row, ...fields, fields };
+    });
+    const before = structuredClone(source);
+    const native = vi.spyOn(engine.agents.promptFusion, "_assembleStandardPrompt");
+    const verify = bindNarrativeOpening(system, { pipelineRoute: { kind: "narrative" }, builtinCharacterSelection: { mode: "none" },
+      characters: [], brief: { videoModelId: "happywan", character: "none", aspectRatio: ratio,
+        productionRequirements: { speechPolicy: "none", titleCard: false, resolution: "480p", frameRate: 24 } } });
+    const layer = system.fieldGuard.normalizeAndValidate(source, "Layer2-Production");
+    for (const [i, row] of layer.shots.entries()) {
+      expect(row.fields).not.toBe(source[i]!.fields);
+      row.prompt = engine.assemblePromptFromFields(row, row.fields, ratio);
+      expect(row.prompt).toContain(ratio + "画幅，480p分辨率，24fps");
+      expect(row.prompt).toContain(source[i]!.action);
+      expect(row.prompt).not.toContain("8K分辨率");
+      expect(row.fields).toEqual(before[i]!.fields);
+    }
+    expect(native).toHaveBeenCalledTimes(2);
+    expect(engine.agents.promptFusion._contentRefiner.constraintTemplate).toContain("8K分辨率");
+    const prompts = structuredClone(layer.shots);
+    await system._optimizeOpeningTitle({ shots: layer.shots, prompts });
+    expect(system._generatePromptsReport(prompts)).toContain(prompts[0].prompt);
+    const result = system.fieldGuard.normalizeAndValidate(layer.shots, "Final-Export");
+    expect(result.shots).toMatchObject(before.map(({ shotId, duration, fields }) => ({ shotId, duration, fields })));
+    expect(source).toEqual(before);
+    expect(verify).not.toThrow();
+  });
+  it.each(["duplicate", "alias", "swap", "drop", "duration", "missing", "changed"])(
+    "blocks %s before the final fields can be issued", async scenario => {
+      const system = setup(), verify = bindNarrativeOpening(system);
+      const layer = system.fieldGuard.normalizeAndValidate([shot("opening"), shot("SC02", "content")], "Layer2-Production");
+      const rows = structuredClone(layer.shots);
+      if (scenario === "duplicate") rows[1].shotId = rows[0].shotId;
+      if (scenario === "alias") rows[0].shot_id = "another";
+      if (scenario === "swap") rows.reverse();
+      if (scenario === "drop") rows.pop();
+      if (scenario === "duration") rows[0].duration += 1;
+      if (scenario === "missing") delete rows[0].fields;
+      if (scenario === "changed") rows[0].fields.action = "改掉动作";
+      if (scenario === "swap" || scenario === "drop") {
+        await expect(system._optimizeOpeningTitle({ shots: layer.shots, prompts: rows })).rejects.toThrow("NARRATIVE_OPENING_");
+      }
+      expect(() => system.fieldGuard.normalizeAndValidate(rows, "Final-Export")).toThrow("NARRATIVE_OPENING_");
+      expect(verify).toThrow("NARRATIVE_OPENING_");
+    });
   it.each([{ title_content: "画面标题" }, { fields: { titleAnimation: "滚动" } }, { prompt: "【副标题内容】标题" },
     { enhanced_prompt: "【标题字体设计】黑体" }, { subtitle: "字幕" }, { fields: { 主标题: "标题" } },
     { opening: { title: "标题" } }, { blueprint: { opening: { titleAnimation: "标题动效" } } }, { titleOverlay: { mainTitle: "123" } }])(

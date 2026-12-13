@@ -1,3 +1,6 @@
+import { isDeepStrictEqual } from "node:util";
+import { bindNoCastFusion, noCastNarrative } from "./no-cast-projection.js";
+
 /** Opening action and a generated title card are independent decisions. This
  * policy is attached only to a new narrative system, never to shared prototypes. */
 type Row = Record<string, unknown>;
@@ -36,19 +39,36 @@ function titleOnly(issue: string): boolean {
     || issue === "Opening exclusive fields missing: " + retired.join(", ") + " (use OpeningTitleOptimizer to generate)";
 }
 
-/** Use the non-mutating native check on an actual opening shot. Its normal
- * recovery writes generic content defaults merely because titles are absent.
- * Keep every other native finding and the original IDs, action and timecodes. */
+/** The two native passes flatten fields, including on ordinary content shots.
+ * Validate with the native guard and retain the original nested model data
+ * through both passes. Never reconstruct it from a later prompt or report. */
 function bindFields(guard: Row, protect: Protect) {
   const check = guard.check, normalize = guard.normalizeAndValidate;
   if (typeof check !== "function" || typeof normalize !== "function") throw new Error("NARRATIVE_OPENING_GUARD_INVALID");
+  let first: { id: string; duration: number; fields: Row }[] | undefined;
+  const verify = (shots: Row[], compareFields: boolean) => {
+    const seen = new Set<string>();
+    if (first && first.length !== shots.length) throw new Error("NARRATIVE_OPENING_COUNT_CHANGED");
+    return shots.map((shot, index) => {
+      const id = shot.shotId ?? shot.shot_id;
+      const { duration, fields } = shot;
+      if (typeof id !== "string" || !id.trim() || seen.has(id)
+        || (shot.shot_id !== undefined && shot.shot_id !== id)
+        || (first && first[index]?.id !== id)) throw new Error("NARRATIVE_OPENING_ID_CHANGED");
+      seen.add(id);
+      if (typeof duration !== "number" || !Number.isFinite(duration) || duration <= 0
+        || (first && first[index]?.duration !== duration)) throw new Error("NARRATIVE_OPENING_DURATION_CHANGED");
+      if (!record(fields) || !Object.keys(fields).length
+        || (compareFields && first && !isDeepStrictEqual(first[index]?.fields, fields))) {
+        throw new Error("NARRATIVE_OPENING_FIELDS_INVALID: " + id);
+      }
+      return { id, duration, fields };
+    });
+  };
   guard.normalizeAndValidate = (shots: unknown, context: unknown) => protect(() => {
     assertNarrativeTitleFree(shots);
+    const current = verify(shots, true);
     const args = [shots, context];
-    if (!shots.some(s => [s.sceneType, s.type, s.shotType].some(t => t === "opening" || t === "片头")
-      || /^S?C?00($|-|_)/i.test(String(s.id || s.shotId)))) {
-      return Reflect.apply(normalize, guard, args);
-    }
     const result = Reflect.apply(check, guard, args);
     if (!Array.isArray(result?.report?.details) || result.report.details.length !== shots.length
       || !Array.isArray(result.shots) || result.shots.length !== shots.length) throw new Error("NARRATIVE_OPENING_GUARD_INVALID");
@@ -58,13 +78,44 @@ function bindFields(guard: Row, protect: Protect) {
     });
     const errors = details.flatMap((d: { errors: string[] }) => d.errors);
     if (errors.length) throw new Error("NARRATIVE_OPENING_CONTENT_INVALID: " + errors.join(", "));
-    return { shots: result.shots.map((normalized: Row, i: number) => {
+    const preserved = result.shots.map((normalized: Row, i: number) => {
       const original = shots[i]!;
-      if (normalized.shotId !== (original.shotId || original.id || original.shot_id)) throw new Error("NARRATIVE_OPENING_ID_CHANGED");
-      return { ...normalized, sceneType: original.sceneType ?? normalized.sceneType,
+      const entry = current[i]!;
+      if (normalized.shotId !== entry.id) throw new Error("NARRATIVE_OPENING_ID_CHANGED");
+      if (normalized.duration !== entry.duration) throw new Error("NARRATIVE_OPENING_DURATION_CHANGED");
+      return { ...normalized, fields: structuredClone(entry.fields), sceneType: original.sceneType ?? normalized.sceneType,
         timeline: original.timeline ?? normalized.timeline };
-    }), report: { ...result.report, passed: true, details, errors, warnings: details.flatMap((d: { warnings: string[] }) => d.warnings),
+    });
+    first ??= structuredClone(current);
+    return { shots: preserved, report: { ...result.report, passed: true, details, errors, warnings: details.flatMap((d: { warnings: string[] }) => d.warnings),
       summary: { ...result.report.summary, fixedShots: 0 } } };
+  });
+  return (shots: Row[], prompts: Row[]) => {
+    const entries = verify(shots, true);
+    first ??= structuredClone(entries);
+    verify(prompts, false); // Prompt fields have their own G6 and G7 byte checks.
+  };
+}
+
+/** The native assembler mutates its inputs during refinement. Keep its output
+ * prompt and all native checks, while isolating the model fields for handoff.
+ * At Layer2 the engine references the original agent again, outside Phase3. */
+function bindAssembly(engine: Row, metadata: unknown, protect: Protect) {
+  const assemble = engine.assemblePromptFromFields;
+  if (typeof assemble !== "function") throw new Error("NARRATIVE_OPENING_ASSEMBLER_UNAVAILABLE");
+  engine.assemblePromptFromFields = (shot: Row, fields: Row, ratio: string) => protect(() => {
+    const receiver = Object.create(engine) as Row;
+    if (noCastNarrative(metadata)) {
+      if (!record(engine.agents) || !record(engine.agents.promptFusion)) throw new Error("NARRATIVE_OPENING_ASSEMBLER_UNAVAILABLE");
+      const scoped = Object.create(engine.agents.promptFusion) as Row;
+      bindNoCastFusion(scoped, metadata);
+      receiver.agents = { ...engine.agents, promptFusion: scoped };
+    }
+    const copy = structuredClone({ ...shot, fields });
+    const prompt = Reflect.apply(assemble, receiver, [copy, copy.fields, ratio]);
+    if (typeof prompt !== "string" || !prompt.trim()) throw new Error("NARRATIVE_OPENING_EMPTY_PROMPT");
+    assertNarrativeTitleFree([{ prompt }]);
+    return prompt;
   });
 }
 
@@ -100,7 +151,7 @@ function bindQuality(quality: Row, protect: Protect) {
   });
 }
 
-export function bindNarrativeOpening(system: object) {
+export function bindNarrativeOpening(system: object, metadata?: unknown) {
   const owner = system as Row, engine = owner.productionEngine;
   if (!record(engine) || !record(engine.phase1) || typeof engine.phase1._shouldGenerateOpening !== "function"
     || !record(engine.qualityGate) || !record(owner.fieldGuard) || typeof owner._optimizeOpeningTitle !== "function" || typeof owner._generatePromptsReport !== "function") {
@@ -113,13 +164,15 @@ export function bindNarrativeOpening(system: object) {
     try { return operation(); }
     catch (error) { failure ??= { error }; throw error; }
   };
-  bindFields(owner.fieldGuard, protect);
+  const verifyPair = bindFields(owner.fieldGuard, protect);
+  bindAssembly(engine, metadata, protect);
   bindQuality(engine.qualityGate, protect);
   engine.phase1._shouldGenerateOpening = () => false;
   owner._shouldUseTitleCard = () => false;
   owner._optimizeOpeningTitle = async (production: Row) => protect(() => {
     assertNarrativeTitleFree(production.shots);
     assertNarrativeTitleFree(production.prompts);
+    verifyPair(production.shots, production.prompts);
   });
   // The native formatter invents five placeholders for S00/opening and expands
   // moods into facial expressions. Show the exact model text to G6 instead.
