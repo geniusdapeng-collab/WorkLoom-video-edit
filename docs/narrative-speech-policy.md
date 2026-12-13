@@ -17,3 +17,5 @@ HappyWan 的制作规格沿用 G3 已审场景。原生制作规格模型接收�
 - 明确要求无配乐或明确列为禁用项时，音乐风格沿用该约束。没有对白也可以有音乐。模型仍须交代每场声音对应的动作及核验方法。G4 复核文本，实际画面与声音是否同步要播放成片核验。
 
 相关实现在 `packages/video-studio/src/narrative-prd-contract.ts`，回归见同目录 `narrative-prd-contract.test.ts`。
+
+制作模型也会收到已审道具外观，以及同一场次时长与目的均吻合的情绪节点。原生模型生成失败并试图使用通用场景模板时，以 NARRATIVE_PRODUCTION_FALLBACK 停在制作规格阶段，避免花费下一次文字审核费用。

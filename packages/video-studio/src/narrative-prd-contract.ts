@@ -104,12 +104,9 @@ export function narrativeProductionView(generator: RecordValue, metadata: unknow
   if (!isRecord(agent) || typeof agent._buildPrompt !== "function") throw new Error("NARRATIVE_PRODUCTION_AGENT_UNAVAILABLE");
   const build = agent._buildPrompt;
   const profile = normalizePrdProductionProfile(metadata);
-  const ordered = scenes.map((scene,index) => ({
-    duration: scene.duration,
-    purpose: "[" + productionId(index) + "] " + text(scene.purpose)
-      + "。动作：" + list(scene.actions).filter(isRecord).map(action=>text(action.description)).filter(Boolean).join("、"),
-  }));
   const directions = [
+    "严格输出一个合法 JSON 对象。字符串内使用中文引号，属性名用英文双引号，不要尾逗号。音效与景别提示写具体短句。",
+    "按各场情绪节点设计，保留高潮所在场次和之后的舒缓段。镜头建议数量与景别提示条数相符，光线写明色温和方向。",
     "场景详情已含首尾。按方括号内的编号写 sceneId，场景和 shotMapping 各一项对应一个编号。不要增删场景。",
     "audioRequirements 逐场对应本场动作。soundDesign 写清如何按动作时点核验声音起止与画面同步，保留原始声音要求。",
     profile.speechPolicy === "none" ? "全程无对白、无旁白、无可辨识人声。dialogue 为空字符串。" : "",
@@ -119,8 +116,24 @@ export function narrativeProductionView(generator: RecordValue, metadata: unknow
   ].filter(Boolean).join("\n");
   const view = Object.create(generator) as RecordValue;
   const scoped = Object.create(agent) as RecordValue;
+  // The model and the generator both catch errors and substitute the same
+  // unrelated three-beat template. Neither may go to another paid review.
+  scoped.fallback = () => { throw new Error("NARRATIVE_PRODUCTION_FALLBACK: 制作规格未完成，不能用默认模板送审"); };
   scoped._buildPrompt = function(this: RecordValue, discovery: RecordValue, ...args: unknown[]) {
     const original = isRecord(discovery.sceneStructure) ? discovery.sceneStructure : {};
+    const nodes = [original.opening, ...list(original.scenes), original.ending];
+    const ordered = scenes.map((scene, index) => {
+      const source = nodes[index];
+      const beat = nodes.length === scenes.length && isRecord(source)
+        && text(source.purpose) === text(scene.purpose) && source.duration === scene.duration
+        && /^(setup|rising|climax|falling|resolution|twist)$/u.test(text(source.emotionalBeat))
+        ? text(source.emotionalBeat) : "";
+      const props = list(scene.props).filter(isRecord).map(prop=>text(prop.description)).filter(Boolean);
+      const actions = list(scene.actions).filter(isRecord).map(action=>text(action.description)).filter(Boolean);
+      return { duration: scene.duration,
+        purpose: "[" + productionId(index) + "] " + (beat ? "情绪节点 " + beat + "。" : "") + text(scene.purpose)
+          + (props.length ? "。物件：" + props.join("、") : "") + "。动作：" + actions.join("、") };
+    });
     const input = { ...discovery, sceneStructure: { ...original, sceneCount: ordered.length, scenes: ordered } };
     const prompt = Reflect.apply(build, this, [input, ...args]);
     if (typeof prompt !== "string" || !prompt.trim()) throw new Error("NARRATIVE_PRODUCTION_PROMPT_INVALID");

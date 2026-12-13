@@ -223,6 +223,18 @@ describe("HappyWan scenes and synchronous sound", () => {
     expect(generator.agent3._buildPrompt(data)).toEqual(JSON.stringify(initial.sceneStructure));
     expect(narrativeProductionView(generator,metadata)).toBe(generator);
   });
+  it("keeps real beat names in the model input and blocks native generic fallbacks", () => {
+    const base = {agent3:{_buildPrompt: (row: any) => JSON.stringify(row.sceneStructure),
+      fallback: () => ({ audioSpecification: {musicStyle:"氛围音乐"} })}};
+    const scoped = narrativeProductionView(base,ctx) as typeof base;
+    const [opening, rising, climax, ending] = metadata._workloomRequirementContract.scenes;
+    const prompt = scoped.agent3._buildPrompt({ sceneStructure:{ opening,ending,
+      scenes:[{ ...rising,emotionalBeat:"rising" },{ ...climax,emotionalBeat:"climax" }] } });
+    expect(prompt).toContain("climax");
+    expect(prompt).toContain("入水摇动的旧木橹");
+    expect(() => scoped.agent3.fallback()).toThrow("NARRATIVE_PRODUCTION_FALLBACK");
+    expect(base.agent3.fallback().audioSpecification.musicStyle).toBe("氛围音乐");
+  });
   it("keeps scene sound, ordered actions and shot hints attached to the same approved scene", () => {
     const result = normalizeNarrativePrdContract(source(),ctx);
     const plan = result.prd.scenePlan as ReturnType<typeof source>["scenePlan"];
