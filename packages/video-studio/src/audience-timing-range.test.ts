@@ -45,4 +45,24 @@ describe("audience timing is a hypothesis, not a second production clock", () =>
     expect(result.changes).toEqual(["audience-expectation-timing-projected-to-scenes"]);
     expect(normalizeDiscoveryTiming(30, structuredClone(structure), value).changes).toEqual([]);
   });
+  it.each(["前50秒", "最后 30.1 秒", "开头45秒", "片尾60秒", "后50秒"])(
+    "does not promise an impossible portion of the film in a viewing hypothesis (%s)", tag => {
+      const value = { emotionTriggers: ["锁住" + tag + "的注意力"], contentExpectations: ["在" + tag + "看到灯亮"] };
+      normalizeDiscoveryTiming(30, structuredClone(structure), value);
+      expect(value.emotionTriggers).toEqual(["锁住已审场景节点的注意力"]);
+      expect(value.contentExpectations).toEqual(["在已审场景节点看到灯亮"]);
+      expect(normalizeDiscoveryTiming(30, structuredClone(structure), value).changes).toEqual([]);
+    });
+  it("keeps attainable relative spans, other units and real-world times outside the viewing window", () => {
+    const audience = {emotionTriggers: ["前30秒", "最后1.5秒", "前50%观众", "提前50秒", "此前50秒", "事后50秒", "午后50秒", "50秒前"]};
+    const copy = structuredClone(audience);
+    expect(normalizeDiscoveryTiming(30, structuredClone(structure), copy).changes).toEqual([]);
+    expect(copy).toEqual(audience);
+  });
+  it.each(["第10-18秒", "10-18秒", "十到十八秒", "第十秒", "第十二秒至第十八秒", "第三点五秒"])(
+    "projects an ordinal or leading range %s before 表面", tag => {
+      const audience = { emotionTriggers: [tag + "表面泛光", "海面反光持续10-18秒", "闪烁十到十八秒", "10秒内转身"] };
+      normalizeDiscoveryTiming(30, structuredClone(structure), audience);
+      expect(audience.emotionTriggers).toEqual(["已审场景节点表面泛光", "海面反光持续10-18秒", "闪烁十到十八秒", "10秒内转身"]);
+    });
 });

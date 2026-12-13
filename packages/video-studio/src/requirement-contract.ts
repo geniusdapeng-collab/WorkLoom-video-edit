@@ -467,6 +467,20 @@ function sceneNodes(structure: RequirementRecord): RequirementRecord[] {
   ];
 }
 
+// Model-authored time labels. A bare range must start a line or a labelled
+// segment. For instance, “反光持续10-18秒” is a duration and keeps its units.
+const audienceSecond = String.raw`(?:\d+(?:\.\d+)?|[零〇一二两三四五六七八九十百千]+(?:点[零〇一二三四五六七八九]+)?)`;
+const audienceRangeEnd = String.raw`(?:秒\s*)?[-–—~～至到]\s*(?:第\s*)?${audienceSecond}\s*`;
+const audienceSecondUnit = String.raw`秒(?!表(?![现达演示述明情征露面]))`;
+const audienceLabel = new RegExp(
+  String.raw`(?:第\s*${audienceSecond}\s*(?:${audienceRangeEnd})?|(?<![^：:；;\n])\s*${audienceSecond}\s*${audienceRangeEnd})${audienceSecondUnit}`,
+  "gu",
+);
+const audienceWindow = new RegExp(
+  String.raw`(?:开头|片头|开场|最后|片尾|结尾|(?:(?<![\p{L}\p{N}])|(?<=[在住看影片的]))[前后])\s*(\d+(?:\.\d+)?)\s*${audienceSecondUnit}`,
+  "gu",
+);
+
 /**
  * G3 accepts a small model timing tolerance, but the customer's exact duration
  * remains authoritative. Reconcile the small residual before hashing the
@@ -527,10 +541,13 @@ export function normalizeDiscoveryTiming(
     if (typeof value !== "string") return value;
     // Project the whole inferred time span at once, including the optional
     // unit on its left endpoint. Scene actions and the original brief stay intact.
-    const next = value.replace(
-      /第\s*\d+(?:\.\d+)?\s*(?:(?:秒\s*)?[-–—~～至到]\s*(?:第\s*)?\d+(?:\.\d+)?\s*)?秒(?!表(?![现达演示述明情征露]))/gu,
-      "已审场景节点",
+    // Only relative viewing spans longer than the whole film are impossible.
+    // Scope 前/后 to viewing positions, avoiding e.g. 提前 or an event like 转身后.
+    const windows = value.replace(
+      audienceWindow,
+      (span, seconds: string) => Number(seconds) > target ? "已审场景节点" : span,
     );
+    const next = windows.replace(audienceLabel, "已审场景节点");
     if (noCompetitorEvidence && /竞品|其他产品|别人|市场|首创|首次|第一次|领先|唯一|满屏.*话术|没在吹|吹/u.test(next)) {
       return "创作假设，待验证：只依据已审官方原文描述本品；不推断竞品、市场首创、领先地位或其他产品的表现";
     }
