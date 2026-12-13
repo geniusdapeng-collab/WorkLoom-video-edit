@@ -136,6 +136,43 @@ describe("HappyWan timed pre-G6 writing", () => {
       expect(prompts).toEqual(copy);
       expect(fetchImpl).toHaveBeenCalledTimes(2);
     });
+  it.each(["reference_image_urls", "referenceImages", "portrait_bindings", "portrait_path", "portraitPaths",
+    "_workloomBoundCharacters", "first_frame_url", "character_ref", "lastFrameUrl", "image_url"])(
+    "rejects top-level and nested reference aliases before using the model %s", async key => {
+      const { engine, fetchImpl } = engineFor();
+      for (const location of ["shot", "fields", "brief"]) {
+        const s = draft(), m = metadata();
+        Object.assign(location === "shot" ? s : location === "brief" ? m.brief : s.fields, { [key]: ["private.png"] });
+        await expect(writeTimedPrompts([s], m, id, root, engine)).rejects.toThrow("HAPPYWAN_TIMED_");
+      }
+      expect(fetchImpl).not.toHaveBeenCalled();
+    });
+  it.each(["hasPerson", "noCharacters", "selection", "nested", "flat", "asset", "undeclared", "reference", "brief", "bound"])(
+    "detects conflicting metadata or draft %s before sending data", async conflict => {
+      const { engine, fetchImpl } = engineFor();
+      const s = draft(), m = metadata();
+      if (conflict === "hasPerson") Object.assign(m, { hasPerson: true });
+      if (conflict === "noCharacters") Object.assign(m, { noCharacters: false });
+      if (conflict === "selection") Object.assign(m.builtinCharacterSelection, { characters: [{}] });
+      if (conflict === "flat") Object.assign(s, { character: "演员" });
+      if (conflict === "nested") s.fields.character = "无人物出场，演员推门";
+      if (conflict === "asset") Object.assign(s, { portraitBindings: [{ mode: "text", source: "文字定妆：画面", file: "img.png" }] });
+      if (conflict === "bound") Object.assign(s, { portraitBindings: [{ mode: "text", source: "文字定妆：黄铜",
+        description: { reference_images: ["private.png"] } }] });
+      if (conflict === "undeclared") s.fields.hidden = "extra";
+      if (conflict === "reference") s.fields.scene = "构图参照 image://x";
+      if (conflict === "brief") m.brief.description = "参照 https://example.invalid/asset";
+      await expect(writeTimedPrompts([s], m, id, root, engine)).rejects.toThrow("HAPPYWAN_TIMED_");
+      expect(fetchImpl).not.toHaveBeenCalled();
+      expect(readdirSync(root)).toEqual([]);
+    });
+  it("accepts a text-only native prop with a matching negative cast declaration", async () => {
+    const { engine, fetchImpl } = engineFor(answer());
+    const s = Object.assign(draft(), { character: "无人物出场，灯罩为黄铜。", portraitBindings: [
+      { character: "灯罩", mode: "text", source: "文字定妆：黄铜", description: { reference_images: [] } }] });
+    await writeTimedPrompts([s], metadata(), id, root, engine);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
   it("rejects a fake success envelope", async () => {
     const engine = { reasonStructured: async () => ({ data: answer(), success: true, content: JSON.stringify(answer()) }) };
     await expect(writeTimedPrompts([draft()], metadata(), id, root, engine as unknown as WorkloomLLMEngine)).rejects.toThrow("SOURCE_OR_ROUTE");

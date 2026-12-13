@@ -35,7 +35,7 @@ function project(answer: unknown, shot: Row) {
     check(validText(answer[key]), "TEXT_" + key);
     fields[key] = answer[key];
   }
-  check(/^无人物出场[，,]/u.test(String(fields.character)), "SUBJECT");
+  check(objectRole(fields.character), "SUBJECT");
   check(Array.isArray(answer.beats) && answer.beats.length >= 1 && answer.beats.length <= 5, "BEATS");
   const actions: string[] = [], cameras: string[] = [], timeline: string[] = [];
   let cursor = 0;
@@ -73,19 +73,47 @@ const instructions = [
   "全片在同一时空中。若初稿描述冲突，以影片原始要求和动作因果为准。audio 只描述真实同步的环境和动作原声，不写任何人声。director_instruction 写清本镜的叙事作用。不要使用占位符。",
 ].join("\n");
 
+const references = /^(?:reference_?images?(?:_?urls?)?|portrait_?(?:paths?|bindings?|urls?)|(?:first|last)_?frame_?url|_workloomBoundCharacters|image_?urls?|character_ref)$/iu;
+const media = /(?:https?:|image:|file:|portrait-set:)\/\/|data:(?:video|image)\//iu;
+const objectRole = (v: unknown) => typeof v === "string" && /^无人物出场[，,]/u.test(v)
+  && !/演员|真人|男子|女子|人脸|身穿|身着|人物(?:入镜|出镜|出场)/u.test(v.replace(/无人物(?:出场|出镜|入镜)/gu, ""));
+
+function linkedAsset(v: unknown): boolean {
+  if (Array.isArray(v)) return v.some(linkedAsset);
+  if (!row(v)) return typeof v === "string" && media.test(v);
+  return Object.entries(v).some(([key, data]) =>
+    (references.test(key) || /^(?:file|portraits?|images?|source_?ref)$/iu.test(key))
+      ? data != null && !(Array.isArray(data) && !data.length)
+      : linkedAsset(data));
+}
+
+function hasSource(source: Row) {
+  return Object.keys(source).some(k => references.test(k) && k !== "portraitBindings" && source[k] != null)
+    || source.portraitBindings != null && !(Array.isArray(source.portraitBindings) && source.portraitBindings.every(b =>
+      row(b) && Object.keys(b).every(key => ["character", "mode", "source", "description"].includes(key))
+      && b.mode === "text" && typeof b.source === "string" && b.source.startsWith("文字定妆：") && !linkedAsset(b)));
+}
+
+function objectContext(m: unknown) {
+  if (!row(m) || !noCastNarrative(m) || !row(m.builtinCharacterSelection) || !row(m.brief)) return false;
+  const selected = m.builtinCharacterSelection.characters;
+  return (selected === undefined || Array.isArray(selected) && !selected.length)
+    && [m, m.brief, m.builtinCharacterSelection].every(v => v.hasPerson !== true && v.noCharacters !== false && !hasSource(v))
+    && [m.brief.description, m.brief.requirements].every(v => v === undefined || typeof v === "string" && !media.test(v));
+}
+
 function checkDraft(shot: Row, aspect: string, limits: { min: number; max: number }) {
   const f = shot.fields;
   check(row(f) && typeof shot.shotId === "string" && shot.shotId.trim() && !shot.degraded
     && Number.isSafeInteger(shot.duration) && Number(shot.duration) >= limits.min && Number(shot.duration) <= limits.max
     && typeof shot.prompt === "string" && shot.prompt.trim()
-    && policy.every(({ key }) => typeof f[key] === "string" && f[key].trim()), "DRAFT");
+    && keys(f, policy.map(d => d.key)) && policy.every(({ key }) => typeof f[key] === "string" && f[key].trim() && !media.test(f[key])), "DRAFT");
   check(negativePortrait(f.portraits) && (!shot.portraits || negativePortrait(shot.portraits))
-    && typeof f.character === "string" && /^无人物出场[，,]/u.test(f.character)
+    && objectRole(f.character) && (shot.character === undefined || objectRole(shot.character))
     && typeof f.constraint === "string" && f.constraint.startsWith(aspect + "画幅")
-    && ![shot, f].some(s => s.referenceImageUrls || s.portraitPath || s.firstFrameUrl
-      || s.characterRef && s.characterRef !== "NONE" && !/^[^:/\\\n]+:\s*PENDING_GENERATION$/u.test(String(s.characterRef))
-      || s.portraitBindings && !(Array.isArray(s.portraitBindings) && s.portraitBindings.every(b =>
-        row(b) && b.mode === "text" && !b.file && !b.portraits && typeof b.source === "string" && b.source.startsWith("文字定妆：")))), "ASSET");
+    && !hasSource(shot) && !hasSource(f)
+    && (shot.characterRef == null || shot.characterRef === "NONE" || typeof shot.characterRef === "string"
+      && /^[^:/\\\n;]+:\s*PENDING_GENERATION$/u.test(shot.characterRef)), "ASSET");
 }
 
 /** Opt-in creative pass on unapproved prompts only. Studio will review and compile these exact fields at G6. */
@@ -98,6 +126,7 @@ export async function writeTimedPrompts(
   const brief = (metadata as Row).brief as Row, req = brief.productionRequirements;
   if (!row(req) || req.speechPolicy !== "none" || req.titleCard !== false || req.frameRate !== 24
     || req.resolution !== "480p" || req.nativeAudio !== true || !["16:9", "9:16"].includes(String(brief.aspectRatio))) return;
+  check(objectContext(metadata), "CAST_OR_REFERENCE");
   assertNarrativeTitleFree(prompts);
   assertNoSpokenPromptPackage(prompts, "PRE_G6");
   check(!Object.isFrozen(prompts) && new Set(prompts.map(s => s.shotId)).size === prompts.length, "PACKAGE");
@@ -112,7 +141,7 @@ export async function writeTimedPrompts(
     writeFileSync(join(dir, name + ".json"), JSON.stringify(v), { flag: "wx", mode: 0o600 });
   save("source", { projectId, brief: frozen, prompts: original });
   const next: Row[] = [], receipts: LLMReasonResult[] = [];
-  const validate = () => check(selected() && noCastNarrative(metadata) && isDeepStrictEqual(brief, frozen)
+  const validate = () => check(selected() && objectContext(metadata) && isDeepStrictEqual(brief, frozen)
     && (metadata as Row).brief === brief && isDeepStrictEqual(prompts, original)
     && receipts.every(r => nativeReasonCompleted(r) && nativeChatJsonObjectRouteCurrent(engine, r)), "SOURCE_OR_ROUTE_CHANGED");
   const sequence = original.map(s => ({ shotId: s.shotId, duration: s.duration, action: (s.fields as Row).action }));
