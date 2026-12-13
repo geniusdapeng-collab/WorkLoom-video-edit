@@ -31,6 +31,7 @@ interface GatewayOptions {
   increase?: IncreaseOptions;
   allocation?: IncreaseOptions;
   rebalance?: IncreaseOptions;
+  finalWindow?: IncreaseOptions;
   flashWeekendCst?: string;
   serializeText?: boolean;
   clientToken: string;
@@ -468,7 +469,7 @@ export async function startProviderBudgetGateway(options: GatewayOptions) {
   const port = (server.address() as AddressInfo).port;
   try {
     journal = BudgetJournal.open(options.journalPath, port, options.task, scope, now, profile, approvedMicroCny, textOnly,
-      options.retainUnknownCostPath, options.flashWeekendCst, options.increase, options.allocation, options.rebalance);
+      options.retainUnknownCostPath, options.flashWeekendCst, options.increase, options.allocation, options.rebalance, options.finalWindow);
   } catch (error) {
     server.close();
     throw error;

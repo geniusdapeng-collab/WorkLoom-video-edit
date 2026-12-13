@@ -66,7 +66,17 @@ type RebalanceDecision = Omit<AllocationDecision, "schema"> & {
   schema: typeof REBALANCE_SCHEMA; allocationSha256: string; remainingMicroCny: number; videoCapMicroCny: number;
 };
 type Rebalance = RebalanceDecision & { type: "rebalance-task-budget" };
-type Event = Reserve | Ack | Settle | Freeze | Retain | Increase | Allocation | Rebalance;
+const FINAL_SCHEMA = "workloom.final-text-window/v1";
+type FinalDecision = Omit<RebalanceDecision, "schema"> & { schema: typeof FINAL_SCHEMA; rebalanceSha256: string };
+type FinalWindow = FinalDecision & { type: "final-text-window" };
+
+function validFinal(value: unknown): value is FinalDecision {
+  if (!record(value) || value.schema !== FINAL_SCHEMA || !safeHash(value.rebalanceSha256)) return false;
+  const { rebalanceSha256, ...base } = value;
+  return validRebalance({ ...base, schema: REBALANCE_SCHEMA });
+}
+
+type Event = FinalWindow | Reserve | Ack | Settle | Freeze | Retain | Increase | Allocation | Rebalance;
 
 function validRebalance(value: unknown): value is RebalanceDecision {
   return record(value) && Object.keys(value).length === 14 && value.schema === REBALANCE_SCHEMA
@@ -110,7 +120,7 @@ function readChangeFile(path: string, maxBytes: number, code: string): Buffer {
   } finally { closeSync(fd); }
 }
 
-function readChange<T extends IncreaseDecision | AllocationDecision | RebalanceDecision>(
+function readChange<T extends IncreaseDecision | AllocationDecision | RebalanceDecision | FinalDecision>(
   options: IncreaseOptions, validate: (value: unknown) => value is T, code: string,
 ): T | undefined {
   try {
@@ -232,6 +242,11 @@ function parseEvent(raw: string, capped: boolean): Event {
       && JSON.stringify(row) === raw, "BUDGET_JOURNAL_INVALID", 503);
     return { type: row.type, hash: row.hash, at: row.at, usage: row.usage };
   }
+  if (row.type === "final-text-window") {
+    const { type, ...decision } = row;
+    check(validFinal(decision) && JSON.stringify({ type, ...decision }) === raw, "BUDGET_FINAL_WINDOW_INVALID", 503);
+    return { type, ...decision };
+  }
   if (row.type === "rebalance-task-budget") {
     const { type, ...decision } = row;
     check(validRebalance(decision) && JSON.stringify({ type, ...decision }) === raw, "BUDGET_REBALANCE_INVALID", 503);
@@ -271,6 +286,8 @@ export class BudgetJournal {
   private increase: Increase | undefined;
   private allocation: Allocation | undefined;
   private rebalance: Rebalance | undefined;
+  private finalWindow?: FinalWindow;
+  private finalUsed = false;
   private writeFailed = false;
 
   private constructor(private readonly fd: number, private readonly header: Header, private readonly now: () => number,
@@ -278,7 +295,8 @@ export class BudgetJournal {
 
   static open(path: string, port: number, task: string, scope: BudgetScope, now: () => number, profile: BudgetProfile = "case",
     approvedMicroCny: number | null = null, textOnly = false, retainUnknownCostPath?: string, flashWeekendCst?: string,
-    increase?: IncreaseOptions, allocation?: IncreaseOptions, rebalance?: IncreaseOptions): BudgetJournal {
+    increase?: IncreaseOptions, allocation?: IncreaseOptions, rebalance?: IncreaseOptions,
+    finalWindow?: IncreaseOptions): BudgetJournal {
     if (increase !== undefined) check(increase && retainUnknownCostPath === undefined && textOnly && profile === "workflow-v2"
       && approvedMicroCny === ORIGINAL_LIMIT, "BUDGET_INCREASE_INVALID", 503);
     if (allocation !== undefined) check(allocation && increase && increase.decisionPath === undefined
@@ -287,6 +305,10 @@ export class BudgetJournal {
     if (rebalance !== undefined) check(rebalance && allocation && increase && allocation.decisionPath === undefined
       && allocation.approvalPath === undefined && rebalance.sha256 !== allocation.sha256 && rebalance.sha256 !== increase.sha256,
     "BUDGET_REBALANCE_INVALID", 503);
+    if (finalWindow !== undefined) check(finalWindow && rebalance && !rebalance.decisionPath && !rebalance.approvalPath
+      && ![rebalance.sha256, allocation?.sha256, increase?.sha256].includes(finalWindow.sha256),
+    "BUDGET_FINAL_WINDOW_INVALID", 503);
+    const pendingFinal = finalWindow === undefined ? undefined : readChange(finalWindow, validFinal, "BUDGET_FINAL_WINDOW_INVALID");
     const pendingRebalance = rebalance === undefined ? undefined : readChange(rebalance, validRebalance, "BUDGET_REBALANCE_INVALID");
     const pendingIncrease = increase === undefined ? undefined : readChange(increase, validIncrease, "BUDGET_INCREASE_INVALID");
     const pendingAllocation = allocation === undefined ? undefined : readChange(allocation, validAllocation, "BUDGET_ALLOCATION_INVALID");
@@ -351,6 +373,7 @@ export class BudgetJournal {
         if (approval && (event.type === "reserve" || event.type === "reserve-weekend")) {
           check(!journal.frozen && (!textOnly || event.claim.kind === "llm") && matchesRequest(event, profile, scope),
             "BUDGET_JOURNAL_INVALID", 503);
+          if (journal.finalWindow) journal.verifyLastReservation(event.type === "reserve-weekend", event.at, event.claim.microCny);
           const limit = journal.currentLimit;
           if (limit !== null) check(event.claim.microCny === costAtRate(approvedReservation(event.claim), event.type === "reserve-weekend")
             && event.claim.microCny <= limit - journal.counters().usage.microCny, "BUDGET_JOURNAL_INVALID", 503);
@@ -369,6 +392,10 @@ export class BudgetJournal {
         }
         if (event.type === "rebalance-task-budget") {
           journal.verifyRebalance(event, digest(bytes.subarray(0, prefixLength)), rebalance?.sha256, allocation?.sha256, latestAt);
+        }
+        if (event.type === "final-text-window") {
+          journal.verifyFinal(event, digest(bytes.subarray(0, prefixLength)), finalWindow?.sha256,
+            rebalance?.sha256, allocation?.sha256, latestAt);
         }
         latestAt = Math.max(latestAt, event.at);
         journal.apply(event);
@@ -395,6 +422,13 @@ export class BudgetJournal {
         journal.write(event);
       }
       if (rebalance) check(journal.rebalance, "BUDGET_REBALANCE_MISMATCH", 503);
+      if (pendingFinal) {
+        const event: FinalWindow = { type: "final-text-window", ...pendingFinal };
+        journal.verifyFinal(event, digest(bytes), finalWindow?.sha256, rebalance?.sha256, allocation?.sha256, latestAt);
+        check(weekend && !journal.expired, "BUDGET_FINAL_WINDOW_MISMATCH", 503);
+        journal.write(event);
+      }
+      if (finalWindow) check(journal.finalWindow, "BUDGET_FINAL_WINDOW_MISMATCH", 503);
       if (decision) {
         const event: Retain = { ...decision, type: "retain", at: now() };
         journal.verifyRetention(event, digest(bytes));
@@ -411,8 +445,34 @@ export class BudgetJournal {
   }
 
   private get currentLimit(): number | null {
-    return this.rebalance?.textMicroCny ?? this.allocation?.textMicroCny ?? this.increase?.toMicroCny
+    return this.finalWindow?.textMicroCny ?? this.rebalance?.textMicroCny ?? this.allocation?.textMicroCny ?? this.increase?.toMicroCny
       ?? this.header.approval?.approvedMicroCny ?? null;
+  }
+
+  // Only the exact shortfall for one full native window may come from unused
+  // headroom. It can never be reused, including after a low-cost settlement.
+  private verifyFinal(event: FinalWindow, prefix: string, pin: string | undefined,
+    rebalancePin: string | undefined, allocationPin: string | undefined, latestAt: number): void {
+    const { type, ...decision } = event;
+    const prior = this.rebalance;
+    const { usage } = this.counters();
+    const held = [...this.byHash.values()].filter(item => !item.usage);
+    check(!this.finalWindow && prior && this.retained && !this.frozen && validFinal(decision)
+      && safeHash(pin) && digest(JSON.stringify(decision)) === pin && event.journalSha256 === prefix
+      && event.rebalanceSha256 === rebalancePin && event.allocationSha256 === allocationPin
+      && event.approvalSha256 === prior.approvalSha256 && event.operatorUid === prior.operatorUid
+      && event.task === prior.task && event.hash === this.retained.hash && event.totalMicroCny === prior.totalMicroCny
+      && event.at >= latestAt && weekendAdmission(event.at) && safeInteger(this.now(), event.at)
+      && event.fromMicroCny === prior.textMicroCny && event.remainingMicroCny === event.fromMicroCny - usage.microCny
+      && held.length === 1 && held[0]?.hash === this.retained.hash && usage.reservedMicroCny === this.retained.maxMicroCny
+      && event.textMicroCny === usage.microCny + costAtRate(this.retained.maxMicroCny, true),
+    "BUDGET_FINAL_WINDOW_MISMATCH", 503);
+  }
+
+  private verifyLastReservation(weekend: boolean, at: number, amount: number): void {
+    check(!this.finalUsed, "BUDGET_FINAL_WINDOW_USED", 429);
+    check(weekend && this.finalWindow && at >= this.finalWindow.at && this.retained
+      && amount === costAtRate(this.retained.maxMicroCny, true), "BUDGET_FINAL_WINDOW_MISMATCH", 503);
   }
 
   // Recompute the balance at the decision's exact position, before replaying
@@ -512,6 +572,7 @@ export class BudgetJournal {
     const valid = (condition: unknown) => check(condition, "BUDGET_JOURNAL_INVALID", 503);
     if (event.type === "reserve" || event.type === "reserve-weekend") {
       valid(!previous);
+      if (this.finalWindow) this.finalUsed = true;
       this.byHash.set(event.hash, { hash: event.hash, wireSha256: event.wireSha256, claim: event.claim,
         ...(event.type === "reserve-weekend" ? { weekendAt: event.at } : {}) });
       return;
@@ -538,6 +599,8 @@ export class BudgetJournal {
       this.allocation = event;
     } else if (event.type === "rebalance-task-budget") {
       this.rebalance = event;
+    } else if (event.type === "final-text-window") {
+      this.finalWindow = event;
     } else if (event.type === "freeze") {
       valid(!this.freezeEvent && this.retained?.hash !== event.hash);
       this.freezeEvent = event;
@@ -569,6 +632,7 @@ export class BudgetJournal {
   reserve(hash: string, wireSha256: string, claim: Claim): void {
     check(!this.frozen, "BUDGET_FROZEN", 423);
     check(!this.expired, "BUDGET_DEADLINE_EXCEEDED", 423);
+    check(!this.finalUsed, "BUDGET_FINAL_WINDOW_USED", 429);
     check(!this.byHash.has(hash), "BUDGET_DUPLICATE_REQUEST", 409);
     const { usage, estimatedCost } = this.counters();
     const { caps } = this.header;
@@ -605,6 +669,7 @@ export class BudgetJournal {
       check(usage.microCny + claim.microCny <= this.header.caps.microCny, "BUDGET_CNY_EXCEEDED", 429);
     }
     const at = this.now();
+    if (this.finalWindow) this.verifyLastReservation(this.weekend, at, claim.microCny);
     if (this.weekend) {
       check(at >= this.header.at && weekendAdmission(at), "BUDGET_FLASH_WEEKEND_EXPIRED", 423);
       this.write({ type: "reserve-weekend", hash, wireSha256, at, claim, rate: WEEKEND_RATE });
@@ -696,6 +761,10 @@ export class BudgetJournal {
         settledLlmTokens: { input: settledLlmInputTokens, output: settledLlmOutputTokens } } : {}),
       consumed: { llmGrossTokens: usage.settledLlmGrossTokens, microCny: usage.settledMicroCny },
       reserved: { llmGrossTokens: usage.llmGrossTokens - usage.settledLlmGrossTokens, microCny: usage.reservedMicroCny, calls: holds.length },
+      ...(this.finalWindow ? { finalWindow: { used: this.finalUsed, fromMicroCny: this.finalWindow.fromMicroCny,
+        remainingMicroCny: this.finalWindow.remainingMicroCny, totalMicroCny: this.finalWindow.totalMicroCny,
+        textMicroCny: this.finalWindow.textMicroCny, videoMicroCny: this.finalWindow.videoMicroCny,
+        videoCapMicroCny: this.finalWindow.videoCapMicroCny, at: this.finalWindow.at } } : {}),
       ...(this.rebalance ? { rebalance: { fromMicroCny: this.rebalance.fromMicroCny,
         remainingMicroCny: this.rebalance.remainingMicroCny, totalMicroCny: this.rebalance.totalMicroCny,
         textMicroCny: this.rebalance.textMicroCny, videoMicroCny: this.rebalance.videoMicroCny,

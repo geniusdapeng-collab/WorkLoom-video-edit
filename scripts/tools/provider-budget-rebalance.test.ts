@@ -325,3 +325,106 @@ describe("one pre-authorized text/video rebalance within the pinned allocation",
     expect(String(invalid.stderr)).toContain("BUDGET_REBALANCE_MISMATCH");
   }, 20_000);
 });
+
+describe("explicit last native text reservation with an immutable overall cap", () => {
+  function finalFixture(port = 12347) {
+    const f = fixture(port);
+    const j = f.open(f.args);
+    j.settle(reserve(j, "four"), receipt);
+    j.close();
+    const before = readFileSync(f.path);
+    const balance = hold - paid;
+    const text = exact + hold / 2 - balance;
+    const decision = { ...f.decision, schema: "workloom.final-text-window/v1", rebalanceSha256: f.pin.sha256,
+      journalSha256: digest(before), fromMicroCny: exact, remainingMicroCny: balance,
+      textMicroCny: text, videoMicroCny: total - text };
+    const opts = f.save(decision, "last");
+    const open = (last?: IncreaseOptions, day: string | undefined = "2026-12-13", priorPin = f.pin) =>
+      BudgetJournal.open(f.path, port, task, scope, now, "workflow-v2", original, true, undefined,
+        day, f.increase, f.allocation, priorPin, last);
+    return { f, opts, open, before, decision, text };
+  }
+
+  it("preserves the prefix, permits one full native reservation and closes on settlement and replay", () => {
+    const { f, opts, open, before, text } = finalFixture();
+    const old = open();
+    expect(() => reserve(old, "short")).toThrow("BUDGET_CNY_EXCEEDED");
+    old.close();
+    const journal = open(opts);
+    expect(readFileSync(f.path).subarray(0, before.length)).toEqual(before);
+    expect(journal.status()).toMatchObject({ approvedMicroCny: text, remainingMicroCny: hold / 2,
+      rebalance: { textMicroCny: exact }, finalWindow: { used: false, videoMicroCny: total - text },
+      reserved: { calls: 1, microCny: hold } });
+    const last = reserve(journal, "fifth");
+    expect(() => reserve(journal, "another")).toThrow("BUDGET_FINAL_WINDOW_USED");
+    journal.settle(last, { ...receipt, microCny: paid / 2 });
+    journal.close();
+    expect(() => open()).toThrow("BUDGET_FINAL_WINDOW");
+    expect(() => open(opts)).toThrow("BUDGET_FINAL_WINDOW");
+    const replay = open({ sha256: opts.sha256 });
+    expect(replay.status()).toMatchObject({ finalWindow: { used: true }, retained: { usageVerified: false } });
+    expect(() => reserve(replay, "once more")).toThrow("BUDGET_FINAL_WINDOW_USED");
+    replay.close();
+  });
+
+  it.each([{ rebalanceSha256: digest("x") }, { journalSha256: digest("x") }, { approvalSha256: digest("x") },
+    { hash: digest("x") }, { totalMicroCny: total + 1 }, { videoCapMicroCny: videoCap - 1 }, { task: "foreign" },
+    { remainingMicroCny: hold - paid - 1 }, { allocationSha256: digest("x") }, { extra: true },
+    { at: now() - 1 }, { at: now() + 1 }, { fromMicroCny: exact - 1 }, { operatorUid: process.getuid!() + 1 },
+    { textMicroCny: exact + 1, videoMicroCny: total - exact - 1 },
+    { textMicroCny: total - videoCap, videoMicroCny: videoCap },
+  ])("rejects mismatched final decision %j", patch => {
+    const { f, open, before, decision } = finalFixture();
+    expect(() => open(f.save({ ...decision, ...patch }, "last"))).toThrow("BUDGET_FINAL_WINDOW");
+    expect(readFileSync(f.path)).toEqual(before);
+  });
+
+  it("fails closed on an interrupted final reservation and rejects other rates or missing proof", () => {
+    const { f, open, before, opts } = finalFixture();
+    for (const bad of [{ sha256: opts.sha256 }, { ...opts, approvalPath: undefined }, { ...opts, sha256: digest("wrong") }]) {
+      expect(() => open(bad)).toThrow("BUDGET_FINAL_WINDOW");
+    }
+    expect(() => open(opts, "2026-12-13", f.args)).toThrow("BUDGET_FINAL_WINDOW");
+    expect(() => BudgetJournal.open(f.path, 12347, task, scope, now, "workflow-v2", original, true, undefined,
+      undefined, f.increase, f.allocation, f.pin, opts)).toThrow("BUDGET_FINAL_WINDOW");
+    expect(readFileSync(f.path)).toEqual(before);
+    const j = open(opts);
+    reserve(j, "disconnect");
+    j.close();
+    const restored = open({ sha256: opts.sha256 });
+    expect(restored.frozen).toBe("BUDGET_INTERRUPTED_WITHOUT_RECEIPT");
+    expect(restored.status().reserved).toMatchObject({ calls: 2, microCny: hold * 1.5 });
+    restored.close();
+  });
+
+  it("pins the final decision across CLI restarts and leaves the media route closed", async () => {
+    const seed = fixture();
+    const probe = await startProviderBudgetGateway({ task, scope, clientToken: token, deepSeekApiKey: "test-only",
+      profile: "workflow-v2", port: 0, journalPath: seed.path + ".port" });
+    await probe.close();
+    const { f, opts, text } = finalFixture(probe.port);
+    const path = f.path + ".scope";
+    writeFileSync(path, JSON.stringify(scope));
+    const env = { PATH: process.env.PATH, TMPDIR: process.env.TMPDIR, WORKLOOM_BUDGET_GATEWAY_TOKEN: token,
+      WORKLOOM_BUDGET_DEEPSEEK_API_KEY: "test-only", WORKLOOM_BUDGET_APPROVED_MICRO_CNY: String(original),
+      WORKLOOM_BUDGET_INCREASE_SHA256: f.increase.sha256, WORKLOOM_BUDGET_ALLOCATION_SHA256: f.allocation.sha256,
+      WORKLOOM_BUDGET_REBALANCE_SHA256: f.pin.sha256, WORKLOOM_BUDGET_FINAL_WINDOW_SHA256: opts.sha256 };
+    for (const extra of [["--final-text-window", opts.decisionPath, "--final-window-approval", opts.approvalPath], []]) {
+      const child = spawn(process.execPath, ["--import", "tsx", "--import", "data:text/javascript,Date.now=()=>" + now(),
+        "scripts/tools/provider-budget-gateway.mts", "--port", String(probe.port), "--journal", f.path,
+        "--scope", path, "--profile", "workflow-v2", "--task", task, "--serialize-text", "1",
+        "--flash-weekend-cst", "2026-12-13", ...extra], { env, timeout: 5000 });
+      const closed = once(child, "close");
+      try {
+        expect(String((await Promise.race([once(child.stdout, "data"), closed]))[0])).toContain('"ready":true');
+        const status = await (await fetch(probe.baseUrl + "/budget/status", { headers })).json();
+        expect(status).toMatchObject({ approvedMicroCny: text, finalWindow: { used: false },
+          retained: { usageVerified: false }, remainingMicroCny: hold / 2, textQueue: { active: false, waiting: 0 } });
+        expect((await fetch(probe.baseUrl + ARK_VIDEO_PATH, { method: "POST", headers, body: "{}" })).status).toBe(403);
+      } finally {
+        child.kill();
+        await closed;
+      }
+    }
+  }, 15_000);
+});
