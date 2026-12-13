@@ -4,7 +4,7 @@
  *
  * 用法：
  *   cine-kb-cli health   [--dir <知识库目录>]
- *   cine-kb-cli index    [--dir ...] [--json]                 # 19 个主题 + 缺篇报告
+ *   cine-kb-cli index    [--dir ...] [--json]                 # 20 个主题 + 缺篇报告
  *   cine-kb-cli search   --text "雨夜 孤独 人像" [--top 5]      # 意图检索（返回可直接写进提示词的词组）
  *   cine-kb-cli aperture --shot shot.json | --text "..."       # 按场景推荐光圈档 + 画面语言
  *   cine-kb-cli recipe   --emotion 孤独                         # NARR-001 情绪配方（联合检索建议）
