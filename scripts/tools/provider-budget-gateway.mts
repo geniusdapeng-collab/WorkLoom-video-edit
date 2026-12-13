@@ -12,7 +12,8 @@ function parseArgs(args: string[]) {
     check(option && ["--port", "--task", "--journal", "--scope", "--profile", "--retain-unknown-cost",
       "--flash-weekend-cst", "--serialize-text", "--increase-text-budget", "--increase-approval",
       "--allocate-task-budget", "--allocation-approval", "--rebalance-task-budget", "--rebalance-approval",
-      "--final-text-window", "--final-window-approval"].includes(option)
+      "--final-text-window", "--final-window-approval", "--expired-prompt-review",
+      "--review-original-approval", "--review-human-consent"].includes(option)
       && value && !value.startsWith("--") && !values.has(option),
       "BUDGET_GATEWAY_ARGUMENTS_INVALID", 503);
     values.set(option, value);
@@ -45,12 +46,17 @@ function parseArgs(args: string[]) {
   const finalWindow = last || proofLast || finalPin !== undefined
     ? { decisionPath: last && resolve(last), approvalPath: proofLast && resolve(proofLast), sha256: finalPin }
     : undefined;
-  if (decision || flashWeekendCst || increase || allocation || rebalance || finalWindow) check(
+  const review = values.get("--expired-prompt-review"), previous = values.get("--review-original-approval");
+  const human = values.get("--review-human-consent"), reviewPin = process.env.WORKLOOM_BUDGET_REVIEW_SHA256;
+  const renewal = review || previous || human || reviewPin !== undefined
+    ? { decisionPath: review && resolve(review), approvalPath: previous && resolve(previous),
+      consentPath: human && resolve(human), sha256: reviewPin } : undefined;
+  if (decision || flashWeekendCst || increase || allocation || rebalance || finalWindow || renewal) check(
     values.has("--task") && scopePath && values.get("--profile") === "workflow-v2",
     "BUDGET_GATEWAY_ARGUMENTS_INVALID", 503);
   const serial = values.get("--serialize-text");
   check(serial === undefined || serial === "1", "BUDGET_GATEWAY_ARGUMENTS_INVALID", 503);
-  return { port, increase, allocation, rebalance, finalWindow, serializeText: serial === "1", flashWeekendCst, ...(decision ? { retainUnknownCostPath: resolve(decision) } : {}), task: values.get("--task") ?? "local-task", journalPath: resolve(journal), scope, profile: values.get("--profile") };
+  return { port, increase, allocation, rebalance, finalWindow, renewal, serializeText: serial === "1", flashWeekendCst, ...(decision ? { retainUnknownCostPath: resolve(decision) } : {}), task: values.get("--task") ?? "local-task", journalPath: resolve(journal), scope, profile: values.get("--profile") };
 }
 
 async function main() {
@@ -65,6 +71,8 @@ async function main() {
     console.log("Keep both prior pins and WORKLOOM_BUDGET_REBALANCE_SHA256 on rebalance and recovery.");
     console.log("One last native reservation within the same total: --final-text-window PRIVATE_DECISION --final-window-approval ORIGINAL_EVIDENCE");
     console.log("Keep all prior pins and WORKLOOM_BUDGET_FINAL_WINDOW_SHA256 on activation and recovery.");
+    console.log("New instruction for expired shots: --expired-prompt-review DECISION --review-original-approval ORIGINAL --review-human-consent HUMAN");
+    console.log("Keep the original pins and WORKLOOM_BUDGET_REVIEW_SHA256. Only the specified prompt reviews are eligible, never media.");
     console.log("With verified weekend pricing: --flash-weekend-cst 2026-12-13 (capped text-only workflow-v2, before 23:00 UTC+8).");
     console.log("With capped text only: --serialize-text 1 (one request at a time, up to 4 waiting for at most 90 seconds).");
     console.log("Optional: WORKLOOM_BUDGET_APPROVED_MICRO_CNY (positive integer). Omit WORKLOOM_BUDGET_ARK_API_KEY for text only.");

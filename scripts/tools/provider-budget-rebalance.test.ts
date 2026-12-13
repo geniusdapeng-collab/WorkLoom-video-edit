@@ -427,4 +427,109 @@ describe("explicit last native text reservation with an immutable overall cap", 
       }
     }
   }, 15_000);
+  function expiredFixture() {
+    const { f, open, opts, decision, text } = finalFixture();
+    const j = open(opts);
+    const last = reserve(j, "last");
+    j.settle(last, { ...receipt, microCny: paid / 2 });
+    j.close();
+    const consentPath = f.path + ".human";
+    const consent = "offline new instruction";
+    writeFileSync(consentPath, consent, { mode: 0o600 });
+    const before = readFileSync(f.path);
+    const shots = [1, 2].map(i => ({ shotId: "shot" + i, payloadHash: digest("payload" + i),
+      bodyJsonSha256: digest("body" + i), expiredAt: now(), approvalId: "apr-" + String(i).repeat(20) }));
+    const change = { ...decision, schema: "workloom.expired-prompt-review/v1", finalSha256: opts.sha256,
+      consentSha256: digest(consent), projectId: "test", sourceStageRunId: "stage", sourceOutputSha256: digest("source"),
+      shots, journalSha256: digest(before), fromMicroCny: text, remainingMicroCny: hold / 2 - paid / 2,
+      textMicroCny: 19_000_000, videoMicroCny: total - 19_000_000 };
+    const pin = { sha256: opts.sha256 };
+    const authorize = (patch: object = {}) => ({ ...f.save({ ...change, ...patch }, "renew"), consentPath });
+    const start = (options?: IncreaseOptions & { consentPath?: string }) => BudgetJournal.open(f.path, 12347, task,
+      scope, now, "workflow-v2", original, true, undefined, "2026-12-13", f.increase, f.allocation, f.pin, pin, options);
+    function packet(i: number, patch: object = {}) {
+      const target = shots[i-1]!;
+      const view = { shotId: target.shotId, script: { shot_id: target.shotId, project_id: "test" },
+        compiledRequest: { provider: "happywan", providerModel: "happywan", bodyJson: "body" + i, payloadHash: target.payloadHash },
+        wireRequest: { bodyJsonSha256: target.bodyJsonSha256, payloadHash: target.payloadHash },
+        sourceStageRunId: "stage", sourceOutputSha256: change.sourceOutputSha256, ...patch };
+      return { messages: [{ role: "user", content: ["", [
+        "你是视频监制。项目 test，环节 prompt，证据批次 1/1。", "source-current: passed ok", "request-complete: passed ok",
+        JSON.stringify({ qualificationId: "PQ-test", shotId: target.shotId, sourceStageRunId: "stage",
+          payloadHash: target.payloadHash, requestHash: digest("new" + i) }),
+        '只输出 JSON: {"approved":true|false,"score":0-100}',
+      ].join("\n"),
+        "以下是产物正文（完整）：review.json\n" + JSON.stringify(view)].map(text => ({ type: "text", text })) }] };
+    }
+    function submit(journal: BudgetJournal, request: object, endpoint = DEEPSEEK_CHAT_PATH) {
+      const wire = digest(JSON.stringify(request)), key = digest(endpoint + "\n" + wire);
+      journal.reserve(key, wire, claim, request);
+      return key;
+    }
+    return { f, before, change, authorize, start, packet, submit };
+  }
+
+  it("requires a distinct instruction and never restores general writing or a prior slot", () => {
+    const { start, authorize, packet, submit, f } = expiredFixture();
+    const noChange = start();
+    expect(() => submit(noChange, packet(1))).toThrow("BUDGET_FINAL_WINDOW_USED");
+    noChange.close();
+    const op = authorize();
+    const j = start(op);
+    expect(j.status()).toMatchObject({ finalWindow: { used: true }, expiredReview: { admitted: 0, total: 2 } });
+    expect(() => submit(j, packet(2))).toThrow("BUDGET_REVIEW_SCOPE");
+    const first = submit(j, packet(1));
+    expect(() => submit(j, packet(2))).toThrow("BUDGET_REVIEW_SCOPE");
+    j.settle(first, { ...receipt, microCny: paid / 2 });
+    j.close();
+    expect(() => start()).toThrow("BUDGET_REVIEW");
+    expect(() => start(op)).toThrow("BUDGET_REVIEW");
+    const replay = start({ sha256: op.sha256 });
+    expect(() => submit(replay, packet(1))).toThrow("BUDGET_REVIEW_SCOPE");
+    const second = submit(replay, packet(2));
+    replay.settle(second, { ...receipt, microCny: paid / 2 });
+    expect(() => submit(replay, packet(2))).toThrow("BUDGET_REVIEW_EXHAUSTED");
+    expect(() => replay.settle(f.hash, receipt)).toThrow("BUDGET_COST_PERMANENTLY_HELD");
+    replay.close();
+    const closed = start({ sha256: op.sha256 });
+    expect(closed.status().expiredReview?.admitted).toBe(2);
+    closed.close();
+  });
+
+  it.each([{ task: "wrong" }, { consentSha256: digest("fake") }, { journalSha256: digest("fake") },
+    { finalSha256: digest("fake") }, { totalMicroCny: total + 1 }, { videoMicroCny: 0 }, { remainingMicroCny: 0 },
+    { shots: [] }, { extra: true }, { textMicroCny: total - videoCap, videoMicroCny: videoCap },
+    { at: now() - 1 }, { at: now() + 1 }, { projectId: "" }, { sourceOutputSha256: "" }
+  ])("denies invalid renewal %j without writing", patch => {
+    const { start, authorize, f, before } = expiredFixture();
+    expect(() => start(authorize(patch))).toThrow("BUDGET_REVIEW");
+    expect(readFileSync(f.path)).toEqual(before);
+  });
+
+  it("denies changed materials, invalid evidence, another endpoint, live tickets, and duplicate ids", () => {
+    const { start, authorize, change, submit, packet, before, f } = expiredFixture();
+    const [first, second] = change.shots;
+    for (const a of [{ ...first, expiredAt: now() + 1 }, { ...first, shotId: second!.shotId },
+      { ...first, approvalId: second!.approvalId }, { ...first, payloadHash: second!.payloadHash }]) {
+      expect(() => start(authorize({ shots: [a, second] }))).toThrow("BUDGET_REVIEW");
+    }
+    expect(() => start({ ...authorize(), consentPath: undefined })).toThrow("BUDGET_REVIEW");
+    expect(readFileSync(f.path)).toEqual(before);
+    const op = authorize();
+    const j = start(op);
+    for (const patch of [{ sourceStageRunId: "new" }, { shotId: "shot2" }, { sourceOutputSha256: digest("different") },
+      { wireRequest: null }, { compiledRequest: {} }, { script: {} }]) {
+      expect(() => submit(j, packet(1, patch))).toThrow("BUDGET_REVIEW_SCOPE");
+    }
+    expect(() => submit(j, packet(1), "/responses")).toThrow("BUDGET_REVIEW_SCOPE");
+    expect(() => submit(j, {})).toThrow("BUDGET_REVIEW_SCOPE");
+    const changed = packet(1);
+    changed.messages[0]!.content[1]!.text = changed.messages[0]!.content[1]!.text.replace("shot1", "shot2");
+    expect(() => submit(j, changed)).toThrow("BUDGET_REVIEW_SCOPE");
+    submit(j, packet(1));
+    j.close();
+    const restored = start({ sha256: op.sha256 });
+    expect(restored.frozen).toBe("BUDGET_INTERRUPTED_WITHOUT_RECEIPT");
+    restored.close();
+  });
 });

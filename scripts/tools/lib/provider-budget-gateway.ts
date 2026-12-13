@@ -3,7 +3,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { request as httpsRequest } from "node:https";
 import type { AddressInfo } from "node:net";
 import { Readable } from "node:stream";
-import { BudgetJournal, type IncreaseOptions, type Reservation } from "./provider-budget-journal.js";
+import { BudgetJournal, type IncreaseOptions, type RenewalOptions, type Reservation } from "./provider-budget-journal.js";
 import {
   ARK_IMAGE_PATH, ARK_VIDEO_PATH, BudgetError, check, compileClaim, DEEPSEEK_CHAT_PATH, DEEPSEEK_MODEL, DEEPSEEK_RESPONSES_PATH, digest,
   exceededClaim, normalizeApprovedMicroCny, normalizeBudgetProfile, normalizeBudgetScope, record, responsesSettlement, safeTaskId, SEEDANCE_MODEL, SEEDREAM_MODEL, settlementFor,
@@ -32,6 +32,7 @@ interface GatewayOptions {
   allocation?: IncreaseOptions;
   rebalance?: IncreaseOptions;
   finalWindow?: IncreaseOptions;
+  renewal?: RenewalOptions;
   flashWeekendCst?: string;
   serializeText?: boolean;
   clientToken: string;
@@ -304,7 +305,7 @@ export async function startProviderBudgetGateway(options: GatewayOptions) {
       method,
       headers: { authorization: `Bearer ${deepSeek ? deepSeekApiKey : arkApiKey}`,
         accept: "application/json", ...(payload ? { "content-type": "application/json" } : {}) },
-      body: payload as BodyInit | undefined,
+      body: payload ? Buffer.from(payload) : undefined,
       signal: AbortSignal.timeout(Math.ceil(timeoutMs)),
       redirect: "error",
     });
@@ -381,7 +382,7 @@ export async function startProviderBudgetGateway(options: GatewayOptions) {
     const dispatch = async () => {
       // Synchronous validation + append + fsync. No dispatch can enter the
       // event loop between this admission decision and the durable reservation.
-      store.reserve(hash, wireSha256, claim);
+      store.reserve(hash, wireSha256, claim, body);
       try {
         const maxDuration = claim.kind === "video" ? VIDEO_ACK_TIMEOUT_MS : SYNCHRONOUS_TIMEOUT_MS;
         const remaining = store.deadline === null ? maxDuration : Math.min(maxDuration, store.deadline - now());
@@ -469,7 +470,7 @@ export async function startProviderBudgetGateway(options: GatewayOptions) {
   const port = (server.address() as AddressInfo).port;
   try {
     journal = BudgetJournal.open(options.journalPath, port, options.task, scope, now, profile, approvedMicroCny, textOnly,
-      options.retainUnknownCostPath, options.flashWeekendCst, options.increase, options.allocation, options.rebalance, options.finalWindow);
+      options.retainUnknownCostPath, options.flashWeekendCst, options.increase, options.allocation, options.rebalance, options.finalWindow, options.renewal);
   } catch (error) {
     server.close();
     throw error;

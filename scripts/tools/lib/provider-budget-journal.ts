@@ -76,7 +76,74 @@ function validFinal(value: unknown): value is FinalDecision {
   return validRebalance({ ...base, schema: REBALANCE_SCHEMA });
 }
 
-type Event = FinalWindow | Reserve | Ack | Settle | Freeze | Retain | Increase | Allocation | Rebalance;
+const RENEWAL_SCHEMA = "workloom.expired-prompt-review/v1";
+type ReviewTarget = { shotId: string; payloadHash: string; bodyJsonSha256: string; expiredAt: number; approvalId: string };
+type ReviewDecision = Omit<FinalDecision, "schema"> & {
+  schema: typeof RENEWAL_SCHEMA; finalSha256: string; consentSha256: string; projectId: string;
+  sourceStageRunId: string; sourceOutputSha256: string; shots: ReviewTarget[];
+};
+type ReviewRenewal = ReviewDecision & { type: "expired-prompt-review" };
+export type RenewalOptions = IncreaseOptions & { consentPath?: string };
+
+function validReview(value: unknown): value is ReviewDecision {
+  if (!record(value) || value.schema !== RENEWAL_SCHEMA || !safeInteger(value.at, 1)) return false;
+  const { finalSha256, consentSha256, projectId, sourceStageRunId, sourceOutputSha256, shots, ...base } = value;
+  const at = value.at;
+  return safeHash(finalSha256) && safeHash(consentSha256) && consentSha256 !== base.approvalSha256
+    && safeTaskId(projectId) && safeTaskId(sourceStageRunId) && safeHash(sourceOutputSha256)
+    && validFinal({ ...base, schema: FINAL_SCHEMA }) && Array.isArray(shots) && shots.length > 0 && shots.length <= 10
+    && shots.every(x => record(x) && Object.keys(x).length === 5 && safeTaskId(x.shotId)
+      && safeHash(x.payloadHash) && safeHash(x.bodyJsonSha256) && safeInteger(x.expiredAt, 1) && x.expiredAt <= at
+      && typeof x.approvalId === "string" && /^apr-[a-f0-9]{20}$/.test(x.approvalId))
+    && ["shotId", "payloadHash", "approvalId"].every(k => new Set(shots.map(x => x[k])).size === shots.length);
+}
+
+function readRenewal(options: RenewalOptions): ReviewDecision | undefined {
+  const decision = readChange(options, validReview, "BUDGET_REVIEW_INVALID");
+  if (!decision) {
+    check(options.consentPath === undefined, "BUDGET_REVIEW_INVALID", 503);
+    return;
+  }
+  check(options.consentPath, "BUDGET_REVIEW_INVALID", 503);
+  try {
+    check(digest(readChangeFile(options.consentPath, 65536, "BUDGET_REVIEW_INVALID")) === decision.consentSha256,
+      "BUDGET_REVIEW_INVALID", 503);
+  } catch { throw new BudgetError("BUDGET_REVIEW_INVALID", 503); }
+  return decision;
+}
+
+function validReviewBody(body: unknown, phase: ReviewDecision, target: ReviewTarget): boolean {
+  if (!record(body) || !Array.isArray(body.messages) || body.messages.length !== 1
+    || body.messages[0]?.role !== "user") return false;
+  const parts = body.messages[0].content;
+  if (!Array.isArray(parts) || parts.length !== 3 || !parts.every(x => x?.type === "text" && typeof x.text === "string")
+    || parts[0].text !== "" || !parts[1].text.startsWith(`你是视频监制。项目 ${phase.projectId}，环节 prompt，证据批次 1/1。\n`)
+    || !parts[2].text.startsWith("以下是产物正文（完整）：")) return false;
+  const raw = parts[2].text.slice(parts[2].text.indexOf("\n") + 1);
+  try {
+    const lines = (parts[1].text as string).split("\n");
+    const contextLines = lines.filter(line => line.startsWith('{"qualificationId":'));
+    if (contextLines.length !== 1 || !lines.some(line => line.startsWith("source-current: passed "))
+      || !lines.some(line => line.startsWith("request-complete: passed "))
+      || !lines.at(-1)?.startsWith('只输出 JSON: {"approved":true|false,')) return false;
+    const context: unknown = JSON.parse(contextLines[0]!);
+    if (!record(context) || context.shotId !== target.shotId || context.sourceStageRunId !== phase.sourceStageRunId
+      || context.payloadHash !== target.payloadHash || !safeHash(context.requestHash)
+      || !safeTaskId(context.qualificationId)) return false;
+    const view: unknown = JSON.parse(raw);
+    if (!record(view) || JSON.stringify(view) !== raw || !record(view.script) || !record(view.compiledRequest)
+      || !record(view.wireRequest)) return false;
+    const compiled = view.compiledRequest;
+    return view.shotId === target.shotId && view.script.shot_id === target.shotId && view.script.project_id === phase.projectId
+      && view.sourceStageRunId === phase.sourceStageRunId && view.sourceOutputSha256 === phase.sourceOutputSha256
+      && compiled.provider === "happywan" && compiled.providerModel === "happywan"
+      && compiled.payloadHash === target.payloadHash && view.wireRequest.payloadHash === target.payloadHash
+      && view.wireRequest.bodyJsonSha256 === target.bodyJsonSha256 && typeof compiled.bodyJson === "string"
+      && digest(compiled.bodyJson) === target.bodyJsonSha256;
+  } catch { return false; }
+}
+
+type Event = ReviewRenewal | FinalWindow | Reserve | Ack | Settle | Freeze | Retain | Increase | Allocation | Rebalance;
 
 function validRebalance(value: unknown): value is RebalanceDecision {
   return record(value) && Object.keys(value).length === 14 && value.schema === REBALANCE_SCHEMA
@@ -120,7 +187,7 @@ function readChangeFile(path: string, maxBytes: number, code: string): Buffer {
   } finally { closeSync(fd); }
 }
 
-function readChange<T extends IncreaseDecision | AllocationDecision | RebalanceDecision | FinalDecision>(
+function readChange<T extends IncreaseDecision | AllocationDecision | RebalanceDecision | FinalDecision | ReviewDecision>(
   options: IncreaseOptions, validate: (value: unknown) => value is T, code: string,
 ): T | undefined {
   try {
@@ -242,6 +309,11 @@ function parseEvent(raw: string, capped: boolean): Event {
       && JSON.stringify(row) === raw, "BUDGET_JOURNAL_INVALID", 503);
     return { type: row.type, hash: row.hash, at: row.at, usage: row.usage };
   }
+  if (row.type === "expired-prompt-review") {
+    const { type, ...decision } = row;
+    check(validReview(decision) && JSON.stringify({ type, ...decision }) === raw, "BUDGET_REVIEW_INVALID", 503);
+    return { type, ...decision };
+  }
   if (row.type === "final-text-window") {
     const { type, ...decision } = row;
     check(validFinal(decision) && JSON.stringify({ type, ...decision }) === raw, "BUDGET_FINAL_WINDOW_INVALID", 503);
@@ -288,6 +360,8 @@ export class BudgetJournal {
   private rebalance: Rebalance | undefined;
   private finalWindow?: FinalWindow;
   private finalUsed = false;
+  private review?: ReviewRenewal;
+  private reviewed = 0;
   private writeFailed = false;
 
   private constructor(private readonly fd: number, private readonly header: Header, private readonly now: () => number,
@@ -296,7 +370,7 @@ export class BudgetJournal {
   static open(path: string, port: number, task: string, scope: BudgetScope, now: () => number, profile: BudgetProfile = "case",
     approvedMicroCny: number | null = null, textOnly = false, retainUnknownCostPath?: string, flashWeekendCst?: string,
     increase?: IncreaseOptions, allocation?: IncreaseOptions, rebalance?: IncreaseOptions,
-    finalWindow?: IncreaseOptions): BudgetJournal {
+    finalWindow?: IncreaseOptions, renewal?: RenewalOptions): BudgetJournal {
     if (increase !== undefined) check(increase && retainUnknownCostPath === undefined && textOnly && profile === "workflow-v2"
       && approvedMicroCny === ORIGINAL_LIMIT, "BUDGET_INCREASE_INVALID", 503);
     if (allocation !== undefined) check(allocation && increase && increase.decisionPath === undefined
@@ -308,6 +382,9 @@ export class BudgetJournal {
     if (finalWindow !== undefined) check(finalWindow && rebalance && !rebalance.decisionPath && !rebalance.approvalPath
       && ![rebalance.sha256, allocation?.sha256, increase?.sha256].includes(finalWindow.sha256),
     "BUDGET_FINAL_WINDOW_INVALID", 503);
+    if (renewal !== undefined) check(renewal && finalWindow && finalWindow.decisionPath === undefined
+      && finalWindow.approvalPath === undefined && renewal.sha256 !== finalWindow.sha256, "BUDGET_REVIEW_INVALID", 503);
+    const pendingReview = renewal === undefined ? undefined : readRenewal(renewal);
     const pendingFinal = finalWindow === undefined ? undefined : readChange(finalWindow, validFinal, "BUDGET_FINAL_WINDOW_INVALID");
     const pendingRebalance = rebalance === undefined ? undefined : readChange(rebalance, validRebalance, "BUDGET_REBALANCE_INVALID");
     const pendingIncrease = increase === undefined ? undefined : readChange(increase, validIncrease, "BUDGET_INCREASE_INVALID");
@@ -373,7 +450,8 @@ export class BudgetJournal {
         if (approval && (event.type === "reserve" || event.type === "reserve-weekend")) {
           check(!journal.frozen && (!textOnly || event.claim.kind === "llm") && matchesRequest(event, profile, scope),
             "BUDGET_JOURNAL_INVALID", 503);
-          if (journal.finalWindow) journal.verifyLastReservation(event.type === "reserve-weekend", event.at, event.claim.microCny);
+          if (journal.review) journal.verifyReviewSlot(event.type === "reserve-weekend", event.at, event.hash, event.wireSha256);
+          else if (journal.finalWindow) journal.verifyLastReservation(event.type === "reserve-weekend", event.at, event.claim.microCny);
           const limit = journal.currentLimit;
           if (limit !== null) check(event.claim.microCny === costAtRate(approvedReservation(event.claim), event.type === "reserve-weekend")
             && event.claim.microCny <= limit - journal.counters().usage.microCny, "BUDGET_JOURNAL_INVALID", 503);
@@ -396,6 +474,9 @@ export class BudgetJournal {
         if (event.type === "final-text-window") {
           journal.verifyFinal(event, digest(bytes.subarray(0, prefixLength)), finalWindow?.sha256,
             rebalance?.sha256, allocation?.sha256, latestAt);
+        }
+        if (event.type === "expired-prompt-review") {
+          journal.verifyReview(event, digest(bytes.subarray(0, prefixLength)), renewal?.sha256, finalWindow?.sha256, latestAt);
         }
         latestAt = Math.max(latestAt, event.at);
         journal.apply(event);
@@ -429,6 +510,13 @@ export class BudgetJournal {
         journal.write(event);
       }
       if (finalWindow) check(journal.finalWindow, "BUDGET_FINAL_WINDOW_MISMATCH", 503);
+      if (pendingReview) {
+        const event: ReviewRenewal = { type: "expired-prompt-review", ...pendingReview };
+        journal.verifyReview(event, digest(bytes), renewal?.sha256, finalWindow?.sha256, latestAt);
+        check(weekend && !journal.expired, "BUDGET_REVIEW_MISMATCH", 503);
+        journal.write(event);
+      }
+      if (renewal) check(journal.review, "BUDGET_REVIEW_MISMATCH", 503);
       if (decision) {
         const event: Retain = { ...decision, type: "retain", at: now() };
         journal.verifyRetention(event, digest(bytes));
@@ -445,8 +533,35 @@ export class BudgetJournal {
   }
 
   private get currentLimit(): number | null {
-    return this.finalWindow?.textMicroCny ?? this.rebalance?.textMicroCny ?? this.allocation?.textMicroCny ?? this.increase?.toMicroCny
+    return this.review?.textMicroCny ?? this.finalWindow?.textMicroCny ?? this.rebalance?.textMicroCny ?? this.allocation?.textMicroCny ?? this.increase?.toMicroCny
       ?? this.header.approval?.approvedMicroCny ?? null;
+  }
+
+  // This is a separately instructed, ordered review of expired tickets.
+  // It never reopens the final writing window or grants a media permission.
+  private verifyReview(event: ReviewRenewal, prefix: string, pin: string | undefined,
+    finalPin: string | undefined, latestAt: number): void {
+    const { type, ...decision } = event;
+    const prior = this.finalWindow;
+    const { usage } = this.counters();
+    const held = [...this.byHash.values()].filter(x => !x.usage);
+    check(!this.review && this.finalUsed && prior && this.retained && !this.frozen && validReview(decision)
+      && safeHash(pin) && digest(JSON.stringify(decision)) === pin && event.journalSha256 === prefix
+      && event.finalSha256 === finalPin && event.rebalanceSha256 === prior.rebalanceSha256
+      && event.allocationSha256 === prior.allocationSha256 && event.approvalSha256 === prior.approvalSha256
+      && event.task === prior.task && event.hash === prior.hash && event.operatorUid === prior.operatorUid
+      && event.totalMicroCny === prior.totalMicroCny && event.fromMicroCny === prior.textMicroCny
+      && event.remainingMicroCny === prior.textMicroCny - usage.microCny
+      && event.shots.every(x => x.expiredAt >= prior.at)
+      && event.at >= latestAt && weekendAdmission(event.at) && safeInteger(this.now(), event.at)
+      && held.length === 1 && held[0]?.hash === this.retained.hash && usage.reservedMicroCny === this.retained.maxMicroCny,
+    "BUDGET_REVIEW_MISMATCH", 503);
+  }
+
+  private verifyReviewSlot(weekend: boolean, at: number, hash: string, wire: string): void {
+    check(this.review && this.reviewed < this.review.shots.length, "BUDGET_REVIEW_EXHAUSTED", 429);
+    check(weekend && at >= this.review.at && hash === digest(DEEPSEEK_CHAT_PATH + "\n" + wire)
+      && this.counters().usage.reservedMicroCny === this.retained?.maxMicroCny, "BUDGET_REVIEW_SCOPE", 403);
   }
 
   // Only the exact shortfall for one full native window may come from unused
@@ -572,7 +687,8 @@ export class BudgetJournal {
     const valid = (condition: unknown) => check(condition, "BUDGET_JOURNAL_INVALID", 503);
     if (event.type === "reserve" || event.type === "reserve-weekend") {
       valid(!previous);
-      if (this.finalWindow) this.finalUsed = true;
+      if (this.review) this.reviewed++;
+      else if (this.finalWindow) this.finalUsed = true;
       this.byHash.set(event.hash, { hash: event.hash, wireSha256: event.wireSha256, claim: event.claim,
         ...(event.type === "reserve-weekend" ? { weekendAt: event.at } : {}) });
       return;
@@ -601,6 +717,8 @@ export class BudgetJournal {
       this.rebalance = event;
     } else if (event.type === "final-text-window") {
       this.finalWindow = event;
+    } else if (event.type === "expired-prompt-review") {
+      this.review = event;
     } else if (event.type === "freeze") {
       valid(!this.freezeEvent && this.retained?.hash !== event.hash);
       this.freezeEvent = event;
@@ -629,10 +747,14 @@ export class BudgetJournal {
   task(taskId: string): Reservation | undefined { return this.byTask.get(taskId); }
   image(urlHash: string): ImageProof | undefined { return this.byImage.get(urlHash); }
 
-  reserve(hash: string, wireSha256: string, claim: Claim): void {
+  reserve(hash: string, wireSha256: string, claim: Claim, body?: unknown): void {
     check(!this.frozen, "BUDGET_FROZEN", 423);
     check(!this.expired, "BUDGET_DEADLINE_EXCEEDED", 423);
-    check(!this.finalUsed, "BUDGET_FINAL_WINDOW_USED", 429);
+    if (this.review) {
+      this.verifyReviewSlot(this.weekend, this.now(), hash, wireSha256);
+      check(validReviewBody(body, this.review, this.review.shots[this.reviewed]!)
+        && digest(JSON.stringify(body)) === wireSha256, "BUDGET_REVIEW_SCOPE", 403);
+    } else check(!this.finalUsed, "BUDGET_FINAL_WINDOW_USED", 429);
     check(!this.byHash.has(hash), "BUDGET_DUPLICATE_REQUEST", 409);
     const { usage, estimatedCost } = this.counters();
     const { caps } = this.header;
@@ -669,7 +791,8 @@ export class BudgetJournal {
       check(usage.microCny + claim.microCny <= this.header.caps.microCny, "BUDGET_CNY_EXCEEDED", 429);
     }
     const at = this.now();
-    if (this.finalWindow) this.verifyLastReservation(this.weekend, at, claim.microCny);
+    if (this.review) this.verifyReviewSlot(this.weekend, at, hash, wireSha256);
+    else if (this.finalWindow) this.verifyLastReservation(this.weekend, at, claim.microCny);
     if (this.weekend) {
       check(at >= this.header.at && weekendAdmission(at), "BUDGET_FLASH_WEEKEND_EXPIRED", 423);
       this.write({ type: "reserve-weekend", hash, wireSha256, at, claim, rate: WEEKEND_RATE });
@@ -761,6 +884,9 @@ export class BudgetJournal {
         settledLlmTokens: { input: settledLlmInputTokens, output: settledLlmOutputTokens } } : {}),
       consumed: { llmGrossTokens: usage.settledLlmGrossTokens, microCny: usage.settledMicroCny },
       reserved: { llmGrossTokens: usage.llmGrossTokens - usage.settledLlmGrossTokens, microCny: usage.reservedMicroCny, calls: holds.length },
+      ...(this.review ? { expiredReview: { admitted: this.reviewed, total: this.review.shots.length,
+        projectId: this.review.projectId, sourceStageRunId: this.review.sourceStageRunId,
+        videoMicroCny: this.review.videoMicroCny, totalMicroCny: this.review.totalMicroCny, at: this.review.at } } : {}),
       ...(this.finalWindow ? { finalWindow: { used: this.finalUsed, fromMicroCny: this.finalWindow.fromMicroCny,
         remainingMicroCny: this.finalWindow.remainingMicroCny, totalMicroCny: this.finalWindow.totalMicroCny,
         textMicroCny: this.finalWindow.textMicroCny, videoMicroCny: this.finalWindow.videoMicroCny,
