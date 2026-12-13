@@ -82,6 +82,75 @@ function contractScenes(metadata: RecordValue): RecordValue[] {
   return list(contract?.scenes).filter(isRecord);
 }
 
+function noMusic(requirements: unknown): boolean {
+  return text(requirements).split(/[。；，,;\n]/u).some(part => {
+    const clause = part.trim();
+    if (/^(?:无配乐|不加配乐|无背景音乐|无音乐)$/u.test(clause)) return true;
+    const list = /^(?:不出现|禁止出现|不加入|不添加)(.+)$/u.exec(clause)?.[1];
+    return !!list && list.split(/、|或/u).some(item => /^(?:音乐|配乐|背景音乐)$/u.test(item.trim()));
+  });
+}
+
+const productionId = (index: number) => "SC" + String(index + 1).padStart(2, "0");
+
+/** Only the native production-specification prompt enumerates the middle
+ * scenes alone. Give it a private ordered view, including both bookends. */
+export function narrativeProductionView(generator: RecordValue, metadata: unknown): RecordValue {
+  if (!isRecord(metadata) || !isRecord(metadata.pipelineRoute) || metadata.pipelineRoute.kind !== "narrative"
+    || !isRecord(metadata.brief) || metadata.brief.videoModelId !== "happywan") return generator;
+  const scenes = contractScenes(metadata);
+  if (!scenes.length) return generator;
+  const agent = generator.agent3;
+  if (!isRecord(agent) || typeof agent._buildPrompt !== "function") throw new Error("NARRATIVE_PRODUCTION_AGENT_UNAVAILABLE");
+  const build = agent._buildPrompt;
+  const profile = normalizePrdProductionProfile(metadata);
+  const ordered = scenes.map((scene,index) => ({
+    duration: scene.duration,
+    purpose: "[" + productionId(index) + "] " + text(scene.purpose)
+      + "。动作：" + list(scene.actions).filter(isRecord).map(action=>text(action.description)).filter(Boolean).join("、"),
+  }));
+  const directions = [
+    "场景详情已含首尾。按方括号内的编号写 sceneId，场景和 shotMapping 各一项对应一个编号。不要增删场景。",
+    "audioRequirements 逐场对应本场动作。soundDesign 写清如何按动作时点核验声音起止与画面同步，保留原始声音要求。",
+    profile.speechPolicy === "none" ? "全程无对白、无旁白、无可辨识人声。dialogue 为空字符串。" : "",
+    noMusic(metadata.brief.requirements) ? "无配乐，musicStyle 也写无配乐，音频参考只列环境与动作音效。" : "",
+    isRecord(metadata.builtinCharacterSelection) && metadata.builtinCharacterSelection.mode === "none"
+      && !list(metadata.characters).length ? "本片明确无人，characters 是空数组。" : "",
+  ].filter(Boolean).join("\n");
+  const view = Object.create(generator) as RecordValue;
+  const scoped = Object.create(agent) as RecordValue;
+  scoped._buildPrompt = function(this: RecordValue, discovery: RecordValue, ...args: unknown[]) {
+    const original = isRecord(discovery.sceneStructure) ? discovery.sceneStructure : {};
+    const input = { ...discovery, sceneStructure: { ...original, sceneCount: ordered.length, scenes: ordered } };
+    const prompt = Reflect.apply(build, this, [input, ...args]);
+    if (typeof prompt !== "string" || !prompt.trim()) throw new Error("NARRATIVE_PRODUCTION_PROMPT_INVALID");
+    return prompt + "\n\n" + directions;
+  };
+  view.agent3 = scoped;
+  return view;
+}
+
+/** Scene IDs, not array positions, own sound cues and camera hints. Reject
+ * incomplete sets and ambiguous aliases before the report is reviewed. */
+function orderedProductionRows(rows: RecordValue[], scenes: RecordValue[], kind: "scenes" | "shotMapping"): RecordValue[] {
+  const failure = () => new Error("NARRATIVE_SCENE_BINDING_INVALID: " + kind + " 与已审场景无法一一对应");
+  if (rows.length !== scenes.length) throw failure();
+  const ids = scenes.map(scene => text(scene.id));
+  if (ids.some(id => !id) || new Set(ids).size !== ids.length) throw failure();
+  const byId = new Map(rows.map(row => [text(row.sceneId), row]));
+  if (byId.size !== rows.length) throw failure();
+  const nativeIds = scenes.map((_,i)=>productionId(i));
+  const native = nativeIds.every(id => byId.has(id));
+  const canonical = ids.every(id => byId.has(id));
+  if (!native && !canonical) throw failure();
+  if (native && canonical && ids.some((id,i)=>id !== nativeIds[i])) throw failure();
+  return (canonical ? ids : nativeIds).map((id,i) => {
+    const row = byId.get(id)!;
+    if (row.sequence !== undefined && row.sequence !== i + 1) throw failure();
+    return row;
+  });
+}
+
 function stripUnrequestedSubtitleClauses(value: unknown): string {
   const original = text(value);
   if (!original) return "";
@@ -150,8 +219,11 @@ export function normalizeNarrativePrdContract(
     const scenePlan = isRecord(prd.scenePlan) ? prd.scenePlan : {};
     const previousScenes = list(scenePlan.scenes).filter(isRecord);
     const previousMapping = list(scenePlan.shotMapping).filter(isRecord);
+    const orderedScenes = brief.videoModelId === "happywan" ? orderedProductionRows(previousScenes, scenes, "scenes") : null;
+    const hints = brief.videoModelId === "happywan" ? orderedProductionRows(previousMapping, scenes, "shotMapping") : null;
+    if (orderedScenes) changes.push("scene-sound-bound-by-id");
     const normalizedScenes = scenes.map((scene, index) => {
-      const previous = previousScenes.find((entry) => text(entry.sceneId) === text(scene.id)) ?? previousScenes[index] ?? {};
+      const previous = orderedScenes?.[index] ?? previousScenes.find((entry) => text(entry.sceneId) === text(scene.id)) ?? previousScenes[index] ?? {};
       const keyElements = list(scene.keyElements).map(text).filter(Boolean);
       const props = list(scene.props).filter(isRecord);
       const actions = list(scene.actions).filter(isRecord);
@@ -173,7 +245,7 @@ export function normalizeNarrativePrdContract(
       };
     });
     const mapping = scenes.map((scene, index) => {
-      const previous = previousMapping.find((entry) => text(entry.sceneId) === text(scene.id)) ?? previousMapping[index] ?? {};
+      const previous = hints?.[index] ?? previousMapping.find((entry) => text(entry.sceneId) === text(scene.id)) ?? previousMapping[index] ?? {};
       return { ...previous, sceneId: text(scene.id) };
     });
     if (JSON.stringify(previousScenes) !== JSON.stringify(normalizedScenes)
@@ -230,7 +302,7 @@ export function normalizeNarrativePrdContract(
     prd.deliveryStandard = delivery;
     const audio = isRecord(prd.audioSpecification) ? prd.audioSpecification : {};
     if (profile.speechPolicy === "none") audio.voicePolicy = "无对白、无旁白、无可辨识人声";
-    if (/(?:^|[。；，、,;\n])\s*(?:无配乐|不加配乐|无背景音乐)\s*(?:[。；，、,;\n]|$)/u.test(text(brief.requirements))) {
+    if (noMusic(brief.requirements)) {
       audio.musicStyle = "无配乐";
     }
     prd.audioSpecification = audio;

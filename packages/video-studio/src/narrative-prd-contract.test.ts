@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { normalizeNarrativePrdContract } from "./narrative-prd-contract.js";
+import { narrativeProductionView, normalizeNarrativePrdContract } from "./narrative-prd-contract.js";
 
 const metadata = {
   pipelineRoute: { kind: "narrative" },
@@ -192,5 +192,57 @@ describe("explicit HappyWan narrative brief before G4", () => {
     }
     expect(() => normalizeNarrativePrdContract(source, { ...context, brief: { ...brief,
       productionRequirements: { ...requirements, frameRate: 30 } } })).toThrow("PRD_PROFILE_INVALID");
+  });
+});
+
+describe("HappyWan scenes and synchronous sound", () => {
+  const brief = { videoModelId: "happywan", aspectRatio: "16:9", duration: 20,
+    productionRequirements: { resolution: "480p", frameRate: 24, speechPolicy: "none", subtitleMode: "none",
+      nativeAudio: true, openWithCover: false, titleCard: false, durationToleranceFrames: 1 },
+    requirements: "不出现人物、台词、旁白、音乐、字幕、标题卡或可读文字。" };
+  const ctx = { ...metadata, brief, characters: [], builtinCharacterSelection: { mode: "none" } };
+  const source = () => {
+    const ids = ["SC01","SC02","SC03","SC04"];
+    return { audioSpecification: { musicStyle: "弦乐" }, productPositioning: {},
+      deliveryStandard: { deliverables: [{ item: "video_master", spec: "MP4/H.264, 1080p" }] },
+      scenePlan: { scenes: ids.map((sceneId,i)=>({sceneId, sequence: i+1, audioRequirements: ["音"+i]})).reverse(),
+        shotMapping: ids.map((sceneId,i)=>({sceneId,estimatedShots:i+1})).reverse() } };
+  };
+  it("projects both bookends into the native production prompt without changing the actual G3 data or generator", () => {
+    const data = { upstreamFields: {}, sceneStructure: { sceneCount: 4, scenes: metadata._workloomRequirementContract.scenes.slice(1,3) } };
+    const initial = structuredClone(data);
+    const generator = {agent3:{_buildPrompt: (row: any) => JSON.stringify(row.sceneStructure)}};
+    const view = narrativeProductionView(generator,ctx) as typeof generator;
+    const prompt = view.agent3._buildPrompt(data);
+    expect(prompt).toContain("无配乐");
+    expect(prompt).toContain("无对白");
+    expect(prompt).toContain("SC01");
+    expect(prompt).toContain("SC04");
+    for (const scene of metadata._workloomRequirementContract.scenes) expect(prompt).toContain(scene.purpose);
+    expect(data).toEqual(initial);
+    expect(generator.agent3._buildPrompt(data)).toEqual(JSON.stringify(initial.sceneStructure));
+    expect(narrativeProductionView(generator,metadata)).toBe(generator);
+  });
+  it("keeps scene sound, ordered actions and shot hints attached to the same approved scene", () => {
+    const result = normalizeNarrativePrdContract(source(),ctx);
+    const plan = result.prd.scenePlan as ReturnType<typeof source>["scenePlan"];
+    expect(plan.scenes.map(s=>s.audioRequirements[0])).toEqual(["音0","音1","音2","音3"]);
+    expect(plan.shotMapping.map(s=>s.estimatedShots)).toEqual([1,2,3,4]);
+    expect(result.prd.audioSpecification).toMatchObject({musicStyle:"无配乐"});
+    expect(normalizeNarrativePrdContract(result.prd,ctx).prd.scenePlan).toEqual(plan);
+  });
+  it.each(["badCount","duplicate","sequence","alias","mapping","unknown"])("does not transfer sound from a different scene (%s)",kind=>{
+    const row=source();
+    if(kind==="badCount") row.scenePlan.scenes.pop();
+    if(kind==="duplicate") row.scenePlan.scenes[2]!.sceneId="SC01";
+    if(kind==="sequence") row.scenePlan.scenes[0]!.sequence=2;
+    if(kind==="alias") row.scenePlan.scenes[2]!.sceneId="opening";
+    if(kind==="mapping") row.scenePlan.shotMapping[0]!.sceneId="SC02";
+    if(kind==="unknown") row.scenePlan.scenes[0]!.sceneId="SC07";
+    expect(()=>normalizeNarrativePrdContract(row,ctx)).toThrow("NARRATIVE_SCENE_BINDING_INVALID");
+  });
+  it.each(["无配乐限制","不要字幕，保留音乐","不出现人物、台词、旁白，音乐保留","不出现音乐符号","只有无音乐的部分需要字幕"])("leaves other music instructions intact (%s)",requirements=>{
+    const result=normalizeNarrativePrdContract(source(),{...ctx,brief:{...brief,requirements}});
+    expect(result.prd.audioSpecification).toMatchObject({musicStyle:"弦乐"});
   });
 });

@@ -37,7 +37,7 @@ import { assertNoSpokenPromptPackage } from "./frozen-speech-policy.js";
 import { castEnhancementOptions } from "./no-cast-projection.js";
 import { assertNarrativeTitleFree, bindNarrativeOpening, narrativePackageCheck } from "./narrative-opening.js";
 import { NarrativeTiming } from "./narrative-timing.js";
-import { normalizeNarrativePrdContract } from "./narrative-prd-contract.js";
+import { narrativeProductionView, normalizeNarrativePrdContract } from "./narrative-prd-contract.js";
 import { creativeThemeInputView, normalizeCreativeThemeContract } from "./creative-theme-contract.js";
 import {
   buildMarketingPreproductionReport,
@@ -762,8 +762,9 @@ export class VideoStudio {
             this: Record<string, unknown>,
             discoveryResult: Record<string, unknown>,
           ): Promise<Record<string, unknown>> {
-            const generated = await Reflect.apply(originalGenerate, this, [discoveryResult]);
             const scopedMetadata = currentRequirementMetadata() ?? metadata;
+            const receiver = narrativeProductionView(this, scopedMetadata);
+            const generated = await Reflect.apply(originalGenerate, receiver, [discoveryResult]);
             const normalized = normalizeNarrativePrdContract(generated, scopedMetadata);
             if (normalized.changes.length > 0) {
               log(`[studio] 叙事 PRD 合同归一：${normalized.changes.join("、")}`);
