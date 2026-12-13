@@ -1,3 +1,4 @@
+import { negativePortrait } from "./no-cast-projection.js";
 import {
   PROMPT_CONTRACT_SCHEMA_VERSION,
   PROMPT_CONTRACT_POLICY_VERSION,
@@ -306,7 +307,7 @@ export function compilePromptShot(
     // Native negative declarations are equivalent only as a whole field, never as a prefix to a path.
     if (definition.key === "portraits" && explicitNoPeople
       && (value === undefined || (Array.isArray(value) && value.length === 0) || isNotApplicablePortrait(value)
-        || (nativePreview && typeof value === "string" && /^无角色出场[，,]不适用(?:[，,]无定妆照路径)?[。.]?$/u.test(value.trim())))) {
+        || (nativePreview && negativePortrait(value)))) {
       fieldValues.set("portraits", "NONE");
       fieldText.set("portraits", "NONE（本镜明确无人物，不绑定参考图）");
       continue;

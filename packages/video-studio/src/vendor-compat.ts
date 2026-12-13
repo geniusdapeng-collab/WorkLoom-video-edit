@@ -17,9 +17,11 @@
 import { existsSync, readFileSync, lstatSync, realpathSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
+import { noCastFormatView, noCastNarrative } from "./no-cast-projection.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { dirname, isAbsolute, join, relative, sep, resolve as resolvePath } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import {
   applyProjectedDurations,
   computeVoiceFloor,
@@ -440,7 +442,7 @@ export function installVendorPhaseDiagnosticsBridge(options: PhaseDiagnosticsBri
  * 处理：入参把结构化字段（timeline/cameraMovement/lighting/backgroundSound）归一为可读字符串
  * （原始值保留在 `_raw*`），并保证 per-shot 结果始终带 `reports/logs` 数组。
  */
-export function installVendorFieldQualityBridge(options: { log?: (line: string) => void } = {}): () => void {
+export function installVendorFieldQualityBridge(options: { log?: (line: string) => void; currentMetadata?: () => unknown } = {}): () => void {
   const log = options.log ?? (() => undefined);
   try {
     const repoRoot = resolvePath(dirname(fileURLToPath(import.meta.url)), "../../..");
@@ -488,8 +490,99 @@ export function installVendorFieldQualityBridge(options: { log?: (line: string) 
     const restores: Array<() => void> = [];
     const checkMod = vendorRequire(checkPath) as {
       FieldCheckAgent?: { prototype?: Record<string, unknown> };
+      SNAKE_TO_CAMEL: Record<string, string>;
       RuleChecker?: { prototype?: Record<string, unknown> };
     };
+    const rule = checkMod.RuleChecker?.prototype;
+    const repairModule = vendorRequire(resolvePath(dirname(checkPath), "field-repair-agent.js")) as {
+      RuleRepairer?: { prototype: Record<string, unknown> };
+      LLMRepairer?: { prototype: Record<string, unknown> };
+    };
+    const repair = repairModule.RuleRepairer?.prototype;
+    const batchProto = repairModule.LLMRepairer?.prototype;
+    if (batchProto && typeof batchProto._repairBatch === "function") {
+      const original = batchProto._repairBatch;
+      const { extractJson } = vendorRequire(resolvePath(dirname(checkPath), "json-salvage.js")) as {
+        extractJson: (content: string) => { ok: boolean; data?: unknown };
+      };
+      // 原生按点拆分键并直接写父对象，父对象不存在会丢弃整批。
+      // 只认字段规范及本批诊断，不把模型输出当成可写路径。
+      const aliases = new Map<string, string>();
+      for (const [snake, camel] of Object.entries(checkMod.SNAKE_TO_CAMEL)) {
+        aliases.set(snake, snake);
+        aliases.set(camel, snake);
+      }
+      const canonical = (key: unknown) => typeof key === "string" ? aliases.get(key.replace(/^(?:fields|shot)\./u, "")) : undefined;
+      batchProto._repairBatch = async function (this: Record<string, unknown>, ...args: unknown[]) {
+        const engine = this.llm as { reason?: (...input: unknown[]) => unknown } | undefined;
+        const reason = engine?.reason, requested = args[2];
+        if (typeof reason !== "function" || !Array.isArray(requested)) return Reflect.apply(original, this, args);
+        const allowed = new Set(requested.map(canonical));
+        const normalizedPaths = new Set<string>();
+        // runAll 并行复用同一修复器。每批单独绑定接收者，保留上层审核和原生超时、截断、动作记录。
+        const receiver = Object.create(this) as Record<string, unknown>;
+        receiver.llm = { reason: async (...input: unknown[]) => {
+          const reply = await Reflect.apply(reason, engine, input);
+          if (!isPlainObject(reply) || reply.success !== true || typeof reply.content !== "string") return reply;
+          const parsed = extractJson(reply.content);
+          if (!parsed.ok || !isPlainObject(parsed.data) || !Object.hasOwn(parsed.data, "repaired_fields")) return reply;
+          const fields = parsed.data.repaired_fields;
+          const accepted = new Map<string, [string, unknown]>();
+          const conflicts = new Set<string>();
+          let changed = !isPlainObject(fields);
+          for (const [key, value] of Object.entries(isPlainObject(fields) ? fields : {})) {
+            const field = canonical(key);
+            if (!field || !allowed.has(field) || conflicts.has(field)) { changed = true; continue; }
+            if (key.includes(".")) normalizedPaths.add(field);
+            const prior = accepted.get(field);
+            if (prior) {
+              changed = true;
+              if (!isDeepStrictEqual(prior[1], value)) { accepted.delete(field); conflicts.add(field); }
+              continue;
+            }
+            const outputKey = key.includes(".") ? field : key;
+            if (outputKey !== key) changed = true;
+            accepted.set(field, [outputKey, value]);
+          }
+          if (!changed) return reply;
+          log(`[vendor-compat] 字段修复键归一：本批保留 ${accepted.size} 项，冲突 ${conflicts.size} 项`);
+          return { ...reply, content: JSON.stringify({ ...parsed.data, repaired_fields: Object.fromEntries(accepted.values()) }) };
+        } };
+        const result = await Reflect.apply(original, receiver, args);
+        // 原生可能优先写 camelCase。只同步点路径实际产生的动作，使用截断后的值，保留未修复项。
+        if (normalizedPaths.size && isPlainObject(result?.repaired) && Array.isArray(result.actions)) {
+          for (const action of result.actions) {
+            const field = canonical(action.fieldEn);
+            if (action.method !== "llm" || !field || !normalizedPaths.has(field)) continue;
+            for (const row of [result.repaired, result.repaired.fields]) {
+              if (!isPlainObject(row)) continue;
+              for (const key of [field, checkMod.SNAKE_TO_CAMEL[field]!]) {
+                if (Object.hasOwn(row, key)) row[key] = action.after;
+              }
+            }
+          }
+        }
+        return result;
+      };
+      restores.push(() => { batchProto._repairBatch = original; });
+    }
+    if (rule && typeof rule._checkFormat === "function" && repair && typeof repair._prdAnchorPhrase === "function") {
+      const format = rule._checkFormat;
+      const phrase = repair._prdAnchorPhrase;
+      rule._checkFormat = function(this: unknown, shot: unknown) {
+        const view = noCastNarrative(options.currentMetadata?.()) ? noCastFormatView(shot) : shot;
+        if (view !== shot) log("[vendor-compat] 无人物声明不作为图片路径修复，保留原字段送审");
+        return Reflect.apply(format, this, [view]);
+      };
+      repair._prdAnchorPhrase = function(this: unknown, prd: { scenes?: unknown[] }) {
+        // Native anchor generation slices the first 30 characters. A structured
+        // scene cannot be sliced mid-JSON and spliced into unrelated shots.
+        const first = prd?.scenes?.[0];
+        const structural = typeof first === "string" && /^\s*\{\s*"(?:scene_id|sceneId|scene_name)"\s*:/u.test(first);
+        return Reflect.apply(phrase, this, [structural && noCastNarrative(options.currentMetadata?.()) ? { ...prd, scenes: [] } : prd]);
+      };
+      restores.push(() => { rule._checkFormat = format; repair._prdAnchorPhrase = phrase; });
+    }
     /** `_checkStructure` 定义在 RuleChecker 上（FieldCheckAgent 内部实例化它）——真机即此路径崩 `tl.match` */
     for (const holder of [checkMod?.RuleChecker, checkMod?.FieldCheckAgent]) {
       const proto = holder?.prototype;

@@ -347,7 +347,7 @@ describe("HappyWan narrative native defaults", () => {
     delivery: { ...options.delivery, aspectRatio: "16:9", resolution: "480p", fps: 24 } };
   const native = (portraits: string, character = "本镜无人类角色出场，仅有红色浮标。", constraint = "16:9画幅，4K分辨率，24fps，MP4格式") =>
     shot({ portraits, fields: { ...contentFields, portraits, character, constraint } });
-  it.each(["无角色出场，不适用", "无角色出场，不适用。", "无角色出场，不适用，无定妆照路径。"])("uses exact negative portrait declaration %s", marker => {
+  it.each(["无角色出场，不适用", "无角色出场，不适用。", "无角色出场，不适用，无定妆照路径。", "无角色出场，无定妆照。", "无人物出场，本字段不适用"])("uses exact negative portrait declaration %s", marker => {
     const source = native(marker);
     const compiled = compilePromptShot(source, wan);
     expect(compiled.hardErrors).toEqual([]);
@@ -377,7 +377,7 @@ describe("HappyWan narrative native defaults", () => {
   it("does not ignore an authored 4K requirement, a conflicting character or an actual portrait", () => {
     expect(compilePromptShot(native("无角色出场，不适用", undefined, "必须交付4K分辨率，24fps"), wan).hardErrors)
       .toContainEqual(expect.objectContaining({code:"HARD_CONSTRAINT_RESOLUTION_CONFLICT"}));
-    for (const row of [native("无角色出场，不适用，image://characters/a"), native("无角色出场，不适用", "林夏推门走进来")]) {
+    for (const row of [native("/characters/character/portrait_v1.png"), native("无角色出场，不适用，image://characters/a"), native("无角色出场，不适用", "林夏推门走进来")]) {
       expect(compilePromptShot(row, wan).hardErrors).toContainEqual(expect.objectContaining({code:"HARD_ASSET_MISSING"}));
     }
     expect(compilePromptShot(native("无角色出场，不适用"), { ...wan, assets }).hardErrors)

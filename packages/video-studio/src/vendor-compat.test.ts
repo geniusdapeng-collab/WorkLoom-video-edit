@@ -42,6 +42,98 @@ function runInChild(script: string): Record<string, unknown> {
   return JSON.parse(line.slice("RESULT ".length)) as Record<string, unknown>;
 }
 
+describe("字段质检桥的原生分批修复", () => {
+  const fixture = `
+import { createRequire } from "node:module";
+import { installVendorFieldQualityBridge } from ${JSON.stringify(resolve(here, "vendor-compat.ts"))};
+const require = createRequire(${JSON.stringify(join(repoRoot, "package.json"))});
+const { LLMRepairer } = require(${JSON.stringify(join(repoRoot, "vendor/supermickey/hyperreality-system/engines/field-quality/field-repair-agent.js"))});
+const nativeBatch = LLMRepairer.prototype._repairBatch;
+const issues = names => names.map(fieldEn => ({ fieldEn, fieldCn: fieldEn, severity: "major", description: "镜头复查", suggestion: "按本批修改" }));
+const reply = fields => ({ success: true, content: "批次结果 " + JSON.stringify({ repaired_fields: fields }) });
+const warnings = [], events = [];
+const warn = console.warn;
+console.warn = (...args) => warnings.push(args.join(" "));
+const install = () => installVendorFieldQualityBridge({ log: line => events.push(line) });
+`;
+
+  it("13 字段分 3 批，第二批的 fields.camera_movement 不再导致同批 5 项丢失", () => {
+    const result = runInChild(fixture + `
+const names = ["scene","mood","timeline","lighting","baseline", "action","camera_movement","negative","composition","audio", "pacing","costume","props"];
+const shot = { shotId: "S2", duration: 5, camera_movement: "原运镜" };
+const run = async () => {
+  let calls = 0;
+  const agent = new LLMRepairer({ reason: async () => {
+    const start = 5 * calls++;
+    return reply(Object.fromEntries(names.slice(start, start + 5).map(key => [key === "camera_movement" ? "fields." + key : key, "新" + key])));
+  } });
+  const { repaired, actions } = await agent.repair(shot, { issues: issues(names) }, null);
+  return { calls, names: actions.map(a => a.fieldEn), camera: repaired.camera_movement, nested: Object.hasOwn(repaired, "fields"), warnings: warnings.splice(0) };
+};
+const before = await run();
+const release = install();
+const after = await run();
+release(); console.warn = warn;
+console.log("RESULT " + JSON.stringify({ before, after, names, restored: nativeBatch === LLMRepairer.prototype._repairBatch, shot }));
+`);
+    expect(result.before).toMatchObject({ calls: 3, warnings: [expect.stringMatching(/第2\/3批.*undefined.*camera_movement/)] });
+    expect((result.before as { names: string[] }).names).toHaveLength(8);
+    expect(result.after).toEqual({ calls: 3, names: result.names, camera: "新camera_movement", nested: false, warnings: [] });
+    expect(result.shot).toEqual({ shotId: "S2", duration: 5, camera_movement: "原运镜" });
+    expect(result.restored).toBe(true);
+  }, 60_000);
+
+  it("点路径写入仅同步原生已执行动作的现存副本，维持普通键和原生截断行为", () => {
+    const result = runInChild(fixture + `
+const release = install();
+const views = { camera_movement: "原运镜", cameraMovement: "原运镜" };
+const source = { ...views, fields: { ...views } };
+const run = async key => {
+  const agent = new LLMRepairer({ reason: async () => reply({ [key]: "推".repeat(180) }) });
+  const keys = ["camera_movement"];
+  const out = await agent._repairBatch(source, issues(keys), keys, null, 2000, 1, 1);
+  const values = [out.repaired, out.repaired.fields].flatMap(row => [row.camera_movement.length, row.cameraMovement.length]);
+  return { after: out.actions[0].after.length, values };
+};
+const path = await run("fields.camera_movement"), direct = await run("camera_movement");
+release(); console.warn = warn;
+console.log("RESULT " + JSON.stringify({ path, direct, source }));
+`);
+    expect(result.path).toEqual({ after: 150, values: [150, 150, 150, 150] });
+    expect(result.direct).toEqual({ after: 150, values: [3, 150, 3, 3] });
+    expect(result.source).toMatchObject({ camera_movement: "原运镜", fields: { cameraMovement: "原运镜" } });
+  }, 60_000);
+
+  it("只接纳本批已知字段，隔离越界路径、别名冲突和并发响应，原生模型失败仍保留", () => {
+    const result = runInChild(fixture + `
+const release = install();
+const source = { shotId: "S1", duration: 6, fields: { camera_movement: "原运镜", mood: "原氛围" }, metadata: { camera_movement: "原记录" } };
+const engine = { async reason(prompt) {
+  if (this !== engine) throw new Error("wrong receiver");
+  if (prompt.includes("(scene)")) return { success: false, error: "synthetic provider failure" };
+  if (prompt.includes("(mood)")) return reply({ "fields.cameraMovement": "越批", "metadata.camera_movement": "越界", "mood": "新氛围", "duration": 99 });
+  if (prompt.includes("(audio)")) return reply({ "camera_movement": "冲突甲", "fields.cameraMovement": "冲突乙", audio: "海浪" });
+  await new Promise(resolve => setTimeout(resolve, 10));
+  return reply({ "fields.cameraMovement": "慢推", "other.camera_movement": "越界", "fields.camera_movement.more": "深路径", "fields.mood": "越批" });
+} };
+const agent = new LLMRepairer(engine);
+const batch = keys => agent._repairBatch(source, issues(keys), keys, null, 2000, 1, 1);
+const outputs = await Promise.all([batch(["camera_movement"]), batch(["mood"]), batch(["camera_movement","audio"]), batch(["scene"])]);
+release(); console.warn = warn;
+console.log("RESULT " + JSON.stringify({ outputs, source, warnings, events, unchanged: agent.llm === engine }));
+`);
+    const [one, two, three, failure] = result.outputs as Record<string, unknown>[];
+    expect(one).toMatchObject({ actions: [{ fieldEn: "camera_movement", after: "慢推" }], repaired: { fields: { camera_movement: "慢推", mood: "原氛围" } } });
+    expect(two).toMatchObject({ actions: [{ fieldEn: "mood" }], repaired: { duration: 6, fields: { mood: "新氛围", camera_movement: "原运镜" }, metadata: { camera_movement: "原记录" } } });
+    expect(three).toMatchObject({ actions: [{ fieldEn: "audio" }], repaired: { audio: "海浪", fields: { camera_movement: "原运镜" } } });
+    expect(failure).toEqual({ repaired: null, actions: [] });
+    expect(result.warnings).toEqual([expect.stringContaining("synthetic provider failure")]);
+    expect(result.events).toEqual(expect.arrayContaining([expect.stringContaining("字段修复")]));
+    expect(result.unchanged).toBe(true);
+    expect(result.source).toEqual({ shotId: "S1", duration: 6, fields: { camera_movement: "原运镜", mood: "原氛围" }, metadata: { camera_movement: "原记录" } });
+  }, 60_000);
+});
+
 const exactPortraitFixture = `
 import { createRequire } from "node:module";
 import { mkdtempSync, writeFileSync, readFileSync, symlinkSync, unlinkSync } from "node:fs";

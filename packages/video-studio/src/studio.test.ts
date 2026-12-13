@@ -58,6 +58,7 @@ vi.mock("./vendor-requirement-entry.js", () => ({
   }
 }));
 vi.mock("./requirement-contract-bridge.js", () => ({
+  currentRequirementMetadata: () => undefined,
   assertRequirementContractBridge: () => undefined,
   withRequirementContractScope: (metadata: unknown, operation: () => unknown, options?: ObservedRequirementAuthority) => {
     studioMocks.requirementScopes.push({ metadata, options });

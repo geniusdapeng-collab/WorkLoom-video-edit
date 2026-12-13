@@ -418,7 +418,7 @@ export class VideoStudio {
          * 字段质检桥：Phase 3.5 对结构化 timeline 崩 `tl.match` / `result.reports` 缺失导致整套质检失败
          * （真机：FieldGuard 默认模板覆盖 6 镜并标记降级）。入参归一 + 结果兜底。
          */
-        keep(installSharedBridge("vendor-field-quality", () => installVendorFieldQualityBridge({ log: logVendorCompatibility })));
+        keep(installSharedBridge("vendor-field-quality", () => installVendorFieldQualityBridge({ log: logVendorCompatibility, currentMetadata: currentRequirementMetadata })));
         /**
          * 微动作桥：`_extractCameraDistance` 只读 `camera`（实际字段是 camera_movement）+ 模板缺 neutral
          * → 真机两次 run 均 0/6 增强（环节空转）。补齐字段映射与 neutral 模板。

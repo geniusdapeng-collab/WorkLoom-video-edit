@@ -20,6 +20,7 @@ vi.mock("./vendor-requirement-entry.js", () => ({
   } }, identity: { entryPath: "/fixture/vendor/index.js" }, release: () => undefined }),
 }));
 vi.mock("./requirement-contract-bridge.js", () => ({
+  currentRequirementMetadata: () => undefined,
   assertRequirementContractBridge: () => undefined,
   installVendorRequirementContractBridge: () => () => undefined,
   withRequirementContractScope: (_metadata: unknown, operation: () => unknown) => operation(),
