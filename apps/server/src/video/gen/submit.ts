@@ -12,7 +12,7 @@ import { costCaps, estimateCost } from "./cost.js";
 import { videoGenPool } from "./providers.js";
 import type { VideoGenParams } from "./types.js";
 import type { Scope } from "./db.js";
-import { SubmissionError, SubmissionLedger, submissionRequestHash, type SubmissionReceipt, type SubmissionRow } from "./submission-ledger.js";
+import { happyWanProjectCapFen, SubmissionError, SubmissionLedger, submissionRequestHash, type SubmissionReceipt, type SubmissionRow } from "./submission-ledger.js";
 import { buildRenderPrompt, renderSha256 } from "./compiled-request.js";
 import { authorizeRenderSubmission } from "../production-authority.js";
 
@@ -68,7 +68,7 @@ export interface SubmitGenJobResult {
 }
 
 function publicResult(receipt: SubmissionReceipt, row: SubmissionRow, deduped: boolean): SubmitGenJobResult {
-  const { events: _events, qualifiedEndpointSha256: _endpointProof, ...result } = receipt;
+  const { events: _events, qualifiedEndpointSha256: _endpointProof, happyWanProjectCapFen: _projectCap, ...result } = receipt;
   return { ...result, deduped, idempotencyKey: row.idempotency_key, requestHash: row.request_hash };
 }
 
@@ -171,6 +171,8 @@ async function submitWithLedger(input: SubmitGenJobInput, authorization: Awaited
   // have no paid remote call to reserve.
   const claimed = await ledger.claim(row, owner, authorization ? {
     caps: costCaps(env), estCny: estimateCost(model, { seconds: params.durationSec }).cny,
+    ...(model.provider === "happywan" ? { happyWan: { seconds: params.durationSec ?? 0,
+      projectCapFen: happyWanProjectCapFen(env.HAPPYWAN_PROJECT_CAP_CNY) } } : {}),
   } : undefined);
   if (!claimed) {
     const raced = await ledger.read(row.id);
@@ -274,6 +276,7 @@ async function submitWithLedger(input: SubmitGenJobInput, authorization: Awaited
   const receipt: SubmissionReceipt = {
     jobId: row.job_id, taskId, provider: selected.provider, providerModel: selected.providerModel,
     mock, estUsd: est.usd, estCny: est.cny, degraded, events,
+    ...(selected.provider === "happywan" ? { happyWanProjectCapFen: claimed.receipt?.happyWanProjectCapFen } : {}),
     ...(authorization ? { qualifiedEndpointSha256: renderSha256(authorization.compiled.endpoint) } : {}),
   };
   try {

@@ -51,6 +51,8 @@ export interface SubmissionReceipt {
   degraded: Array<{ from: string; to: string | null; reason: string }>;
   /** Approved provider target, recorded with acceptance without copying a URL or credentials into the receipt. */
   qualifiedEndpointSha256?: string;
+  /** Persist the stricter limit for the same project across worker restarts. */
+  happyWanProjectCapFen?: number;
   /** 原始接受时点的记账证据；恢复时不能用新的调用方身份或模型配置替换。 */
   events: EventDraft[];
 }
@@ -59,6 +61,28 @@ interface RenderHold {
   phase: "render-hold";
   estCny: number;
   mock: false;
+  happyWanSeconds?: number;
+  happyWanProjectCapFen?: number;
+  happyWanGuard?: number;
+}
+
+interface ClaimBudget {
+  caps: CostCaps;
+  estCny: number | null;
+  happyWan?: { seconds: number; projectCapFen: number };
+}
+
+function happyWanBudgetError() {
+  return new SubmissionError("HAPPYWAN_BUDGET_UNVERIFIED", "HappyWan 报价、限额或已用金额无法核实，未派单。请核对数据库迁移和原任务账目");
+}
+
+/** Only a stricter deployment limit is configurable. Missing and malformed values differ. */
+export function happyWanProjectCapFen(value: string | undefined): number {
+  if (value === undefined) return 1000;
+  if (!/^(?:0|[1-9]|10)(?:\.\d{1,2})?$/.test(value)) throw happyWanBudgetError();
+  const fen = Math.round(Number(value) * 100);
+  if (fen < 1 || fen > 1000) throw happyWanBudgetError();
+  return fen;
 }
 
 export interface SubmissionRow extends pg.QueryResultRow {
@@ -167,9 +191,17 @@ export class SubmissionLedger {
     });
   }
 
-  async claim(row: SubmissionRow, ownerToken: string, budget?: { caps: CostCaps; estCny: number | null }): Promise<SubmissionRow | null> {
+  async claim(row: SubmissionRow, ownerToken: string, budget?: ClaimBudget): Promise<SubmissionRow | null> {
     return this.transaction(async (client) => {
       let hold: RenderHold | null = null;
+      const wan = budget?.happyWan;
+      if (wan) {
+        // Beijing 480P text only. Reject missing, discounted or stale catalog
+        // quotes before taking the workspace lock. Fixed duration is mandatory.
+        if (!Number.isSafeInteger(wan.seconds) || wan.seconds < 2 || wan.seconds > 45
+          || !Number.isSafeInteger(wan.projectCapFen) || wan.projectCapFen < 1 || wan.projectCapFen > 1000
+          || budget.estCny !== wan.seconds * 30 / 100) throw happyWanBudgetError();
+      }
       if (budget && (budget.caps.dailyCapCny !== null || budget.caps.monthlyCapCny !== null)) {
         // Acquire the lock in a separate statement. After waiting, READ COMMITTED
         // sees the preceding claimant's committed hold, even for another project.
@@ -189,6 +221,36 @@ export class SubmissionLedger {
         const limit = checkCostCaps({ spentDayCny: exposure.day, spentMonthCny: exposure.month, estCny, caps });
         if (!limit.allowed) throw new SubmissionError("RENDER_CAP_EXCEEDED", "已结及在途总额将超限，未派单。已消费的审批不可复用");
         hold = { phase: "render-hold", estCny, mock: false };
+      }
+      if (wan) {
+        // The database serializes all HappyWan claims, including different
+        // workspaces. Only its trigger can stamp the hold. A missing/disabled
+        // migration rolls this transaction back before the provider is touched.
+        const wanHold: RenderHold = { phase: "render-hold", mock: false, estCny: wan.seconds * 30 / 100,
+          happyWanSeconds: wan.seconds, happyWanProjectCapFen: wan.projectCapFen };
+        try {
+          const changed = await client.query<SubmissionRow>(
+            `UPDATE generation_submissions SET state='submitting', owner_token=$4, receipt=$5::jsonb,
+                    provider='happywan', provider_model='happywan', updated_at=now()
+              WHERE tenant_id=$1 AND workspace_id=$2 AND id=$3 AND state='reserved' RETURNING *`,
+            [this.scope.tenantId, this.scope.workspaceId, row.id, ownerToken, JSON.stringify(wanHold)],
+          );
+          const claimed = changed.rows[0];
+          if (!claimed) return null;
+          const saved = claimed.receipt;
+          if (claimed.provider !== "happywan" || claimed.provider_model !== "happywan"
+            || !saved || !("phase" in saved) || saved.phase !== "render-hold" || saved.mock !== false
+            || saved.happyWanGuard !== 1 || saved.estCny !== wanHold.estCny || saved.happyWanSeconds !== wan.seconds
+            || !Number.isSafeInteger(saved.happyWanProjectCapFen) || saved.happyWanProjectCapFen! < 1
+            || saved.happyWanProjectCapFen! > wan.projectCapFen) throw happyWanBudgetError();
+          return claimed;
+        } catch (error) {
+          const code = (error as { code?: string } | null)?.code;
+          if (code === "PHW01") throw new SubmissionError("HAPPYWAN_PROJECT_CAP_EXCEEDED", "本视频累计将超过 HappyWan 项目限额，未派单。已消费的审批不可复用");
+          if (code === "PHW02") throw new SubmissionError("HAPPYWAN_ROLLING_CAP_EXCEEDED", "HappyWan 滚动 24 小时累计将超过 200 元，未派单。已消费的审批不可复用");
+          if (code === "PHW03") throw happyWanBudgetError();
+          throw error;
+        }
       }
       const changed = await client.query<SubmissionRow>(
         `UPDATE generation_submissions SET state='submitting', owner_token=$4, receipt=$5::jsonb, updated_at=now()
