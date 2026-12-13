@@ -11,7 +11,7 @@
  */
 
 import { createRequire } from "node:module";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -35,6 +35,7 @@ import { frozenSegmentContract, requirementHash } from "./requirement-contract.j
 import { assertFrozenProductionTiming } from "./frozen-production-duration.js";
 import { assertNoSpokenPromptPackage } from "./frozen-speech-policy.js";
 import { castEnhancementOptions } from "./no-cast-projection.js";
+import { assertNarrativeTitleFree, bindNarrativeOpening, narrativePackageCheck } from "./narrative-opening.js";
 import { NarrativeTiming } from "./narrative-timing.js";
 import { normalizeNarrativePrdContract } from "./narrative-prd-contract.js";
 import { creativeThemeInputView, normalizeCreativeThemeContract } from "./creative-theme-contract.js";
@@ -327,8 +328,11 @@ export class VideoStudio {
     // Capture it from the private copy before the first vendor call.
     const requirements = brief.productionRequirements;
     const declaredSpeech = requirements && typeof requirements === "object" && Object.hasOwn(requirements, "speechPolicy");
+    const titleDisabled = requirements && typeof requirements === "object" && Object.hasOwn(requirements, "titleCard")
+      && (requirements as Record<string, unknown>).titleCard === false;
     const happyWanNarrative = !input.isMarketing && brief.videoModelId === "happywan";
-    const profile = prdAuthority?.profile ?? (declaredSpeech || happyWanNarrative ? normalizePrdProductionProfile(metadata) : undefined);
+    const profile = prdAuthority?.profile ?? (declaredSpeech || titleDisabled || happyWanNarrative ? normalizePrdProductionProfile(metadata) : undefined);
+    const titleFree = !input.isMarketing && profile?.titleCard === false;
     const silent = profile?.speechPolicy === "none";
     const requestedDuration = Number(prdAuthority?.profile.targetDuration ?? brief.duration ?? 0);
     const frozenSegments = prdAuthority
@@ -350,6 +354,7 @@ export class VideoStudio {
       if (frozenSegments && (gate === "G6_PROMPT" || gate === "G7_FINAL")) {
         assertFrozenProductionTiming(req.structured, frozenSegments, gate, false);
       }
+      if (titleFree && (gate === "G6_PROMPT" || gate === "G7_FINAL")) assertNarrativeTitleFree(req.structured);
       if (silent && (gate === "G6_PROMPT" || gate === "G7_FINAL")) {
         assertNoSpokenPromptPackage(req.structured, gate, req.content);
       }
@@ -587,8 +592,10 @@ export class VideoStudio {
               fastModel: cfg.llm.fastModel,
               totalDeadlineMs: cfg.totalDeadlineMs ?? 3_600_000,
               promptFusionConcurrency: 1,
-              checkpointDir: path.join(cfg.workDir, "checkpoints", input.projectId),
-              enableResume: !prdAuthority && !silent
+              // Per-shot caches ignore enableResume. A fresh directory also keeps
+              // failed title-free attempts out of ordinary and concurrent runs.
+              checkpointDir: path.join(cfg.workDir, "checkpoints", input.projectId, ...(titleFree ? [randomUUID()] : [])),
+              enableResume: !prdAuthority && !silent && !titleFree
             }
           },
           scriptEngine: { charactersDir },
@@ -596,6 +603,7 @@ export class VideoStudio {
           charactersDir,
           durationConstraint: { maxSingleShot, minSingleShot }
         });
+        const checkOpening = titleFree ? bindNarrativeOpening(system) : undefined;
         if (input.isMarketing && noPeople && isAbstractMarketingIntent(input.intent)) {
           const guard = (system as unknown as { pipelineGuard?: { check?: unknown } }).pipelineGuard;
           if (!guard || typeof guard.check !== "function") {
@@ -664,6 +672,7 @@ export class VideoStudio {
             this: typeof structuredSystem,
             prompts: Record<string, unknown>[],
           ) {
+            checkOpening?.();
             const placedPortraitReferences = bindApprovedPrdPortraitSelection(prompts);
             const report = this._generatePromptsReport!(prompts)
               + (placedPortraitReferences ? `\n\n## 本次 G4 批准的定妆参考绑定（等待 G6 读取当前文件）\n\n${JSON.stringify(placedPortraitReferences)}\n` : "");
@@ -692,6 +701,8 @@ export class VideoStudio {
             timing: Record<string, unknown> | null,
             confirmations: Record<string, unknown> | null,
           ) {
+            checkOpening?.();
+            if (titleFree) assertNarrativeTitleFree(productionResult.shots);
             const report = this._generatePreproductionReport!(productionResult, scriptResult, timing, confirmations);
             const verdict = await handler({
               type: "preproduction",
@@ -815,6 +826,7 @@ export class VideoStudio {
         ), prdAuthority ? { authority: prdAuthority, validateAuthority: validateRequirementAuthority!,
           approvedTheme: () => approvedRequirementTheme && structuredClone(approvedRequirementTheme) } : undefined), validateRequirementAuthority,
           prdAuthority ? () => approvedRequirementTheme && structuredClone(approvedRequirementTheme) : undefined));
+        checkOpening?.();
         const normalizedResult = input.isMarketing
           ? normalizeMarketingPromptResult(nativeResult, promptOptions)
           : { value: nativeResult, changes: [] as string[] };
@@ -863,9 +875,10 @@ export class VideoStudio {
                   "../../../vendor/supermickey/hyperreality-system/engines/production-engine/agents/prompt-delivery-guard.js"
                 )
               ) as { PromptDeliveryGuard: new () => { verifyPackage: (list: unknown[], options?: Record<string, unknown>) => { pass: boolean; issues: string[] } } };
-              const check = new guardMod.PromptDeliveryGuard().verifyPackage(shots, {
+              const nativeCheck = new guardMod.PromptDeliveryGuard().verifyPackage(shots, {
                 targetDuration: lastProjectedTarget ?? undefined
               });
+              const check = titleFree ? narrativePackageCheck(nativeCheck) : nativeCheck;
               await emit({
                 kind: "pipeline.duration.package_check",
                 projectId: input.projectId,

@@ -7,15 +7,24 @@ import { WorkloomLLMEngine } from "./llm-adapter.js";
 import { computeVoiceFloor } from "./duration-projection.js";
 import { listSharedBridges } from "./vendor-compat.js";
 
-const runtime = vi.hoisted(() => ({ create: vi.fn(), requirements: vi.fn() }));
+const runtime = vi.hoisted(() => ({ create: vi.fn(), requirements: vi.fn(), config: vi.fn() }));
 // Only business execution is inert. Every compatibility installer and its real
 // vendor prototype is the same code used by VideoStudio in production.
 vi.mock("./vendor-requirement-entry.js", () => ({
   acquireVendorRequirementEntry: () => ({ exports: { HyperrealitySystem: class {
+    constructor(options: unknown) { runtime.config(options); }
     requirementDiscoveryEngine = { agents: { scene: { timeoutMs: 1, maxRetries: 0 }, risk: { maxRetries: 0 } }, agentTimeoutMs: 0 };
     creativeThemeGenerator = { generate: async () => ({}) };
     prdGenerator = { generate: async () => ({}) };
     durationConstraintManager = {};
+    productionEngine = {
+      phase1: new (require(resolve(root, vendor, "engines/production-engine/phases/phase-1-scene-design.js")).Phase1SceneDesign)({}),
+      qualityGate: new (require(resolve(root, vendor, "engines/production-engine/utils/quality-gate.js")).QualityGate)(),
+    };
+    fieldGuard = new (require(resolve(root, vendor, "engines/field-guard.js")).FieldGuard)({ strict: true });
+    _optimizeOpeningTitle = vi.fn();
+    _generatePromptsReport = vi.fn();
+    _shouldUseTitleCard = () => true;
     create(intent: string) { return runtime.create(intent); }
   } }, identity: { entryPath: "/fixture/vendor/index.js" }, release: () => undefined }),
 }));
@@ -43,7 +52,7 @@ function deferred() {
   const promise = new Promise<void>((done) => { resolve = done; });
   return { promise, resolve };
 }
-afterEach(() => { runtime.create.mockReset(); runtime.requirements.mockReset(); vi.unstubAllGlobals(); });
+afterEach(() => { runtime.create.mockReset(); runtime.requirements.mockReset(); runtime.config.mockReset(); vi.unstubAllGlobals(); });
 
 describe("VideoStudio real compatibility prototype lifecycle", () => {
   it("checks each package against its own model duration band while another run stays active", async () => {
@@ -149,6 +158,18 @@ describe("HappyWan narrative duration in the real Studio projection scope", () =
     return { log, projections: events.filter(e => e.kind === "pipeline.duration.projected").map(e => e.payload),
       check: events.find(e => e.kind === "pipeline.duration.package_check")?.payload };
   };
+
+  it("isolates title-free sub-checkpoints and leaves ordinary retries unchanged", async () => {
+    runtime.create.mockResolvedValue({ success: true, stages: {} });
+    await Promise.all([run("same", silent), run("same", { brief }), run("same", {})]);
+    const configs = runtime.config.mock.calls.map(([input]) => input.productionEngine.agentConfig);
+    const base = "/unused/happywan-duration/checkpoints/same";
+    expect(configs).toHaveLength(3);
+    expect(configs.filter(item => item.enableResume)).toMatchObject([{ checkpointDir: base }]);
+    const fresh = configs.filter(item => !item.enableResume);
+    expect(new Set(fresh.map(item => item.checkpointDir)).size).toBe(2);
+    for (const item of fresh) expect(dirname(item.checkpointDir)).toBe(base);
+  });
 
   it.each(["happywan", "default"])("retains authored timing across four native stages while %s starts first", async first => {
     const ready = deferred(), finish = deferred();
