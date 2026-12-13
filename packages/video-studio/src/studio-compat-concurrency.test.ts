@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { VideoStudio } from "./studio.js";
 import { WorkloomLLMEngine } from "./llm-adapter.js";
+import { computeVoiceFloor } from "./duration-projection.js";
 import { listSharedBridges } from "./vendor-compat.js";
 
 const runtime = vi.hoisted(() => ({ create: vi.fn() }));
@@ -157,6 +158,27 @@ describe("explicit narrative speech policy", () => {
     expect(items.map(({ dialogue }) => dialogue)).toEqual(before.map(({ dialogue }) => dialogue));
   });
 
+  it("does not impose a 32-second spoken minimum on six silent shots targeting 30 seconds", async () => {
+    const items = shots();
+    for (const index of [2, 3, 4]) items[index]!.dialogue = items[1]!.dialogue;
+    const legacyMinimum = items.reduce((sum, item) => sum + Math.max(4, computeVoiceFloor(item).seconds), 0);
+    expect(legacyMinimum).toBe(32);
+    runtime.create.mockImplementation(async () => {
+      await timeShots(items);
+      return { success: true, stages: {} };
+    });
+    await start();
+    expect(items.map(item => item.duration)).toEqual([4, 4, 5, 8, 4, 5]);
+  });
+
+  it("rejects an incomplete or invalid declaration before a native call", async () => {
+    await expect(start({ brief: { productionRequirements: { speechPolicy: "none" } } })).rejects.toThrow("PRD_PROFILE_INVALID");
+    const invalid = structuredClone(silent);
+    invalid.brief.productionRequirements.speechPolicy = "mute";
+    await expect(start(invalid)).rejects.toThrow("PRD_PROFILE_INVALID");
+    expect(runtime.create).not.toHaveBeenCalled();
+  });
+
   it.each([
     { dialogue: "无对白（本片无人物出场，仅原生环境音与机械拟音，旁白：返航）" },
     { dialogue: "无对白", fields: { voiceOver: "回港" } },
@@ -193,7 +215,8 @@ describe("explicit narrative speech policy", () => {
     agent._callLLM = undefined;
     agent.process = async function (input: Array<Record<string, unknown>>) {
       const shot = input[0]!, id = String(shot.shotId);
-      const fields = { dialogue: id === "silent" ? "无对白" : "准备返航。", audio };
+      const fields = { dialogue: id === "silent" ? "无对白" : "准备返航。",
+        audio: id === "silent" ? audio + "，音乐渐入，雨打舷窗；无配乐，BGM渐强" : audio };
       const system = this._getSystemPrompt();
       const batch = this._buildBatchPrompt(input, "16:9", [], {});
       const fill = this._buildFillPrompt(shot, ["dialogue", "audio"], {}, "16:9", []);
@@ -230,7 +253,8 @@ describe("explicit narrative speech policy", () => {
       expect(text).toContain("雨点击打金属");
       expect(text).toContain("低频引擎声");
       expect(text).toContain("无配乐");
-      expect(text).not.toMatch(/人声对话清晰可辨|台词人声|背景音乐渐强/u);
+      expect(text).toContain("雨打舷窗");
+      expect(text).not.toMatch(/人声对话清晰可辨|台词人声|背景音乐渐强|音乐渐入|BGM渐强/u);
     }
     expect(no.prompt).toContain("禁止可辨识人声");
     expect(agent.consistencyChecker).toBe(originalChecker);
