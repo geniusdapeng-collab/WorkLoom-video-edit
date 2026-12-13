@@ -189,8 +189,7 @@ export interface StudioConfig {
   /** 运行期日志（默认 console.log） */
   log?: (line: string) => void;
   /**
-   * 镜头时长策略（2026-09-23）：默认从媒体目录读取模型能力（Seedance 2.5 实测 4–30s），
-   * 并把 vendor 的三处 15s 口径统一放宽，避免"计划能拍、提交被拒"或节奏被悄悄夹紧。
+   * 默认读取媒体目录。显式 HappyWan 叙事任务使用自己的能力范围，宿主可进一步收窄。
    */
   durationPolicy?: { maxSingleShotSeconds?: number; minSingleShotSeconds?: number };
   /**
@@ -326,7 +325,9 @@ export class VideoStudio {
     // Capture it from the private copy before the first vendor call.
     const requirements = brief.productionRequirements;
     const declaredSpeech = requirements && typeof requirements === "object" && Object.hasOwn(requirements, "speechPolicy");
-    const silent = (prdAuthority?.profile ?? (declaredSpeech ? normalizePrdProductionProfile(metadata) : undefined))?.speechPolicy === "none";
+    const happyWanNarrative = !input.isMarketing && brief.videoModelId === "happywan";
+    const profile = prdAuthority?.profile ?? (declaredSpeech || happyWanNarrative ? normalizePrdProductionProfile(metadata) : undefined);
+    const silent = profile?.speechPolicy === "none";
     const requestedDuration = Number(prdAuthority?.profile.targetDuration ?? brief.duration ?? 0);
     const frozenSegments = prdAuthority
       ? frozenSegmentContract((prdAuthority.metadata.brief ?? {}) as Record<string, unknown>, requestedDuration)
@@ -449,15 +450,20 @@ export class VideoStudio {
         }
         /** Phase 3 后融合链路深栈诊断（vendor 内部 catch 会吞掉栈帧） */
         keep(installSharedBridge("vendor-phase-internals", () => installVendorPhaseInternalsDiagnostics({ log: logVendorCompatibility })));
-        /** 镜头内音频纪律（禁止 BGM）与时长策略（模型能力 4–30s）两条产品口径 */
+        /** 镜头内音频纪律（禁止 BGM）与本次运行的模型时长策略 */
         keep(installSharedBridge("vendor-audio-discipline", () => installVendorAudioDisciplineBridge({
           clause: AUDIO_DISCIPLINE_CLAUSE,
           negativeTerms: AUDIO_NEGATIVE_TERMS,
           log: logVendorCompatibility
         })));
-        const durationRules = loadDurationRules();
+        // 原生剧本决定节奏；只把选定模型的边界交给已有投影器，避免提前抹平短镜头。
+        const durationRules = loadDurationRules(happyWanNarrative ? "happywan" : undefined);
         const maxSingleShot = cfg.durationPolicy?.maxSingleShotSeconds ?? durationRules.modelMax;
         const minSingleShot = cfg.durationPolicy?.minSingleShotSeconds ?? durationRules.modelMin;
+        if (happyWanNarrative && (!Number.isSafeInteger(minSingleShot) || !Number.isSafeInteger(maxSingleShot)
+          || minSingleShot < durationRules.modelMin || maxSingleShot > durationRules.modelMax || minSingleShot > maxSingleShot)) {
+          throw new Error("DURATION_POLICY_INVALID: HappyWan 单镜时长须在媒体目录范围内，且上下限为有效整数秒");
+        }
         /**
          * 桥按"进程级共享 + 引用计数"安装（T-2026-0925-0001）：
          * 预生产 run 允许并发，而桥是进程全局的；若每个 run 各自装卸，
@@ -496,6 +502,11 @@ export class VideoStudio {
               runId,
               payload: {
                 source: event.source,
+                modelId: durationRules.modelId,
+                minShotSeconds: minSingleShot,
+                maxShotSeconds: maxSingleShot,
+                shotDurations: event.shots.map(({ shotId, planSeconds, seconds, voiceFloorSeconds }) =>
+                  ({ shotId, planSeconds, seconds, voiceFloorSeconds })),
                 targetSeconds: event.targetSeconds,
                 totalSeconds: event.totalSeconds,
                 raised: event.shots.filter((shot) => shot.raised).map((shot) => shot.shotId),
@@ -513,7 +524,7 @@ export class VideoStudio {
           : () => undefined);
         if (!projectionEnabled) log("[studio] 时长投影桥已按 WORKLOOM_DURATION_PROJECTION=off 关闭（回滚态）");
         log(
-          `[studio] 时长策略：单镜 ${minSingleShot}–${maxSingleShot}s（模型目录口径，Seedance 2.5 实测上限 30s）`
+          `[studio] 时长策略：单镜 ${minSingleShot}–${maxSingleShot}s（${durationRules.modelId} 目录 ${durationRules.modelMin}–${durationRules.modelMax}s）`
           + `；口径清单 ${durationRules.sources.length} 条（在用 ${durationRules.sources.filter((s) => s.live).length} / 未接线 ${durationRules.nonLive.length}）`
         );
         if (!durationRules.aligned) {

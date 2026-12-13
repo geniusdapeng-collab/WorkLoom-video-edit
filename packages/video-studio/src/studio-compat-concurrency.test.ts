@@ -134,6 +134,107 @@ describe("VideoStudio real compatibility prototype lifecycle", () => {
   });
 });
 
+describe("HappyWan narrative duration in the real Studio projection scope", () => {
+  const productionRequirements = { resolution: "480p", frameRate: 24, subtitleMode: "none",
+    nativeAudio: true, openWithCover: false, titleCard: false, durationToleranceFrames: 1 };
+  const brief = { videoModelId: "happywan", aspectRatio: "16:9", duration: 30, productionRequirements };
+  const silent = { brief: { ...brief, productionRequirements: { ...productionRequirements, speechPolicy: "none" } } };
+  const run = async (id: string, metadata: Record<string, unknown>, durationPolicy?: { minSingleShotSeconds?: number; maxSingleShotSeconds?: number }) => {
+    const events: Array<{ kind: string; payload?: Record<string, unknown> }> = [], log: string[] = [];
+    await new VideoStudio({
+      llm: new WorkloomLLMEngine({ baseUrl: "https://example.invalid", apiKey: "test-only", model: "deepseek-flash" }),
+      workDir: "/unused/happywan-duration", onApproval: async () => ({ approved: true }), durationPolicy,
+      log: line => { log.push(line); }, onEvent: event => { events.push(event); },
+    }).runPreproduction({ projectId: id, intent: id, metadata });
+    return { log, projections: events.filter(e => e.kind === "pipeline.duration.projected").map(e => e.payload),
+      check: events.find(e => e.kind === "pipeline.duration.package_check")?.payload };
+  };
+
+  it.each(["happywan", "default"])("retains authored timing across four native stages while %s starts first", async first => {
+    const ready = deferred(), finish = deferred();
+    const generator = require(resolve(root, vendor, "engines/script-engine/core/script-generator.js")).ScriptGenerator.prototype;
+    const managerModule = require(resolve(root, vendor, "engines/duration-constraint/duration-constraint-manager.js"));
+    const plan = [2, 3, 5, 4, 8, 3, 5];
+    const observed = new Map<string, number[]>();
+    runtime.create.mockImplementation(async (id: string) => {
+      if (id === first) { ready.resolve(); await finish.promise; }
+      const scenes = plan.map((duration, index) => ({
+        shotId: "SC-" + index, sceneType: index ? "content" : "opening", timing: { duration }
+      }));
+      generator._enforceTargetDuration.call({}, { structure: { scenes } }, 30);
+      new managerModule.DurationConstraintManager().constrain(scenes, { targetDuration: 30 });
+      engine._normalizeDurations.call({}, scenes, 30);
+      const shots = await phase._checkDialogueTiming.call({ log: vi.fn() }, scenes, { config: { target_duration: 30 } });
+      observed.set(id, shots.map((s: {duration: number}) => s.duration));
+      expect(shots.at(-1).timing.end).toBe(30);
+      return { success: true, stages: { productionEngine: { shots } } };
+    });
+    const start = (id: string) => run(id, id === "happywan" ? silent : {});
+    const second = first === "happywan" ? "default" : "happywan";
+    const active = start(first);
+    await ready.promise;
+    const other = await start(second).finally(finish.resolve);
+    const prior = await active;
+    const wan = first === "happywan" ? prior : other, standard = first === "default" ? prior : other;
+    expect(observed.get("default")).toEqual([4, 4, 4, 4, 6, 4, 4]);
+    expect(observed.get("happywan")).toEqual(plan);
+    expect(wan.log.some(line => line.includes("2–45s") && line.includes("happywan"))).toBe(true);
+    expect(wan.projections).toHaveLength(4);
+    for (const step of wan.projections) {
+      expect(step).toMatchObject({ modelId: "happywan", minShotSeconds: 2, maxShotSeconds: 45, totalSeconds: 30,
+        shotDurations: plan.map((seconds, index) => ({ shotId: "SC-" + index, planSeconds: seconds, seconds, voiceFloorSeconds: 0 })) });
+    }
+    expect(standard.projections[0]).toMatchObject({ modelId: "doubao-seedance-2-5", minShotSeconds: 4, maxShotSeconds: 30 });
+    for (const entry of [wan, standard]) expect(entry.check).toMatchObject({ pass: true, issues: [], shots: 7, totalSeconds: 30 });
+    expect(listSharedBridges()).toEqual([]);
+  });
+
+  it("preserves both inclusive limits, handles changed input and honors narrower policy without a speech declaration", async () => {
+    const check = async (plan: number[], min = 2, max = 45) => {
+      const shots = plan.map((duration, i) => ({ shotId: "SC0" + i, duration }));
+      const duration = plan.reduce((a, b) => a + b, 0);
+      runtime.create.mockImplementation(async () => {
+        engine._normalizeDurations.call({}, shots, duration);
+        return { success: true, stages: { productionEngine: { shots } } };
+      });
+      const receipt = await run("wan", { brief: { ...brief, duration } },
+        min === 2 && max === 45 ? undefined : { minSingleShotSeconds: min, maxSingleShotSeconds: max });
+      expect(receipt.check).toMatchObject({ pass: true, totalSeconds: duration });
+      return shots.map(s => s.duration);
+    };
+    expect(await check([2, 45])).toEqual([2, 45]);
+    expect(await check([3, 7, 2, 9, 6, 3])).toEqual([3, 7, 2, 9, 6, 3]);
+    expect(await check([1, 46])).toEqual([2, 45]);
+    expect(await check([2, 28], 4, 26)).toEqual([4, 26]);
+  });
+
+  it("keeps the speech floor active for HappyWan when speech is allowed", async () => {
+    const shots = [{ shotId: "SC00", duration: 2, dialogue: "全速转向立即准备返航" }, { shotId: "SC01", duration: 28 }];
+    runtime.create.mockImplementation(async () => {
+      engine._normalizeDurations.call({}, shots, 30);
+      return { success: true, stages: { productionEngine: { shots } } };
+    });
+    const result = await run("spoken", { brief });
+    const floor = computeVoiceFloor(shots[0]!).seconds;
+    expect(floor).toBeGreaterThan(2);
+    expect(shots[0]!.duration).toBeGreaterThanOrEqual(floor);
+    expect(result.projections[0]).toMatchObject({ modelId: "happywan", raised: ["SC00"] });
+  });
+
+  it("rejects a conflicting model or missing profile before the first native call", async () => {
+    await expect(run("conflict", { brief, modelId: "doubao-seedance-2-5" })).rejects.toThrow("PRD_PROFILE_INVALID");
+    await expect(run("missing", { brief: { videoModelId: "happywan" } })).rejects.toThrow("PRD_PROFILE_INVALID");
+    expect(runtime.create).not.toHaveBeenCalled();
+  });
+
+  it.each([{ minSingleShotSeconds: 1 }, { maxSingleShotSeconds: 46 }, { minSingleShotSeconds: 3.5 },
+    { minSingleShotSeconds: 5, maxSingleShotSeconds: 4 }])("rejects an invalid HappyWan override %j", async policy => {
+    await expect(run("invalid", { brief }, policy)).rejects.toThrow("DURATION_POLICY_INVALID");
+    expect(runtime.create).not.toHaveBeenCalled();
+    expect(listSharedBridges()).toEqual([]);
+  });
+});
+
 describe("explicit narrative speech policy", () => {
   const silent = { brief: { duration: 30, videoModelId: "happywan", aspectRatio: "16:9", platform: "通用",
     productionRequirements: { resolution: "480p", frameRate: 24, subtitleMode: "none", speechPolicy: "none",
