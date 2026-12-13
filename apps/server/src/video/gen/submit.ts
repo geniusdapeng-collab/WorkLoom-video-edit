@@ -262,7 +262,7 @@ async function submitWithLedger(input: SubmitGenJobInput, authorization: Awaited
         degraded,
       },
       basis: [mock ? "G8 已过，mock 提交（无供应商密钥，不触真实生成）" : `G8 已过，供应商已接受：${selected.provider}`,
-        `报价口径：${est.usd === null ? "未核价（以供应商账单为准）" : `$${est.usd} ≈ ¥${est.cny}`}`],
+        `报价口径：${est.cny === null ? "未核价（以供应商账单为准）" : est.usd === null ? `¥${est.cny}` : `$${est.usd} ≈ ¥${est.cny}`}`],
     },
     rule_impact: input.fenceImpacts as EventDraft["rule_impact"],
     receipt: { synced: false },

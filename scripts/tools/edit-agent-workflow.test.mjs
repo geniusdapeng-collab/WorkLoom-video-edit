@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
@@ -118,6 +118,56 @@ test('start returns a stable job promptly, concurrent same-key input submits onc
   assert.equal(continued.state, 'awaiting_approval'); assert.equal(existsSync(join(f.jobs, a.jobId, 'continue-dispatch.json')), false);
   assert.equal(f.requests.filter(req => req.path.endsWith('.start')).length, 1);
   for (const file of files(f.jobs)) { assert.equal(statSync(file).mode & 0o777, 0o600); assert.equal(readFileSync(file, 'utf8').includes(f.env.WORKLOOM_ACCESS_TOKEN), false); }
+});
+test('HappyWan plan and start bind a text-only request, and neither new nor legacy agent receipts launch Film', async t => {
+  const f = await fixture(t);
+  const brief = { videoModelId: 'happywan', duration: 17, character: 'none', aspectRatio: '16:9', audio: true, productionRequirements: {
+    resolution: '480p', frameRate: 24, subtitleMode: 'none', nativeAudio: true, openWithCover: false, titleCard: false, durationToleranceFrames: 1 } };
+  const intent = '做17秒纯风景短片';
+  const plan = await f.call('plan', { intent, brief });
+  assert.deepEqual(plan.input.metadata.brief, brief);
+  assert.deepEqual(f.requests, []);
+  const job = await f.call('start', { idempotencyKey: randomUUID(), intent, brief, authorization: auth });
+  const directory = join(f.jobs, job.jobId);
+  await eventually(() => existsSync(join(directory, 'start-result.json')));
+  assert.deepEqual(f.requests[0].input, plan.input);
+  const request = { jobId: job.jobId, authorization: { mediaGeneration: true } };
+  f.current('awaiting_approval');
+  assert.equal((await f.call('continue', request)).state, 'awaiting_approval');
+  f.current('finished');
+  const file = join(directory, 'studio-start.json'), receipt = JSON.parse(readFileSync(file));
+  assert.equal(receipt.videoModelId, 'happywan');
+  for (const legacy of [false, true]) {
+    if (legacy) {
+      delete receipt.videoModelId;
+      writeFileSync(file, JSON.stringify(receipt));
+    }
+    const ready = await f.call('status', { jobId: job.jobId });
+    assert.equal(ready.state, 'preproduction_archived');
+    assert.match(ready.next.join(' '), /render-project\.mts --model happywan/u);
+    const blocked = await f.call('continue', request);
+    assert.equal(blocked.state, 'continuation_blocked');
+    assert.equal(blocked.code, 'RENDER_PROJECT_MODEL_HAPPYWAN_REQUIRED');
+    assert.equal(blocked.projectId, start.projectId);
+    assert.equal(blocked.delivered, false);
+    assert.match(blocked.next.join(' '), /render-project\.mts --model happywan/u);
+    assert.equal(existsSync(join(directory, 'continue-dispatch.json')), false);
+  }
+  // A queued legacy worker must independently check the immutable job even without the new receipt field.
+  writeFileSync(join(directory, 'continue-dispatch.json'), JSON.stringify({ action: 'continue', ...request }), { mode: 0o600 });
+  await runEditAgentWorker(job.jobId, 'continue', { env: f.env, root });
+  const result = JSON.parse(readFileSync(join(directory, 'continue-result.json')));
+  assert.equal(result.code, 'RENDER_PROJECT_MODEL_HAPPYWAN_REQUIRED');
+  assert.match((await f.call('status', { jobId: job.jobId })).next.join(' '), /render-project\.mts --model happywan/u);
+  assert.equal(existsSync(join(directory, 'film-continuation.json')), false);
+  assert.equal(f.requests.filter(req => req.method === 'POST').length, 1);
+});
+test('invalid HappyWan inputs are rejected before agent start and job creation', async t => {
+  const f = await fixture(t);
+  const input = { idempotencyKey: randomUUID(), intent: '做17秒产品视频', authorization: auth, brief: { videoModelId: 'happywan' } };
+  await assert.rejects(f.call('start', input), { code: 'HAPPYWAN_PROFILE_INVALID' });
+  assert.deepEqual(readdirSync(f.jobs), []);
+  assert.deepEqual(f.requests, []);
 });
 test('lost native start ACK retains original unknown receipt and repeated calls never submit again', async t => {
   const f = await fixture(t, { unknown: true }), input = { idempotencyKey: randomUUID(), intent: '做17秒商品广告', authorization: auth };

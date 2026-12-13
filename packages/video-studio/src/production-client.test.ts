@@ -130,6 +130,54 @@ describe("service production client", () => {
     const f = fixture((c, value) => c.route.endsWith("jobs") ? [{ ...(value as object[])[0], [key]: key === "script_version" ? 2 : key === "mock" ? true : key === "asset_id" || key === "local_path" ? null : "OTHER" }] : value);
     expect((await run(f)).status).toBe("unverified");
   });
+  it("finishes the first accepted shot when a later POST is lost, without submitting the rest", async () => {
+    let submitted = 0;
+    const f = fixture((call, value) => {
+      if (call.route.endsWith("submit") && ++submitted === 2) return new Response("no ACK", { status: 503 });
+      return value;
+    });
+    for (const shotId of ["S2", "S3"]) f.source.shots.push({ ...f.source.shots[0]!, shotId });
+    const result = await run(f);
+    expect(result.status).toBe("unverified");
+    expect(result.shots.map(s => s.status)).toEqual(["done", "unknown", "ready"]);
+    expect(submitted).toBe(2);
+    expect(f.calls.filter(c => c.route.endsWith("qualifyShot"))).toHaveLength(2);
+  });
+  it("keeps querying an accepted task through transient poll, job lookup and delayed ingest", async () => {
+    let polls = 0, reads = 0;
+    const f = fixture((call, value) => {
+      if (call.route.endsWith("poll") && ++polls === 1) throw new Error("socket reset");
+      if (call.route.endsWith("jobs")) {
+        reads++;
+        if (reads === 1) return new Response("gateway timeout", { status: 504 });
+        if (reads === 2) return [{ ...(value as object[])[0], asset_id: null, local_path: null }];
+      }
+      return value;
+    });
+    const r = await run(f, { pollRounds: 4 });
+    expect(r.status).toBe("done");
+    expect(r.shots[0]?.error).toBeUndefined();
+    expect(f.calls.filter(c => c.route.endsWith("submit"))).toHaveLength(1);
+    expect(f.calls.filter(c => c.route.endsWith("qualifyShot"))).toHaveLength(1);
+    expect(polls).toBe(4);
+  });
+  it("preserves an accepted job on exhausted query retries and stops on permission denial", async () => {
+    for (const [status, count] of [[429, 3], [503, 3], [403, 1]] as const) {
+      const f = fixture((c, value) => c.route.endsWith("jobs") ? new Response("denied", { status }) : value);
+      const r = await run(f, { pollRounds: 3 });
+      expect(r.shots[0]).toMatchObject({ taskId: "T-S1", status: "unknown" });
+      expect(f.calls.filter(c => c.route.endsWith("jobs"))).toHaveLength(count);
+      expect(f.calls.filter(c => c.route.endsWith("submit"))).toHaveLength(1);
+    }
+  });
+  it("does not reject an exact budget due to binary decimal accumulation", async () => {
+    const f = fixture((c, value) => c.route.endsWith("estimate")
+      ? { allowed: true, estimate: { cny: c.body.seconds === 6 ? 0.1 : 0.2 } } : value);
+    f.source.shots.push({ ...f.source.shots[0]!, shotId: "S2", durationSec: 7 });
+    const r = await run(f, { maxEstimatedCny: 0.3, pollRounds: 0 });
+    expect(r.estimatedCny).toBe(0.3);
+    expect(f.calls.some(c => c.route.endsWith("qualifyShot"))).toBe(true);
+  });
   it("records failed and poll-limited jobs without resubmission", async () => {
     const failed = fixture((c, value) => c.route.endsWith("jobs") ? [{ ...(value as object[])[0], status: "failed" }] : value);
     expect((await run(failed)).status).toBe("failed");

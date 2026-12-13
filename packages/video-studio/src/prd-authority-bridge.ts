@@ -12,6 +12,7 @@ import {
   validatePrdDelivery, validatePrdModelPayload, validatePrdProduction, type PrdAuthority
 } from "./prd-authority.js";
 import { marketingPrdReferenceView, normalizeMarketingPrdContract } from "./marketing-prd-contract.js";
+import { marketingDeliveryCanvas } from "./marketing-prompt-contract.js";
 import { preparePrdPortraitReferenceSelection, verifyPrdPortraitSources } from "./prd-portrait-source.js";
 import { assertNoSpokenPromptPackage } from "./frozen-speech-policy.js";
 import { isNoSpeechDeclaration } from "./dialogue-contract.js";
@@ -2031,7 +2032,8 @@ export function installPrdProductionBridge(deps: ProductionDependencies): () => 
         const ratio = profile.aspectRatio ?? /\b(\d+:\d+)画幅/.exec(template)?.[1];
         const sizes: Record<string, [string, string]> = { "9:16": ["1080x1920", "2160x3840"], "16:9": ["1920x1080", "3840x2160"],
           "1:1": ["1080x1080", "2160x2160"], "4:3": ["1440x1080", "2880x2160"], "3:4": ["1080x1440", "2160x2880"] };
-        const pixels = ratio && sizes[ratio] ? sizes[ratio]![profile.resolution === "1080p" ? 0 : 1] : profile.resolution;
+        const pixels = ratio && profile.resolution === "480p" ? marketingDeliveryCanvas(profile.resolution, ratio)
+          : ratio && sizes[ratio] ? sizes[ratio]![profile.resolution === "1080p" ? 0 : 1] : profile.resolution;
         replacePart(/(?:\d+[x×]\d+|\d+(?:\.\d+)?[KkpP])分辨率/, `${pixels}分辨率`);
       }
       if (profile.frameRate) replacePart(/\d+(?:\.\d+)?fps/, `${profile.frameRate}fps`);

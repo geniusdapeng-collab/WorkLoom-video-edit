@@ -24,6 +24,7 @@ function parseArgs(args: string[]) {
 async function main() {
   if (process.argv.length === 3 && process.argv[2] === "--help") {
     console.log("Usage: node --import tsx scripts/tools/provider-budget-gateway.mts --port PORT --journal PATH [--task ID] [--scope FILE] [--profile case|workflow|workflow-v2]");
+    console.log("Optional: WORKLOOM_BUDGET_APPROVED_MICRO_CNY (positive integer). Omit WORKLOOM_BUDGET_ARK_API_KEY for text only.");
     return;
   }
   check(process.env.NODE_TLS_REJECT_UNAUTHORIZED !== "0" && !process.env.NODE_USE_ENV_PROXY,
@@ -32,7 +33,8 @@ async function main() {
     ...parseArgs(process.argv.slice(2)),
     clientToken: process.env.WORKLOOM_BUDGET_GATEWAY_TOKEN ?? "",
     deepSeekApiKey: process.env.WORKLOOM_BUDGET_DEEPSEEK_API_KEY ?? "",
-    arkApiKey: process.env.WORKLOOM_BUDGET_ARK_API_KEY ?? "",
+    arkApiKey: process.env.WORKLOOM_BUDGET_ARK_API_KEY,
+    approvedMicroCny: process.env.WORKLOOM_BUDGET_APPROVED_MICRO_CNY,
   });
   console.log(JSON.stringify({ ready: true, baseUrl: gateway.baseUrl }));
   const stop = () => {

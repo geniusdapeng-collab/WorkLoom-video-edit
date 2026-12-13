@@ -130,6 +130,46 @@ describe.runIf(RUN_DB)("正式生成资格活库契约", () => {
     return { root, prepared, output, outputFile };
   }
 
+  it("HappyWan 北京资格与请求一致，断线和服务重连只查询原任务，按人民币结转", async () => {
+    env.DASHSCOPE_API_KEY = "pg-test-dashscope";
+    env.HAPPYWAN_WORKSPACE_ID = "ws-pg";
+    const endpoint = "https://ws-pg.cn-beijing.maas.aliyuncs.com/api/v1";
+    const request = { app, scope, actor: "MEM-ORIGINAL", projectId, shotId: "S1", modelId: "happywan",
+      params: { aspectRatio: "16:9", resolution: "480p" }, mode: "manual" as const, env };
+    const q = await qualifyProductionShot(request);
+    const task = "wan-" + suffix;
+    const posts: string[] = [], queries: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      if (init?.method === "POST") {
+        posts.push(String(init.body));
+        expect(String(url)).toBe(endpoint + "/services/aigc/video-generation/video-synthesis");
+        return Response.json({ output: { task_id: task, task_status: "PENDING" } });
+      }
+      queries.push(String(url));
+      if (queries.length === 1) throw new Error("connection reset");
+      return Response.json({ output: { task_id: task, task_status: "SUCCEEDED",
+        video_url: "https://dashscope-result-bj.oss-cn-beijing.aliyuncs.com/test.mp4" },
+        usage: { model: "happywan", video_count: 1, SR: 480, fps: 24, duration: 5, output_video_duration: 5, input_video_duration: 0, ratio: "16:9" } });
+    }));
+    const submitted = await submitGenJob(await input(q.qualificationToken));
+    expect(submitted).toMatchObject({ mock: false, provider: "happywan", estCny: 1.5, taskId: task });
+    const stored = (await owner.query("SELECT compiled_request FROM production_qualifications WHERE id=$1", [q.qualificationId])).rows[0];
+    expect(posts).toEqual([stored.compiled_request.bodyJson]);
+    vi.stubEnv("DASHSCOPE_API_KEY", env.DASHSCOPE_API_KEY);
+    vi.stubEnv("HAPPYWAN_WORKSPACE_ID", "ws-other");
+    const poll = () => pollRenderJobs(app, gateway, scope, { archive: null, ingest: false });
+    await poll();
+    expect(queries).toEqual([]);
+    vi.stubEnv("HAPPYWAN_WORKSPACE_ID", env.HAPPYWAN_WORKSPACE_ID);
+    await poll();
+    const read = async () => (await owner.query("SELECT status,task_id,actual_cny::float AS cny FROM render_jobs WHERE id=$1", [submitted.jobId])).rows[0];
+    expect((await read()).status).not.toBe("failed");
+    expect((await submitGenJob(await input(q.qualificationToken))).deduped).toBe(true);
+    await poll();
+    expect(await read()).toEqual({ status: "done", task_id: task, cny: 1.5 });
+    expect(queries).toEqual([endpoint + "/tasks/" + task, endpoint + "/tasks/" + task]);
+    expect(posts).toHaveLength(1);
+  });
   it.each([[false, false, false], [false, true, false], [true, false, false], [true, true, false], [false, true, true]] as const)(
     "已接受资格的供应商端点必须沿用已审身份（配置漂移=%s，历史回执=%s，证据冲突=%s）", async (drift, legacyReceipt, conflictingProof) => {
     const endpointA = "https://endpoint-a.fixture.invalid/api/v3", endpointB = "https://endpoint-b.fixture.invalid/api/v3";

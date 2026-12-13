@@ -172,7 +172,7 @@
   },
   "integrity": {
     "algorithm": "sha256",
-    "digest": "447228dadd3888d58093e9a88d01d2a7c552cb9488a4a351cf62e55c4161e089",
+    "digest": "7b70ab76e47933172958a584a56e3969ea1e7c4d91b7f31b2dbc6c0794b9dfd1",
     "assets": {
       "eval/questions.json": "251b0db664e49bdca83800eaed91359b540ba1d58d363dd470c9ef3f8e8e8ebb",
       "fences/talk-edit-baseline.yml": "cf474c8f18b2b0547f45beab680ba3d101f3fb63e2bff7d4b2f5f0787bf60d26",
@@ -201,7 +201,7 @@
       "schemas/highlight-pick.schema.json": "54a56a59456f53ca5f5543ec655447e660309ba3fa936622df7418ee4c887f7c",
       "schemas/keyframe-candidate.schema.json": "15f213ef8269714765da7d2a2dfc934b7b9e3ccd17e81f619b659ae79c42e871",
       "schemas/objects.json": "1fd65d89aa47cdda9cd81c9e591be860c417397606c44546c299d10885b66bcb",
-      "schemas/rhythm-contract.schema.json": "205aca61cc16602df8cf1b128ed145f9778d9ee5ed28ceea1beb5ac78a312448",
+      "schemas/rhythm-contract.schema.json": "2c2764897b17af52fa6a6cb993282c7f38da2833a85cfd1d350c2982327766ad",
       "schemas/stages.json": "3a16da0666f8491bb01b04beb1192157dbdcfc8a067571488d066289a53d1732",
       "schemas/talk-cut-list.schema.json": "14328f5e7056ff0b0e74779ed9868576ced3a24f85f308ab3303be49be4f063e",
       "schemas/talk-emotion.schema.json": "6f1c13abb84ca2eb24c89db0e67ecbce814307c58cac62f073f7c177bb9702c8",
@@ -215,7 +215,7 @@
       "skills/media-indexing/SKILL.md": "2552945bb701d26b196141c849d9c529598541ed4327a4ebb2c0624ec2f27e15",
       "skills/narrative-structure/SKILL.md": "627660584fbffac23ad277691469e49bdb6a22dfc2cf107ad7e89743ef422a5a",
       "skills/shot-understanding/SKILL.md": "203729e018f9cd4bb177c4c4184ac7af06d47e807729add100a2e1ba3d2e4a7f",
-      "skills/talk-annotation/SKILL.md": "a650fa8b4f09a15acb9a9495a10b21b57b3943d85ac7fda3855f2c7c17be052a",
+      "skills/talk-annotation/SKILL.md": "07aad72108fe5b764c34e4783e12426266bc5fa22b14fa784b1ac656a1222bc5",
       "skills/talk-cutting/SKILL.md": "3ca64fd8cf630f30b93640f2b512b485fbf6714914b8dab39c02cb9dce2689c8",
       "skills/talk-emotion/SKILL.md": "db0b9c45c3973f016206dc390ffcfb62696d6305067744b458bc4e96e293472f",
       "skills/talk-transcription/SKILL.md": "200062523919dc057f8e344b6f05a1d1d38df724648a2aa55d4eccd9e717a776",

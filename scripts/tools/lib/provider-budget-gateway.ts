@@ -6,7 +6,7 @@ import { Readable } from "node:stream";
 import { BudgetJournal, type Reservation } from "./provider-budget-journal.js";
 import {
   ARK_IMAGE_PATH, ARK_VIDEO_PATH, BudgetError, check, compileClaim, DEEPSEEK_CHAT_PATH, DEEPSEEK_MODEL, DEEPSEEK_RESPONSES_PATH, digest,
-  exceededClaim, normalizeBudgetProfile, normalizeBudgetScope, record, responsesSettlement, safeTaskId, SEEDANCE_MODEL, SEEDREAM_MODEL, settlementFor,
+  exceededClaim, normalizeApprovedMicroCny, normalizeBudgetProfile, normalizeBudgetScope, record, responsesSettlement, safeTaskId, SEEDANCE_MODEL, SEEDREAM_MODEL, settlementFor,
   type JsonObject, type Settlement,
 } from "./provider-budget-policy.js";
 
@@ -28,7 +28,8 @@ interface GatewayOptions {
   journalPath: string;
   clientToken: string;
   deepSeekApiKey: string;
-  arkApiKey: string;
+  arkApiKey?: string;
+  approvedMicroCny?: unknown;
   scope?: unknown;
   profile?: unknown;
   now?: () => number;
@@ -175,10 +176,14 @@ const directProviderFetch: typeof fetch = (url, init) => new Promise((resolve, r
 export async function startProviderBudgetGateway(options: GatewayOptions) {
   check(Number.isInteger(options.port) && options.port >= 0 && options.port <= 65535 && safeTaskId(options.task),
     "BUDGET_GATEWAY_OPTIONS_INVALID", 503);
-  check(/^[A-Za-z0-9_-]{32,256}$/.test(options.clientToken) && safeCredential(options.deepSeekApiKey) && safeCredential(options.arkApiKey)
-    && options.clientToken !== options.deepSeekApiKey && options.clientToken !== options.arkApiKey, "BUDGET_GATEWAY_CREDENTIALS_INVALID", 503);
+  const { deepSeekApiKey, arkApiKey } = options;
+  const textOnly = arkApiKey === undefined || arkApiKey === "";
+  check(/^[A-Za-z0-9_-]{32,256}$/.test(options.clientToken) && safeCredential(deepSeekApiKey)
+    && (textOnly || (safeCredential(arkApiKey) && deepSeekApiKey !== arkApiKey))
+    && options.clientToken !== deepSeekApiKey && options.clientToken !== arkApiKey, "BUDGET_GATEWAY_CREDENTIALS_INVALID", 503);
   const localAuthorization = Buffer.from(`Bearer ${options.clientToken}`);
-  const scope = normalizeBudgetScope(options.scope);
+  const approvedMicroCny = normalizeApprovedMicroCny(options.approvedMicroCny);
+  const scope = normalizeBudgetScope(options.scope, textOnly);
   const profile = normalizeBudgetProfile(options.profile);
   if (profile !== "case") {
     check(scope.video.seconds !== null && scope.video.ratio !== null && scope.video.resolution !== null,
@@ -192,9 +197,10 @@ export async function startProviderBudgetGateway(options: GatewayOptions) {
   async function forward(method: "GET" | "POST", path: string, timeoutMs: number, payload?: Buffer): Promise<Upstream> {
     check(timeoutMs > 0, "BUDGET_DEADLINE_EXCEEDED", 423);
     const deepSeek = TEXT_POST_PATHS.has(path) || path === "/models";
+    check(deepSeek || !textOnly, "BUDGET_MEDIA_DISABLED", 403);
     const response = await fetcher(`${deepSeek ? DEEPSEEK_ORIGIN : ARK_ORIGIN}${path}`, {
       method,
-      headers: { authorization: `Bearer ${deepSeek ? options.deepSeekApiKey : options.arkApiKey}`,
+      headers: { authorization: `Bearer ${deepSeek ? deepSeekApiKey : arkApiKey}`,
         accept: "application/json", ...(payload ? { "content-type": "application/json" } : {}) },
       body: payload as BodyInit | undefined,
       signal: AbortSignal.timeout(Math.ceil(timeoutMs)),
@@ -262,7 +268,7 @@ export async function startProviderBudgetGateway(options: GatewayOptions) {
     const wireSha256 = digest(bytes);
     const hash = digest(`${path}\n${wireSha256}`);
     const body = decode(bytes, true);
-    const claim = await compileClaim(path, body, scope, (urlHash) => store.image(urlHash));
+    const claim = await compileClaim(path, body, scope, (urlHash) => store.image(urlHash), textOnly);
     const existing = store.find(hash);
     if (existing?.taskId) {
       sendJson(response, 200, { id: existing.taskId });
@@ -281,7 +287,8 @@ export async function startProviderBudgetGateway(options: GatewayOptions) {
         check(safeTaskId(upstream.value.id), "BUDGET_UPSTREAM_TASK_UNVERIFIED", 502);
         store.accept(hash, upstream.value.id);
       } else {
-        const usage = path === DEEPSEEK_RESPONSES_PATH ? responsesSettlement(upstream.value) : settlementFor(claim, upstream.value);
+        const usage = path === DEEPSEEK_RESPONSES_PATH ? responsesSettlement(upstream.value, approvedMicroCny !== null)
+          : settlementFor(claim, upstream.value, undefined, approvedMicroCny !== null);
         const entry = store.find(hash);
         check(entry && usage, "BUDGET_UPSTREAM_USAGE_UNVERIFIED", 502);
         settle(store, entry, usage);
@@ -297,14 +304,17 @@ export async function startProviderBudgetGateway(options: GatewayOptions) {
     const store = journal;
     check(store, "BUDGET_GATEWAY_STARTING", 503);
     const path = request.url ?? "";
+    if (textOnly && (path === ARK_IMAGE_PATH || path === ARK_VIDEO_PATH || path.startsWith(`${ARK_VIDEO_PATH}/`))) {
+      throw new BudgetError("BUDGET_MEDIA_DISABLED", 403);
+    }
     if (request.method === "GET") {
       if (path === "/budget/status") {
         const status = store.status();
         sendJson(response, 200, { ...status, phaseRelays: {
           llm: { model: DEEPSEEK_MODEL, path: DEEPSEEK_CHAT_PATH, configured: true, admitted: status.usage.llmCalls,
             ...(profile === "workflow-v2" ? { structuredScenePath: DEEPSEEK_RESPONSES_PATH } : {}) },
-          image: { model: SEEDREAM_MODEL, path: ARK_IMAGE_PATH, configured: true, admitted: status.usage.imageCalls },
-          video: { model: SEEDANCE_MODEL, path: ARK_VIDEO_PATH, configured: true, admitted: status.usage.videoCalls },
+          image: { model: SEEDREAM_MODEL, path: ARK_IMAGE_PATH, configured: !textOnly, admitted: status.usage.imageCalls },
+          video: { model: SEEDANCE_MODEL, path: ARK_VIDEO_PATH, configured: !textOnly, admitted: status.usage.videoCalls },
         } });
         return;
       }
@@ -352,7 +362,7 @@ export async function startProviderBudgetGateway(options: GatewayOptions) {
   });
   const port = (server.address() as AddressInfo).port;
   try {
-    journal = BudgetJournal.open(options.journalPath, port, options.task, scope, now, profile);
+    journal = BudgetJournal.open(options.journalPath, port, options.task, scope, now, profile, approvedMicroCny, textOnly);
   } catch (error) {
     server.close();
     throw error;

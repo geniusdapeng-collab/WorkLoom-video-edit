@@ -69,7 +69,8 @@ export interface PromptModelCapabilities {
 
 /** Keep the exact transport identity separate from catalog aliases and deployment overrides. */
 export function providerRejectsCameraFixed(provider: string, providerModel: string): boolean {
-  return provider === "seedance" && providerModel.trim() === "doubao-seedance-2-5-260628";
+  return (provider === "seedance" && providerModel.trim() === "doubao-seedance-2-5-260628")
+    || (provider === "happywan" && providerModel.trim() === "happywan");
 }
 
 export interface PromptContractRequest {

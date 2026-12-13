@@ -21,12 +21,12 @@
  *     [--transcript 已有逐字稿.json|字幕.srt|字幕.vtt] [--engine local|auto|<url>]
  *     [--model mlx-community/whisper-large-v3-turbo] [--language zh] [--json]
  */
-import { execFileSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import {
-  analyzeTalkTranscript, buildTalkTranscriptDoc, splitTalkSentences, type TalkSentence, type TalkWord,
+  analyzeTalkTranscript, buildTalkTranscriptDoc, normalizeTalkText, splitTalkSentences, type TalkSentence, type TalkWord,
   type TalkTranscriptDoc,
 } from "../../packages/video-studio/src/edit/index.js";
 
@@ -134,13 +134,33 @@ function parseSubtitleTranscript(text: string): { sentences: TalkSentence[]; pre
   };
 }
 
+type ImportedWord = { word?: string; text?: string; start?: number; end?: number };
+
+function importedWord(word: ImportedWord): TalkWord {
+  const text = String(word.word ?? word.text ?? "").trim();
+  if (!text || !Number.isFinite(word.start) || !Number.isFinite(word.end)) {
+    throw new Error("逐字稿缺词级文字或时间戳，不能用句子端点推断词界");
+  }
+  return { text, start: Number(word.start), end: Number(word.end) };
+}
+
+function checkWords(words: TalkWord[], original?: string): void {
+  if (!words.length || (original && normalizeTalkText(words.map(w => w.text).join("")) !== normalizeTalkText(original))) {
+    throw new Error("逐字稿词级标注不完整，请补齐缺失的词或整句后重新导入");
+  }
+}
+
 /** 解析 JSON 逐字稿：支持 {sentences:[…]} / {words:[…]} / {segments:[…]}（OpenAI verbose_json 形态） */
 function parseJsonTranscript(text: string): { sentences: TalkSentence[]; precision: "word" | "segment"; engineNote: string | null } {
   const doc = JSON.parse(text) as {
-    sentences?: Array<{ id?: string; text?: string; start?: number; end?: number; words?: Array<{ text?: string; start?: number; end?: number }> }>;
-    words?: Array<{ text?: string; start?: number; end?: number }>;
-    segments?: Array<{ text?: string; start?: number; end?: number; words?: Array<{ word?: string; text?: string; start?: number; end?: number }> }>;
+    backend?: { precision?: string };
+    sentences?: Array<{ id?: string; text?: string; start?: number; end?: number; words?: ImportedWord[] }>;
+    words?: ImportedWord[];
+    segments?: Array<{ text?: string; start?: number; end?: number; words?: ImportedWord[] }>;
   };
+  const importedPrecision = doc.backend?.precision && doc.backend.precision !== "word"
+    ? { precision: "segment" as const, engineNote: "沿用导入稿的非词级精度" }
+    : { precision: "word" as const, engineNote: null };
   if (Array.isArray(doc.sentences) && doc.sentences.length > 0) {
     const sentences: TalkSentence[] = doc.sentences.map((sentence, index) => ({
       id: sentence.id ?? `s${String(index + 1).padStart(3, "0")}`,
@@ -148,11 +168,7 @@ function parseJsonTranscript(text: string): { sentences: TalkSentence[]; precisi
       start: Number(sentence.start ?? 0),
       end: Number(sentence.end ?? 0),
       pauseAfterSeconds: null,
-      words: (sentence.words ?? []).map((word) => ({
-        text: String(word.text ?? "").trim(),
-        start: Number(word.start ?? 0),
-        end: Number(word.end ?? 0),
-      })),
+      words: (sentence.words ?? []).map(importedWord),
     }));
     const hasWords = sentences.some((sentence) => sentence.words.length > 0);
     if (!hasWords) {
@@ -165,31 +181,27 @@ function parseJsonTranscript(text: string): { sentences: TalkSentence[]; precisi
       return { sentences: segmentDoc.sentences, precision: "segment", engineNote: "句级稿按字符均匀铺开（估算词级）" };
     }
     const withPauses = sentences.map((sentence, index) => {
+      checkWords(sentence.words, sentence.text);
       const next = sentences[index + 1];
-      return { ...sentence, pauseAfterSeconds: next ? Number(Math.max(0, next.start - sentence.end).toFixed(3)) : 0 };
+      return { ...sentence, text: sentence.text || sentence.words.map(w => w.text).join(""),
+        pauseAfterSeconds: next ? Number(Math.max(0, next.start - sentence.end).toFixed(3)) : 0 };
     });
-    return { sentences: withPauses, precision: "word", engineNote: null };
+    return { sentences: withPauses, ...importedPrecision };
   }
   if (Array.isArray(doc.words) && doc.words.length > 0) {
-    const words: TalkWord[] = doc.words.map((word) => ({
-      text: String(word.text ?? "").trim(),
-      start: Number(word.start ?? 0),
-      end: Number(word.end ?? 0),
-    }));
-    return { sentences: splitTalkSentences(words), precision: "word", engineNote: null };
+    const words = doc.words.map(importedWord);
+    if (doc.segments?.length) checkWords(words, doc.segments.map(s => s.text ?? "").join(""));
+    return { sentences: splitTalkSentences(words), ...importedPrecision };
   }
   if (Array.isArray(doc.segments) && doc.segments.length > 0) {
-    const words: TalkWord[] = [];
-    for (const segment of doc.segments) {
-      for (const word of segment.words ?? []) {
-        words.push({
-          text: String(word.word ?? word.text ?? "").trim(),
-          start: Number(word.start ?? segment.start ?? 0),
-          end: Number(word.end ?? segment.end ?? 0),
-        });
-      }
+    if (doc.segments.some(segment => segment.words?.length)) {
+      const words = doc.segments.flatMap(segment => {
+        const tokens = (segment.words ?? []).map(importedWord);
+        checkWords(tokens, segment.text);
+        return tokens;
+      });
+      return { sentences: splitTalkSentences(words), ...importedPrecision };
     }
-    if (words.length > 0) return { sentences: splitTalkSentences(words), precision: "word", engineNote: null };
     const subtitle = doc.segments
       .map((segment, index) => {
         const from = new Date(Number(segment.start ?? 0) * 1000).toISOString().slice(11, 23).replace(".", ",");
@@ -267,7 +279,7 @@ async function main(): Promise<void> {
 
   let sentences: TalkSentence[];
   let precision: "word" | "segment" | "none" = "none";
-  let channel: TalkTranscriptDoc["backend"]["channel"];
+  let channel: TalkTranscriptDoc["backend"]["channel"] | undefined;
   let engine: string | null = null;
   let engineNote: string | null = null;
 
@@ -287,7 +299,7 @@ async function main(): Promise<void> {
       engineNote = parsed.engineNote;
     }
     channel = "imported";
-    engine = "imported";
+    engine = inputPath ? "imported" : "imported-transcript-only";
   } else {
     if (!inputPath) throw new Error("缺少 --input");
     const tempDir = join(dirname(outPath), ".asr-tmp");
@@ -337,13 +349,11 @@ async function main(): Promise<void> {
     }
   }
 
-const media = inputPath ? probeMedia(inputPath) : { durationSeconds: null, fps: null };
-/**
- * 指纹口径：有素材时指纹素材本身；**导入稿模式**（没有 --input）时指纹导入的逐字稿文件——
- * 旧实现写 64 个 0 占位，等于在契约里塞了一个"假指纹"，溯源链在最上游就断了。
- */
-const sha256 = inputPath ? await sha256File(inputPath) : await sha256File(abs(importPath));
-if (!inputPath) engineNote = [engineNote, "导入稿模式：asset.sha256/path 指向逐字稿文件本身（本次没有源视频）"].filter(Boolean).join("；");
+  if (!channel) throw new Error("逐字稿缺少有效的转写通道，不能进入精剪");
+  const media = inputPath ? probeMedia(inputPath) : { durationSeconds: null, fps: null };
+  // 无原片时保留导入稿指纹供校对。剪取前必须将校对稿与实际素材一起重新导入。
+  const sha256 = await sha256File(inputPath ?? abs(importPath));
+  if (!inputPath) engineNote = [engineNote, "导入稿模式：asset.sha256/path 指向逐字稿文件本身（本次没有源视频）"].filter(Boolean).join("；");
   const analysis = analyzeTalkTranscript(sentences);
   const doc = buildTalkTranscriptDoc({
     sentences,

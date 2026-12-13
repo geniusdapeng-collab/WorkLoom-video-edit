@@ -2,8 +2,8 @@
  * video/gen/cost.ts —— 报价预估、上限闸与渲染成本入账（T-2026-0921-0002）
  *
  * 口径：
- *   · 报价来自模型目录（USD 单价 + 核价日期）；缺价=null（不臆造），提交前 UI 标注"未核价"。
- *   · CNY 折算用 VIDEO_USD_CNY_RATE（默认 7.2，可配置）；账本货币沿用系统 CNY 口径。
+ *   · 报价来自模型目录（币种单价 + 核价日期）；缺价=null（不臆造），提交前 UI 标注"未核价"。
+ *   · CNY 原生单价直接计费，美元折算用 VIDEO_USD_CNY_RATE（默认 7.2，可配置）；账本货币沿用系统 CNY 口径。
  *   · 上限闸：VIDEO_MONTHLY_CAP_CNY / VIDEO_DAILY_CAP_CNY（0 或未配置 = 不设上限）；
  *     预估超限即拒（PRECONDITION_FAILED），提示调额或换低成本模型——不静默放行。
  *   · 实际成本入账走 cost-ledger.recordCost（幂等键 render:<jobId>），行与事件同事务（D16）。
@@ -34,6 +34,10 @@ export function estimateCost(model: MediaModel, input: EstimateInput = {}): GenE
     : unit === "image"
       ? Math.max(1, Math.round(input.images ?? 1))
       : 1;
+  if (pricing?.cny !== undefined) {
+    return { modelId: model.id, provider: model.provider, unit, units, usd: null,
+      cny: Math.round(pricing.cny * units * 100) / 100, pricingAsOf: pricing.asOf, note: pricing.note };
+  }
   if (!pricing || pricing.usd === null) {
     return {
       modelId: model.id, provider: model.provider, unit, units, usd: null, cny: null,

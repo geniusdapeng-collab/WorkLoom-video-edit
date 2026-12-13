@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
+import { buildStudioInput } from "./codex-video-workflow.mjs";
 
 const execute = promisify(execFile);
 const token = randomUUID();
@@ -19,9 +20,14 @@ const state = (status, extra = {}) => ({ ...normalStart, status, currentGate: nu
 const stage = (overrides = {}) => ({ stageId: "preproduction", attempt: 1, status: "done", runId: "RUN-001",
   outputRef: "stages/preproduction/attempt-1.output.json", outputSha256: "d".repeat(64), ...overrides });
 const archive = (stages) => ({ projectId: "VID-001", archiveExists: true, pendingApprovalId: null, stages });
+const wanProfile = { resolution: "480p", frameRate: 24, subtitleMode: "none", nativeAudio: true,
+  openWithCover: false, titleCard: false, durationToleranceFrames: 1 };
+const wanBrief = { videoModelId: "happywan", duration: 17, character: "none", aspectRatio: "16:9", productionRequirements: wanProfile };
 
 async function cli(args, bearer = token, extraEnv = {}) {
-  const env = { ...process.env, ...extraEnv };
+  // The local mock owns its Studio identity. Never forward an operator's shared archive root or login.
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("WORKLOOM_")));
+  Object.assign(env, extraEnv);
   if (bearer === null) delete env.WORKLOOM_ACCESS_TOKEN;
   else env.WORKLOOM_ACCESS_TOKEN = bearer;
   let out;
@@ -77,6 +83,82 @@ test("one-line plan preserves raw text and uses the canonical duration and brief
   assert.equal((await cli(["--intent", "做半分钟短片"], null)).body.durationSeconds, 30);
   assert.deepEqual(f.requests, []);
   assert.equal(existsSync(f.receipt), false);
+});
+
+test("HappyWan plans bind the exact video model and propagate the approved audio switch to Studio", () => {
+  for (const nativeAudio of [true, false]) {
+    const brief = { ...wanBrief, productionRequirements: { ...wanProfile, nativeAudio }, characters: [], references: [], assets: [] };
+    const request = buildStudioInput(intent, brief);
+    assert.deepEqual(request, { intent, route: "auto", metadata: { brief: { ...brief, audio: nativeAudio } } });
+    assert.equal(Object.hasOwn(brief, "audio"), false);
+  }
+});
+
+test("HappyWan never inherits the normal Studio default from an ambiguous or incomplete selector", () => {
+  for (const videoModelId of ["HappyWan", "happywan ", "seedance", null]) {
+    assert.throws(() => buildStudioInput(intent, { ...wanBrief, videoModelId }), { code: "BRIEF_INVALID" });
+  }
+  assert.throws(() => buildStudioInput("用 HappyWan 做17秒视频"), { code: "HAPPYWAN_EXPLICIT_MODEL_REQUIRED" });
+  assert.throws(() => buildStudioInput(intent, { productionRequirements: wanProfile }), { code: "HAPPYWAN_EXPLICIT_MODEL_REQUIRED" });
+  for (const productionRequirements of [undefined, { ...wanProfile, frameRate: 30 }, { ...wanProfile, resolution: "1080p" }]) {
+    const brief = { ...wanBrief };
+    if (productionRequirements) brief.productionRequirements = productionRequirements;
+    else delete brief.productionRequirements;
+    assert.throws(() => buildStudioInput(intent, brief), { code: "HAPPYWAN_PROFILE_INVALID" });
+  }
+  assert.throws(() => buildStudioInput(intent, { ...wanBrief, audio: false }), { code: "HAPPYWAN_PROFILE_INVALID" });
+});
+
+test("HappyWan rejects a missing aspect ratio instead of inheriting the Studio default", () => {
+  const { aspectRatio, ...withoutAspect } = wanBrief;
+  assert.throws(() => buildStudioInput(intent, withoutAspect), { code: "HAPPYWAN_PROFILE_INVALID" });
+});
+
+test("HappyWan hints in user requirements veto implicit Ark, but unrelated product names keep normal routing", () => {
+  const ad = "做17秒 Happy Wanderer 产品广告";
+  assert.deepEqual(buildStudioInput(ad), { intent: ad, route: "auto", metadata: { brief: { duration: 17 } } });
+  assert.throws(() => buildStudioInput(intent, { requirements: "只允许用 HappyWan" }), { code: "HAPPYWAN_EXPLICIT_MODEL_REQUIRED" });
+  assert.throws(() => buildStudioInput(intent, { specialRequirements: "用 ＨａｐｐｙＷａｎ 生成" }), { code: "HAPPYWAN_EXPLICIT_MODEL_REQUIRED" });
+});
+
+test("HappyWan rejects default casting, explicit portraits and attached media before text admission", () => {
+  const { character, ...implicitCast } = wanBrief;
+  assert.throws(() => buildStudioInput(intent, implicitCast), { code: "HAPPYWAN_TEXT_ONLY_REQUIRED" });
+  for (const fields of [{ character: "actor-1" }, { characters: [{ id: "actor" }] }, { references: ["image.jpg"] },
+    { assets: { footage: ["sample.mp4"] } }, { requirements: { referenceImageUrls: ["image.jpg"] } },
+    { sound: { reference_audio_urls: ["song.wav"] } }, { description: "image://portrait" }]) {
+    assert.throws(() => buildStudioInput(intent, { ...wanBrief, ...fields }), { code: "HAPPYWAN_TEXT_ONLY_REQUIRED" });
+  }
+});
+
+test("HappyWan start verifies deferred rendering, retains the model on disk, preserves approval and routes to the service", async t => {
+  let current = state("awaiting_approval", { pendingApprovalId: "APP-001" });
+  let deferred = false;
+  const f = await fixture(t, { product: () => ({ ...editProduct, videoStudio: { deferRender: deferred } }),
+    start: () => normalStart, status: () => current, archive: () => archive([stage()]) });
+  const briefPath = join(f.root, "brief.json");
+  writeFileSync(briefPath, JSON.stringify(wanBrief));
+  const args = [...f.start, "--brief", briefPath], resume = ["--continue", "--receipt", f.receipt];
+  assert.equal((await cli(args)).body.code, "EDIT_STUDIO_HANDOFF_CONFIGURATION_MISMATCH");
+  assert.deepEqual(f.requests, []);
+  assert.equal(existsSync(f.receipt), false);
+  deferred = true;
+  assert.equal((await cli(args)).body.state, "studio_started");
+  assert.deepEqual(f.requests[0].input.metadata.brief, { ...wanBrief, audio: true });
+  assert.equal(JSON.parse(readFileSync(f.receipt)).videoModelId, "happywan");
+  assert.equal((await cli(resume)).body.state, "awaiting_approval");
+  current = state("finished");
+  const ready = (await cli(f.status)).body;
+  assert.equal(ready.state, "preproduction_archived");
+  assert.match(ready.next.join(" "), /render-project\.mts --model happywan/);
+  assert.doesNotMatch(ready.next.join(" "), /--continue/);
+  const blocked = await cli(resume);
+  assert.equal(blocked.code, 2);
+  assert.equal(blocked.body.code, "RENDER_PROJECT_MODEL_HAPPYWAN_REQUIRED");
+  assert.equal(blocked.body.delivered, false);
+  assert.match(blocked.body.next.join(" "), /render-project\.mts --model happywan/);
+  assert.equal(f.requests.filter(r => r.method === "POST").length, 1);
+  assert.equal(existsSync(join(f.root, "film-continuation.json")), false);
 });
 
 test("unsupported, out-of-range, ambiguous and conflicting duration or brief fail before dispatch", async (t) => {

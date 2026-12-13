@@ -125,6 +125,49 @@ for (const [name, alter, reason] of [
   });
 }
 
+function rewriteHandoff(f, alter) {
+  const sheet = JSON.parse(readFileSync(f.shotlistPath));
+  alter(sheet);
+  put(f.shotlistPath, sheet);
+  const output = JSON.parse(readFileSync(f.outputPath));
+  output.cliShotlistSha256 = fileHash(f.shotlistPath);
+  put(f.outputPath, output);
+  f.input.archiveReceipt.outputSha256 = fileHash(f.outputPath);
+  f.input.archive.stages[0].outputSha256 = fileHash(f.outputPath);
+}
+
+for (const [name, alter] of [
+  ["original receipt", f => { f.input.receipt.videoModelId = "happywan"; }],
+  ["legacy brief", f => rewriteHandoff(f, sheet => { sheet.metadata.brief.videoModelId = "happywan"; })],
+  ["legacy G6 modelId", f => rewriteHandoff(f, sheet => { sheet.metadata.modelId = "happywan"; })],
+  ["legacy metadata", f => rewriteHandoff(f, sheet => { sheet.metadata.videoModelId = "happywan"; })],
+  ["legacy original intent", f => rewriteHandoff(f, sheet => { sheet.metadata.customerOriginalIntent = "用 HappyWan 做视频"; })],
+  ["legacy 480p output", f => rewriteHandoff(f, sheet => { sheet.resolution = "480p"; })],
+  ["legacy 480p brief", f => rewriteHandoff(f, sheet => { sheet.metadata.brief.productionRequirements = { ...profile, resolution: "480p" }; })],
+]) {
+  test("HappyWan on " + name + " cannot invoke Ark budget or Film", async t => {
+    const f = fixture(t);
+    alter(f);
+    let budgets = 0;
+    f.input.admission = async () => { budgets++; throw new Error("Ark admission is forbidden"); };
+    await assert.rejects(continueNativeFilm(f.input), { code: "RENDER_PROJECT_MODEL_HAPPYWAN_REQUIRED" });
+    assert.equal(budgets, 0);
+    assert.deepEqual(f.args, []);
+    assert.equal(await readFilmContinuation(f.input), null);
+  });
+}
+
+test("a refreshed handoff switching to HappyWan cannot reach the Ark worker", async t => {
+  const f = fixture(t);
+  f.input.refreshSource = async () => {
+    rewriteHandoff(f, sheet => { sheet.metadata.brief.videoModelId = "happywan"; });
+    return { archive: f.input.archive, production: f.input.production };
+  };
+  await assert.rejects(continueNativeFilm(f.input), { code: "RENDER_PROJECT_MODEL_HAPPYWAN_REQUIRED" });
+  assert.deepEqual(f.args, []);
+  assert.equal(await readFilmContinuation(f.input), null);
+});
+
 test("worker loss preserves unknown dispatch and never launches another worker", async (t) => {
   const f = fixture(t, { loseWorker: true });
   await assert.rejects(continueNativeFilm(f.input), /unknown acknowledgement/u);

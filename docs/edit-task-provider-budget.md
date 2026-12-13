@@ -3,7 +3,7 @@
 使用 [Agent 接入指南](AGENT-CLIENTS.md) 部署本机 Edit。这是隔离验收工具，用于给一项经授权的真实供应商作业留存请求和用量回执。它记录真实用量，但不设置产品自有的默认调用次数、金额、图片数、视频数、任务时长或 45 分钟窗口上限。正式 Studio 审批、供应商自身配额、账户余额和 Film 门禁仍独立生效。
 
 1. 为本轮准备私有目录（`0700`）、唯一任务号和新的账本路径。`--scope` 文件形如 `{"video":{"seconds":10,"ratio":"9:16","resolution":"1080p"},"inlineImageSha256":[]}`。只把本轮批准外发的内联图片原字节 SHA-256 加入清单。范围并不授予外发权。
-2. 在独立网关进程的环境中注入 `WORKLOOM_BUDGET_GATEWAY_TOKEN`（本轮随机值）、`WORKLOOM_BUDGET_DEEPSEEK_API_KEY`、`WORKLOOM_BUDGET_ARK_API_KEY`，再运行：
+2. 只在独立网关进程注入 `WORKLOOM_BUDGET_GATEWAY_TOKEN`（本轮随机值）及 `WORKLOOM_BUDGET_DEEPSEEK_API_KEY`。只有经授权接入方舟媒体时才提供 `WORKLOOM_BUDGET_ARK_API_KEY`。启动命令如下。
 
    ```bash
    node --import tsx scripts/tools/provider-budget-gateway.mts \
@@ -15,7 +15,19 @@
 4. 复核 `reserve` 与 `settle`：先持久化本次完整输入估算加原生 `max_tokens`，原样转发请求，再用供应商真实 usage 结算。`deepseek-flash` 单请求允许输出 `min(393216, 1048576 - 输入估算)`；任务合计按已用加未结算预占持续记账。供应商返回截断或结构无效时由正常模型适配器拒收；已经发生的真实用量仍入账。参见 [DeepSeek 请求契约](https://api-docs.deepseek.com/zh-cn/api/create-chat-completion/) 与 [模型能力](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/)。
 5. 遇到结果未知或进程中断，保留原账本。使用同一任务号、端口和范围恢复，只读回已登记的供应商任务，先对账。不能因为请求超时换账本、换供应商或再次提交。同字节视频请求返回原已登记 ID；未知结果与其他同字节请求会拒绝新提交。
 
-当前默认不设任务级上限。账本持续记录每次完整请求的原生 `max_tokens`、预估预留、供应商真实 usage 和当前累计估算金额；实际费用与余额以供应商账单为准。若调用方确实需要消费控制，必须由上层显式提供并在调用前执行，不能把历史 40/64 次文本、¥120/¥285 文本+媒体、8 次图片、3 次视频、45 秒视频或 45 分钟窗口重新写成默认值。
+## 按本次授权限制支出
+
+默认不设任务级上限。需要限额时，在**网关进程**设置 `WORKLOOM_BUDGET_APPROVED_MICRO_CNY`，值为本次单独批准给该网关的人民币微元数，1 元等于 1,000,000 微元。使用不带前导零的正十进制安全整数。空串、零、负数、小数、科学计数和溢出均拒绝启动。只在客户端设置此变量无法约束网关。其他供应商和其他账本需要独立设限，分配前先从总额扣除给它们预留的金额。
+
+三种策略都在转发前同步检查「已结算金额 + 所有未结算预占 + 本次预占 ≤ 批准金额」，写入账本并同步到磁盘后才发出请求。超过限额返回 HTTP 429 和 `BUDGET_CNY_EXCEEDED`。本次不转发，先读回已有任务。账本不可写或结果未知时冻结新增提交。对已登记视频仍可查询任务结果。相同任务恢复时须保留同一份完整账本、任务号、端口、策略、范围、限额和供应商组合，不能改额、撤额或切换组合。新建空白账本无法追溯以前的支出。
+
+在开启限额的任务中，Flash 按[官方高峰价](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/)计算上界。每百万 token 的缓存未命中输入为 2 元，缓存命中输入为 0.04 元，输出为 8 元。保留业务请求的完整输出窗口。为覆盖本地输入估算误差，预占按「最大输出 × 8 + (1,048,576 − 最大输出) × 2」微元计算。最大输出 393,216 时单次预占 4,456,448 微元。回执到账即释放差额，根据实际用量和可核实的缓存命中量重新计算，向上取整到微元。没有命中明细时按未命中计，明细矛盾时保留预占并冻结。空闲时段账单可能更低。媒体按当前视频规格或图片数量估算，供应商回报超出预占时记录实际用量并冻结。网关只能约束经它转发的提交，实际费用和余额以供应商账单为准。
+
+## 只运行文字前期
+
+省略网关的方舟密钥，在业务进程只设置 `LLM_PROVIDER=deepseek`、`LLM_MODEL=deepseek-flash`、`LLM_BASE_URL`（本机网关根地址）和 `LLM_API_KEY`（本地随机令牌）。网关拒绝图像和视频提交及方舟任务查询，返回 HTTP 403 和 `BUDGET_MEDIA_DISABLED`。不接受内联图片白名单。纯文字模式可按实际计划声明 `{"video":{"seconds":30,"ratio":"16:9","resolution":"480p"},"inlineImageSha256":[]}`。冻结多段作业的 `seconds` 仍按每段秒数填。该范围仅供文字前期使用，不代表媒体已获授权。
+
+启动后用本地令牌回读 `GET /budget/status`。启用限额或纯文字时，账本文件采用 v2，旧网关不能重新打开。状态接口沿用 v1，附加 `journalSchema`、`approvedMicroCny`、`remainingMicroCny` 和 `textOnly`。检查显式额度时读取顶层 `approvedMicroCny`，`caps` 仍描述原策略默认值。纯文字时 `phaseRelays.llm.configured` 为真，`image.configured` 和 `video.configured` 均为假。任何实际值与授权不符时停止。
 
 ## 整片工作流用量
 
@@ -25,6 +37,6 @@
 
 对已单独授权、需要预留逐镜语义复核和渲染资格审核的正式 Studio 作业，在新任务号和新账本上显式使用 `--profile workflow-v2`。该策略启用 Responses 结构化审查能力，不额外设置文本请求次数上限。单请求仍使用同一完整原生窗口。默认 `case`、`workflow` 与 `workflow-v2` 均不设置调用次数、金额或任务时间窗上限；已有旧账本仍按其打开时的历史 header 只读恢复和对账。Film 的正式接续沿用 `workflow`。
 
-仅 `workflow-v2` 的正式 Studio 冻结分段作业可使用受控的 `POST /responses`。场景使用 `workloom_scene_architect` JSON Schema。对采用该场景格式、明确冻结分段且无对白的作业，可以在本次 Studio 进程显式设置 `WORKLOOM_VIDEO_RISK_RESPONSE_FORMAT=json_schema`，使风险工位使用 `workloom_risk_assessor` 的固定 JSON Schema。本机验收网关仅在每镜 10 秒、9:16、1080p 的媒体范围内接受该风险请求。未设置时风险工位沿用原有 Chat 输出。风险工位仍读取同一次已校验场景全文和客户原始材料；本地校验完整正文，后续 G3 独立判断内容是否可执行。仅完整且已计量的无效结果可以使用原有一次纠正机会；未知回执不会触发新的请求。
+仅 `workflow-v2` 的正式 Studio 冻结分段作业可使用受控的 `POST /responses`。场景使用 `workloom_scene_architect` JSON Schema。对采用该场景格式、明确冻结分段且无对白的作业，可以在本次 Studio 进程显式设置 `WORKLOOM_VIDEO_RISK_RESPONSE_FORMAT=json_schema`，使风险工位使用 `workloom_risk_assessor` 的固定 JSON Schema。启用方舟媒体时，网关仅在每镜 10 秒、9:16、1080p 的范围内接受该风险请求。纯文字模式允许以实际声明的前期范围核验同一固定结构。未设置时风险工位沿用原有 Chat 输出。风险工位仍读取同一次已校验场景全文和客户原始材料。本地校验完整正文，后续 G3 独立判断内容是否可执行。仅完整且已计量的无效结果可以使用原有一次纠正机会。未知回执不会触发新的请求。
 
 两种受控 Schema 请求均使用完整输入和 `deepseek-flash` 高档思考，按完整原生窗口核验 `max_output_tokens`。请求为非流式，不传工具、图片或跨轮状态。网关持久化预占后原样转发，按供应商返回的输入、输出和总 token 对账。同一账本同时计算 Chat Completions 和 Responses 调用。计量完整的失败或未完成响应仍结算真实用量。无法核实用量时保留预占并关闭新增提交。参见 [DeepSeek Responses API](https://api-docs.deepseek.com/api/create-response/)。

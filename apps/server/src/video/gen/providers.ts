@@ -13,6 +13,7 @@ import {
   JimengProvider, KlingProvider,
   type GenKind, type GenProvider, type GenRequest, type GenTaskStatus,
 } from "@workloom/base/model-router";
+import { HAPPY_WAN_CREATE, happyWanBase, happyWanConfigured } from "./happywan.js";
 import { ProviderError } from "./types.js";
 import { compileProviderRequest, type CompiledProviderRequest } from "./compiled-request.js";
 import { WhiteboardProvider } from "../whiteboard/provider.js";
@@ -231,8 +232,59 @@ export class MuapiProvider implements GenProvider {
   }
 }
 
+/** Only the official workspace endpoint may receive the key. Query failures are never submission retries. */
+class HappyWanProvider implements GenProvider {
+  readonly providerId = "happywan";
+  readonly kind = "video";
+  constructor(private readonly workspaceId: string, private readonly apiKey: string) {}
+  compiledEndpoint(): string { return happyWanBase(this.workspaceId) + HAPPY_WAN_CREATE; }
+  async healthy(): Promise<boolean> { return happyWanConfigured({ HAPPYWAN_WORKSPACE_ID: this.workspaceId, DASHSCOPE_API_KEY: this.apiKey }); }
+  async submit(req: GenRequest): Promise<{ taskId: string }> {
+    const compiled = compileProviderRequest(this.providerId, req, { workspaceId: this.workspaceId });
+    const response = await fetch(compiled.endpoint, { method: compiled.method, redirect: "error",
+      headers: { "content-type": "application/json", "X-DashScope-Async": "enable", authorization: "Bearer " + this.apiKey },
+      body: compiled.bodyJson, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+    if (!response.ok) throw classify(response.status, "HappyWan");
+    const data = await response.json() as { output?: { task_id?: unknown } };
+    const taskId = data?.output?.task_id;
+    if (typeof taskId !== "string" || !/^[\w-]{1,128}$/.test(taskId)) throw new ProviderError("PROVIDER_FAILED", "HappyWan 未返回有效任务号，禁止重投");
+    return { taskId };
+  }
+  async poll(taskId: string): Promise<{ status: GenTaskStatus; uri?: string; actualUnits?: number; error?: string }> {
+    if (!/^[\w-]{1,128}$/.test(taskId)) throw new Error("HappyWan 任务号无效");
+    const response = await fetch(happyWanBase(this.workspaceId) + "/tasks/" + taskId, { method: "GET", redirect: "error",
+      headers: { authorization: "Bearer " + this.apiKey }, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+    if (!response.ok) throw new Error("HappyWan 查询失败 HTTP " + response.status);
+    const data = await response.json() as {
+      output?: { task_id?: string; task_status?: string; video_url?: string };
+      usage?: { output_video_duration?: number; input_video_duration?: number; SR?: number; fps?: number };
+    };
+    const output = data?.output;
+    if (output?.task_id !== taskId) throw new Error("HappyWan 查询回执与原任务不一致");
+    switch (output.task_status) {
+      case "PENDING": return { status: "submitted" };
+      case "RUNNING": return { status: "running" };
+      case "FAILED": case "CANCELED": return { status: "failed", error: "HappyWan " + output.task_status };
+      case "SUCCEEDED": {
+        const usage = data.usage;
+        const seconds = usage?.output_video_duration;
+        if (typeof output.video_url !== "string" || !output.video_url.startsWith("https://")
+          || typeof seconds !== "number" || !Number.isSafeInteger(seconds) || seconds < 2 || seconds > 45
+          || (usage?.input_video_duration ?? 0) !== 0 || usage?.SR !== 480 || usage.fps !== 24) {
+          throw new Error("HappyWan 成功回执缺少可核实的 480P/24fps 文生视频用量或地址，保留原任务待对账");
+        }
+        const url = new URL(output.video_url);
+        if (url.username || url.password || !url.hostname.endsWith(".aliyuncs.com")) throw new Error("HappyWan 成片地址不可核实");
+        return { status: "succeeded", uri: output.video_url, actualUnits: seconds };
+      }
+      default: throw new Error("HappyWan 查询状态未核实，保留原任务待对账");
+    }
+  }
+}
+
 /** Non-secret submission target from the same instance configuration used by poll(). */
 export function compiledEndpointOfProvider(provider: GenProvider, providerModel: string): string | null {
+  if (provider instanceof HappyWanProvider) return provider.compiledEndpoint();
   if (provider instanceof ArkVideoProvider || provider instanceof ArkImageProvider
     || provider instanceof HiggsfieldProvider || provider instanceof MuapiProvider) {
     return provider.compiledEndpoint(providerModel);
@@ -251,6 +303,9 @@ export interface GenPoolOptions {
 export function buildVideoGenPool(opts: GenPoolOptions = {}): Map<string, GenProvider> {
   const env = opts.env ?? process.env;
   const pool = new Map<string, GenProvider>();
+  if (happyWanConfigured(env)) {
+    pool.set("happywan", new HappyWanProvider(env.HAPPYWAN_WORKSPACE_ID!.trim(), env.DASHSCOPE_API_KEY!.trim()));
+  }
   const arkKey = env.VOLCENGINE_ARK_API_KEY?.trim();
   if (arkKey) {
     pool.set("seedance", new ArkVideoProvider({ apiKey: arkKey, baseUrl: env.SEEDANCE_ENDPOINT?.trim() || undefined }));
@@ -310,14 +365,15 @@ export function videoGenPool(env: NodeJS.ProcessEnv = process.env): Map<string, 
    * 只按密钥拼键会出现"装了 venv，但池子仍是旧的（没有 whiteboard-local）"的假不可用。
    * 同理，talkcraft 引擎由 `TALKCRAFT_ENABLED` 驱动（运行中开闸必须立即生效，不等进程重启）。
    */
-  const key = [
+  const key = JSON.stringify([
+    env.DASHSCOPE_API_KEY, env.HAPPYWAN_WORKSPACE_ID,
     env.VOLCENGINE_ARK_API_KEY, env.HF_API_KEY_ID, env.HF_API_KEY_SECRET, env.MUAPI_API_KEY,
     env.KLING_API_KEY, env.JIMENG_API_KEY,
     env.SEEDANCE_ENDPOINT, env.SEEDREAM_ENDPOINT, env.HF_BASE_URL, env.HF_WEBHOOK_URL,
     env.MUAPI_BASE_URL, env.KLING_ENDPOINT, env.KLING_MODEL, env.JIMENG_ENDPOINT, env.JIMENG_MODEL,
     env.WHITEBOARD_ENABLED, env.WHITEBOARD_ENGINE_DIR, env.WHITEBOARD_PYTHON,
     env.TALKCRAFT_ENABLED, env.TALKCRAFT_ENGINE_DIR,
-  ].join("|");
+  ]);
   if (!singletonPool || singletonPool.key !== key) singletonPool = { key, pool: buildVideoGenPool({ env }) };
   return singletonPool.pool;
 }

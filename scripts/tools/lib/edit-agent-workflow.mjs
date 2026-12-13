@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { parseEditLoopbackApi, withVerifiedEditService } from './edit-service-session.mjs';
+import { HAPPY_WAN_NEXT, HAPPY_WAN_REQUIRED, requiresHappyWanService } from './codex-video-route.mjs';
 
 const ROOT = resolve(import.meta.dirname, '../../..');
 const SCHEMA = 'workloom.edit-agent-workflow/v1';
@@ -196,12 +197,20 @@ async function status(jobId, id, env, root) {
     if (result.state === 'preproduction_archived' && existsSync(join(directory, 'continue-dispatch.json'))) {
       if (existsSync(continuation)) {
         const outcome = read(continuation);
-        return envelope(id, 'continuation_blocked', { jobId, code: outcome.code ?? outcome.errorCode ?? 'EDIT_CONTINUATION_REQUIRES_RECONCILIATION',
-          next: ['Inspect the same job and its native admission error. The adapter will not submit another worker.'] });
+        const code = outcome.code ?? outcome.errorCode ?? 'EDIT_CONTINUATION_REQUIRES_RECONCILIATION';
+        return envelope(id, 'continuation_blocked', { jobId, code,
+          ...(code === HAPPY_WAN_REQUIRED ? { projectId: result.projectId, next: HAPPY_WAN_NEXT }
+            : { next: ['Inspect the same job and its native admission error. The adapter will not submit another worker.'] }) });
       }
       const worker = lifecycle(directory, jobId, 'continue', root);
       return envelope(id, worker.state === 'pending' ? 'film_starting' : 'film_dispatch_unknown', { jobId, code: worker.code,
         next: ['Read the same job and original Film journal; never resubmit an unknown media operation.'] });
+    }
+    if (result.state === 'preproduction_archived' && (requiresHappyWanService(job.input) || requiresHappyWanService(result))) {
+      result.next = HAPPY_WAN_NEXT;
+      if (id === 'edit.video.workflow.continue') {
+        return envelope(id, 'continuation_blocked', { jobId, projectId: result.projectId, code: HAPPY_WAN_REQUIRED, next: HAPPY_WAN_NEXT });
+      }
     }
     return safeOutput(envelope(id, result.state, { ...result, schemaVersion: SCHEMA, capabilityId: id, jobId }), env);
   }
@@ -307,6 +316,7 @@ export async function runEditAgentWorker(jobId, action, { env = process.env, roo
       result = await native(root, ['--intent', job.input.intent, '--brief', brief, '--execute', '--api', job.binding.api,
         '--receipt', join(directory, 'studio-start.json')], env);
     } else if (action === 'continue') {
+      check(!requiresHappyWanService(job.input), HAPPY_WAN_REQUIRED);
       result = await native(root, ['--continue', '--receipt', join(directory, 'studio-start.json')], env);
     } else {
       check(job.action === 'repair', 'EDIT_JOB_INVALID');

@@ -741,6 +741,54 @@
       "availability": "wired",
       "docs": "docs/talkcraft-explainer.md",
       "notes": "口播解说片专用（T-2026-0926-0008）：提示词不是画面内容，而是数据层（shotbook/口播稿）摘要；要求 TALKCRAFT_ENABLED=1 且引擎安装完整+运行时冒烟通过（video.explainer.engine 可查）。商用时须先取得上游作者书面商业授权。"
+    },
+    {
+      "id": "happywan",
+      "name": "HappyWan 标准 · 北京 480P 文生视频",
+      "provider": "happywan",
+      "providerModel": "happywan",
+      "kind": "video",
+      "modes": [
+        "t2v"
+      ],
+      "tier": "L3",
+      "supports": [
+        "duration",
+        "aspectRatio",
+        "resolution",
+        "audio"
+      ],
+      "limits": {
+        "durationSec": {
+          "min": 2,
+          "max": 45,
+          "default": 5
+        },
+        "resolutions": [
+          "480p"
+        ],
+        "aspectRatios": [
+          "16:9",
+          "9:16",
+          "1:1",
+          "4:3",
+          "3:4",
+          "21:9"
+        ],
+        "maxReferenceImages": 0,
+        "maxPromptChars": 25000
+      },
+      "pricing": {
+        "unit": "second",
+        "usd": null,
+        "cny": 0.3,
+        "asOf": "2026-12-13",
+        "note": "北京 480P 纯文本输入，按输出秒数计。https://help.aliyun.com/zh/model-studio/happywan"
+      },
+      "retentionDays": 1,
+      "availability": "wired",
+      "docs": "https://help.aliyun.com/zh/model-studio/happywan-video-generation-api-reference",
+      "notes": "显式选用，北京业务空间，24fps；不作为其他档位的自动备援。"
     }
   ]
 }

@@ -109,3 +109,52 @@ describe("actual local rhythm edit preserves provider sources", () => {
     await expect(executeRhythmSound({ plan: p, file: silent, outputDir: root, ffmpeg: "/missing-ffmpeg", ffprobe })).rejects.toThrow(); expect(readdirSync(root)).toEqual([]);
   });
 });
+
+describe("cumulative frame placement", () => {
+  it("keeps fractional cuts on the same clock through compose and sound without losing a protected ending", async () => {
+    const root = makeRoot();
+    const s = Array.from({ length: 6 }, (_, i) => ({ sourceId: String(i), file: audio }));
+    const p: RhythmPlanInput = {
+      segments: s.map(({ sourceId }) => ({ id: sourceId, sourceId, inSeconds: 0, outSeconds: 0.51 })),
+      soundCues: [{ atSeconds: 2.55, kind: "impact", reason: "last cut" }],
+    };
+    p.segments[0]!.protectedRanges = [{ kind: "speech", reason: "end of word", inSeconds: 0.2, outSeconds: 0.51 }];
+    const result = await execute(p, s, root);
+    expect(result.actualDurationsSeconds[0]).toBe(16 / 30);
+    expect(Math.abs(result.durationSeconds - 3.06)).toBeLessThan(1 / 30);
+    result.cutTimesSeconds.forEach((cut, i) => expect(Math.abs(cut - 0.51 * (i + 1))).toBeLessThan(1 / 30));
+    const file = join(root, "cut.mp4");
+    execFileSync(process.execPath, ["--import", "tsx", "scripts/tools/compose-film.mts", "--clips", result.clips.join(","),
+      "--out", file, "--width", "160", "--height", "90", "--fps", "30", "--color", "none", "--fade", "0"], { timeout: 60_000 });
+    const composed = JSON.parse(readFileSync(join(root, "cut.av-sync.json"), "utf8"));
+    expect(composed.timelineSeconds).toEqual(result.actualDurationsSeconds);
+    expect(composed.retimeFactor).toBe(1);
+    const mixed = await executeRhythmSound({ plan: p, file, outputDir: root, ffmpeg, ffprobe });
+    expect(rhythmMediaFacts(mixed.file, ffprobe).videoFrames).toBe(92);
+  }, 90_000);
+  it("requires speech timing even for a sub-frame audio trim", async () => {
+    const p = plan(), s = sources();
+    p.segments[0]!.inSeconds = 0.01;
+    p.segments[0]!.outSeconds = 4;
+    p.profile = "natural";
+    s[0]!.hasSpeech = true;
+    await expect(execute(p, s)).rejects.toThrow(/RHYTHM_SPEECH_PROTECTION_REQUIRED/);
+  });
+  it("keeps the offset when a cut lands between two 24fps frames and exports at 30fps", async () => {
+    const root = makeRoot(), clip = join(root, "24fps.mp4");
+    execFileSync(ffmpeg, ["-v", "error", "-nostdin", "-n", "-i", audio, "-r", "24", "-c:v", "libx264", "-c:a", "copy", clip], { timeout: 60_000 });
+    const s = Array.from({ length: 6 }, (_, i) => ({ sourceId: String(i), file: clip }));
+    const p: RhythmPlanInput = {
+      segments: s.map(({ sourceId }) => ({ id: sourceId, sourceId, inSeconds: 0.01, outSeconds: 0.82 })),
+      soundCues: [{ atSeconds: 4.05, kind: "impact", reason: "last cut" }],
+    };
+    const result = await execute(p, s, root);
+    expect(result.durationSeconds).toBeCloseTo(146 / 30, 6);
+    expect(JSON.parse(readFileSync(result.reportFile, "utf8")).audit.outputClock.maxDriftSeconds).toBeLessThan(1 / 30);
+  }, 60_000);
+  it("does not issue a sound receipt for an effect past the actual last frame", async () => {
+    const p: RhythmPlanInput = { segments: [{ id: "last", sourceId: "last", inSeconds: 0, outSeconds: 4.02 }],
+      soundCues: [{ atSeconds: 4.01, kind: "impact", reason: "last accent" }] };
+    await expect(executeRhythmSound({ plan: p, file: silent, outputDir: makeRoot(), ffmpeg, ffprobe })).rejects.toThrow(/RHYTHM_SOUND_CUE_INVALID/);
+  });
+});

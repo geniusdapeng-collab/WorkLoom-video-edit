@@ -6,7 +6,8 @@ export interface MarketingPromptOptions {
   /** Visual cast does not imply silence; only an explicit approved audio contract may set this. */
   noDialogue?: boolean;
   aspectRatio?: "16:9" | "9:16" | "1:1" | "4:3";
-  resolution?: "1080p" | "4K";
+  /** Native 480p is admitted only by the explicit HappyWan brief in normalizePrdProductionProfile. */
+  resolution?: "480p" | "1080p" | "4K";
   subtitleMode?: "both" | "burned" | "sidecar" | "none";
   /** Client explicitly restricts visuals to abstract interfaces, code, and diagrams. */
   abstractOnly?: boolean;
@@ -353,8 +354,21 @@ function selectAbstractVisibleTexts(shotId: string, values: string[]): string[] 
   return clean([values[0]]);
 }
 
+// HappyWan 480P is a pixel budget, not a fixed short side. This lookup does not
+// expand the ratios admitted by the production profile.
+// https://help.aliyun.com/zh/model-studio/happywan-video-generation-api-reference
+const HAPPY_WAN_480P_PIXELS = new Map([
+  ["16:9", "854x480"], ["9:16", "480x854"], ["1:1", "640x640"],
+  ["4:3", "752x560"], ["3:4", "560x752"], ["21:9", "992x432"],
+]);
+
 /** Same delivery canvases used by the approved production bridge. */
 export function marketingDeliveryCanvas(resolution: string, aspect: string): string {
+  if (resolution === "480p") {
+    const pixels = HAPPY_WAN_480P_PIXELS.get(aspect);
+    if (!pixels) throw new Error("MARKETING_CANVAS_INVALID: HappyWan 480p 缺少受支持的画幅");
+    return pixels;
+  }
   const sizes: Record<string, [string, string]> = {
     "9:16": ["1080x1920", "2160x3840"], "16:9": ["1920x1080", "3840x2160"],
     "1:1": ["1080x1080", "2160x2160"], "4:3": ["1440x1080", "2880x2160"],
@@ -363,6 +377,9 @@ export function marketingDeliveryCanvas(resolution: string, aspect: string): str
 }
 
 function buildAbstractPromptFields(shotId: string, duration: number, visibleTexts: string[], options: MarketingPromptOptions, sourceText = ""): string[] {
+  if (options.resolution === "480p" && options.frameRate !== 24) {
+    throw new Error("MARKETING_CANVAS_INVALID: HappyWan 480p 须明确指定 24fps");
+  }
   const aspect = options.aspectRatio ?? "9:16";
   const canvas = marketingDeliveryCanvas(options.resolution ?? "4K", aspect);
   const rate = options.frameRate ?? 30;

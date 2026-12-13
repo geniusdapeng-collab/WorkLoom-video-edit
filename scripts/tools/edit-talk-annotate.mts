@@ -21,7 +21,8 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import {
-  looksLikeTalkInsight, normalizeTalkText, type TalkCutPlan, type TalkTranscriptDoc,
+  analysisFromTranscriptDoc, looksLikeTalkInsight, normalizeTalkText, validateTalkCut,
+  type EditTimeline, type TalkCutPlan, type TalkTranscriptDoc,
 } from "../../packages/video-studio/src/edit/index.js";
 
 const REPO_ROOT = resolve(import.meta.dirname ?? process.cwd(), "../..");
@@ -32,37 +33,71 @@ function arg(name: string, fallback = ""): string {
 }
 const abs = (p: string) => (isAbsolute(p) ? p : resolve(REPO_ROOT, p));
 
-interface TimelineSegmentLike {
-  segmentId: string;
-  sourceIn: number;
-  sourceOut: number;
-  masterIn?: number | null;
-  masterOut?: number | null;
-}
+const round = (value: number) => Math.round(value * 1000) / 1000;
 
-interface TimelineLike {
-  segments: TimelineSegmentLike[];
-  target?: { durationSeconds?: number };
-}
-
-const round = (value: number, digits = 3): number => {
-  const factor = 10 ** digits;
-  return Math.round(value * factor) / factor;
-};
-
-/** 源素材时间 → 成片主轨时间（落在保留段内才返回；被删掉的内容不生成点睛） */
-function toMaster(segments: TimelineSegmentLike[], sourceTime: number): number | null {
-  let cursor = 0;
-  for (const segment of segments) {
-    const duration = segment.sourceOut - segment.sourceIn;
-    const masterIn = segment.masterIn ?? cursor;
-    const masterOut = segment.masterOut ?? masterIn + duration;
-    if (sourceTime >= segment.sourceIn - 0.02 && sourceTime <= segment.sourceOut + 0.02) {
-      return round(masterIn + Math.max(0, sourceTime - segment.sourceIn));
-    }
-    cursor = masterOut;
+/** 逐词核对成片。仅引用源稿中连续保留的原文，不让前一段的结束端点命中下一句。 */
+function retainedPhrases(transcript: TalkTranscriptDoc, plan: TalkCutPlan, timeline: EditTimeline) {
+  const source = timeline.sources[0];
+  if (!source || timeline.sources.length !== 1 || source.sha256 !== transcript.asset.sha256
+    || timeline.segments.some(segment => segment.sourceId !== source.sourceId || (segment.speed ?? 1) !== 1)) {
+    throw new Error("时间轴与逐字稿不属于同一条原速口播素材");
   }
-  return null;
+  const cues = timeline.segments.map(segment => {
+    const lines = segment.subtitle?.lines ?? [];
+    return {
+      segmentId: segment.segmentId, sourceStart: segment.sourceIn, sourceEnd: segment.sourceOut,
+      masterStart: segment.masterIn!, masterEnd: segment.masterOut!,
+      lines, text: lines.join(""), emphasis: [],
+    };
+  });
+  const qc = validateTalkCut({ sentences: transcript.sentences, analysis: analysisFromTranscriptDoc(transcript),
+    plan, captions: { cues } });
+  const mismatch = qc.checks.find(check => !check.pass && check.hard && !check.id.startsWith("humanness."));
+  if (mismatch) throw new Error(`时间轴与逐字稿或剪取台账不一致：${mismatch.detail}`);
+
+  type Phrase = { sentenceId: string; text: string; tokens: string[]; start: number; end: number };
+  const phrases: Phrase[] = [];
+  const skipped = new Set<string>();
+  let index = 0;
+  for (const sentence of transcript.sentences) {
+    let current: Phrase | undefined;
+    for (const word of sentence.words) {
+      const start = round(word.start), end = round(word.end);
+      while (index < cues.length && cues[index]!.sourceEnd <= start) index++;
+      const cue = cues[index];
+      if (!cue || start < cue.sourceStart || end > cue.sourceEnd) {
+        current = undefined;
+        skipped.add(sentence.id);
+        continue;
+      }
+      const master = (time: number) => round(cue.masterStart + time - cue.sourceStart);
+      if (!current) {
+        current = { sentenceId: sentence.id, text: "", tokens: [], start: master(start), end: master(end) };
+        phrases.push(current);
+      }
+      current.text += word.text;
+      current.tokens.push(word.text);
+      current.end = master(end);
+    }
+  }
+  return { phrases, skipped: [...skipped], subtitleTexts: new Set(cues.map(cue => normalizeTalkText(cue.text))) };
+}
+
+/** 优先沿完整词界截取。遇到整句一个词的粗粒度稿也不能把 1200 改成 12。 */
+function excerpt({ text, tokens }: { text: string; tokens: string[] }, limit: number): string {
+  const chars = [...normalizeTalkText(text)];
+  if (chars.length <= limit) return chars.join("");
+  let prefix = "", best = "";
+  for (const token of tokens) {
+    prefix += token;
+    const candidate = normalizeTalkText(prefix);
+    if ([...candidate].length > limit) break;
+    if (!/[的和与或但]$/u.test(candidate)) best = candidate;
+  }
+  if (best) limit = [...best].length;
+  const numeric = (i: number) => /[0-9０-９A-Za-z.]/u.test(chars[i] ?? "");
+  if (numeric(limit)) while (limit > 0 && numeric(limit - 1)) limit--;
+  return chars.slice(0, limit).join("");
 }
 
 function main(): void {
@@ -84,84 +119,79 @@ function main(): void {
 
   const transcript = JSON.parse(readFileSync(transcriptFile, "utf8")) as TalkTranscriptDoc;
   const plan = JSON.parse(readFileSync(cutFile, "utf8")) as TalkCutPlan;
-  const timeline = JSON.parse(readFileSync(timelineFile, "utf8")) as TimelineLike;
+  const timeline = JSON.parse(readFileSync(timelineFile, "utf8")) as EditTimeline;
   const platform = arg("--platform", "微信视频号");
   const maxPerMinute = Number(arg("--max-per-minute", "6"));
   const bareSeconds = Number(arg("--bare-seconds", "2"));
-  const totalSeconds = timeline.segments.reduce((sum, segment) => sum + (segment.sourceOut - segment.sourceIn), 0);
-  const allowance = Math.max(1, Math.floor((totalSeconds / 60) * maxPerMinute));
+  if (!Number.isInteger(maxPerMinute) || maxPerMinute < 0 || maxPerMinute > 6) throw new Error("--max-per-minute 需要 0–6 的整数");
+  if (!Number.isFinite(bareSeconds) || bareSeconds < 2) throw new Error("--bare-seconds 必须至少 2 秒");
+  const { phrases, skipped, subtitleTexts } = retainedPhrases(transcript, plan, timeline);
+  const totalSeconds = plan.metrics.keptSeconds;
+  const allowance = Math.floor(totalSeconds * maxPerMinute / 60);
+  const spacing = maxPerMinute ? 60 / maxPerMinute : Infinity;
 
-  /** ① 章节：话题块落在保留段内才生成；标题取块标题（≤14 字） */
   const chapters: Array<{ chapterId: string; title: string; start: number; end: number; blockId: string }> = [];
   for (const block of transcript.blocks) {
-    const start = toMaster(timeline.segments, block.start);
-    const end = toMaster(timeline.segments, Math.max(block.start, block.end - 0.05));
-    if (start === null || end === null || end - start < 3) continue;
-    chapters.push({
-      chapterId: `ch-${String(chapters.length + 1).padStart(2, "0")}`,
-      title: block.title,
-      start,
-      end,
-      blockId: block.id,
-    });
+    const ids = new Set(block.sentenceIds);
+    const retained = phrases.filter(phrase => ids.has(phrase.sentenceId));
+    if (!retained.length) continue;
+    const first = retained[0]!;
+    const start = first.start, end = retained[retained.length - 1]!.end;
+    const title = excerpt(first, 14);
+    if (!title || round(end - start) < 3) continue;
+    chapters.push({ chapterId: `ch-${String(chapters.length + 1).padStart(2, "0")}`, title, start, end, blockId: block.id });
   }
 
-  /** ② 弹幕：金句/数字 → 顶部知识点；其余强语气句 → 滚动氛围（上限内、去重、前 N 秒留白） */
-  const candidates: Array<{ text: string; at: number; mode: "top" | "scroll"; kind: string; reason: string }> = [];
-  for (const sentence of transcript.sentences) {
-    const master = toMaster(timeline.segments, sentence.start);
-    if (master === null || master < bareSeconds) continue;
-    const plain = [...normalizeTalkText(sentence.text)];
-    if (plain.length < 6) continue;
-    const insight = looksLikeTalkInsight(sentence.text);
-    const trimmed = plain.slice(0, 14).join("");
-    candidates.push({
-      text: insight ? trimmed : `${plain.slice(0, 10).join("")}…`,
-      at: master,
-      mode: insight ? "top" : "scroll",
-      kind: insight ? "knowledge" : "ambience",
-      reason: insight ? "含数字/结论锚点：适合顶部知识点弹幕" : "口语节奏句：适合滚动氛围弹幕",
-    });
-  }
+  // 先给金句与数字留位置。再按主轨时间补氛围句，不能把整片配额挤在片头。
+  const candidates = phrases
+    .filter(phrase => phrase.start >= bareSeconds && [...normalizeTalkText(phrase.text)].length >= 6)
+    .map(phrase => ({ ...phrase, insight: looksLikeTalkInsight(phrase.text) }))
+    .sort((a, b) => Number(b.insight) - Number(a.insight) || a.start - b.start);
+  const chosen: Array<{ text: string; at: number; end: number; sentenceId: string; mode: "top" | "scroll" }> = [];
   const seen = new Set<string>();
-  const danmaku = candidates
-    .filter((candidate) => {
-      if (seen.has(candidate.text)) return false;
-      seen.add(candidate.text);
-      /** 与字幕完全一致的整句不发射：弹幕是补充信息，不是复读字幕。 */
-      return !transcript.sentences.some((sentence) => normalizeTalkText(sentence.text) === normalizeTalkText(candidate.text));
-    })
-    .slice(0, allowance)
-    .map((candidate, index) => ({
-      id: `dk-${String(index + 1).padStart(3, "0")}`,
-      at: candidate.at,
-      text: candidate.text,
-      mode: candidate.mode,
-      fontSize: null,
-      color: candidate.mode === "top" ? "#FFE9A8" : "#FFFFFF",
-      kind: candidate.kind,
-      reason: candidate.reason,
-    }));
+  for (const candidate of candidates) {
+    if (chosen.length >= allowance) break;
+    const { start: at, insight, sentenceId } = candidate;
+    // subtitle-bridge 的顶部弹幕停留 4s，滚动至少 7s，短句另留 1s 通过屏边。
+    const end = round(at + (insight ? 4 : 8));
+    if (end > totalSeconds || chosen.some(item => round(Math.abs(item.at - at)) < spacing)) continue;
+    const text = excerpt(candidate, insight ? 14 : 10);
+    if (!text || (insight && !looksLikeTalkInsight(text)) || seen.has(text)
+      || subtitleTexts.has(text) || normalizeTalkText(candidate.text) === text) continue;
+    seen.add(text);
+    chosen.push({ text, at, end, sentenceId, mode: insight ? "top" : "scroll" });
+  }
+  const danmaku = chosen.sort((a, b) => a.at - b.at).map((item, index) => ({
+    ...item,
+    id: `dk-${String(index + 1).padStart(3, "0")}`,
+    fontSize: null,
+    color: item.mode === "top" ? "#FFE9A8" : "#FFFFFF",
+    kind: item.mode === "top" ? "knowledge" : "ambience",
+    reason: item.mode === "top" ? "含数字或结论，保留知识点" : "短口语片段，补充氛围",
+  }));
 
-  /** ③ 贴纸卡：数字卡 / 金句卡——落在保留段内，默认避开字幕带（顶部 12%–28% 区域） */
-  const stickers: Array<Record<string, unknown>> = [];
-  for (const sentence of transcript.sentences) {
-    if (!looksLikeTalkInsight(sentence.text)) continue;
-    const master = toMaster(timeline.segments, sentence.start);
-    if (master === null || master < bareSeconds) continue;
-    const text = [...normalizeTalkText(sentence.text)].slice(0, 18).join("");
-    const kind = /[0-9０-９]/u.test(sentence.text) ? "number" : "quote";
+  const stickers = [];
+  let nextStickerStart = bareSeconds;
+  for (const candidate of candidates) {
+    if (!candidate.insight || stickers.length >= Math.ceil(allowance / 2)) break;
+    const { start, sentenceId } = candidate;
+    // subtitle-bridge.renderSticker 的单卡上限为 3s。另留 0.2s 净空，避免贴纸和弹幕接力闪烁。
+    const end = round(start + 3);
+    const clearAt = round(end + 0.2);
+    if (start < nextStickerStart || clearAt > totalSeconds || chosen.some(item => start < item.end && clearAt > item.at)) continue;
+    const text = excerpt(candidate, 10);
+    if (!looksLikeTalkInsight(text) || seen.has(text)) continue;
+    seen.add(text);
+    const kind = /[0-9０-９]/u.test(text) ? "number" : "quote";
     stickers.push({
       id: `st-${String(stickers.length + 1).padStart(3, "0")}`,
-      kind,
-      text,
-      start: master,
-      end: round(master + 3.2),
+      kind, text, start, end, sentenceId,
       position: kind === "number" ? "top-right" : "top-left",
+      x: kind === "number" ? 0.58 : 0.42, y: 0.2, scale: 0.85,
       avoidSubtitleBand: true,
-      note: "贴纸落顶部安全区，避开字幕带与人脸区；时长 3.2s（够读一遍）",
+      note: "贴纸显示 3s，离场后留白 0.2s。渲染时需复核字幕带与人脸区",
     });
-    if (stickers.length >= Math.max(2, Math.floor(allowance / 2))) break;
+    nextStickerStart = round(start + spacing);
   }
 
   const annotation = {
@@ -172,13 +202,14 @@ function main(): void {
       maxPerMinute,
       allowance,
       bareSeconds,
-      note: "前 2 秒留白（钩子画面干净）· 顶部知识点弹幕与贴纸避开字幕带 · 弹幕文案逐字取自逐字稿",
+      note: `前 ${bareSeconds} 秒不加弹幕和贴纸，按成片时间分配，文案仅用保留的原话`,
     },
     chapters,
     danmaku,
     stickers,
     warnings: [
-      ...(danmaku.length >= allowance ? ["弹幕已达密度上限：更多知识点请做成贴纸或章节，不刷屏"] : []),
+      ...(danmaku.length === 0 ? ["弹幕为空，片长配额不足或没有合适的保留原话"] : []),
+      ...(allowance && danmaku.length >= allowance ? ["弹幕已达密度上限"] : []),
       ...(chapters.length === 0 ? ["未生成章节：话题块都被剪掉了或每块不足 3 秒"] : []),
     ],
   };
@@ -187,6 +218,9 @@ function main(): void {
     inputs: { transcript: transcriptFile, cut: cutFile, timeline: timelineFile },
     outputs: { annotation: join(outDir, "talk-annotation.json"), danmaku: join(outDir, "danmaku.json"), stickers: join(outDir, "stickers.json"), chapters: join(outDir, "chapters.json") },
     counts: { chapters: chapters.length, danmaku: danmaku.length, stickers: stickers.length },
+    excluded: { sentenceIds: skipped, reason: "部分或整句词区间被剪掉，未引用该部分" },
+    densityPerMinute: round(danmaku.length * 60 / totalSeconds),
+    warnings: annotation.warnings,
     generatedAt: new Date().toISOString(),
   };
   writeFileSync(join(outDir, "talk-annotation.json"), `${JSON.stringify(annotation, null, 2)}\n`, "utf8");
@@ -196,6 +230,7 @@ function main(): void {
       time: item.at,
       mode: item.mode,
       color: item.color,
+      colour: item.color,
     })),
     note: "供 pnpm edit:danmaku -- --items danmaku.json 渲染（滚动/顶部混合，2–4 分道）",
   }, null, 2)}\n`, "utf8");

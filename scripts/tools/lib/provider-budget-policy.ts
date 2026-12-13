@@ -38,10 +38,7 @@ export type WorkflowTaskCaps = TaskCaps & {
  * records every reservation and settled gross usage so callers can observe
  * real spend without rejecting a task at a product-owned threshold.
  *
- * A caller that explicitly needs a cap must enforce it outside this default
- * gateway profile. This keeps unknown receipts frozen while removing the
- * former 40/64-call, ¥120/¥285, 8-image, 3-video, 45-second and 45-minute
- * defaults.
+ * Explicit task approvals bind the journal independently of these defaults.
  */
 export const TASK_CAPS: Readonly<TaskCaps> = Object.freeze({
   llmCalls: null,
@@ -64,7 +61,7 @@ export type JsonObject = Record<string, unknown>;
 export type ImageProof = { urlHash: string; width: number; height: number };
 export type Resolution = "720p" | "1080p";
 export type BudgetScope = {
-  video: { seconds: number | null; ratio: string | null; resolution: Resolution | null };
+  video: { seconds: number | null; ratio: string | null; resolution: Resolution | "480p" | null };
   inlineImageSha256: string[];
 };
 export type Claim =
@@ -72,7 +69,7 @@ export type Claim =
   | { kind: "image"; inputImages: number; microCny: number }
   | { kind: "video"; seconds: number; resolution: Resolution; ratio: string; microCny: number };
 export type Settlement =
-  | { kind: "llm"; inputTokens: number; outputTokens: number; microCny: number }
+  | { kind: "llm"; inputTokens: number; outputTokens: number; cachedInputTokens?: number; microCny: number }
   | { kind: "image"; image: ImageProof; microCny: number }
   | { kind: "video"; status: "succeeded" | "failed" | "cancelled" | "expired"; microCny: number };
 
@@ -144,8 +141,47 @@ function imageReference(value: unknown, scope: BudgetScope, known: FindImage): I
 }
 
 // https://api-docs.deepseek.com/zh-cn/quick_start/pricing/
-// Peak cache-miss input ¥2/M and output ¥8/M. Estimate all input at the cache-miss rate.
-export const llmMicroCny = (input: number, output: number): number => input * 2 + output * 8;
+// Peak Flash rates in micro-CNY. A cache hit costs 1/25 of one micro-CNY.
+export const llmMicroCny = (input: number, output: number, cached = 0): number =>
+  (input - cached) * 2 + output * 8 + Math.ceil(cached / 25);
+
+export function normalizeApprovedMicroCny(value: unknown): number | null {
+  if (value === undefined) return null;
+  const amount = typeof value === "string" && /^[1-9]\d*$/u.test(value) ? Number(value) : value;
+  check(safeInteger(amount, 1), "BUDGET_APPROVED_CNY_INVALID", 503);
+  return amount;
+}
+
+// Native tokenization estimates the input. Under a hard approval, allow for
+// every input the provider could bill within its shared context. Output is
+// more expensive, so the worst case occurs at the requested output ceiling.
+export function approvedReservation(claim: Claim): number {
+  if (claim.kind === "llm") {
+    const limits = EDIT_CANONICAL_CASE_BUDGET;
+    check(claim.inputTokens < limits.maxLlmTokens && claim.maxOutputTokens === Math.min(
+      limits.maxLlmOutputTokens, limits.maxLlmTokens - claim.inputTokens), "BUDGET_ILLEGAL_LLM_WINDOW", 422);
+    return llmMicroCny(limits.maxLlmTokens - claim.maxOutputTokens, claim.maxOutputTokens);
+  }
+  return claim.kind === "image" ? imageMicroCny(claim.inputImages, 2_610_001)
+    : videoEstimate(claim.resolution, claim.ratio, claim.seconds);
+}
+
+/** Check receipt fields against the same provider bounds used during settlement. */
+export function matchesSettlement(claim: Claim, usage: Settlement): boolean {
+  if (claim.kind === "llm" && usage.kind === "llm") {
+    return usage.outputTokens <= EDIT_CANONICAL_CASE_BUDGET.maxLlmOutputTokens
+      && usage.inputTokens + usage.outputTokens <= EDIT_CANONICAL_CASE_BUDGET.maxLlmTokens;
+  }
+  if (claim.kind === "image" && usage.kind === "image") {
+    const { width, height } = usage.image;
+    return !!pictureSize(`${width}x${height}`) && usage.microCny === imageMicroCny(claim.inputImages, width * height);
+  }
+  if (claim.kind === "video" && usage.kind === "video") {
+    return usage.status === "succeeded" ? usage.microCny > 0 && usage.microCny % videoMicroCny(claim.resolution, 1) === 0
+      : usage.microCny === 0;
+  }
+  return false;
+}
 
 function workflowTaskCaps(): WorkflowTaskCaps {
   return Object.freeze({
@@ -174,7 +210,7 @@ const ARK_DIMENSIONS: Record<Resolution, Record<string, readonly [number, number
   "1080p": { "16:9": [1920, 1080], "4:3": [1664, 1248], "1:1": [1440, 1440], "3:4": [1248, 1664], "9:16": [1080, 1920], "21:9": [2206, 946] },
 };
 
-export function normalizeBudgetScope(value: unknown = {}): BudgetScope {
+export function normalizeBudgetScope(value: unknown = {}, textOnly = false): BudgetScope {
   fields(value, ["video", "inlineImageSha256"]);
   const video = value.video ?? {};
   fields(video, ["seconds", "ratio", "resolution"]);
@@ -184,9 +220,10 @@ export function normalizeBudgetScope(value: unknown = {}): BudgetScope {
   check(seconds === null || safeInteger(seconds, TASK_CAPS.minVideoSeconds) && seconds <= TASK_CAPS.maxVideoSeconds,
     "BUDGET_SCOPE_INVALID", 503);
   check(ratio === null || typeof ratio === "string" && Object.hasOwn(ARK_DIMENSIONS["1080p"], ratio), "BUDGET_SCOPE_INVALID", 503);
-  check(resolution === null || resolution === "720p" || resolution === "1080p", "BUDGET_SCOPE_INVALID", 503);
+  check(resolution === null || resolution === "720p" || resolution === "1080p" || (textOnly && resolution === "480p"),
+    "BUDGET_SCOPE_INVALID", 503);
   const images = value.inlineImageSha256 ?? [];
-  check(Array.isArray(images) && images.length <= 128 && images.every(safeHash)
+  check(Array.isArray(images) && images.length <= (textOnly ? 0 : 128) && images.every(safeHash)
     && new Set(images).size === images.length, "BUDGET_SCOPE_INVALID", 503);
   return { video: { seconds, ratio, resolution }, inlineImageSha256: [...images].sort() };
 }
@@ -315,7 +352,7 @@ function checkFrozenSceneScope(schema: unknown, scope: BudgetScope): void {
   validateSceneSchemaNode(schema, 0, { nodes: 128 });
 }
 
-async function responsesClaim(body: JsonObject, scope: BudgetScope): Promise<Claim> {
+async function responsesClaim(body: JsonObject, scope: BudgetScope, textOnly: boolean): Promise<Claim> {
   fields(body, ["model", "input", "instructions", "reasoning", "max_output_tokens", "stream", "text"]);
   check(body.model === DEEPSEEK_MODEL && typeof body.input === "string" && body.input.trim()
     && safeInteger(body.max_output_tokens, 1) && body.stream === false);
@@ -333,7 +370,7 @@ async function responsesClaim(body: JsonObject, scope: BudgetScope): Promise<Cla
   check(format.type === "json_schema");
   if (format.name === RISK_RESPONSES_SCHEMA_NAME) {
     const { seconds, ratio, resolution } = scope.video;
-    check(seconds === 10 && ratio === "9:16" && resolution === "1080p"
+    check((textOnly || (seconds === 10 && ratio === "9:16" && resolution === "1080p"))
       && isRiskResponsesJsonSchema({ name: format.name, schema: format.schema }));
   } else {
     check(format.name === "workloom_scene_architect");
@@ -397,36 +434,47 @@ function videoClaim(body: JsonObject, scope: BudgetScope, known: FindImage): Cla
     microCny: videoEstimate(body.resolution, ratio, body.duration) };
 }
 
-export function compileClaim(path: string, body: JsonObject, scope: BudgetScope, known: FindImage): Promise<Claim> | Claim {
+export function compileClaim(path: string, body: JsonObject, scope: BudgetScope, known: FindImage, textOnly = false): Promise<Claim> | Claim {
   if (path === DEEPSEEK_CHAT_PATH) return llmClaim(body, scope, known);
-  if (path === DEEPSEEK_RESPONSES_PATH) return responsesClaim(body, scope);
+  if (path === DEEPSEEK_RESPONSES_PATH) return responsesClaim(body, scope, textOnly);
+  check(!textOnly, "BUDGET_MEDIA_DISABLED", 403);
   if (path === ARK_IMAGE_PATH) return imageClaim(body, scope, known);
   check(path === ARK_VIDEO_PATH);
   return videoClaim(body, scope, known);
 }
 
-function textSettlement(input: unknown, output: unknown, total: unknown): Settlement {
+function textSettlement(input: unknown, output: unknown, total: unknown, cache?: {
+  details: unknown; hit?: unknown; miss?: unknown;
+}): Settlement {
   check(safeInteger(input, 1) && safeInteger(output) && output <= EDIT_CANONICAL_CASE_BUDGET.maxLlmOutputTokens
     && safeInteger(total) && total === input + output && total <= EDIT_CANONICAL_CASE_BUDGET.maxLlmTokens,
   "BUDGET_UPSTREAM_USAGE_UNVERIFIED", 502);
-  return { kind: "llm", inputTokens: input, outputTokens: output, microCny: llmMicroCny(input, output) };
+  const details = cache?.details;
+  const cached = record(details) ? details.cached_tokens : undefined;
+  const hit = cache?.hit === undefined ? (cached === undefined ? 0 : cached) : cache.hit;
+  check(safeInteger(hit) && hit <= input && (cached === undefined || hit === cached)
+    && (cache?.miss === undefined || cache.miss === input - hit), "BUDGET_UPSTREAM_USAGE_UNVERIFIED", 502);
+  return { kind: "llm", inputTokens: input, outputTokens: output, ...(hit ? { cachedInputTokens: hit } : {}),
+    microCny: llmMicroCny(input, output, hit) };
 }
 
-export function responsesSettlement(body: JsonObject): Settlement {
+export function responsesSettlement(body: JsonObject, accountCache = false): Settlement {
   const usage = body.usage;
   check(body.object === "response" && body.model === DEEPSEEK_MODEL && safeTaskId(body.id)
     && oneOf(body.status, ["completed", "incomplete", "failed"]) && Array.isArray(body.output)
     && body.output.every((item: unknown) => record(item) && oneOf(item.type, ["message", "reasoning"]))
     && record(usage) && !Object.hasOwn(usage, "server_tool_use"), "BUDGET_UPSTREAM_USAGE_UNVERIFIED", 502);
-  return textSettlement(usage.input_tokens, usage.output_tokens, usage.total_tokens);
+  return textSettlement(usage.input_tokens, usage.output_tokens, usage.total_tokens,
+    accountCache ? { details: usage.input_tokens_details } : undefined);
 }
 
-export function settlementFor(claim: Claim, body: JsonObject, taskId?: string): Settlement | undefined {
+export function settlementFor(claim: Claim, body: JsonObject, taskId?: string, accountCache = false): Settlement | undefined {
   const usage = record(body.usage) ? body.usage : {};
   if (claim.kind === "llm") {
     check(body.model === DEEPSEEK_MODEL && Array.isArray(body.choices) && body.choices.length === 1,
       "BUDGET_UPSTREAM_USAGE_UNVERIFIED", 502);
-    return textSettlement(usage.prompt_tokens, usage.completion_tokens, usage.total_tokens);
+    return textSettlement(usage.prompt_tokens, usage.completion_tokens, usage.total_tokens, accountCache
+      ? { details: usage.prompt_tokens_details, hit: usage.prompt_cache_hit_tokens, miss: usage.prompt_cache_miss_tokens } : undefined);
   }
   if (claim.kind === "image") {
     const image = Array.isArray(body.data) && body.data.length === 1 ? body.data[0] : undefined;

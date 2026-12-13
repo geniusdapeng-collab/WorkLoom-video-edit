@@ -9,6 +9,7 @@ import { readFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import type { MediaCatalog, MediaKind, MediaModel, MediaMode } from "./types.js";
+import { happyWanConfigured } from "./happywan.js";
 import { whiteboardEngineReady } from "../whiteboard/engine.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -22,6 +23,7 @@ export function defaultCatalogPath(): string {
 
 /** 供应商 → 必需环境变量（全有才算 configured） */
 export const PROVIDER_ENV: Record<string, readonly string[]> = {
+  happywan: ["DASHSCOPE_API_KEY", "HAPPYWAN_WORKSPACE_ID"],
   seedance: ["VOLCENGINE_ARK_API_KEY"],
   seedream: ["VOLCENGINE_ARK_API_KEY"],
   higgsfield: ["HF_API_KEY_ID", "HF_API_KEY_SECRET"],
@@ -42,6 +44,7 @@ export const PROVIDER_ENV: Record<string, readonly string[]> = {
 };
 
 export function providerConfigured(provider: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  if (provider === "happywan") return happyWanConfigured(env);
   if (provider === "whiteboard-local") {
     // 开关型配置："非空即配置"不成立——必须显式置 1 且引擎（venv）真的在
     return (env.WHITEBOARD_ENABLED ?? "0") === "1" && whiteboardEngineReady(env);
@@ -83,6 +86,9 @@ function validate(catalog: unknown, path: string): MediaCatalog {
     ids.add(m.id);
     if (m.availability === "wired" && !PROVIDER_ENV[m.provider]) {
       throw new Error(`模型 ${m.id} 标记 wired 但供应商 ${m.provider} 无适配器环境变量登记（catalog.ts PROVIDER_ENV）`);
+    }
+    if (m.pricing?.cny !== undefined && (!Number.isFinite(m.pricing.cny) || m.pricing.cny < 0 || m.pricing.usd !== null)) {
+      throw new Error(`模型 ${m.id} 的人民币单价非法或包含两种计价币种`);
     }
     if (m.pricing && m.pricing.usd !== null && !(typeof m.pricing.usd === "number" && m.pricing.usd >= 0)) {
       throw new Error(`模型 ${m.id} 报价非法：${String(m.pricing.usd)}`);
@@ -164,9 +170,10 @@ export function findFallbackModels(
   path?: string,
 ): ListedModel[] {
   const tierOrder: Record<string, number> = { L1: 1, L2: 2, L3: 3 };
+  if (primary.provider === "happywan") return [];
   const primaryTier = tierOrder[primary.tier] ?? 2;
   return listModels({ kind: primary.kind, onlyAvailable: true, env }, path)
-    .filter((m) => m.id !== primary.id && m.provider !== primary.provider)
+    .filter((m) => m.provider !== "happywan" && m.id !== primary.id && m.provider !== primary.provider)
     .filter((m) => m.modes.some((mode) => primary.modes.includes(mode)))
     .filter((m) => (tierOrder[m.tier] ?? 2) <= primaryTier)
     .sort((a, b) => (tierOrder[b.tier] ?? 2) - (tierOrder[a.tier] ?? 2))
@@ -183,7 +190,7 @@ export function defaultVideoModelId(env: NodeJS.ProcessEnv = process.env, path?:
   const tierOrder: Record<string, number> = { L1: 1, L2: 2, L3: 3 };
   // 排除本机合成渲染档（render）：它没有"一句话生成"语义，不能被当成默认文生视频模型
   const list = listModels({ kind: "video", onlyAvailable: true, env }, path)
-    .filter((m) => m.modes.some((mode) => mode !== "render"))
+    .filter((m) => m.provider !== "happywan" && m.modes.some((mode) => mode !== "render"))
     .sort((a, b) => (tierOrder[a.tier] ?? 2) - (tierOrder[b.tier] ?? 2));
   const chosen = list[0];
   if (!chosen) {

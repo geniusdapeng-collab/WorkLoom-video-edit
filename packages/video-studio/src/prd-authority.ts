@@ -40,7 +40,7 @@ export interface PrdProductionProfile {
   aspectRatio?: "16:9" | "9:16" | "1:1" | "4:3";
   targetPlatform?: string;
   /** Delivery declaration only; provider/native capability remains a separate preflight. */
-  resolution?: "1080p" | "4K";
+  resolution?: "480p" | "1080p" | "4K";
   frameRate?: 24 | 25 | 30 | 60;
   subtitleMode?: "both" | "burned" | "sidecar" | "none";
   nativeAudio?: boolean;
@@ -110,6 +110,11 @@ export function normalizeExplicitBriefDuration(value: unknown): number | undefin
 export function normalizePrdProductionProfile(metadata: RequirementRecord): PrdProductionProfile {
   const brief = metadata.brief === undefined ? {} : requirementRecord(metadata.brief, "PRD 客户 Brief");
   const explicit = Object.hasOwn(brief, "productionRequirements");
+  const happyWan = brief.videoModelId === "happywan";
+  if (happyWan && (!brief.productionRequirements || [brief.modelId, metadata.modelId, metadata.videoModelId]
+    .some(id => id !== undefined && id !== "happywan"))) {
+    prdFail("PRD_PROFILE_INVALID", "HappyWan 须明确制作规格且不能同时指定另一模型");
+  }
   const production = explicit ? requirementRecord(brief.productionRequirements, "Brief.productionRequirements") : undefined;
   const required = ["resolution", "frameRate", "subtitleMode", "nativeAudio", "openWithCover", "titleCard", "durationToleranceFrames"];
   const keys = [...required, "coverDelivery", "sidecarPolicy", "persistentSubtitleText", "coverIntroSeconds", "speechPolicy",
@@ -127,6 +132,7 @@ export function normalizePrdProductionProfile(metadata: RequirementRecord): PrdP
   const duration = normalizeExplicitBriefDuration(brief.duration);
   if (duration !== undefined) profile.targetDuration = duration;
   const aspect = brief.aspectRatio ?? brief.aspect_ratio;
+  if (happyWan && aspect === undefined) prdFail("PRD_PROFILE_INVALID", "HappyWan 必须明确画幅");
   if (aspect !== undefined) {
     if (typeof aspect !== "string" || !(explicit ? ["16:9", "9:16", "1:1"] : ["16:9", "9:16", "1:1", "4:3"]).includes(aspect)
       || (brief.aspectRatio !== undefined && brief.aspect_ratio !== undefined && brief.aspectRatio !== brief.aspect_ratio)) {
@@ -139,7 +145,8 @@ export function normalizePrdProductionProfile(metadata: RequirementRecord): PrdP
     profile.targetPlatform = platforms[brief.platform]!;
   }
   if (!production) return profile;
-  if (!["1080p", "4K"].includes(String(production.resolution))
+  if ((happyWan ? production.resolution !== "480p" || production.frameRate !== 24
+    : !["1080p", "4K"].includes(String(production.resolution)))
     || ![24, 25, 30, 60].includes(production.frameRate as number)
     || !["both", "burned", "sidecar", "none"].includes(String(production.subtitleMode))
     || ["nativeAudio", "openWithCover", "titleCard"].some(key => typeof production[key] !== "boolean")

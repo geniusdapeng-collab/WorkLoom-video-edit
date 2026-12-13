@@ -8,6 +8,7 @@ import { isDeepStrictEqual } from "node:util";
 import { AI_PRODUCTION_DEFAULT_STAGES } from "./ai-production-defaults.ts";
 import { normalizePrdProductionProfile } from "../../../packages/video-studio/src/prd-authority.ts";
 import { admitFilmBudget, FilmContinuationError, filmRuntimeEnv } from "./codex-video-film-admission.mjs";
+import { HAPPY_WAN_REQUIRED, requiresHappyWanService } from "./codex-video-route.mjs";
 export { FilmContinuationError };
 
 const HASH = /^[a-f0-9]{64}$/u;
@@ -146,6 +147,8 @@ export function verifyStudioHandoff({ archive, production, studio, studioRoot, r
   requireMatch(requestedDuration === undefined || Math.abs(total - requestedDuration) <= 1, "SYSTEM_DURATION_MISMATCH");
   const metadata = shotlist.metadata;
   requireMatch(object(metadata) && typeof metadata.platform === "string" && metadata.platform.trim(), "SYSTEM_PLATFORM_MISSING");
+  // Old start/repair receipts may lack a model. Inspect the digest-bound Studio handoff on both reads.
+  requireMatch(!requiresHappyWanService(studio) && !requiresHappyWanService(shotlist), HAPPY_WAN_REQUIRED);
   const casting = metadata.builtinCharacterSelection;
   requireMatch(casting?.schemaVersion === "workloom.video-character-selection/v1"
     && ["none", "builtin", "custom", "mixed"].includes(casting.mode) && Array.isArray(casting.characters)

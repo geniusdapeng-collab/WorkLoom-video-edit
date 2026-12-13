@@ -76,3 +76,67 @@ describe("source-bound editorial rhythm", () => {
     p.soundCues = [{ atSeconds: 0.5, kind: "impact", reason: "too loud", gainDb: 10 }]; expect(() => rhythmSfxPlacements(p)).toThrow(/RHYTHM_SOUND_PLAN_INVALID/);
   });
 });
+
+describe("cut clock and editorial density", () => {
+  it("checks measured cuts against the beat even when each clip and the film length are in tolerance", () => {
+    const p = plan();
+    p.beatEvidence = { status: "measured", sourceSha256: "a".repeat(64), method: "onsets", beatTimesSeconds: [2.5] };
+    p.segments[1]!.beatIndex = 0;
+    p.beatToleranceSeconds = 0.02;
+    expect(auditRhythmPlan(p).pass).toBe(true);
+    const result = auditRhythmPlan(p, { actualDurationsSeconds: [0.52, 2.02, 2.96] });
+    expect(result.issues).toContainEqual(expect.objectContaining({ code: "RHYTHM_BEAT_MISALIGNED", segmentId: "reveal" }));
+    expect(result).toMatchObject({ status: "failed", outputClock: { cutTimesSeconds: [0.52, 2.54], totalSeconds: 5.5, maxDriftSeconds: 0.04 } });
+    expect(auditRhythmPlan(p, { actualDurationsSeconds: [0.51, 2.01, 2.98] }).pass).toBe(true);
+  });
+  it("cannot claim a cut on the final end or twice on the same beat", () => {
+    const p = plan();
+    p.segments[2]!.beatIndex = 0;
+    expect(codes(p)).toContain("RHYTHM_BEAT_REFERENCE_INVALID");
+    const q: RhythmPlanInput = { segments: [0, 1, 2].map(i => ({ id: String(i), sourceId: "s", inSeconds: 0, outSeconds: 0.1, beatIndex: i < 2 ? 0 : undefined })),
+      beatEvidence: { status: "measured", sourceSha256: "b".repeat(64), method: "onsets", beatTimesSeconds: [0.15] } };
+    expect(codes(q)).toContain("RHYTHM_BEAT_REFERENCE_INVALID");
+  });
+  it("rejects incomplete output evidence, even when a sparse array has the right length", () => {
+    for (const actualDurationsSeconds of [Array<number>(3), [0.5], [0.5, NaN, 3]]) {
+      expect(auditRhythmPlan(plan(), { actualDurationsSeconds })).toMatchObject({
+        pass: false, status: "failed", evidence: { timeline: "declared" }, outputClock: null,
+      });
+    }
+    expect(auditRhythmPlan({ segments: Array(3) }).pass).toBe(false);
+    expect(auditRhythmPlan({ segments: [{ id: "x", sourceId: "s", inSeconds: 0, outSeconds: 1e-7 }] }).pass).toBe(false);
+  });
+  it("flags accumulated drift without vetoing an unanchored edit and protects timed effects", () => {
+    const p = plan(), actualDurationsSeconds = [0.53, 2.03, 3.03];
+    const result = auditRhythmPlan(p, { actualDurationsSeconds });
+    expect(result.pass).toBe(true);
+    expect(result.issues).toContainEqual(expect.objectContaining({ code: "RHYTHM_CLOCK_DRIFT", severity: "advisory" }));
+    p.soundCues = [{ atSeconds: 2.5, kind: "impact", reason: "door shut" }];
+    expect(auditRhythmPlan(p, { actualDurationsSeconds }).pass).toBe(false);
+    p.soundCues[0]!.atSeconds = 5.49;
+    expect(codes(p, { actualDurationsSeconds: [0.5, 2, 2.98] })).toContain("RHYTHM_SOUND_CUE_INVALID");
+  });
+  it("does not use output frame tolerance to cut protected source speech", () => {
+    const p = plan();
+    p.segments[0]!.protectedRanges = [{ inSeconds: 0.99, outSeconds: 1.5, kind: "speech", reason: "first consonant" }];
+    expect(codes(p, { frameToleranceSeconds: 0.2 })).toContain("RHYTHM_PROTECTED_CONTENT_CUT");
+  });
+  it("points to dense runs, stacked details and busy rests without requiring a creative retry", () => {
+    const p: RhythmPlanInput = { profile: "cinematic", segments: [1, 0.9, 0.7, 0.45, 0.6, 2.1].map((duration, i) => ({
+      id: String(i), sourceId: String(i), inSeconds: 0, outSeconds: duration, role: i === 5 ? "breath" : "story",
+    })) };
+    const speech = { inSeconds: 0, outSeconds: 0.8, kind: "speech" as const, reason: "spoken answer" };
+    p.segments[0]!.protectedRanges = [speech, { ...speech, kind: "action", reason: "reveal the answer" }];
+    p.segments[1]!.protectedRanges = [speech, speech];
+    p.segments[5]!.protectedRanges = [speech, speech];
+    const original = structuredClone(p);
+    const result = auditRhythmPlan(p);
+    expect(p).toEqual(original);
+    expect(result.pass).toBe(true);
+    expect(result.issues.map(i => [i.code, i.segmentId, i.severity])).toEqual([
+      ["RHYTHM_STACKED_DETAILS", "0", "advisory"], ["RHYTHM_DENSE_RUN", "3", "advisory"],
+    ]);
+    p.segments[5]!.protectedRanges.push({ ...speech, inSeconds: 0.6, outSeconds: 1.9 });
+    expect(codes(p)).toContain("RHYTHM_BUSY_BREATH");
+  });
+});

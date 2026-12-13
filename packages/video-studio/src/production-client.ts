@@ -49,13 +49,16 @@ export class ProductionClient {
   async request<T>(route: string, input: unknown, method: "GET" | "POST" = "POST"): Promise<T> {
     if (!/^video\.(production|render|gen)\.[A-Za-z]+$/.test(route)) throw new ProductionClientError("ROUTE_INVALID", "Only production service routes are permitted");
     const suffix = method === "GET" ? `?input=${encodeURIComponent(JSON.stringify(input))}` : "";
-    let response: Response;
+    let response: Response, bytes: string;
     try {
       response = await (this.options.fetchImpl ?? fetch)(`${this.url}/trpc/${route}${suffix}`, { method, redirect: "error",
         headers: { "content-type": "application/json", authorization: `Bearer ${this.options.token}` },
         ...(method === "POST" ? { body: JSON.stringify(input) } : {}), signal: AbortSignal.timeout(this.options.timeoutMs ?? 180_000) });
+      bytes = await response.text();
     } catch (error) { throw new ProductionClientError("SERVICE_OUTCOME_UNKNOWN", this.safeError(error)); }
-    const bytes = await response.text();
+    if ([408, 429, 502, 503, 504].includes(response.status)) {
+      throw new ProductionClientError("SERVICE_TEMPORARY", `HTTP ${response.status}`);
+    }
     if (bytes.length > 8_000_000) throw new ProductionClientError("SERVICE_RESPONSE_INVALID", "Response exceeds the complete parsing budget");
     let envelope: unknown;
     try { envelope = JSON.parse(bytes); } catch { throw new ProductionClientError("SERVICE_RESPONSE_INVALID", `HTTP ${response.status}: invalid JSON response`); }
@@ -119,10 +122,17 @@ export async function renderServiceProject(input: {
       sourceAttempt: source.sourceAttempt, promptSha256: shot.promptSha256 })) };
   const persist = async (): Promise<void> => { await input.onProgress?.(structuredClone(result)); };
   // Quote every selected shot before the first review or generation side effect.
+  let totalFen = 0;
   for (const row of result.shots) {
     const quote = await input.client.request<{ allowed: boolean; estimate: { cny: number }; reason?: string }>("video.gen.estimate", { modelId: input.modelId, seconds: row.seconds }, "GET");
     if (quote?.allowed !== true || !Number.isFinite(quote.estimate?.cny) || quote.estimate.cny < 0) throw new ProductionClientError("BUDGET_UNVERIFIED", quote?.reason || "Service estimate is absent or blocked");
-    row.estimatedCny = quote.estimate.cny; result.estimatedCny += quote.estimate.cny;
+    // Service quotes are denominated in fen. Never round a fractional quote down into budget.
+    const fen = Math.round(quote.estimate.cny * 100);
+    if (fen / 100 !== quote.estimate.cny || !Number.isSafeInteger(totalFen + fen)) {
+      throw new ProductionClientError("BUDGET_UNVERIFIED", "Quote must be an exact number of fen");
+    }
+    totalFen += fen;
+    row.estimatedCny = quote.estimate.cny; result.estimatedCny = totalFen / 100;
   }
   if (input.maxEstimatedCny !== undefined && result.estimatedCny > input.maxEstimatedCny) throw new ProductionClientError("BUDGET_EXCEEDED", `Estimate ${result.estimatedCny} exceeds ${input.maxEstimatedCny}`);
   await persist();
@@ -142,10 +152,12 @@ export async function renderServiceProject(input: {
       if (!reply || typeof reply.jobId !== "string" || !reply.jobId || typeof reply.taskId !== "string" || !reply.taskId
         || typeof reply.mock !== "boolean" || reply.durationSec !== shot.durationSec) throw new ProductionClientError("SUBMISSION_RECEIPT_INVALID", "Submission receipt is incomplete or duration changed");
       Object.assign(row, { jobId: reply.jobId, taskId: reply.taskId, mock: reply.mock, status: reply.mock ? "unverified" : "submitted" });
-      if (reply.mock) { row.error = "MOCK_RESULT: no real generation was accepted"; result.status = "unverified"; await persist(); return result; }
+      if (reply.mock) { row.error = "MOCK_RESULT: no real generation was accepted"; result.status = "unverified"; await persist(); break; }
       await persist();
     } catch (error) {
-      row.status = submitting ? "unknown" : "unverified"; row.error = input.client.safeError(error); result.status = "unverified"; await persist(); return result;
+      row.status = submitting ? "unknown" : "unverified"; row.error = input.client.safeError(error); result.status = "unverified";
+      // Stop dispatching, but keep collecting receipts for earlier, accepted shots.
+      await persist(); break;
     }
   }
   const wait = input.wait ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)));
@@ -161,7 +173,12 @@ export async function renderServiceProject(input: {
         const job = matches[0]!;
         if (matches.length !== 1 || job.project_id !== input.projectId || job.script_id !== row.scriptId || job.script_version !== row.scriptVersion || job.task_id !== row.taskId || job.mock !== false) throw new ProductionClientError("JOB_IDENTITY_MISMATCH", "Job receipt does not match the submitted service revision");
         if (job.status === "done") {
-          if (typeof job.asset_id !== "string" || !job.asset_id || typeof job.local_path !== "string" || !job.local_path) throw new ProductionClientError("MEDIA_UNVERIFIED", "Generation has no persisted media receipt");
+          // The server can commit provider success before a failed local download is repaired.
+          if (typeof job.asset_id !== "string" || !job.asset_id || typeof job.local_path !== "string" || !job.local_path) {
+            row.error = "MEDIA_UNVERIFIED: generation has no persisted media receipt";
+            continue;
+          }
+          delete row.error;
           row.status = "done"; row.assetId = job.asset_id; row.localPath = job.local_path; row.resultUrl = typeof job.result_url === "string" ? job.result_url : null;
           row.actualCny = typeof job.actual_cny === "number" && Number.isFinite(job.actual_cny) ? job.actual_cny : null;
         } else if (job.status === "failed") { row.status = "failed"; row.error = "SERVICE_GENERATION_FAILED: inspect the service job receipt before retry"; }
@@ -170,12 +187,15 @@ export async function renderServiceProject(input: {
       }
       await persist();
     } catch (error) {
+      // Only poll and jobs can be repeated here. Never requalify or submit on a transport failure.
+      if (error instanceof ProductionClientError && ["SERVICE_OUTCOME_UNKNOWN", "SERVICE_TEMPORARY"].includes(error.code)
+        && round + 1 < rounds) continue;
       for (const row of result.shots.filter(row => ["submitted", "rendering"].includes(row.status))) { row.status = "unknown"; row.error = input.client.safeError(error); }
       result.status = "unverified"; await persist(); return result;
     }
   }
   const unresolved = result.shots.filter(row => ["submitted", "rendering"].includes(row.status));
-  for (const row of unresolved) { row.status = "unknown"; row.error = "POLL_LIMIT: generation may still be running; inspect its existing job, do not re-submit"; }
+  for (const row of unresolved) { row.status = "unknown"; row.error ??= "POLL_LIMIT: generation may still be running; inspect its existing job, do not re-submit"; }
   result.status = result.shots.every(row => row.status === "done") ? "done" : result.shots.some(row => row.status === "failed") ? "failed" : "unverified";
   await persist(); return result;
 }

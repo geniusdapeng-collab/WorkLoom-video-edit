@@ -5,6 +5,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { continueNativeFilm, FilmContinuationError, readFilmContinuation } from "./lib/codex-video-film.mjs";
+import { HAPPY_WAN_NEXT, HAPPY_WAN_REQUIRED, requiresHappyWanService } from "./lib/codex-video-route.mjs";
 import { fileURLToPath } from "node:url";
 import { parseEditLoopbackApi, WorkflowError, withVerifiedEditService } from "./lib/edit-service-session.mjs";
 import { normalizeExplicitBriefDuration, normalizePrdProductionProfile } from "../../packages/video-studio/src/prd-authority.ts";
@@ -22,12 +23,13 @@ const digestPattern = /^[a-f0-9]{64}$/;
 const shortText = ["title", "product", "category", "audience", "platform", "aspectRatio", "aspect_ratio", "description", "tone", "purpose"];
 const briefFields = new Set([...shortText, "duration", "brand", "productionRequirements", "requirements", "character", "characters",
   "segmentContract", "account", "accountId", "voice", "sound", "audio", "dialogue", "constraints", "references", "assets",
-  "productId", "scenePolicy", "language", "style", "targetAudience", "specialRequirements"]);
+  "productId", "scenePolicy", "language", "style", "targetAudience", "specialRequirements", "videoModelId"]);
 const USAGE = [
   "node --import tsx scripts/tools/codex-video-workflow.mjs --intent '<用户原话>' [--brief <JSON文件>]",
   "同一命令加 --execute --api http://127.0.0.1:PORT --receipt <私有目录中的绝对回执路径>",
   "node --import tsx scripts/tools/codex-video-workflow.mjs --status --receipt <同一回执绝对路径>",
   "node --import tsx scripts/tools/codex-video-workflow.mjs --continue --receipt <同一回执绝对路径>",
+  "HappyWan 纯文本前期须明确 brief.videoModelId=happywan、character=none、480p/24fps 及完整 productionRequirements。渲染走正式服务。",
 ].join("\n");
 
 function check(condition, code) { if (!condition) throw new WorkflowError(code); }
@@ -107,6 +109,24 @@ function explicitSeconds(intent) {
   return values.values().next().value;
 }
 
+function requireTextOnly(intent, brief) {
+  // An omitted cast selects the default portrait in Studio. Text-only requests must explicitly opt out.
+  const code = "HAPPYWAN_TEXT_ONLY_REQUIRED";
+  check(typeof brief.character === "string" && /^(?:none|无|无人|无人物|无角色)$/iu.test(brief.character.trim()), code);
+  check(brief.characters === undefined || Array.isArray(brief.characters) && brief.characters.length === 0, code);
+  const mediaKey = /^(?:references?|assets?|reference(?:image|video|audio)(?:s|urls?)?|portrait(?:s|path|url)?|(?:first|last)frame(?:url|path)?)$/iu;
+  const inspect = value => {
+    if (typeof value === "string") check(!/(?:asset|image):\/\/|data:(?:image|audio|video)\//iu.test(value), code);
+    else if (Array.isArray(value)) value.forEach(inspect);
+    else if (object(value)) for (const [key, item] of Object.entries(value)) {
+      if (mediaKey.test(key.replaceAll(/[_-]/gu, ""))) check(Array.isArray(item) && item.length === 0, code);
+      inspect(item);
+    }
+  };
+  inspect(intent);
+  inspect(brief);
+}
+
 export function buildStudioInput(intent, brief = {}) {
   check(typeof intent === "string" && intent.trim() && intent.length <= 2000 && !/[\0]/u.test(intent), "INTENT_INVALID");
   check(object(brief) && Buffer.byteLength(JSON.stringify(brief)) <= 64 * 1024
@@ -121,6 +141,9 @@ export function buildStudioInput(intent, brief = {}) {
     else check(value === null || typeof value === "boolean" || typeof value === "number" && Number.isFinite(value), "BRIEF_INVALID");
   };
   inspect(brief);
+  const happyWan = brief.videoModelId === "happywan";
+  check(!Object.hasOwn(brief, "videoModelId") || happyWan, "BRIEF_INVALID");
+  check(happyWan || !requiresHappyWanService({ intent, brief }), "HAPPYWAN_EXPLICIT_MODEL_REQUIRED");
   for (const key of shortText) {
     if (Object.hasOwn(brief, key)) check(typeof brief[key] === "string" && brief[key].trim() && brief[key].length <= 16_384 && !brief[key].includes("\0"), "BRIEF_INVALID");
   }
@@ -135,7 +158,14 @@ export function buildStudioInput(intent, brief = {}) {
     check(!Object.hasOwn(brief, "duration") || brief.duration !== null, "BRIEF_INVALID");
     briefSeconds = normalizeExplicitBriefDuration(brief.duration);
     normalizePrdProductionProfile({ brief });
-  } catch { throw new WorkflowError("BRIEF_INVALID"); }
+  } catch { throw new WorkflowError(happyWan ? "HAPPYWAN_PROFILE_INVALID" : "BRIEF_INVALID"); }
+  if (happyWan) {
+    const { nativeAudio } = brief.productionRequirements;
+    check(brief.audio === undefined || brief.audio === nativeAudio, "HAPPYWAN_PROFILE_INVALID");
+    requireTextOnly(intent, brief);
+    // G6 consumes brief.audio while the delivery contract consumes productionRequirements.nativeAudio.
+    brief = { ...brief, audio: nativeAudio };
+  }
   // A complete brief can contain per-scene timings, dialogue timings or product facts.
   // Only a stated total overrides that explicit header; never reinterpret every number as a new target.
   const durationText = intent.normalize("NFKC");
@@ -216,9 +246,11 @@ async function launch(args) {
   check(!configuredToken || configuredToken.length < 16 || !request.includes(configuredToken), "CREDENTIAL_IN_INPUT");
   if (!args["--execute"]) return envelope("plan", { previewOnly: true, requestSha256, durationSeconds, officialEntry: START, input });
   const token = memberToken(), api = args["--api"], path = privateReceiptPath(args["--receipt"]);
-  const marker = envelope("start_unknown", { api, requestSha256, durationSeconds,
+  const happyWan = input.metadata.brief.videoModelId === "happywan";
+  const marker = envelope("start_unknown", { api, requestSha256, durationSeconds, ...(happyWan ? { videoModelId: "happywan" } : {}),
     next: ["从正式 Studio 项目列表和归档核对是否已有登记。禁止因缺回执而重复提交。"] });
   return withVerifiedEditService(api, token, async (call, service) => {
+    if (happyWan) check(service.videoStudio?.deferRender === true, "EDIT_STUDIO_HANDOFF_CONFIGURATION_MISMATCH");
     const configuredStudio = process.env.WORKLOOM_EDIT_STUDIO_ROOT;
     if (configuredStudio !== undefined) {
       let info;
@@ -290,6 +322,7 @@ async function status(args) {
     let archive;
     const result = await readStudioStatus(receipt, token, call, value => { archive = value; });
     if (!args["--continue"] || result.state !== "preproduction_archived") return result;
+    check(!requiresHappyWanService(receipt), HAPPY_WAN_REQUIRED);
     check(sourceCommit, "EDIT_CLEAN_SOURCE_COMMIT_REQUIRED");
     check(service.sourceCommit === sourceCommit, "EDIT_SERVICE_REVISION_MISMATCH");
     const project = { projectId: receipt.projectId };
@@ -341,6 +374,9 @@ async function readStudioStatus(receipt, token, call, observeArchive) {
   const source = matchingArchiveRecord(archive, receipt);
   if (!source || token && source.outputSha256.includes(token)) return envelope("preproduction_source_unverified", { ...current, next: [ARCHIVE, "核对同轮最新前期尝试和档案，不进入付费渲染。"] });
   observeArchive(archive);
+  if (requiresHappyWanService(receipt)) {
+    return envelope("preproduction_archived", { ...current, source, videoModelId: "happywan", next: HAPPY_WAN_NEXT });
+  }
   return envelope("preproduction_archived", { ...current, source,
     next: [PRODUCTION_SHOTS, "--continue --receipt <本次原回执>", "按 " + GUIDE + " 核对本轮渲染授权后继续。"] });
 }
@@ -355,7 +391,8 @@ if (resolve(process.argv[1] ?? "") === fileURLToPath(import.meta.url)) {
       if (["start_unknown", "receipt_persistence_failed", "status_unavailable", "preproduction_source_unverified", "film_dispatch_unknown", "film_interrupted", "delivery_unverified"].includes(result.state)) process.exitCode = 1;
     }
   } catch (error) {
-    console.error(JSON.stringify({ code: error instanceof WorkflowError || error instanceof FilmContinuationError ? error.code : "WORKFLOW_FAILED", delivered: false }));
+    const code = error instanceof WorkflowError || error instanceof FilmContinuationError ? error.code : "WORKFLOW_FAILED";
+    console.error(JSON.stringify({ code, delivered: false, ...(code === HAPPY_WAN_REQUIRED ? { next: HAPPY_WAN_NEXT } : {}) }));
     process.exitCode = 2;
   }
 }
