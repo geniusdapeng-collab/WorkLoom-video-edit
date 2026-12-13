@@ -61,6 +61,26 @@ afterEach(() => {
 });
 
 describe("HappyWan timed pre-G6 writing", () => {
+  it.each([[6, "六秒三段递进，先松后紧。"], [6, "6秒3段递进"], [10, "十秒三段舒展"], [25, "二十五秒三段舒展"],
+    [45, "四十五秒三段递进"]] as const)("retains a matching %s second pacing summary %s", async (seconds, pacing) => {
+    const source = [draft("A", seconds)], a = answer("A", seconds);
+    a.beats.splice(1, 0, { endSec: 3, action: "浪花翻起", camera: "平视" });
+    const { engine } = engineFor({ ...a, pacing });
+    await writeTimedPrompts(source, metadata(seconds), id, root, engine);
+    expect(source[0]!.fields.pacing).toEqual(pacing);
+    expect(source[0]!.duration).toBe(seconds);
+    expect(source[0]!.fields.timeline).toContain("T00:03-00:" + String(seconds).padStart(2, "0"));
+  });
+  it.each(["六秒三段递进", "四秒一段略快", "四秒二段再等三秒", "前四秒二段舒展", "04秒两段平静",
+    "四秒两段", "四秒两段【紧迫】", "四秒两段转到00:04", "四秒二段" + "紧".repeat(260)])(
+    "rejects conflicting or ambiguous pacing summaries %s", async pacing => {
+      const { engine } = engineFor({ ...answer(), pacing });
+      await expect(writeTimedPrompts([draft()], metadata(), id, root, engine)).rejects.toThrow("TEXT_pacing");
+    });
+  it("a matching verbal total never excuses a conflicting beat boundary", async () => {
+    const { engine } = engineFor({ ...answer("开场-a", 3), pacing: "四秒两段紧迫" });
+    await expect(writeTimedPrompts([draft()], metadata(), id, root, engine)).rejects.toThrow("DURATION");
+  });
   it.each(["无人物面部入画", "面部无阴影明亮清晰", "人脸带有高光"])(
     "separates old exposure and competing camera notes from new directions %s", async legacy => {
       const s = draft();
@@ -327,7 +347,8 @@ describe("historical draft inside the native Studio gate loop", () => {
     }
     expect(bodies[1]).toContain("establishedSubjects");
   });
-  it.each(["pin", "extra", "missing", "order", "duplicate", "empty", "asset", "time", "long", "syntax", "duplicate-key", "changed"])(
+  it.each(["pin", "extra", "missing", "order", "duplicate", "empty", "asset", "time", "long", "syntax", "duplicate-key", "changed",
+    "line-separator", "paragraph-separator"])(
     "requires a stable, source-bound, reviewed list before authoring %s", async mode => {
       const { run, cfg, notes, fetchImpl } = withDirection();
       if (mode === "pin") notes.pin += "0";
@@ -336,6 +357,8 @@ describe("historical draft inside the native Studio gate loop", () => {
       if (mode === "order") notes.cuts.reverse();
       if (mode === "duplicate") notes.cuts[1]!.shotId = "S1";
       if (mode === "empty") notes.continuity = " ";
+      if (mode === "line-separator") notes.continuity = "单行\u2028注释";
+      if (mode === "paragraph-separator") notes.cuts[0]!.note = "首段\u2029末段";
       if (mode === "asset") notes.cuts[1]!.note = "image://override";
       if (mode === "time") notes.cuts[0]!.note = "改为20秒";
       if (mode === "long") notes.continuity = "甲".repeat(601);
@@ -385,11 +408,16 @@ describe("historical draft inside the native Studio gate loop", () => {
     expect(source.reports).toEqual(before.reports);
     expect(result.stages?.narrativeRevision).toMatchObject({ audienceProjection: ["emotionTriggers", "contentExpectations"] });
   });
-  it.each(["mismatch", "duplicate", "unbound", "changed"])("refuses ambiguous or changed historical timing %s", async issue => {
+  it.each(["mismatch", "duplicate", "unbound", "changed", "trailing", "gapped", "extra-header", "extra-prd"])(
+    "refuses ambiguous or changed historical timing %s", async issue => {
     const { run, source, cfg, prd, fetchImpl } = staleAudience();
     if (issue === "mismatch") prd.emotionTriggers[0] = "改写";
     if (issue === "duplicate") source.reports.G3_INSIGHT += "\n" + source.reports.G3_INSIGHT;
     if (issue === "unbound") source.reports.G4_PRD = "缺失";
+    if (issue === "trailing") source.reports.G3_INSIGHT = source.reports.G3_INSIGHT.replace("悬念", "悬念\n3. 多余条目");
+    if (issue === "gapped") source.reports.G3_INSIGHT = source.reports.G3_INSIGHT.replace("悬念", "悬念\n\n  3. 多余条目");
+    if (issue === "extra-header") source.reports.G3_INSIGHT += "\n**情绪触发点**\n1. 另一份清单";
+    if (issue === "extra-prd") source.reports.G4_PRD += "\n- **内容期望**：另一份清单";
     if (issue === "changed") cfg.onApproval = async () => {
       prd.emotionTriggers[0] = "改写";
       return { approved: true };

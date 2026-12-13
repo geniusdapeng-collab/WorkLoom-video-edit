@@ -41,7 +41,7 @@ function readDirection(raw: string | undefined, source: NarrativeDraft): CutDire
   if (raw === undefined) return;
   const value = raw.length <= 64_000 ? parseStrictSceneJsonObject(raw) : undefined;
   const text = (v: unknown): v is string => typeof v === "string" && !!v.trim() && v.length <= 600
-    && !/[\p{Cc}【】]|:\/\/|data:|\d+\s*(?:秒|fps|s\b|p\b)|\d+\s*[:：]\s*\d+|[零一二两三四五六七八九十半]\s*秒/iu.test(v);
+    && !/[\p{Cc}\p{Zl}\p{Zp}【】]|:\/\/|data:|\d+\s*(?:秒|fps|s\b|p\b)|\d+\s*[:：]\s*\d+|[零一二两三四五六七八九十半]\s*秒/iu.test(v);
   requireDraft(value && Object.keys(value).length === 3 && typeof value.pin === "string"
     && value.pin === process.env.WORKLOOM_HAPPYWAN_REVISION && text(value.continuity)
     && Array.isArray(value.cuts) && value.cuts.length === source.shots.length, "NOTES");
@@ -86,7 +86,11 @@ export function revisionAudience(stages: Row, originals: NarrativeDraft["reports
       const needle = "\n" + format(before) + "\n";
       const offset = source.indexOf(needle);
       requireDraft(offset >= 0 && offset === source.lastIndexOf(needle), "AUDIENCE_REPORT");
-      reports[gate] = source.slice(1, offset + 1) + format(after) + source.slice(offset + needle.length - 1, -1);
+      const headings = source.split("\n").filter(line => gate === "G3_INSIGHT"
+        ? line.trim() === header : line.trimStart().startsWith(label));
+      const tail = source.slice(offset + needle.length - 1, -1);
+      requireDraft(headings.length === 1 && (gate !== "G3_INSIGHT" || !/^\s*\d+[.)、]/u.test(tail)), "AUDIENCE_REPORT");
+      reports[gate] = source.slice(1, offset + 1) + format(after) + tail;
     }
     changed.push(field);
   }
