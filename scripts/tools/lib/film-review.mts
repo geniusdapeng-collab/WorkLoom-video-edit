@@ -174,6 +174,6 @@ export function composedReviewCuts(receipt: ComposeReceipt, outputSha256: string
 export function offsetReviewCuts(cuts: ReviewCut[], introSeconds: number): ReviewCut[] {
   if (!cuts.length || !Number.isFinite(introSeconds) || introSeconds<0) return [];
   if (introSeconds === 0) return cuts;
-  return [{start:0,end:introSeconds,title:"封面",note:"静音片头"},
+  return [{start:0,end:introSeconds,title:"封面",note:"静音片头",silentIntro:true},
     ...cuts.map(row => ({...row,start:row.start+introSeconds,end:row.end+introSeconds}))];
 }

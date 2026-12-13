@@ -115,11 +115,11 @@ function fixture(t, {
 }
 function run(f, text, env = {}, {
   stages = "compose,subtitle,master", postOnly = false, acceptMotionBaseline = false, brief, platform,
-  coverPlan, coverHero, anchor, style,
+  coverPlan, coverHero, anchor, style, prepend = false, subtitleMode = 'both',
 } = {}) {
   return invoke(['--shots', f.shots, '--project', f.project, '--work-dir', f.work, '--out', f.out, '--keys-file', f.keys,
     '--resolution', f.resolution, '--route-kind', 'narrative', '--stages', stages, '--xfade', '0', '--cut-transition', '',
-    '--subtitle-mode', 'both', '--no-open-with-cover', '--no-title-card', '--no-danmaku', '--no-bgm',
+    '--subtitle-mode', subtitleMode, ...(prepend ? ['--cover-intro-seconds', '0.6'] : ['--no-open-with-cover']), '--no-title-card', '--no-danmaku', '--no-bgm',
     ...(platform === undefined ? [] : ['--platform', platform]),
     ...(coverPlan === undefined ? [] : ['--cover-plan', coverPlan]),
     ...(coverHero === undefined ? [] : ['--cover-hero', coverHero]),
@@ -178,7 +178,7 @@ test('persistent renderer failure or altered proof cannot publish a completion p
   assert.equal(existsSync(join(f.out, 'current.json')), false); originals(f);
 });
 
-test('Film post-only burns and publishes exact persistent text with no dialogue, stale sidecars or provider calls', { timeout: 180000 }, t => {
+test('Film post-only draft retains exact persistent text with no dialogue, stale sidecars or provider calls', { timeout: 180000 }, t => {
   const f = fixture(t, { dialogue: [], hasPriorHistory: false });
   const staleDir = join(f.work, 'post', f.project, 'subtitles');
   mkdirSync(staleDir, { recursive: true });
@@ -190,6 +190,10 @@ test('Film post-only burns and publishes exact persistent text with no dialogue,
   assert.equal(result.status, 0, result.stdout + result.stderr); originals(f);
   const pointer = readJson(join(f.out, 'current.json')), manifest = readJson(pointer.manifest);
   const assFile = manifest.subtitles.compositionAss, proof = manifest.subtitles.persistentText;
+  assert.equal(manifest.coverProof?.mode, 'draft');
+  assert.equal(manifest.publish.completeVideo, false);
+  assert.deepEqual(manifest.publish.recommended, []);
+  assert.equal(sha(manifest.deliverable.path), manifest.deliverable.sha256);
   assert.equal(manifest.subtitles.portableSidecars, 'not-applicable-no-dialogue');
   assert.equal(proof.text, text); assert.equal(proof.readback, true);
   assert.equal(proof.style.alignment, 8);
@@ -532,3 +536,76 @@ test('Film rejects an explicitly requested dialogue soft mux when only persisten
   assert.notEqual(result.status, 0); assert.match(result.stdout + result.stderr, /PERSISTENT_ONLY_MUX_UNSUPPORTED/);
   assert.equal(existsSync(f.out), false); originals(f);
 });
+
+for (const persistent of [false, true]) {
+  test('FilmCoverSubtitle CLI prepends once with ' + (persistent ? 'persistent-only burn and ASS' : 'sidecars and softmux'), { timeout: 180000 }, async t => {
+    const f = fixture(t, { dialogue: persistent ? [] : [{ speaker: '原片人物', text: '第一句对白' }], hasPriorHistory: false });
+    const coverPlan = join(f.root, 'cover-plan.json');
+    writeFileSync(coverPlan, JSON.stringify({
+      headline: '暮色', subline: '夜幕降临', badge: '夜景', layout: 'person-right',
+      background: { shotId: 'S1', atSec: .2, treatment: 'scrim' }, person: { enabled: false, widthRatio: .42 },
+      typography: { fontId: 'source-han-heavy', headlineSizeRatio: .08, sublineSizeRatio: .035,
+        color: '#FFFFFF', accentColor: '#FF3B30', align: 'left' },
+      rationale: '用首镜暗色背景承接白色片名', source: 'llm',
+      copyCandidates: ['暮色', '夜幕低垂', '暗夜', '静夜', '入夜'].map(text => ({
+        text, hookFormula: '场景', fact: '首镜暗色', reason: '呼应首镜', total: 8,
+      })), copySelfCheck: { passed: true, forbiddenExamplesHit: [] },
+    }));
+    const result = run(f, persistent ? '持续标识' : null, {}, {
+      stages: persistent ? 'compose,subtitle,cover,master' : 'compose,subtitle,cover,mux,master',
+      postOnly: true, platform: 'douyin', coverPlan, coverHero: 'subject', prepend: true, subtitleMode: persistent ? 'both' : 'sidecar',
+    });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    originals(f);
+    const pointer = readJson(join(f.out, 'current.json')), manifest = readJson(pointer.manifest), root = pointer.releaseDir;
+    const { assertFilmCoverProof } = await import('./lib/film-cover-proof.mjs');
+    const { inspectGenerationManifest } = await import('./generation-quality.mjs');
+    assert.equal(manifest.coverProof.mode, 'prepend', JSON.stringify(manifest.coverProof));
+    const cover = assertFilmCoverProof({ root, manifest, profile: manifest.coverProfile });
+    assert.equal(cover.introSeconds, .6);
+    assert.equal(cover.coverFrames, 18);
+    assert.equal(manifest.publish.completeVideo, true);
+    const quality = await inspectGenerationManifest({ root, manifest, bins: { ffmpeg: FFMPEG, ffprobe: FFPROBE } });
+    assert.equal(quality.passed, true, JSON.stringify(quality.checks.filter(row => row.hard && !row.ok)));
+    const receipts = manifest.generationQuality.processing.filter(row => row.id === 'cover-intro-subtitles' && row.stage === 'subtitles');
+    assert.equal(receipts.length, 1);
+    const proof = readJson(join(root, receipts[0].path));
+    assert.equal(proof.parameters.request.introSeconds, cover.introSeconds);
+    assert.ok(proof.inputs.some(input => input.sha256 === manifest.deliverable.sha256));
+    const dir = join(root, 'subtitles');
+    const sidecar = readJson(join(dir, f.project + '.subtitle-manifest.json'));
+    assert.equal(sidecar.timeline.introSeconds, cover.introSeconds);
+    for (const file of sidecar.files) {
+      assert.equal(sha(join(dir, file.path)), file.sha256);
+      assert.ok(proof.outputs.some(row => row.sha256 === file.sha256));
+    }
+    const ass = join(dir, f.project + '.zh.ass'), events = parseAssEvents(readFileSync(ass, 'utf8'));
+    if (persistent) {
+      assert.equal(events.length, 1); assert.equal(events[0].style, 'Title');
+      assert.equal(events[0].start, '0:00:00.60'); assert.equal(events[0].end, '0:00:02.00');
+      assert.equal(events[0].text, '持续标识');
+      assert.deepEqual(sidecar.persistentText, manifest.subtitles.persistentText);
+      assert.equal(manifest.subtitles.persistentText.assSha256, sha(ass));
+      assert.equal(manifest.subtitles.compositionAss, ass);
+      assert.deepEqual(sidecar.files.map(file => file.format), ['ass']);
+    } else {
+      const sub = manifest.generationQuality.artifacts.find(row => row.id === 'softsub');
+      const decoded = spawnSync(FFMPEG, ['-v', 'error', '-i', join(root, sub.path), '-map', '0:s:0', '-f', 'srt', '-'],
+        { encoding: 'utf8', timeout: 30000 });
+      assert.equal(decoded.status, 0, decoded.stderr);
+      const srt = readFileSync(join(dir, f.project + '.zh.srt'), 'utf8');
+      const vtt = readFileSync(join(dir, f.project + '.vtt'), 'utf8');
+      const original = readFileSync(join(f.work, 'post', f.project, 'subtitles', f.project + '.zh.srt'), 'utf8');
+      const timing = text => text.match(/\d+:\d+:\d+[,\.]\d+ --> \d+:\d+:\d+[,\.]\d+/u)[0].replaceAll('.', ',');
+      assert.equal(timing(decoded.stdout), timing(srt));
+      assert.equal(timing(vtt), timing(srt));
+      assert.ok(decoded.stdout.includes('第一句对白'));
+      const { parseSrt, assistToSeconds } = await import('../../bundles/ai-video/connectors/subtitle-bridge/core.mjs');
+      const body = parseSrt(original)[0], final = parseSrt(srt)[0];
+      for (const edge of ['start', 'end']) {
+        assert.equal(final[edge], events.find(event => event.style === 'Sub')[edge]);
+        assert.ok(Math.abs(assistToSeconds(final[edge]) - assistToSeconds(body[edge]) - cover.introSeconds) < .0001);
+      }
+    }
+  });
+}

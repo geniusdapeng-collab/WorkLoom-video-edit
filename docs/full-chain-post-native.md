@@ -2,6 +2,10 @@
 
 适用于已取得授权服务的真实原片，需要在本机按原顺序输出单母版的项目。入口为 [full-chain-film.mts](../scripts/tools/full-chain-film.mts) 的独立命令行。固定 Film 工位、云端生成、自动接续和其他交付分辨率沿用原有规则。
 
+## 默认交付和无封面例外
+
+先读[封面设计师与工作台接续流程](ai-video-workbench-guide.md#331-设计封面并在原作业完成后期)。验片、试混和交付用不同目录，保留原件。默认需要设计稿、知识库引用、独立封面和实际入片。只做本地组装同样需要满足这些条件。封面和声音要求取自冻结片单，工具参数无法豁免。用户后续要求改版时，保存单独的后期修订依据、来源摘要和变更范围，保留生成审批原文。
+
 ## 开始前
 
 保留同一次制作的原始片单、Brief、审批及逐镜服务回执。读取原服务的成功记录，逐项核对项目、镜号、任务、素材、脚本版本、授权和文件 SHA-256。仅将逐镜核实的文件复制到独立工作目录 `$WORK/clips/$PROJECT/<shotId>.mp4`。核对复制件与原件字节一致。任何任务状态未知、素材缺失、来源或授权不清时，先回读该任务，禁止凭空补片或另发生成。
@@ -13,12 +17,15 @@ WORKLOOM_FILM_BUDGET_RELAY=1 node --import tsx scripts/tools/full-chain-film.mts
   --shots "$ARCHIVE_SHOTLIST" --brief "$ARCHIVE_BRIEF" --project "$PROJECT" \
   --work-dir "$WORK" --out "$DELIVERY" \
   --assembly-mode post-only --assembly-reason "逐镜服务回执单独留存，缺本项目本地 Film 生成回执" \
-  --stages compose,master --aspect 16:9 --resolution 480p --fps 24 --frame-interp fps \
-  --xfade 0 --native-audio 1 --color-mode preserve --no-title-card --no-open-with-cover \
-  --no-bgm --no-danmaku --no-sfx --no-hook-sfx
+  --stages compose,bgm,cover,master --aspect 16:9 --resolution 480p --fps 24 --frame-interp fps \
+  --cover-platform bilibili --cover-hero subject --cover-plan "$COVER_PLAN" \
+  --cover-title-layer "$COVER_TITLE_LAYER" --cover-intro-seconds 2.5 \
+  --xfade 0 --native-audio 1 --color-mode preserve --no-title-card \
+  --bgm-track "$MUSIC" --bgm-declared-program-mix --bgm-policy keep-all \
+  --no-danmaku --no-sfx --no-hook-sfx
 ```
 
-以上示例按原画幅、原声、硬切交付，不额外请求字幕、片头、调色、配乐或配音。原声仍经合成器编码。实际帧数、时长和画幅要与冻结需求分别核对。纯参数预检可在新的空工作目录加 `--dry-run`，不会证明真实片段合格。
+示例适用于已批准的横版混音，使用有权使用的本地曲目 `$MUSIC`。设计稿 `$COVER_PLAN` 指向首镜第 0 秒，采用无人物卡版式，包含 `$COVER_TITLE_LAYER` 透明 PNG 的 `titleLayerSha256`。首镜按 2.5 秒展示及淡出标题，正片不截短。画布与平台按实际需求指定。只保留原声的任务去掉 bgm 阶段和混音参数，添加 `--no-bgm`。需要静音封面片头时只传设计稿，去掉透明层参数及稿件中的叠层摘要，按实插帧数增加总长。若合同只要求独立图，保留设计稿并使用 `--no-open-with-cover`。实际帧数、时长和画幅要与冻结需求分别核对。纯参数预检可在新的空工作目录加 `--dry-run`，不会证明真实片段合格。
 
 ## 可用条件和失败处理
 
@@ -30,3 +37,8 @@ WORKLOOM_FILM_BUDGET_RELAY=1 node --import tsx scripts/tools/full-chain-film.mts
 离线回归使用 `node --import tsx --test scripts/tools/full-chain-post-native.test.mjs`，覆盖参数、错误分支、尺寸校验和单母版外部来源声明。
 
 交付清单另列出 [逐镜验片页](film-review.md) 和对应 MP4 的摘要。用同目录的网页对照实际切点、画面和原声。
+
+
+## 验收状态
+
+检查同一发布指针的 `coverProof`、`publish.completeVideo`、`publish.recommended` 和 `growth.video.post.quality`。技术检查通过仍可能是封面草稿。不要把 `compose,master` 导出的干净文件当作已入片的成片。未通过封面核验时，保留原片和回执，仅补本地后期。独立组装的来源声明保留在 `assembly` 中，不会因此取得自动生成的来源认证。

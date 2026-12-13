@@ -50,6 +50,7 @@ import { homedir } from "node:os";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import YAML from "yaml";
+import { filmCoverProof } from "./lib/film-cover-proof.mjs";
 import { filmReviewContracts, loadOrCreateFilmAuthorContext, reviewFilmStage, isPostRenderFilmStage, postRenderFilmStageVerdict } from "../../packages/video-studio/src/film-contracts.js";
 import { acceptRenderedShot, findRenderedShotAcceptance, RENDERED_SHOT_ACCEPTANCE_POLICY, type RenderedShotAcceptance } from "../../packages/video-studio/src/rendered-shot-acceptance.js";
 import { buildProducerReviewContract, reviewStage as reviewProducerStage, type ProducerGateOptions } from "../../packages/video-studio/src/producer-gate.js";
@@ -353,6 +354,11 @@ if (COVER_PLATFORM_ARG && !isKnownCoverPlatform(COVER_PLATFORM_ARG)) {
   throw new Error(`--cover-platform 未知平台：${COVER_PLATFORM_ARG}（可选：${COVER_PLATFORM_IDS.join(" / ")}，或中文别名 抖音/快手/小红书/视频号/B站）`);
 }
 const COVER_PLAN_FILE = arg("--cover-plan", "");
+const COVER_TITLE_FILE = arg("--cover-title-layer", "");
+if (flag("--cover-title-layer") && (!COVER_TITLE_FILE || COVER_TITLE_FILE.startsWith("--") || !COVER_PLAN_FILE || flag("--no-open-with-cover"))) {
+  throw new Error("COVER_TITLE_LAYER_REQUIRES_OPENING_AND_PLAN");
+}
+let filmCoverOverlay: { path: string; sha256: string } | null = null;
 /** 封面知识库（cover-kb）注入开关：默认开启（`--no-cover-kb` 关闭，退化为平台化之前的行为） */
 const COVER_KB_ENABLED = !flag("--no-cover-kb");
 const COVER_KB_DIR = resolve(arg("--cover-kb-dir", join(REPO_ROOT, "bundles/ai-video/library/cover-kb")));
@@ -566,6 +572,11 @@ const DANMAKU_ENABLED = resolveAiProductionDanmakuEnabled({
   noDanmaku: flag("--no-danmaku"),
 });
 if (DANMAKU_ENABLED) STAGES.add("danmaku");
+const musicDisabled = flag("--no-bgm") || flag("--no-music");
+if (musicDisabled) {
+  STAGES.delete("bgm");
+  bgmManifestInfo = { layer: "off", declaredOff: true, via: "explicit-opt-out" };
+}
 if (PERSISTENT_SUBTITLE_TEXT && !STAGES.has("subtitle")) throw new Error("PERSISTENT_SUBTITLE_STAGE_REQUIRED: --stages must include subtitle");
 if (PERSISTENT_SUBTITLE_ANCHOR === "bottom-center" && (SOURCE_SIZE.width >= SOURCE_SIZE.height || DANMAKU_ENABLED
   || sourceDocument.shots?.some(shot => dialogueText(shot as ShotCard).trim()))) {
@@ -676,7 +687,7 @@ function pinGenerationSources(files: string[], ids: string[]): void {
 }
 function generationRequirements(hasVariants = false, hasGradedVariants = false): Array<Record<string, unknown>> {
   const requested: Record<string, boolean> = {
-    cover: STAGES.has("cover"), bgm: !flag("--no-bgm") && !flag("--no-music") && (bgmManifestInfo?.layer === "on" || hasVariants),
+    cover: STAGES.has("cover"), bgm: !musicDisabled && (bgmManifestInfo?.layer === "on" || hasVariants),
     subtitles: STAGES.has("subtitle") || STAGES.has("mux"), danmaku: DANMAKU_ENABLED && STAGES.has("danmaku"),
     transitions: true, color: (STAGES.has("color") && COLOR_MODE !== "preserve") || hasGradedVariants, resolution: true,
   };
@@ -952,7 +963,7 @@ function lineageStage(rec: Pick<StageRecord, "stage" | "stepKey" | "evidence">):
 }
 function lineageRecipe(stage: string): Record<string, unknown> {
   const prefixes = stage === "color" ? ["--color-"] : stage === "bgm" ? ["--bgm-"]
-    : stage === "voice" ? ["--narration-", "--speech-"] : stage === "cover" ? ["--cover-", "--theme", "--account", "--no-cover-"]
+    : stage === "voice" ? ["--narration-", "--speech-"] : (stage === "cover" || stage === "cover-intro") ? ["--cover-", "--theme", "--account", "--no-cover-", "--no-open-with-cover"]
     : stage === "compose" ? ["--xfade", "--cut-transition", "--order-policy", "--compose-order", "--reuse-plan"]
     : stage === "subtitle" || stage === "mux" ? ["--subtitle-", "--opening-title", "--no-title-card"]
     : stage === "danmaku" ? ["--danmaku", "--no-danmaku"] : [];
@@ -1516,6 +1527,17 @@ const policyBrief: Record<string, unknown> | null = BRIEF_FILE ? (() => {
 const sourceMetadata = sourceDocument.metadata && typeof sourceDocument.metadata === "object" && !Array.isArray(sourceDocument.metadata)
   ? sourceDocument.metadata as Record<string, unknown>
   : {};
+const frozenBrief = sourceMetadata.brief as { productionRequirements?: Record<string, unknown> } | undefined;
+const coverRequest = frozenBrief?.productionRequirements ?? {};
+// The absence of a stage or a CLI flag is not evidence of a customer opt-out.
+const coverProfile = {
+  openWithCover: coverRequest.openWithCover !== false,
+  coverDelivery: coverRequest.coverDelivery === "none" ? "none" : "standalone",
+  ...(typeof coverRequest.coverIntroSeconds === "number" ? { coverIntroSeconds: coverRequest.coverIntroSeconds } : {}),
+};
+if (COVER_TITLE_FILE && (!STAGES.has("cover") || !coverProfile.openWithCover || COVER_INTRO_SECONDS <= 0)) {
+  throw new Error("COVER_TITLE_LAYER_NOT_REQUESTED");
+}
 const PRODUCTION_INTENT: ProductionIntentContract = deriveProductionIntentContract({
   rawIntent: sourceMetadata.customerOriginalIntent,
   brief: policyBrief,
@@ -6150,7 +6172,7 @@ if (STAGES.has("color") && COLOR_MODE !== "preserve" && existsSync(master)) {
   }
   danmakuOut = colored;
 }
-let scored = STAGES.has("bgm") ? danmakuOut : preferDownstream(join(POST_DIR, "master-scored.mp4"), danmakuOut, "bgm");
+let scored = musicDisabled || STAGES.has("bgm") ? danmakuOut : preferDownstream(join(POST_DIR, "master-scored.mp4"), danmakuOut, "bgm");
 if (STAGES.has("bgm") && existsSync(danmakuOut)) {
   rememberInputs("bgm", [danmakuOut]);
   const started = Date.now();
@@ -6355,7 +6377,9 @@ if (STAGES.has("sfx") && !flag("--no-sfx") && sourceDocument.rhythmPlan !== unde
 
 if (STAGES.has("cover") && existsSync(colored)) {
   const coverSource = master;
-  rememberInputs("cover", [coverSource]);
+  const designSha256 = COVER_PLAN_FILE ? sha256FileSync(abs(COVER_PLAN_FILE)) : null;
+  rememberInputs("cover", [coverSource, ...(COVER_PLAN_FILE ? [abs(COVER_PLAN_FILE)] : []),
+    ...(COVER_TITLE_FILE ? [abs(COVER_TITLE_FILE)] : [])]);
   const started = Date.now();
   const platform = arg("--platform", "抖音/快手");
   /**
@@ -6527,6 +6551,16 @@ if (STAGES.has("cover") && existsSync(colored)) {
     : plannedHeroShot;
   const designVia = COVER_PLAN_FILE ? "cover-designer" : "deterministic-request";
   const designNote = plan.rationale;
+  if (COVER_PLAN_FILE && designSha256 !== sha256FileSync(abs(COVER_PLAN_FILE))) throw new Error("COVER_PLAN_CHANGED");
+  if (!COVER_TITLE_FILE && Object.hasOwn(plan, "titleLayerSha256")) throw new Error("COVER_TITLE_LAYER_MISSING");
+  if (COVER_TITLE_FILE) {
+    const path = abs(COVER_TITLE_FILE), sha256 = sha256FileSync(path);
+    const pinned = (plan as typeof plan & { titleLayerSha256?: string }).titleLayerSha256;
+    if (sha256 !== pinned || bgShot.shotId !== shots[0]?.shotId || plan.background.atSec !== 0 || plan.person.enabled) {
+      throw new Error("COVER_TITLE_LAYER_NOT_BOUND_TO_OPENING");
+    }
+    filmCoverOverlay = { path, sha256 };
+  }
   const bgPick = { atSec: plan.background.atSec };
   /**
    * 小图层（次要画面）与几何——必须在 `bgShot` 定稿**之后**再定：
@@ -6766,7 +6800,15 @@ if (STAGES.has("cover") && existsSync(colored)) {
         + `:x=${plan.typography.align === "center" ? "(w-text_w)/2" : String(left + 4)}:y=${cursorY}`
     );
   }
-  run(FFMPEG, ["-y", "-i", bgPerson, "-vf", textFilters.join(","), "-frames:v", "1", coverPng]);
+  if (filmCoverOverlay) {
+    // The still and the opening use the very same title layer. Do not draw a
+    // second title, decoration bar or portrait on top of a submitted design.
+    run(FFMPEG, ["-y", "-i", bgFrameA, "-f", "png_pipe", "-i", filmCoverOverlay.path, "-filter_complex",
+      `[0:v]scale=${CW}:${CH}:flags=lanczos,setsar=1[base];[1:v]scale=${CW}:${CH}:flags=lanczos,format=rgba,setsar=1[type];`
+        + "[base][type]overlay=format=rgb,format=rgb24", "-frames:v", "1", coverPng]);
+  } else {
+    run(FFMPEG, ["-y", "-i", bgPerson, "-vf", textFilters.join(","), "-frames:v", "1", coverPng]);
+  }
   const coverInfo = probe(coverPng);
   const checks = [
     { id: "cover-produced", pass: existsSync(coverPng) && Number(coverInfo.bytes) > 0, hard: true, detail: "实际 PNG 文件已产出" },
@@ -6781,7 +6823,7 @@ if (STAGES.has("cover") && existsSync(colored)) {
   const coverApproved = checks.every((check) => check.pass) && verdict.approved;
   record({ stage: "cover", shotId: null, invoked: true, ok: coverApproved, cached: false,
     degraded: false, attempt: 1, ms: Date.now() - started, artifact: coverApproved ? coverPng : null,
-    evidence: { designVia, plan, designRaw: designNote, designFile: COVER_PLAN_FILE ? abs(COVER_PLAN_FILE) : null,
+    evidence: { designVia, designSha256, plan, designRaw: designNote, designFile: COVER_PLAN_FILE ? abs(COVER_PLAN_FILE) : null,
       copyCandidates: (plan as unknown as Record<string, unknown>).copyCandidates ?? null,
       copySelfCheck: (plan as unknown as Record<string, unknown>).copySelfCheck ?? null,
       qualityReviewed: false, qualityScore: null,
@@ -6795,52 +6837,35 @@ if (STAGES.has("cover") && existsSync(colored)) {
       person: { shotId: insetEnabled ? insetShot?.shotId ?? null : null, card: { x: cardX, y: cardY, w: cardW, h: cardH } }, checks },
     verdict });
   if (!coverApproved) throw new Error("COVER_PROCESSING_FAILED: requested canvas/output not produced");
-  /**
-   * **封面合成进成片**（2026-09-26 产品所有者点名："封面也没合成进去，还是黑色的"）：
-   * 早先封面只是旁边一个 PNG，成片片头是一张黑底标题卡——现在把封面做成 1.2s 开场卡
-   * （轻微推近，避免"完全静止"）再接正片，输出 `<项目>-with-cover.mp4`。
-   * 用 `--no-open-with-cover` 可关掉（平台若要求纯正片版本）。
-   */
-  if (coverApproved && COVER_INTRO_SECONDS > 0 && !flag("--no-open-with-cover") && existsSync(coverPng) && existsSync(scored)) {
-    rememberInputs("cover-intro", [scored, coverPng]);
+  // A reviewed title layer replaces the standalone card. The downstream
+  // review and master clocks only move when we actually prepend frames.
+  if (coverApproved && coverProfile.openWithCover && COVER_INTRO_SECONDS > 0 && !flag("--no-open-with-cover")) {
+    rememberInputs("cover-intro", [scored, coverPng, ...(filmCoverOverlay ? [filmCoverOverlay.path] : [])]);
     try {
+      const { burnFilmCover } = await import("./lib/film-cover-burn.mts");
       const card = join(coverDir, "cover-card.mp4");
-      const oversampleWidth = Math.round(OUTPUT_SIZE.width * 1.1 / 2) * 2;
-      const oversampleHeight = Math.round(OUTPUT_SIZE.height * 1.1 / 2) * 2;
-      run(FFMPEG, ["-y", "-loop", "1", "-t", String(COVER_INTRO_SECONDS), "-i", coverPng,
-        "-f", "lavfi", "-t", String(COVER_INTRO_SECONDS), "-i", "anullsrc=r=48000:cl=stereo",
-        "-vf", `scale=${oversampleWidth}:${oversampleHeight}:force_original_aspect_ratio=increase,`
-          + `crop=${oversampleWidth}:${oversampleHeight},zoompan=z='1.0+0.06*on/${Math.max(1, Math.round(COVER_INTRO_SECONDS * FPS))}'`
-          + `:d=1:s=${OUTPUT_SIZE.width}x${OUTPUT_SIZE.height}:fps=${FPS},format=yuv420p`,
-        "-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-preset", "medium", "-crf", "18",
-        "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k", "-shortest", card]);
-      const cardInfo = probe(card);
-      if (Number(cardInfo.width) !== OUTPUT_SIZE.width || Number(cardInfo.height) !== OUTPUT_SIZE.height) {
-        throw new Error(`封面卡尺寸 ${cardInfo.width}x${cardInfo.height}，要求 ${OUTPUT_SIZE.width}x${OUTPUT_SIZE.height}`);
-      }
       const withCover = join(OUT_DIR, `${PROJECT}-with-cover.mp4`);
-      run(FFMPEG, ["-y", "-i", card, "-i", scored,
-        "-filter_complex", "[0:v][0:a][1:v][1:a]concat=n=2:v=1:a=1[v][a]",
-        "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-preset", "medium", "-crf", "18",
-        "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", withCover]);
-      const withCoverInfo = probe(withCover);
-      if (Number(withCoverInfo.width) !== OUTPUT_SIZE.width || Number(withCoverInfo.height) !== OUTPUT_SIZE.height) {
-        throw new Error(`片头合成尺寸 ${withCoverInfo.width}x${withCoverInfo.height}，要求 ${OUTPUT_SIZE.width}x${OUTPUT_SIZE.height}`);
-      }
-      reviewMasterIntro = Number(cardInfo.videoDuration ?? cardInfo.duration ?? COVER_INTRO_SECONDS);
+      const applied = burnFilmCover({
+        ffmpeg: FFMPEG, ffprobe: FFPROBE, source: scored, output: withCover, cover: coverPng, card,
+        width: OUTPUT_SIZE.width, height: OUTPUT_SIZE.height, fps: FPS, seconds: COVER_INTRO_SECONDS,
+        alreadyApplied: reviewMasterIntro > 0 || scored === withCover,
+        ...(filmCoverOverlay ? { mode: "overlay", titleLayer: filmCoverOverlay } : { mode: "prepend", zoom: true }),
+      });
+      reviewMasterIntro = applied.introSeconds;
       scored = withCover;
-      expectedMasterSeconds = Number(withCoverInfo.duration ?? expectedMasterSeconds + COVER_INTRO_SECONDS);
-      log(`  ⇢ 封面已合成进片头：${withCover}（封面卡 ${COVER_INTRO_SECONDS.toFixed(2)}s + 正片，总时长 ${Number(probe(withCover).duration ?? 0).toFixed(2)}s）`);
+      expectedMasterSeconds += applied.introSeconds;
+      const note = applied.mode === "overlay"
+        ? `原片前 ${applied.coverFrames} 帧叠加封面标题，末 ${applied.fadeFrames} 帧淡出，保留原声与片长`
+        : `静音封面片头 ${applied.coverFrames} 帧（${applied.introSeconds.toFixed(3)}s）后接正片`;
+      log(`  ⇢ ${note}，总时长 ${applied.durationSec.toFixed(3)}s：${withCover}`);
       record({
         stage: "cover-intro", shotId: null, invoked: true, ok: true, cached: false, degraded: false, attempt: 1, ms: 0,
         artifact: withCover,
         evidence: {
-          coverPng, card, withCover,
-          durationSec: Number(probe(withCover).duration ?? 0),
-          introSeconds: COVER_INTRO_SECONDS,
-          introAudio: "silent",
-          note: `封面卡 ${COVER_INTRO_SECONDS.toFixed(2)}s（轻微推近）+ 正片；封面不再只是旁挂 PNG`
-        }, verdict: null, note: "封面合成进成片片头"
+          coverPng, withCover, ...applied,
+          ...(filmCoverOverlay ? { titleLayerSha256: filmCoverOverlay.sha256 } : { card }),
+          introAudio: applied.mode === "overlay" ? "original" : "silent", note,
+        }, verdict: null, note,
       });
     } catch (error) {
       log(`  ⚠ 封面合成进成片失败：${error instanceof Error ? error.message.slice(0, 160) : String(error)}`);
@@ -6866,6 +6891,13 @@ if (!subtitleSidecar && SUBTITLE_MODE !== "burn" && stageApproved("subtitle")) {
     const timelineOk = doc.checks?.some((check) => check.kind === "timeline_readback" && check.ok === true) === true;
     if (timelineOk) subtitleSidecar = { dir: sidecarDir, srt, ass, manifest, timelineOk };
   }
+}
+if (subtitleSidecar && reviewMasterIntro > 0 && !DRY_RUN) {
+  const { offsetFilmSubtitles } = await import("./lib/film-cover-subtitles.mjs");
+  const shifted = offsetFilmSubtitles({ sidecar: subtitleSidecar, introSeconds: reviewMasterIntro,
+    master: scored, quality: generationQuality });
+  subtitleSidecar = shifted.sidecar;
+  if (shifted.persistentText) persistentSubtitleProof = shifted.persistentText;
 }
 let softsubFile: string | null = null;
 if (STAGES.has("mux") && subtitleSidecar?.srt && existsSync(scored) && !DRY_RUN) {
@@ -7040,9 +7072,15 @@ if (STAGES.has("master") && !STAGES.has("deliver") && !DRY_RUN) {
   const {files:reviewFiles, review} = await stageFilmReviews(deliverablePath);
   const content = [...new Set([...media.filter(file => file.startsWith(OUT_DIR + sep)), ...sidecars, ...accepted.files, ...reviewFiles])];
   const manifestFile = join(OUT_DIR, `${PROJECT}-delivery-manifest.json`);
+  const coverProof = filmCoverProof({ root: OUT_DIR, quality: accepted.manifest, profile: coverProfile, shotlistSha256: sourceFileHash });
+  const ready = coverProof.mode !== "draft";
   const manifest = { schemaVersion: "workloom.generation-delivery/v1", projectId: PROJECT, scope: "master",
+    coverProfile, coverProof, publish: { completeVideo: ready, recommended: ready ? [{
+      file: relative(OUT_DIR, deliverablePath), sha256: sha256FileSync(deliverablePath), completeVideo: true,
+      durationSec: Number(probe(deliverablePath).duration), coverSha256: "coverSha256" in coverProof ? coverProof.coverSha256 : null,
+    }] : [] },
     review,
-    masterOnly: true, deliveryPolicy: "single-master", variants: [], sourceShotlistSha256: sourceFileHash,
+    masterOnly: true, deliveryPolicy: "single-master", bgm: bgmManifestInfo, variants: [], sourceShotlistSha256: sourceFileHash,
     ...(NATIVE_480P_ASSEMBLY ? { assembly: { mode: "post-only", reason: POST_ONLY_REASON, shotReceiptsMissing: postOnlyMissingReceipts } } : {}),
     productionIntent: {
       schemaVersion: PRODUCTION_INTENT.schemaVersion,
@@ -7061,7 +7099,8 @@ if (STAGES.has("master") && !STAGES.has("deliver") && !DRY_RUN) {
   const published = await publishUhdDelivery({ stagingDir: OUT_DIR, publicRoot: PUBLIC_OUT_DIR, releaseId: RUN_ID,
     assets: [...content, manifestFile].map(file => relative(OUT_DIR, file)), manifestName: basename(manifestFile), approved: accepted.report.passed,
     masterOnly: true, qualityRequired: true, bins: { ffmpeg: FFMPEG, ffprobe: FFPROBE } });
-  log(`✅ 当前原生母版及技术验收已原子发布：${published.releaseDir}（${published.files} 个文件）`);
+  log(ready ? `✅ 当前原生母版及技术验收已原子发布：${published.releaseDir}（${published.files} 个文件）`
+    : `封面交付证据不足，仅保存后期草稿：${"reason" in coverProof ? coverProof.reason : "FILM_COVER_DESIGN_UNVERIFIED"}，请在原任务补齐设计稿和片头。`);
 }
 
 /* ---------- ⑫ 多风格交付包（step_key: deliver，gate G-DLV1：变体雷同一票否决） ---------- */
@@ -7091,14 +7130,14 @@ if (STAGES.has("deliver") && !DRY_RUN && (QUALITY !== "uhd" || masterApprovedFor
    * 配乐层是否可用：见 bgm 环节的"声明关闭"记录（无签章分轨引用 → bgm_layer=false）。
    * 关掉时变体不再尝试混音（工位必然拒收），三轴判据降为"调色+封面"两轴（证据仍留痕）。
    */
-  const bgmLayerOff = records.some((row) => row.stage === "bgm" && (row.evidence as { applicable?: unknown }).applicable === false);
+  const bgmLayerOff = musicDisabled || records.some((row) => row.stage === "bgm" && (row.evidence as { applicable?: unknown }).applicable === false);
   const variantManifest: Array<{
     id: string; label: string; path: string; sha256: string; note: string; gradeProfile: string | null; gradeIntensity?: number; gradeLut?: string | null; colorSourceSha256?: string; colorDecision?: ContentColorDecision;
     width: number; height: number;
     cover?: { path: string; sha256: string } | null;
     bgm?: { track: string; sha256: string; measuredBpm?: number; gridErrorMs?: number } | null;
     complete?: {
-      path: string; sha256: string; durationSec: number; introSeconds: number; introAudio: "silent";
+      path: string; sha256: string; durationSec: number; introSeconds: number; introAudio: "silent" | "original";
       coverPath: string; coverSha256: string; sourcePath: string; sourceSha256: string;
     } | null;
   }> = [];
@@ -7220,7 +7259,11 @@ if (STAGES.has("deliver") && !DRY_RUN && (QUALITY !== "uhd" || masterApprovedFor
    * variant and its cover as separate quality-chain inputs, then emit a stable
    * variants/<id>/<id>.cover.mp4 rather than leaving a work-directory derivative.
    */
-  if (COVER_INTRO_SECONDS > 0) {
+  // An explicit, frozen exception applies to every cut. Legacy CLI jobs
+  // without a contract may still ask for a clean master and covered variants.
+  const separateOnly = coverRequest.openWithCover === false;
+  const makeOpenings = !separateOnly && COVER_INTRO_SECONDS > 0;
+  if (makeOpenings) {
     const completeWork = join(OUT_DIR, "work", "complete-cover-videos");
     mkdirSync(completeWork, { recursive: true });
     for (const variant of variantManifest) {
@@ -7236,37 +7279,20 @@ if (STAGES.has("deliver") && !DRY_RUN && (QUALITY !== "uhd" || masterApprovedFor
       const intro = join(completeWork, `${variant.id}-intro.mp4`);
       const complete = canonicalCoverIntroPath(OUT_DIR, variant.id, "");
       mkdirSync(dirname(complete), { recursive: true });
-      const hasAudio = sourceInfo.hasAudio === true;
-      const introArgs = [
-        "-hide_banner", "-loglevel", "error", "-y",
-        "-loop", "1", "-i", cover,
-        ...(hasAudio ? ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"] : []),
-        "-filter_complex", hasAudio
-          ? `[0:v]scale=${width}:${height},fps=${sourceFps},format=yuv420p[v];[1:a]atrim=0:${COVER_INTRO_SECONDS},asetpts=PTS-STARTPTS[a]`
-          : `[0:v]scale=${width}:${height},fps=${sourceFps},format=yuv420p[v]`,
-        "-map", "[v]",
-        ...(hasAudio ? ["-map", "[a]", "-c:a", "aac", "-ar", "48000", "-ac", "2"] : ["-an"]),
-        "-c:v", "libx264", "-preset", "medium", "-crf", "16",
-        "-t", String(COVER_INTRO_SECONDS), "-movflags", "+faststart", intro,
-      ];
-      run(FFMPEG, introArgs);
-      const listFile = join(completeWork, `${variant.id}-concat.txt`);
-      writeFileSync(listFile, `file '${intro.replace(/'/gu, "'\\''")}'\nfile '${source.replace(/'/gu, "'\\''")}'\n`, "utf8");
-      run(FFMPEG, ["-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i", listFile,
-        "-c", "copy", "-movflags", "+faststart", complete]);
-      const info = probe(complete);
-      if (info.error || Number(info.width) !== width || Number(info.height) !== height) {
-        throw new Error(`COMPLETE_VIDEO_INVALID: ${variant.id}: ${String(info.error ?? `${info.width}x${info.height}`)}`);
-      }
-      if (Number(info.duration) <= Number(sourceInfo.duration)) {
-        throw new Error(`COMPLETE_VIDEO_DURATION_INVALID: ${variant.id}`);
-      }
+      const { burnFilmCover } = await import("./lib/film-cover-burn.mts");
+      const applied = burnFilmCover({
+        ffmpeg: FFMPEG, ffprobe: FFPROBE, source, output: complete, cover, card: intro,
+        width, height, fps: sourceFps, seconds: COVER_INTRO_SECONDS,
+        alreadyApplied: Boolean(variant.complete) || source === complete,
+        ...(filmCoverOverlay ? { mode: "overlay", titleLayer: filmCoverOverlay } : { mode: "prepend", zoom: false }),
+      });
       if (sha256FileSync(source) !== sourceSha || sha256FileSync(cover) !== coverSha) {
         throw new Error(`COMPLETE_VIDEO_INPUT_CHANGED: ${variant.id}`);
       }
       variant.complete = {
-        path: complete, sha256: sha256FileSync(complete), durationSec: Number(info.duration),
-        introSeconds: COVER_INTRO_SECONDS, introAudio: "silent",
+        path: complete, sha256: sha256FileSync(complete), ...applied,
+        introAudio: applied.mode === "overlay" ? "original" : "silent",
+        ...(filmCoverOverlay ? { titleLayerSha256: filmCoverOverlay.sha256 } : {}),
         coverPath: cover, coverSha256: coverSha, sourcePath: source, sourceSha256: sourceSha,
       };
     }
@@ -7289,15 +7315,16 @@ if (STAGES.has("deliver") && !DRY_RUN && (QUALITY !== "uhd" || masterApprovedFor
       },
       {
         id: "variant-complete-videos",
-        pass: COVER_INTRO_SECONDS === 0 || variantManifest.every((variant) => Boolean(
+        pass: !makeOpenings || variantManifest.every((variant) => Boolean(
           variant.complete?.path && variant.complete.sha256 && existsSync(variant.complete.path)
             && sha256FileSync(variant.complete.path) === variant.complete.sha256
             && variant.complete.durationSec > variant.complete.introSeconds
         )),
         hard: true,
-        detail: COVER_INTRO_SECONDS === 0
+        detail: !makeOpenings
           ? "本次显式关闭封面片头"
-          : `每支变体须有含 ${COVER_INTRO_SECONDS.toFixed(2)}s 静音封面片头的完整视频与哈希`,
+          : filmCoverOverlay ? `每支变体须有前 ${COVER_INTRO_SECONDS.toFixed(2)}s 叠入片名的完整视频与哈希`
+            : `每支变体须有含 ${COVER_INTRO_SECONDS.toFixed(2)}s 静音封面片头的完整视频与哈希`,
       },
       { id: "variants-produced", pass: variantManifest.length >= VARIANT_MIN_COUNT, hard: true, detail: `产出变体 ${variantManifest.length} 个（产品口径：至少 ${VARIANT_MIN_COUNT} 个不同风格的后期版本）：${variantManifest.map((v) => v.id).join("/")}` },
       { id: "variant-recipes", pass: new Set(variantManifest.map((variant) => variant.id)).size === variantManifest.length, hard: true, detail: "每个请求变体有独立配方ID及实际输出回执" },
@@ -7361,7 +7388,12 @@ if (STAGES.has("deliver") && !DRY_RUN && (QUALITY !== "uhd" || masterApprovedFor
     if (!stagedContentAssets.includes(file)) { stagedContentAssets.push(file); assetHashes.push({ path: publicDeliveryPath(file), sha256: await sha256UhdAsset(file) }); }
   }
   const manifestFile = join(OUT_DIR, `${PROJECT}-delivery-manifest.json`);
-  const completeRecommendations = variantManifest.flatMap((variant) => variant.complete ? [{
+  const completeRecommendations = separateOnly ? variantManifest.map(variant => ({
+    variantId: variant.id, file: relative(OUT_DIR, variant.path), sha256: variant.sha256,
+    durationSec: Number(probe(variant.path).duration), completeVideo: true,
+    coverSha256: variant.cover?.sha256 ?? null, coverPath: variant.cover ? publicDeliveryPath(variant.cover.path) : null,
+    note: "按冻结需求保留原片长，不前插封面。",
+  })) : variantManifest.flatMap((variant) => variant.complete ? [{
     variantId: variant.id,
     file: canonicalCoverIntroRelativePath(variant.id, ""),
     forms: "complete+cover",
@@ -7370,8 +7402,14 @@ if (STAGES.has("deliver") && !DRY_RUN && (QUALITY !== "uhd" || masterApprovedFor
     coverPath: publicDeliveryPath(variant.complete.coverPath),
     coverSha256: variant.complete.coverSha256,
     completeVideo: true,
-    note: "完整视频：静音封面片头 + 原变体正片；封面与正片均来自本交付清单。",
+    note: filmCoverOverlay ? "片名直接叠入开场，保留正片时钟和音轨。" : "静音封面片头后接变体正片。",
   }] : []);
+  // Variant openings are independent of the clean review master.
+  const variantCoverProfile = { ...coverProfile, ...(!("openWithCover" in coverRequest) && flag("--no-open-with-cover")
+    ? { openWithCover: false, coveredVariants: true } : {}) };
+  const coverProof = filmCoverProof({ root: OUT_DIR, quality: deliveryGenerationQuality.manifest,
+    profile: variantCoverProfile, shotlistSha256: sourceFileHash });
+  const ready = coverProof.mode !== "draft" && completeRecommendations.length === variantManifest.length && completeRecommendations.length > 0;
   writeFileSync(manifestFile, `${JSON.stringify({ ...buildDeliveryManifest({
     projectId: PROJECT,
     platform: arg("--platform", "抖音/快手"),
@@ -7405,8 +7443,9 @@ if (STAGES.has("deliver") && !DRY_RUN && (QUALITY !== "uhd" || masterApprovedFor
   },
   ...(PERSISTENT_SUBTITLE_TEXT ? { persistentText: persistentSubtitleProof,
     portableSubtitleSidecars: persistentOnlySubtitles ? "not-applicable-no-dialogue" : "dialogue-only" } : {}),
-  ...(completeRecommendations.length ? {
-    coverIntro: {
+  coverProfile: variantCoverProfile, coverProof,
+  ...(ready ? {
+    ...(!separateOnly ? { coverIntro: {
       defaultSeconds: COVER_INTRO_SECONDS,
       canonical: true,
       forms: variantManifest.flatMap((variant) => variant.complete ? [{
@@ -7421,13 +7460,13 @@ if (STAGES.has("deliver") && !DRY_RUN && (QUALITY !== "uhd" || masterApprovedFor
         sourceSha256: variant.complete.sourceSha256,
         coverSha256: variant.complete.coverSha256,
       }] : []),
-    },
+    } } : {}),
     publish: {
       completeVideo: true,
       recommended: completeRecommendations,
-      note: "优先交付 publish.recommended 中的完整封面视频，不把封面 PNG 或基础变体当最终发布件。",
+      note: separateOnly ? "按本次明确需求交付无片头视频。" : "优先交付 publish.recommended 中的完整封面视频，不把封面 PNG 或基础变体当最终发布件。",
     },
-  } : {}),
+  } : { publish: { completeVideo: false, recommended: [] } }),
   colorPolicy: { version: AI_COLOR_POLICY_VERSION, masterMode: COLOR_MODE,
     commonSourceSha256: variantColorSourceSha256, independentVariants: true },
   qualityReport: { path: relative(OUT_DIR, deliveryGenerationQuality.qualityFile.path), sha256: deliveryGenerationQuality.qualityFile.sha256 }, quality: {
@@ -7484,7 +7523,8 @@ if (STAGES.has("deliver") && !DRY_RUN && (QUALITY !== "uhd" || masterApprovedFor
           manifest: publishedManifest, files: published.files,
           outputFiles: stagedAssets.filter((path) => path !== manifestFile).map(publicDeliveryPath) },
         verdict: null, note: "G-DLV1 全绿后整包发布 UHD 交付目录" });
-      log(`✅ UHD 交付包（G-DLV1 全绿）→ ${published.releaseDir}（${published.files} 个文件；当前指针 ${published.currentFile}）`);
+      log(ready ? `✅ UHD 交付包（G-DLV1 全绿）→ ${published.releaseDir}（${published.files} 个文件；当前指针 ${published.currentFile}）`
+        : "多版后期草稿已保存，封面交付凭证不足，未生成发布推荐。");
     } catch (error) {
       record({ stage: "deliver", shotId: null, invoked: true, ok: false, cached: false, degraded: false,
         attempt: 1, ms: Date.now() - started, artifact: manifestFile,

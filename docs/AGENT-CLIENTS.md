@@ -155,6 +155,8 @@ printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion
 
 CLI 用 `describe <id>` 读取实际 JSON Schema，以 `invoke <id> --input-file FILE` 或 `--input-file -` 提交 JSON。MCP 对应名称把能力 ID 中的点改为下划线并加 `workloom_`，例如 `workloom_edit_video_workflow_plan`。API、目录和秘密由操作者环境决定，不在工具请求里传路径或地址。完整对话顺序和示例见 [工作台正式流程 §3.0](ai-video-workbench-guide.md#30-ai-办公-agent-使用同一条原生流程)。
 
+**默认封面要出现在成片开头。** 由封面设计师依据本次镜头和标题完成 `cover-plan.json`，按需配套透明的 `cover-title-layer.png`，两者均放在 `WORKLOOM_EDIT_JOBS_ROOT/<jobId>/` 内。媒体接续只读这些固定名称。若收到 `delivery_unverified` 和 `DELIVERY_COVER_DRAFT`，保留当前母版，补齐设计稿后沿用同一作业和已取得的授权再次调用 `continue`，只对原片做本地后期。使用终端时按[工作台指南 §3.3.1](ai-video-workbench-guide.md#331-设计封面并在原作业完成后期)传 `--cover-plan`。验收须回读 `delivery.coverVerified:true` 和 `delivery.coverMode`，再核对视频首帧、时长及发布清单。仅在原合同明确要求时交独立封面或免封面。
+
 连接 MCP 不启动前期，也不授予付费或对外发布权限。`authorization` 的 true 值是对已经取得的任务授权的声明；客户端不能替用户凭空批准。`pending`、`start_unknown`、`preproduction_archived` 和前期 `finished` 都没有完成成片交付。只有回读当前媒体质检且 `delivered:true` 才能报告完成。原生媒体预算当前仍有统一逐镜时长与既有任务上限约束；不兼容时返回实际阻塞，工作台不得修改镜头计划来适配预算。
 
 ---

@@ -347,6 +347,23 @@ test("the existing CLI continues only from the original receipt and preserves pe
   assert.equal(existsSync(join(f.root, "film-continuation.json")), false);
 });
 
+test("cover files are accepted only on the same authorized continuation and cannot bypass approval", async t => {
+  const f = await fixture(t, { start: () => normalStart, status: () => state("awaiting_approval", { pendingApprovalId: "APR-1" }) });
+  const plan = ["--cover-plan", join(f.root, "cover-plan.json")];
+  const title = ["--cover-title-layer", join(f.root, "cover-title-layer.png")];
+  const resume = ["--continue", "--receipt", f.receipt];
+  for (const args of [[...f.start, ...plan], [...f.status, ...plan], [...resume, ...title], [...resume, ...plan, ...plan]]) {
+    assert.equal((await cli(args)).body.code, "ARGUMENTS_INVALID");
+  }
+  assert.deepEqual(f.requests, []);
+  assert.equal((await cli(f.start)).body.state, "studio_started");
+  const current = (await cli([...resume, ...plan, ...title])).body;
+  assert.equal(current.state, "awaiting_approval");
+  assert.equal(current.delivered, false);
+  assert.deepEqual(f.requests.map(r => r.method), ["POST", "GET"]);
+  assert.equal(existsSync(join(f.root, "film-continuation.json")), false);
+});
+
 test("an existing unknown Film receipt is read by the same CLI without a service token or another dispatch", async (t) => {
   const f = await fixture(t, { start: () => normalStart });
   assert.equal((await cli(f.start)).body.state, "studio_started");

@@ -28,7 +28,7 @@ const USAGE = [
   "node --import tsx scripts/tools/codex-video-workflow.mjs --intent '<用户原话>' [--brief <JSON文件>]",
   "同一命令加 --execute --api http://127.0.0.1:PORT --receipt <私有目录中的绝对回执路径>",
   "node --import tsx scripts/tools/codex-video-workflow.mjs --status --receipt <同一回执绝对路径>",
-  "node --import tsx scripts/tools/codex-video-workflow.mjs --continue --receipt <同一回执绝对路径>",
+  "node --import tsx scripts/tools/codex-video-workflow.mjs --continue --receipt <同一回执绝对路径> [--cover-plan <同目录设计稿绝对路径> [--cover-title-layer <同目录透明PNG绝对路径>]]",
   "HappyWan 纯文本前期须明确 brief.videoModelId=happywan、character=none、480p/24fps 及完整 productionRequirements。渲染走正式服务。",
 ].join("\n");
 
@@ -43,7 +43,8 @@ function parseArgs(argv) {
   const args = {};
   for (let i = 0; i < argv.length; i++) {
     const flag = argv[i];
-    check(["--intent", "--brief", "--api", "--receipt", "--execute", "--status", "--continue"].includes(flag) && !Object.hasOwn(args, flag), "ARGUMENTS_INVALID");
+    check(["--intent", "--brief", "--api", "--receipt", "--execute", "--status", "--continue", "--cover-plan", "--cover-title-layer"]
+      .includes(flag) && !Object.hasOwn(args, flag), "ARGUMENTS_INVALID");
     if (["--execute", "--status", "--continue"].includes(flag)) args[flag] = true;
     else {
       const value = argv[++i];
@@ -51,6 +52,7 @@ function parseArgs(argv) {
       args[flag] = value;
     }
   }
+  check((!args["--cover-plan"] || args["--continue"]) && (!args["--cover-title-layer"] || args["--cover-plan"]), "ARGUMENTS_INVALID");
   if (args["--api"]) {
     args["--api"] = parseEditLoopbackApi(args["--api"]);
   }
@@ -314,7 +316,9 @@ async function status(args) {
     && ["marketing", "narrative"].includes(receipt.pipeline), "RECEIPT_INVALID");
   const job = { receipt, receiptPath: path, root: ROOT };
   const currentFilm = await readFilmContinuation(job);
-  if (currentFilm) return filmEnvelope(receipt, currentFilm);
+  const coverPlan = args["--cover-plan"], coverTitleLayer = args["--cover-title-layer"];
+  if (currentFilm && !(coverPlan && currentFilm.state === "delivery_unverified"
+    && currentFilm.errorCode === "DELIVERY_COVER_DRAFT")) return filmEnvelope(receipt, currentFilm);
   const token = memberToken();
   // Resolve source identity before opening the short-lived, authenticated Studio connection.
   const sourceCommit = args["--continue"] ? cleanSourceCommit() : null;
@@ -327,8 +331,19 @@ async function status(args) {
     check(service.sourceCommit === sourceCommit, "EDIT_SERVICE_REVISION_MISMATCH");
     const project = { projectId: receipt.projectId };
     const production = await call(PRODUCTION_SHOTS, project);
-    const refreshSource = async () => ({ archive: await call(ARCHIVE, project), production: await call(PRODUCTION_SHOTS, project) });
-    const continued = await continueNativeFilm({ ...job, archiveReceipt: result.source, archive, production, service, sourceCommit, refreshSource });
+    const refresh = async query => ({ archive: await query(ARCHIVE, project), production: await query(PRODUCTION_SHOTS, project) });
+    // Local cover recovery may have decoded the whole draft since the first
+    // Studio query. Reauthenticate on a newly verified product connection.
+    const refreshSource = currentFilm ? () => withVerifiedEditService(api, token, async (query, active) => {
+      check(active.sourceCommit === sourceCommit && active.videoStudio?.deferRender === true
+        && active.videoStudio.workDirSha256 === service.videoStudio.workDirSha256, "EDIT_STUDIO_HANDOFF_CONFIGURATION_MISMATCH");
+      const status = await query(STATUS, { runId: receipt.runId });
+      check(status?.runId === receipt.runId && status.projectId === receipt.projectId && status.status === "finished"
+        && !status.pendingApprovalId, "CURRENT_PREPRODUCTION_NOT_VERIFIED");
+      return refresh(query);
+    }) : () => refresh(call);
+    const continued = await continueNativeFilm({ ...job, archiveReceipt: result.source, archive, production, service,
+      sourceCommit, refreshSource, coverPlan, coverTitleLayer, resumeCover: Boolean(currentFilm) });
     return filmEnvelope(receipt, continued);
   });
 }
@@ -346,7 +361,10 @@ function filmEnvelope(receipt, result) {
   const fields = { delivered, projectId: receipt.projectId, runId: receipt.runId, pipeline: receipt.pipeline,
     requestSha256: receipt.requestSha256, shotlistSha256, sourceCommit };
   return state === "finished" ? envelope(state, { ...fields, delivery }) : envelope(state, { ...fields, errorCode,
-    next: ["从同一作业的 Film 日志和当前交付回读对账。继续查询不重复提交。"] });
+    next: errorCode === "DELIVERY_COVER_DRAFT" && state === "delivery_unverified"
+      ? ["当前为母版草稿。封面设计师核对现有镜头并提交设计稿。仅在原作业内继续本地后期，禁止重投。",
+        "--continue --receipt <原回执> --cover-plan <同目录设计稿绝对路径> [--cover-title-layer <同目录透明PNG绝对路径>]"]
+      : ["从同一作业的 Film 日志和当前交付回读对账。继续查询不重复提交。"] });
 }
 
 async function readStudioStatus(receipt, token, call, observeArchive) {

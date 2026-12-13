@@ -82,7 +82,7 @@ export async function deliveryQuality(input = {}) {
   let manifest; try { manifest = JSON.parse(raw); } catch { throw new QualityCapabilityError("交付清单不是合法 JSON"); }
   if (!plain(manifest) || typeof manifest.projectId !== "string" || projectId && manifest.projectId !== projectId) throw new QualityCapabilityError("交付清单项目标识不符");
   const { resolveBinaries } = await import("../../ai-video/connectors/post-bridge/core.mjs");
-  let report;
+  let report, coverStatus = null;
   if (selected.kind === "post") {
     if (manifest.schemaVersion !== "workloom.delivery-package/v1") throw new QualityCapabilityError("后期交付清单 schema 不支持");
     const { inspectDeliveryManifest, resolveDeliveryRoot } = await import("../../ai-video/connectors/post-bridge/quality-gate.mjs");
@@ -91,10 +91,19 @@ export async function deliveryQuality(input = {}) {
   } else {
     const { inspectGenerationManifest } = await import("../../../scripts/tools/generation-quality.mjs");
     report = await inspectGenerationManifest({ root: dirname(selected.file), manifest, bins: resolveBinaries(), phase: "external-read" });
+    const { assertFilmCoverProof } = await import("../../../scripts/tools/lib/film-cover-proof.mjs");
+    try {
+      const proof = assertFilmCoverProof({ manifest, profile: manifest.coverProfile, root: dirname(selected.file) });
+      coverStatus = { verified: true, mode: proof.mode };
+    } catch (error) {
+      coverStatus = { verified: false, mode: "draft", reason: /^FILM_COVER_[A-Z_]+$/u.test(error.message)
+        ? error.message : "FILM_COVER_DESIGN_UNVERIFIED" };
+    }
   }
   if (hashFile(selected.file) !== manifestSha256 || pointer && hashFile(pointer.file) !== pointer.sha256) throw new QualityCapabilityError("验收期间交付版本变化，请读取当前版本重试", "CONFLICT");
   return { found: true, projectId: manifest.projectId, manifestPath: relative(root, selected.file), manifestSha256,
-    inspectionKind: selected.kind, technicalQuality: report.passed === true ? "passed" : "failed", complete: report.passed === true,
+    inspectionKind: selected.kind, technicalQuality: report.passed === true ? "passed" : "failed", coverStatus,
+    complete: report.passed === true && (selected.kind === "post" || coverStatus?.verified === true),
     artisticQuality: "unverified", paidCalls: 0, report,
-    note: "依据当前媒体、原生画幅、处理凭证与完整解码的技术判定；艺术质量须由质检岗位观影复核" };
+    note: "技术判定只覆盖当前媒体与处理凭证。AI 成片另核验封面交付。艺术质量须由质检岗位观影复核。" };
 }

@@ -79,7 +79,11 @@ test("本仓固定指南返回全文、版本、产品身份及原始字节摘�
   assert.equal(result.markdown, GUIDE_BYTES.toString("utf8"));
   assert.equal(result.sha256, hash(GUIDE_BYTES));
   assert.equal(result.byteCount, GUIDE_BYTES.length);
-  assert.equal(result.guideVersion, "2026-12-13.1");
+  assert.equal(result.guideVersion, "2026-12-14.1");
+  for (const text of ["DELIVERY_COVER_DRAFT", "--cover-plan", "--cover-title-layer", "titleLayerSha256",
+    "coverProof.mode", "publish.completeVideo", "delivery.coverVerified:true", "cover-plan.json", "cover-title-layer.png"]) {
+    assert.ok(result.markdown.includes(text), text);
+  }
   assert.match(result.markdown, /RENDER_PROJECT_MODEL_HAPPYWAN_REQUIRED/u);
   assert.match(result.markdown, /从失败处接着修/u);
   assert.match(result.markdown, /video\.studio\.promptRepairPlan/u);
