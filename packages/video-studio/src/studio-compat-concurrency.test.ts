@@ -7,7 +7,7 @@ import { WorkloomLLMEngine } from "./llm-adapter.js";
 import { computeVoiceFloor } from "./duration-projection.js";
 import { listSharedBridges } from "./vendor-compat.js";
 
-const runtime = vi.hoisted(() => ({ create: vi.fn() }));
+const runtime = vi.hoisted(() => ({ create: vi.fn(), requirements: vi.fn() }));
 // Only business execution is inert. Every compatibility installer and its real
 // vendor prototype is the same code used by VideoStudio in production.
 vi.mock("./vendor-requirement-entry.js", () => ({
@@ -20,7 +20,7 @@ vi.mock("./vendor-requirement-entry.js", () => ({
   } }, identity: { entryPath: "/fixture/vendor/index.js" }, release: () => undefined }),
 }));
 vi.mock("./requirement-contract-bridge.js", () => ({
-  currentRequirementMetadata: () => undefined,
+  currentRequirementMetadata: () => runtime.requirements(),
   assertRequirementContractBridge: () => undefined,
   installVendorRequirementContractBridge: () => () => undefined,
   withRequirementContractScope: (_metadata: unknown, operation: () => unknown) => operation(),
@@ -43,7 +43,7 @@ function deferred() {
   const promise = new Promise<void>((done) => { resolve = done; });
   return { promise, resolve };
 }
-afterEach(() => { runtime.create.mockReset(); vi.unstubAllGlobals(); });
+afterEach(() => { runtime.create.mockReset(); runtime.requirements.mockReset(); vi.unstubAllGlobals(); });
 
 describe("VideoStudio real compatibility prototype lifecycle", () => {
   it("checks each package against its own model duration band while another run stays active", async () => {
@@ -206,6 +206,47 @@ describe("HappyWan narrative duration in the real Studio projection scope", () =
     expect(await check([3, 7, 2, 9, 6, 3])).toEqual([3, 7, 2, 9, 6, 3]);
     expect(await check([1, 46])).toEqual([2, 45]);
     expect(await check([2, 28], 4, 26)).toEqual([4, 26]);
+  });
+
+  it("passes the verified narrative scene plan to the writer and traces split shots after native adaptation", async () => {
+    const generator = require(resolve(root, vendor, "engines/script-engine/core/script-generator.js")).ScriptGenerator.prototype;
+    const source = [
+      { id: "opening", duration: 3, purpose: "抛出悬念", actions: [{ description: "水面浮出一枚铜环" }] },
+      { id: "scene-1", duration: 20, purpose: "发现退潮", actions: [{ description: "水位缓慢降低" }, { description: "礁石在水面显露" }] },
+      { id: "ending", duration: 7, purpose: "留白", actions: [{ description: "铜环滚进石缝" }] },
+    ];
+    runtime.requirements.mockReturnValue({ _workloomRequirementContract: { scenes: source } });
+    const prompts = new Map<string, string>();
+    runtime.create.mockImplementation(async (id: string) => {
+      const prompt = generator._buildGenerationPrompt.call(generator,
+        { metadata: { target_duration: 30 }, parsed: {}, constraints: {} }, { structure: { acts: [] } });
+      prompts.set(id, prompt);
+      if (id === "ordinary") return { success: true, stages: {} };
+      const scenes = [3, 8, 11, undefined].map((duration, i) => ({
+        scene_id: "SC" + i, source_scene_id: ["opening", "scene-1", "scene-1", "ending"][i], timing: { duration },
+      }));
+      generator._enforceTargetDuration.call({}, { structure: { scenes } }, 30);
+      const shots = scenes.map(({ scene_id, timing }) => ({ shotId: scene_id, duration: timing.duration }));
+      engine._normalizeDurations.call({}, shots, 30);
+      return { success: true, stages: { productionEngine: { shots } } };
+    });
+    const [wan] = await Promise.all([run("wan", silent), run("ordinary", {})]);
+    expect(prompts.get("wan")).toContain("source_scene_id");
+    expect(prompts.get("wan")).toContain("礁石在水面显露");
+    expect(prompts.get("wan")).toContain("2–45");
+    expect(prompts.get("wan")).not.toContain("建议 5-7");
+    expect(prompts.get("ordinary")).not.toContain("source_scene_id");
+    expect(wan.projections).toHaveLength(2);
+    for (const event of wan.projections) {
+      expect(event?.shotDurations).toMatchObject([
+        { shotId: "SC0", sourceSceneId: "opening", sourceSeconds: 3, seconds: 3 },
+        { shotId: "SC1", sourceSceneId: "scene-1", sourceSeconds: 20, sourceActionCount: 2, seconds: 8 },
+        { shotId: "SC2", sourceSceneId: "scene-1", sourceSeconds: 20, seconds: 12 },
+        { shotId: "SC3", sourceSceneId: "ending", sourceSeconds: 7, seconds: 7 },
+      ]);
+      expect(JSON.stringify(event)).not.toContain("礁石");
+    }
+    expect((wan.projections[0]?.shotDurations as Array<Record<string, unknown>>)[3]?.planSource).toBe("source-scene");
   });
 
   it("keeps the speech floor active for HappyWan when speech is allowed", async () => {

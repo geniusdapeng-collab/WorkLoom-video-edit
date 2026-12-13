@@ -169,3 +169,111 @@ describe("写回：消除 duration / timing 双字段分叉", () => {
     expect(applied[1]!.timing.end).toBe(30);
   });
 });
+
+describe("按剧本相对节奏投影", () => {
+  const project = (durations: number[], targetSeconds: number, ids?: string[]) => {
+    const result = projectShotDurations(durations.map((duration, i) => shot(ids?.[i] ?? String(i), duration)),
+      { minSeconds: 2, maxSeconds: 45, targetSeconds });
+    if (!result.ok) throw new Error(result.reason);
+    return result.entries.map(entry => entry.seconds);
+  };
+
+  it("scales the entire plan when shortening or extending instead of spending the reserve on one shot", () => {
+    expect(project([6, 8, 10, 12, 14, 10], 30)).toEqual([3, 4, 5, 6, 7, 5]);
+    expect(project([2, 3, 5, 2, 3], 30)).toEqual([4, 6, 10, 4, 6]);
+    expect(project([1, 9, 15, 100], 63)).toEqual([2, 6, 10, 45]);
+  });
+
+  it("preserves subsecond preferences and spreads tied rounding across the timeline independent of shot names", () => {
+    expect(project([2.1, 2.4, 2.2, 2.3], 9)).toEqual([2, 3, 2, 2]);
+    expect(project([6, 6, 6, 6, 6, 6], 27)).toEqual([5, 4, 5, 4, 5, 4]);
+    expect(project([6, 6, 6, 6, 6, 6], 27, ["z", "A", "02", "b", "💡", "3"])).toEqual([5, 4, 5, 4, 5, 4]);
+  });
+
+  it("treats only the model minimum as a hard floor after a planning-stage speech violation", () => {
+    const shots = [shot("A", 6, "字".repeat(120)), shot("B", 12), shot("C", 18)];
+    const result = projectShotDurations(shots, { targetSeconds: 18, minSeconds: 2, maxSeconds: 45, enforceVoiceFloor: false });
+    if (!result.ok) throw new Error(result.reason);
+    expect(result.entries.map(entry => entry.seconds)).toEqual([3, 6, 9]);
+    expect(result.entries[0]?.voiceFloorSeconds).toBeGreaterThan(18);
+    expect(projectShotDurations(shots, { targetSeconds: 18, minSeconds: 2, maxSeconds: 45 }).ok).toBe(false);
+  });
+
+  it("retains the voice bound and proportional pacing of the unbound shots", () => {
+    const shots = [shot("A", 2, "字".repeat(21)), shot("B", 6), shot("C", 12)];
+    const result = projectShotDurations(shots, { targetSeconds: 20, minSeconds: 2, maxSeconds: 45 });
+    if (!result.ok) throw new Error(result.reason);
+    expect(result.entries.map(entry => entry.seconds)).toEqual([8, 4, 8]);
+  });
+
+  it("recovers a duration from timing or its original interval and retains timeline metadata", () => {
+    const shots = [
+      { shotId: "opening", duration: 0, timing: { start: 0, end: 2, duration: 2, cut: "hard" } },
+      { shotId: "peak", timing: { start: 2, end: 11, cut: "hard" } },
+    ];
+    const result = projectShotDurations(shots, { targetSeconds: 11, minSeconds: 2, maxSeconds: 45 });
+    if (!result.ok) throw new Error(result.reason);
+    expect(result.entries.map(entry => entry.planSeconds)).toEqual([2, 9]);
+    expect(result.entries.map(entry => entry.planSource)).toEqual(["timing.duration", "timing.interval"]);
+    expect(applyProjectedDurations(shots, result.entries).map(shot => shot.timing.cut)).toEqual(["hard", "hard"]);
+  });
+
+  it("fails before writeback when timing is missing or identities are ambiguous", () => {
+    expect(() => projectShotDurations([{ shotId: "X" }], { targetSeconds: 10 })).toThrow("DURATION_PLAN_MISSING");
+    expect(() => projectShotDurations([shot("X", 6), shot("X", 4)], { targetSeconds: 10 })).toThrow("DURATION_SHOT_ID_INVALID");
+    const shots = [shot("X", 6), shot("Y", 4)];
+    const result = projectShotDurations(shots, { targetSeconds: 10 });
+    if (!result.ok) throw new Error(result.reason);
+    expect(() => applyProjectedDurations(shots, result.entries.slice(1))).toThrow("DURATION_SHOT_ID_INVALID");
+    expect(() => applyProjectedDurations(shots, [result.entries[0]!, result.entries[0]!])).toThrow("DURATION_SHOT_ID_INVALID");
+    expect(shots.map(shot => shot.duration)).toEqual([6, 4]);
+    expect(projectShotDurations([], { targetSeconds: 10 })).toMatchObject({ ok: false, reason: "capacity-below-target" });
+  });
+
+  it.each([{ minSeconds: 0 }, { minSeconds: 2.5 }, { maxSeconds: Infinity }, { maxSeconds: NaN }])(
+    "rejects invalid model bounds %j", opts => {
+      expect(() => projectShotDurations([shot("A", 10)], { targetSeconds: 10, ...opts })).toThrow(TypeError);
+    });
+});
+
+describe("镜内台词和无解诊断", () => {
+  it("matches native equal-time cuts for unequal dialogue blocks and keeps a legal 7-second two-line shot", () => {
+    const two = (blocks: string[]) => ({ shotId: "S", duration: 7, dialogue: { blocks: blocks.map(line => ({ line })) } });
+    const long = "字".repeat(16);
+    const left = two([long, "好"]), right = two(["好", long]);
+    // Native dialogue slots for 7 seconds are [0,4), [4,7). 16/3 exceeds 4.5 characters per second.
+    expect(computeVoiceFloor(left)).toMatchObject({ driver: "line-limit", seconds: 7 });
+    expect(computeVoiceFloor(right)).toMatchObject({ driver: "line-limit", seconds: 8 });
+    expect(projectShotDurations([left], { targetSeconds: 7 })).toMatchObject({ ok: true, entries: [{ seconds: 7 }] });
+    expect(projectShotDurations([right], { targetSeconds: 7 })).toMatchObject({ ok: false, reason: "voice-floor-exceeds-target" });
+  });
+
+  it("uses the real block count and time windows even when the transcript repeats the same lines", () => {
+    const blocks = ["好", "字".repeat(20), "好"];
+    const active = { shotId: "S", duration: 9, dialogue: { text: blocks.join(""), blocks: blocks.map(line => ({ line })) } };
+    const result = projectShotDurations([active, shot("B", 10)], { minSeconds: 2, targetSeconds: 19 });
+    if (!result.ok) throw new Error(result.reason);
+    const seconds = result.entries[0]!.seconds;
+    const middle = Math.round(2 * seconds / 3) - Math.round(seconds / 3);
+    expect(20 / middle).toBeLessThanOrEqual(4.5);
+    expect(seconds).toBeLessThanOrEqual(15);
+  });
+
+  it("distinguishes infeasible model minima from a speech overflow with no spoken lines", () => {
+    expect(projectShotDurations([shot("A", 2), shot("B", 2)], { targetSeconds: 3, minSeconds: 2 }))
+      .toMatchObject({ ok: false, reason: "model-floor-exceeds-target", overloadSeconds: 1 });
+  });
+});
+
+describe("原生分句取整边界", () => {
+  const first = (duration: number) => ({ shotId: "one", duration,
+    dialogue: { blocks: [{ line: "好" }, { line: "字".repeat(20) }, { line: "好" }] } });
+  it("preserves a legal 13s cut but repairs a 14s cut where the middle block becomes shorter", () => {
+    expect(projectShotDurations([first(13)], { targetSeconds: 13 })).toMatchObject({ ok: true, entries: [{ seconds: 13 }] });
+    expect(projectShotDurations([first(14)], { targetSeconds: 14 })).toMatchObject({ ok: false, reason: "dialogue-windows-infeasible" });
+    const result = projectShotDurations([first(14), shot("B", 6)], { targetSeconds: 20 });
+    if (!result.ok) throw new Error(result.reason);
+    expect([13, 15]).toContain(result.entries[0]!.seconds);
+    expect(result.totalSeconds).toBe(20);
+  });
+});

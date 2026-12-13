@@ -1,3 +1,4 @@
+import { NarrativeTiming } from "./narrative-timing.js";
 import { createRequire } from "node:module";
 import { dirname, resolve as resolvePath } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -282,4 +283,77 @@ describe("共享桥引用计数（并发 run 不互相拆桥）", () => {
     } finally { release(); }
     expect(ProductionEngine.prototype._normalizeDurations).toBe(original);
   });
+});
+
+describe("原生编剧与时长来源", () => {
+  it("keeps nested script timing and intervals and never calls the legacy allocation for an impossible model target", () => {
+    if (!ScriptGenerator) throw new Error("Actual vendor ScriptGenerator is required");
+    const events: DurationProjectionEvent[] = [];
+    uninstall = installVendorDurationProjectionBridge({ onEvent: event => events.push(event), minShotSeconds: 2, maxShotSeconds: 45 });
+    const align = ScriptGenerator.prototype._enforceTargetDuration as (script: unknown, target: number) => void;
+    const scenes = [{ scene_id: "A", duration: 10, timing: { start: 0, duration: 2, end: 2 } },
+      { scene_id: "B", timing: { start: 2, end: 11 } }];
+    align({ structure: { scenes } }, 11);
+    expect(events.at(-1)?.shots).toMatchObject([
+      { planSeconds: 2, planSource: "timing.duration", seconds: 2 },
+      { planSeconds: 9, planSource: "timing.interval", seconds: 9 },
+    ]);
+    const before = structuredClone(scenes);
+    expect(() => align({ structure: { scenes } }, 3)).toThrow("DURATION_PROJECTION_INFEASIBLE");
+    expect(() => align({ structure: { scenes } }, 91)).toThrow("DURATION_PROJECTION_INFEASIBLE");
+    expect(scenes).toEqual(before);
+  });
+
+  it("does not count serialization labels as speech when verified by full production blocks", () => {
+    if (!ProductionEngine) throw new Error("Actual vendor ProductionEngine is required");
+    const events: DurationProjectionEvent[] = [];
+    uninstall = installVendorDurationProjectionBridge({ onEvent: event => events.push(event),
+      narrativeTiming: new NarrativeTiming(() => undefined), minShotSeconds: 2, maxShotSeconds: 45 });
+    const normalize = ProductionEngine.prototype._normalizeDurations as (shots: unknown, target: number) => unknown;
+    const shots = [{ shotId: "A", duration: 3, dialogue: "船长|独白|平静|返航。|LIP_SYNC:YES", dialogueBlocks: [{ speaker: "船长", line: "返航。" }] },
+      { shotId: "B", duration: 9 }];
+    normalize(shots, 12);
+    expect(events.at(-1)?.shots[0]).toMatchObject({ seconds: 3, voiceFloorSeconds: 2 });
+    shots[0]!.dialogue += "另一句实际台词";
+    normalize(shots, 12);
+    expect(events.at(-1)?.shots[0]!.voiceFloorSeconds).toBeGreaterThan(3);
+  });
+});
+
+describe("逐镜来源不可臆测", () => {
+  it("reports overlaps separately when the writer omits or invents a scene id, and rejects ambiguous recovery", async () => {
+    if (!ScriptGenerator) throw new Error("Actual vendor ScriptGenerator is required");
+    const events: DurationProjectionEvent[] = [];
+    const narrativeTiming = new NarrativeTiming(() => ({ scenes: [
+      { id: "opening", duration: 3, purpose: "入口", actions: [{ description: "水滴落在水面" }] },
+      { id: "ending", duration: 7, purpose: "定格", actions: [{ description: "水面恢复平静" }] },
+    ] }));
+    uninstall = installVendorDurationProjectionBridge({ onEvent: event => events.push(event), narrativeTiming, minShotSeconds: 2, maxShotSeconds: 45 });
+    const align = ScriptGenerator.prototype._enforceTargetDuration as (script: unknown, target: number) => void;
+    const scenes = [{ scene_id: "A", source_scene_id: "unknown", timing: { duration: 5 } },
+      { scene_id: "B", timing: { duration: 5 } }];
+    align({ structure: { scenes } }, 10);
+    expect(events[0]?.shots[0]?.sourceSceneId).toBeUndefined();
+    expect(events[0]?.shots[1]?.sourceSceneId).toBeUndefined();
+    expect(events[0]?.shots[0]?.sceneOverlaps).toEqual([{ sceneId: "opening", seconds: 3 }, { sceneId: "ending", seconds: 2 }]);
+    expect(() => align({ structure: { scenes: [{ scene_id: "A", source_scene_id: "opening" },
+      { scene_id: "B", source_scene_id: "opening", duration: 5 }] } }, 10)).toThrow("DURATION_PLAN_MISSING");
+    expect(() => align({ structure: { scenes: [{ scene_id: "A", source_scene_id: "opening" },
+      { scene_id: "B", duration: 5 }] } }, 10)).toThrow("DURATION_PLAN_MISSING");
+  });
+});
+
+it("rejects a fixed duration whose rounded internal block cannot hold a line despite a lower overall voice floor", () => {
+  if (!ProductionEngine) throw new Error("Actual vendor ProductionEngine is required");
+  const intervals = ["first", "next"].map((brief, i) => ({ startSec: i * 14, endSec: (i + 1) * 14, brief }));
+  uninstall = installVendorDurationProjectionBridge({ frozenSegments: {
+    count: 2, totalSeconds: 28, secondsPerSegment: 14, hardCuts: true, intervals,
+  } });
+  const shots = [scene("one", 14), scene("two", 14, undefined, { timing: { start: 14, duration: 14, end: 28 } })];
+  const timed = shots.map((row, index) => index === 0
+    ? { ...row, dialogue: { blocks: [{ line: "好" }, { line: "字".repeat(20) }, { line: "好" }] } } : row);
+  const before = structuredClone(timed);
+  const normalize = ProductionEngine.prototype._normalizeDurations as (shots: unknown, target: number) => unknown;
+  expect(() => normalize(timed, 28)).toThrow("台词无法在冻结区间内完整呈现");
+  expect(timed).toEqual(before);
 });

@@ -18,6 +18,7 @@ import { existsSync, readFileSync, lstatSync, realpathSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { noCastFormatView, noCastNarrative } from "./no-cast-projection.js";
+import { bindNarrativeFusionCamera, bindNarrativeVisualPrompt } from "./narrative-camera-plan.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { dirname, isAbsolute, join, relative, sep, resolve as resolvePath } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -27,10 +28,14 @@ import {
   computeVoiceFloor,
   countVisibleUnits,
   extractDialogueLines,
+  fitsFixedDialogueWindows,
   loadSpeechRate,
   projectShotDurations,
+  readShotPlan,
+  type ProjectionShotInput, type ProjectionEntry,
   resolveRateKey,
 } from "./duration-projection.js";
+import type { NarrativeShotOrigin, NarrativeTiming } from "./narrative-timing.js";
 import { assertFrozenProductionTiming, bindFrozenScreenplayPrompt } from "./frozen-production-duration.js";
 import { bindSilentScreenplayPrompt, bindSilentScreenplaySystemPrompt, hasExplicitSilentScreenplay,
   negatedNarrationScanView, SilentScreenplayError } from "./silent-screenplay.js";
@@ -878,8 +883,8 @@ export function rebuildPromptsFromFields(
  * rebuildPromptsFromFields 仍是显式修复工具，不参与生产失败兜底。
  * Phase3 桥自身引用计数共享，最后一个 run 释放时才还原全部原型。
  */
-export function installVendorPromptRebuildBridge(options: { log?: (line: string) => void; ratio?: string } = {}): () => void {
-  return installVendorPhase3FusionBridge({ log: options.log });
+export function installVendorPromptRebuildBridge(options: { log?: (line: string) => void; ratio?: string; currentMetadata?: () => unknown } = {}): () => void {
+  return installVendorPhase3FusionBridge({ log: options.log, currentMetadata: options.currentMetadata });
 }
 
 /**
@@ -1471,7 +1476,10 @@ export function applyDurationPolicyToManager(
  * vendor 目录只读，全部为运行期原型补丁；桥可摘除、幂等、带引用计数（并发 run 不会互相拆桥）。
  * ========================================================================================== */
 
-export interface DurationProjectionShotReport {
+export interface DurationProjectionShotReport extends NarrativeShotOrigin {
+  planSource?: ProjectionEntry["planSource"] | "source-scene";
+  startSeconds?: number;
+  endSeconds?: number;
   shotId: string;
   planSeconds: number;
   seconds: number;
@@ -1490,6 +1498,7 @@ export interface DurationProjectionEvent {
 }
 
 export interface DurationProjectionBridgeOptions {
+  narrativeTiming?: NarrativeTiming;
   log?: (line: string) => void;
   onEvent?: (event: DurationProjectionEvent) => void;
   minShotSeconds?: number;
@@ -1587,8 +1596,7 @@ export function installVendorDurationProjectionBridge(options: DurationProjectio
   const idOf = (record: Recordish, fallback: string): string =>
     String(record.shotId ?? record.shot_id ?? record.scene_id ?? record.sceneId ?? fallback);
   const durationOf = (record: Recordish): number => {
-    const timing = record.timing as { duration?: unknown } | undefined;
-    return Number(record.duration ?? timing?.duration ?? 0) || 0;
+    return readShotPlan(record)?.planSeconds ?? 0;
   };
 
   // ProductionEngine._extractScenes serializes speech together with non-spoken
@@ -1619,7 +1627,7 @@ export function installVendorDurationProjectionBridge(options: DurationProjectio
       formatted.push(`${speaker}|${type}|${emotion}|${text}|LIP_SYNC:YES`);
       if (text.trim()) lines.push({ text });
     }
-    return formatted.join(" || ") === stored ? { lines } : stored;
+    return formatted.join(" || ") === stored ? { lines, blocks: lines } : stored;
   };
 
   /** 通用：把一组镜头/场景投影到 target，并**原地**写回 duration + timing（保持对象引用不变） */
@@ -1648,9 +1656,11 @@ export function installVendorDurationProjectionBridge(options: DurationProjectio
       }
       assertFrozenProductionTiming(records, contract, source, true);
       const shots = records.map((record, index) => {
-        const voiceFloorSeconds = computeVoiceFloor({ shotId: idOf(record, `${kindLabel}-${index + 1}`),
-          dialogue: silent ? [] : spokenDialogue(record, index), emotion: record.emotion as string | undefined, mood: record.mood as string | undefined }).seconds;
-        return { shotId: idOf(record, `${kindLabel}-${index + 1}`), planSeconds: contract.secondsPerSegment,
+        const input = { shotId: idOf(record, `${kindLabel}-${index + 1}`),
+          dialogue: silent ? [] : spokenDialogue(record, index), emotion: record.emotion as string | undefined, mood: record.mood as string | undefined };
+        const voiceFloorSeconds = computeVoiceFloor(input).seconds;
+        if (!fitsFixedDialogueWindows(input, contract.secondsPerSegment)) return fail(`${input.shotId} 台词无法在冻结区间内完整呈现`);
+        return { shotId: input.shotId, planSeconds: contract.secondsPerSegment,
           seconds: contract.secondsPerSegment, voiceFloorSeconds, raised: false, lowered: false };
       });
       const overflow = shots.find(shot => shot.voiceFloorSeconds > shot.seconds);
@@ -1670,31 +1680,49 @@ export function installVendorDurationProjectionBridge(options: DurationProjectio
       });
       return false;
     }
+    const timing = current.narrativeTiming;
+    const script = source === "script-generator";
+    const shotIds = records.map((record, index) => idOf(record, `${kindLabel}-${index + 1}`));
+    if (script) timing?.link(records, shotIds);
+    const plans = records.map((record, index) => {
+      const fields = { duration: record.duration as number | undefined, timing: record.timing as ProjectionShotInput["timing"] };
+      // The writer authors timing.duration. Phase 3 may later extend the top-level duration.
+      const plan = (script && readShotPlan({ timing: fields.timing })) || readShotPlan(fields);
+      if (plan) return plan;
+      const seconds = script ? timing?.singleSceneDuration(shotIds[index]!) : undefined;
+      return seconds ? { planSeconds: seconds, planSource: "source-scene" as const } : undefined;
+    });
     const inputs = records.map((record, index) => ({
-      shotId: idOf(record, `${kindLabel}-${index + 1}`),
-      duration: durationOf(record),
-      timing: record.timing as { start?: number; duration?: number; end?: number } | undefined,
-      dialogue: silent ? [] : record.dialogue,
+      shotId: shotIds[index]!,
+      duration: plans[index]?.planSeconds,
+      dialogue: silent ? [] : timing ? spokenDialogue(record, index) : record.dialogue,
       emotion: (record.emotion as string | undefined) ?? (record.mood as string | undefined),
       mood: record.mood as string | undefined,
       sceneType: (record.sceneType ?? record.scene_type) as string | undefined,
     }));
-    const projectOnce = (enforceVoiceFloor: boolean) =>
-      projectShotDurations(inputs, {
-        targetSeconds: Number(targetSeconds),
-        minSeconds: minShot,
-        maxSeconds: maxShot,
-        enforceVoiceFloor,
-      });
+    const projectOnce = (enforceVoiceFloor: boolean) => {
+      try {
+        return projectShotDurations(inputs, {
+          targetSeconds: Number(targetSeconds),
+          minSeconds: minShot,
+          maxSeconds: maxShot,
+          enforceVoiceFloor,
+        });
+      } catch (cause) {
+        emit({ kind: "infeasible", source, targetSeconds, totalSeconds: records.reduce((sum, row) => sum + durationOf(row), 0),
+          shots: [], message: cause instanceof Error ? cause.message : String(cause) });
+        throw cause;
+      }
+    };
     let result = projectOnce(true);
-    if (!result.ok && planningMode) {
+    if (!result.ok && planningMode && result.reason !== "capacity-below-target" && records.length * minShot <= Number(targetSeconds)) {
       // 规划阶段：台词尚未精简，硬下限常不可满足——先保守恒与能力区间，交由执行阶段强制下限
       emit({
         kind: "infeasible",
         source,
         targetSeconds: Number(targetSeconds),
         totalSeconds: records.reduce((sum, record) => sum + durationOf(record), 0),
-        shots: result.entries.map((entry) => ({ ...entry })),
+        shots: result.entries.map((entry, index) => ({ ...entry, planSource: plans[index]?.planSource })),
         message: `规划阶段台词硬下限暂不可满足（${result.reason}）：${result.suggestions.join("；")}；已按能力区间投影，交由台词修复阶段强制`,
       });
       result = projectOnce(false);
@@ -1705,12 +1733,11 @@ export function installVendorDurationProjectionBridge(options: DurationProjectio
         source,
         targetSeconds: Number(targetSeconds),
         totalSeconds: records.reduce((sum, record) => sum + durationOf(record), 0),
-        shots: result.entries.map((entry) => ({ ...entry, planSeconds: entry.planSeconds })),
+        shots: result.entries.map((entry, index) => ({ ...entry, planSource: plans[index]?.planSource })),
         message: `${result.reason}：${result.suggestions.join("；")}`,
       });
       log(`[vendor-compat] 时长投影 INFEASIBLE（${source}）：${result.suggestions.join("；")}`);
-      if (!planningMode) throw new Error(`DURATION_PROJECTION_INFEASIBLE: ${source}: ${result.reason}: ${result.suggestions.join("；")}`);
-      return false;
+      throw new Error(`DURATION_PROJECTION_INFEASIBLE: ${source}: ${result.reason}: ${result.suggestions.join("；")}`);
     }
     const applied = applyProjectedDurations(
       records.map((record, index) => ({ ...record, shotId: idOf(record, `${kindLabel}-${index + 1}`) })),
@@ -1727,14 +1754,21 @@ export function installVendorDurationProjectionBridge(options: DurationProjectio
       source,
       targetSeconds: Number(targetSeconds),
       totalSeconds: result.totalSeconds,
-      shots: result.entries.map((entry) => ({
-        shotId: entry.shotId,
-        planSeconds: entry.planSeconds,
-        seconds: entry.seconds,
-        voiceFloorSeconds: entry.voiceFloorSeconds,
-        raised: entry.raised,
-        lowered: entry.lowered,
-      })),
+      shots: result.entries.map((entry, index) => {
+        const { start, end } = records[index]!.timing as { start: number; end: number };
+        return {
+          shotId: entry.shotId,
+          planSeconds: entry.planSeconds,
+          planSource: plans[index]?.planSource,
+          seconds: entry.seconds,
+          startSeconds: start,
+          endSeconds: end,
+          voiceFloorSeconds: entry.voiceFloorSeconds,
+          raised: entry.raised,
+          lowered: entry.lowered,
+          ...timing?.describe(entry.shotId, start, end),
+        };
+      }),
     });
     return true;
   };
@@ -1765,7 +1799,8 @@ export function installVendorDurationProjectionBridge(options: DurationProjectio
       if (terminal) throw terminal;
       let prompt = Reflect.apply(build, this, args);
       if (policy.speechPolicy === "none") prompt = bindSilentScreenplayPrompt(prompt, Boolean(policy.frozenSegments));
-      return policy.frozenSegments ? bindFrozenScreenplayPrompt(prompt, policy.frozenSegments) : prompt;
+      if (policy.frozenSegments) return bindFrozenScreenplayPrompt(prompt, policy.frozenSegments);
+      return policy.narrativeTiming?.prompt(prompt, policy.minShotSeconds ?? 4, policy.maxShotSeconds ?? 30) ?? prompt;
     };
     prototype._resolveVoiceoverPolicy = function patchedVoiceoverPolicy(this: unknown, ...args: unknown[]): Recordish {
       const native = Reflect.apply(resolveVoiceover, this, args);
@@ -1878,7 +1913,7 @@ export function installVendorDurationProjectionBridge(options: DurationProjectio
       const scenes = structure?.scenes ?? [];
       const applied = projectRecords(scenes, Number(target), "script-generator", "SC", true);
       if (!applied) {
-        // INFEASIBLE / 无目标：保留原实现的兜底格式化行为（时间轴重建），但不越界
+        // 仅缺目标时保留原有格式化逻辑。已知目标下无解必须向上报告。
         original.call(this, parsed, target);
         return;
       }
@@ -2180,7 +2215,7 @@ function scopedFusionAgent(agent: FusionAgent, remaining: () => number, deadline
   return scoped;
 }
 
-export function installVendorPhase3FusionBridge(options: { log?: (line: string) => void } = {}): () => void {
+export function installVendorPhase3FusionBridge(options: { log?: (line: string) => void; currentMetadata?: () => unknown } = {}): () => void {
   return installSharedBridge("phase3-fusion-policy-v1", () => {
     const repoRoot = resolvePath(dirname(fileURLToPath(import.meta.url)), "../../..");
     const vendorRoot = resolvePath(repoRoot, "vendor/supermickey/hyperreality-system");
@@ -2218,6 +2253,25 @@ export function installVendorPhase3FusionBridge(options: { log?: (line: string) 
     }
     const originalExecute = prototype.execute;
     const originalProduce = enginePrototype.produce as (blueprint: FusionRecord, ...args: unknown[]) => Promise<FusionRecord>;
+    const { VisualLanguageAgent } = vendorRequire(resolvePath(vendorRoot, "engines/production-engine/agents/visual-language-agent.js")) as {
+      VisualLanguageAgent: { prototype: FusionRecord };
+    };
+    const visual = VisualLanguageAgent.prototype;
+    const processVisual = visual.process;
+    if (typeof processVisual !== "function" || typeof visual._buildPrompt !== "function") {
+      throw new CinematicSkillError("NARRATIVE_CAMERA_BRIDGE_UNAVAILABLE", "原生视觉设计接口不可用", "unverified");
+    }
+    // Native process stores _allShots on its receiver before splitting the film.
+    // Keep that state and the prompt plan private even when an agent is shared.
+    visual.process = function (this: FusionRecord, shots: FusionRecord[], ...rest: unknown[]) {
+      const policy = durationProjectionOptions({});
+      if (!policy.narrative || policy.speechPolicy !== "none" || !noCastNarrative(options.currentMetadata?.())) {
+        return Reflect.apply(processVisual, this, [shots, ...rest]);
+      }
+      const scoped = Object.create(this) as FusionRecord;
+      bindNarrativeVisualPrompt(scoped, shots);
+      return Reflect.apply(processVisual, scoped, [shots, ...rest]);
+    };
 
     prototype.execute = async function executeHostPhase3(this: FusionPhase, state: FusionRecord): Promise<FusionRecord> {
       const start = Date.now();
@@ -2259,7 +2313,10 @@ export function installVendorPhase3FusionBridge(options: { log?: (line: string) 
         const scoped = scopedFusionAgent(agent, remaining, deadline);
         const policy = durationProjectionOptions({});
         const silentNarrative = policy.narrative && policy.speechPolicy === "none";
-        if (silentNarrative) bindSilentNarrativeFusion(scoped);
+        if (silentNarrative) {
+          bindSilentNarrativeFusion(scoped);
+          if (noCastNarrative(options.currentMetadata?.())) bindNarrativeFusionCamera(scoped, shots);
+        }
         if (this.healthMonitor) {
           this.healthMonitor.setLongTaskMode("ProductionEngine", true, remaining());
           healthEnabled = true;
@@ -2414,11 +2471,13 @@ export function installVendorPhase3FusionBridge(options: { log?: (line: string) 
     };
     try { options.log?.("[vendor-compat] Phase3 宿主融合桥已安装（预算、路由、融合与文本 QC 不通过即停止）"); }
     catch (error) {
+      visual.process = processVisual;
       prototype.execute = originalExecute;
       enginePrototype.produce = originalProduce;
       throw error;
     }
     return () => {
+      visual.process = processVisual;
       prototype.execute = originalExecute;
       enginePrototype.produce = originalProduce;
     };

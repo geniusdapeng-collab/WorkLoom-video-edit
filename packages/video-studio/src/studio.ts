@@ -34,6 +34,7 @@ import { captureRequirementTheme, requirementThemeApprovalPayload, requirementTh
 import { frozenSegmentContract, requirementHash } from "./requirement-contract.js";
 import { assertFrozenProductionTiming } from "./frozen-production-duration.js";
 import { assertNoSpokenPromptPackage } from "./frozen-speech-policy.js";
+import { NarrativeTiming } from "./narrative-timing.js";
 import { normalizeNarrativePrdContract } from "./narrative-prd-contract.js";
 import { normalizeCreativeThemeContract } from "./creative-theme-contract.js";
 import {
@@ -435,7 +436,7 @@ export class VideoStudio {
          * 最终被 PipelineGuard 严格模式拦下、整条 run 无产物。用 vendor 自己的组装器按字段重建，
          * 并标记 promptRebuilt（非静默兜底）。
          */
-        keep(installVendorPromptRebuildBridge({ log: logVendorCompatibility }));
+        keep(installVendorPromptRebuildBridge({ log: logVendorCompatibility, currentMetadata: currentRequirementMetadata }));
         /** 需求洞察 _fillDefaults 修复（数组保形 + 消除 const 重赋值，静态审计发现） */
         keep(installSharedBridge("vendor-discovery-fix", () => installVendorDiscoveryFixBridge({ log: logVendorCompatibility })));
         keep(installSharedBridge("vendor-requirement-contract-v1", () => installVendorRequirementContractBridge(
@@ -487,6 +488,7 @@ export class VideoStudio {
         }
         let lastProjectedTarget: number | null = null;
         const projectionOptions: DurationProjectionBridgeOptions = {
+          ...(happyWanNarrative ? { narrativeTiming: new NarrativeTiming(() => currentRequirementMetadata()?._workloomRequirementContract) } : {}),
           minShotSeconds: minSingleShot,
           maxShotSeconds: maxSingleShot,
           ...(frozenSegments ? { frozenSegments } : {}),
@@ -505,8 +507,10 @@ export class VideoStudio {
                 modelId: durationRules.modelId,
                 minShotSeconds: minSingleShot,
                 maxShotSeconds: maxSingleShot,
-                shotDurations: event.shots.map(({ shotId, planSeconds, seconds, voiceFloorSeconds }) =>
-                  ({ shotId, planSeconds, seconds, voiceFloorSeconds })),
+                shotDurations: event.shots.map(({ shotId, planSeconds, seconds, voiceFloorSeconds, planSource,
+                  startSeconds, endSeconds, sourceSceneId, sourceSeconds, sourceActionCount, sceneOverlaps }) =>
+                  ({ shotId, planSeconds, seconds, voiceFloorSeconds, planSource, startSeconds, endSeconds,
+                    sourceSceneId, sourceSeconds, sourceActionCount, sceneOverlaps })),
                 targetSeconds: event.targetSeconds,
                 totalSeconds: event.totalSeconds,
                 raised: event.shots.filter((shot) => shot.raised).map((shot) => shot.shotId),
