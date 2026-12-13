@@ -1,0 +1,150 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { OpenAiCompatibleProvider, resetCircuit, type EventSink } from "@workloom/base/model-router";
+import { WorkloomLLMEngine } from "./llm-adapter.js";
+import { promptFieldPolicy, SHOT_FIELD_SCHEMA_V2, type PromptModelCapabilities } from "./prompt-contract.js";
+import { compilePromptShot } from "./prompt-compiler.js";
+import { writeTimedPrompts } from "./happywan-timed-writing.js";
+
+type Row = Record<string, unknown>;
+const scene = "video.preproduction.plan";
+let root: string;
+const id = "TEST-1";
+const definitions = promptFieldPolicy(SHOT_FIELD_SCHEMA_V2, false).fields;
+
+function draft(shotId = "开场-a", duration = 4) {
+  const fields: Row = Object.fromEntries(definitions.map(d => [d.key, d.label + "原文"]));
+  Object.assign(fields, { constraint: "16:9画幅，480p分辨率，24fps，MP4格式", portraits: "无角色出场，不适用",
+    character: "无人物出场，灯罩为黄铜。", costume: "无角色出场，不适用", makeup: "无角色出场，不适用",
+    dialogue: "无台词", negative: "no people, no text, no music" });
+  return { shotId, duration, sceneType: "opening", fields, prompt: "镜头初稿", action: "初稿", characterRef: "灯罩: PENDING_GENERATION" };
+}
+function answer(shotId = "开场-a", duration = 4) {
+  const direct = definitions.filter(d => !["constraint", "portraits", "costume", "makeup", "dialogue", "negative",
+    "action", "camera_movement", "timeline"].includes(d.key));
+  return { shotId, ...Object.fromEntries(direct.map(d => [d.key, d.label + "内容"])), character: "无人物出场，灯罩为黄铜。",
+    beats: [{ endSec: 1.5, action: "铜罩抬起", camera: "低位缓推" }, { endSec: duration, action: "暖光照亮石壁", camera: "减速落幅" }] };
+}
+function engineFor(...answers: unknown[]) {
+  const fetchImpl = vi.fn<typeof fetch>();
+  for (const [i, data] of answers.entries()) fetchImpl.mockResolvedValueOnce(new Response(JSON.stringify({
+    id: "test-" + i, object: "chat.completion", model: "deepseek-flash",
+    choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant",
+      content: typeof data === "string" ? data : JSON.stringify(data) } }],
+    usage: { prompt_tokens: 50, completion_tokens: 40, total_tokens: 90, completion_tokens_details: { reasoning_tokens: 20 } },
+  })));
+  const transport = { baseUrl: "https://provider.invalid", apiKey: "offline", fetchImpl };
+  const provider = new OpenAiCompatibleProvider("deepseek-flash", transport);
+  const sink: EventSink = { recordModelTrace: async () => undefined, recordDegradation: async () => undefined,
+    recordCircuitBreak: async () => undefined };
+  const router = { providers: new Map([[provider.modelId, provider]]), sink, scene, forceModel: "deepseek-flash" };
+  return { engine: new WorkloomLLMEngine({ ...transport, model: "deepseek-flash", router }), fetchImpl };
+}
+function metadata(duration = 4) {
+  return { pipelineRoute: { kind: "narrative" }, builtinCharacterSelection: { mode: "none" }, characters: [],
+    brief: { videoModelId: "happywan", duration, character: "none", aspectRatio: "16:9", description: "灯光亮起", requirements: "无配乐",
+      productionRequirements: { speechPolicy: "none", titleCard: false, nativeAudio: true, resolution: "480p", frameRate: 24 } } };
+}
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), "timed-test-"));
+  vi.stubEnv("WORKLOOM_HAPPYWAN_TIMED_PROJECT", id);
+  vi.stubEnv("PROMPT_CONTRACT_V2", "enforce");
+});
+afterEach(() => {
+  resetCircuit(scene);
+  vi.unstubAllEnvs();
+  rmSync(root, { recursive: true, force: true });
+});
+
+describe("HappyWan timed pre-G6 writing", () => {
+  it("keeps the draft, all six locked fields and each cut, including non-ASCII IDs and a pending object", async () => {
+    const prompts = [draft(), draft("第二镜", 6)], before = structuredClone(prompts);
+    const { engine, fetchImpl } = engineFor(answer(), answer("第二镜", 6));
+    await writeTimedPrompts(prompts, metadata(10), id, root, engine);
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    const dir = join(root, "timed-writing");
+    const files = join(dir, readdirSync(dir)[0]!);
+    expect(JSON.parse(readFileSync(join(files, "source.json"), "utf8")).prompts).toEqual(before);
+    expect(JSON.parse(readFileSync(join(files, "candidate.json"), "utf8"))).toEqual(prompts);
+    expect(JSON.parse(readFileSync(join(files, "1.json"), "utf8")).usage).toEqual({ promptTokens: 50, completionTokens: 40 });
+    const model: PromptModelCapabilities = { modelId: "happywan", provider: "happywan", providerModel: "happywan", version: "test",
+      modes: ["t2v"], durationSec: { min: 2, max: 45 }, aspectRatios: ["16:9"], resolutions: ["480p"], cameraFixedSupported: false,
+      maxReferenceImages: 0, maxPromptChars: 25000 };
+    for (const [i, shot] of prompts.entries()) {
+      expect(shot.shotId).toBe(before[i]!.shotId);
+      expect(shot.duration).toBe(before[i]!.duration);
+      expect(shot.action).toEqual(shot.fields.action);
+      expect(shot.fields.camera_movement).toBe("T00:00-00:01.5 低位缓推；T00:01.5-00:0" + shot.duration + " 减速落幅");
+      expect(shot.fields.timeline).toBe("T00:00-00:01.5 铜罩抬起；T00:01.5-00:0" + shot.duration + " 暖光照亮石壁");
+      expect(shot.prompt.split("\n")).toHaveLength(25);
+      for (const key of ["constraint", "portraits", "costume", "makeup", "dialogue", "negative"]) {
+        expect(shot.fields[key]).toBe(before[i]!.fields[key]);
+      }
+      expect(compilePromptShot(shot, { model, titleCard: false, assets: [],
+        delivery: { aspectRatio: "16:9", resolution: "480p", fps: 24, format: "mp4", generateAudio: true } }).hardErrors).toEqual([]);
+    }
+  });
+  it.each(["project", "shadow", "marketing", "cast", "audio", "title", "fps", "speech"])("no calls outside approved scope %s", async mode => {
+    const m = metadata(), req = m.brief.productionRequirements;
+    if (mode === "project") vi.stubEnv("WORKLOOM_HAPPYWAN_TIMED_PROJECT", "other");
+    if (mode === "shadow") vi.stubEnv("PROMPT_CONTRACT_V2", "shadow");
+    if (mode === "marketing") m.pipelineRoute.kind = mode;
+    if (mode === "cast") m.builtinCharacterSelection.mode = "manual";
+    if (mode === "audio") req.nativeAudio = false;
+    if (mode === "title") req.titleCard = true;
+    if (mode === "fps") req.frameRate = 30;
+    if (mode === "speech") req.speechPolicy = "required";
+    const { engine, fetchImpl } = engineFor();
+    await writeTimedPrompts([draft()], m, id, root, engine);
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(readdirSync(root)).toEqual([]);
+  });
+  it.each([{ portraitBindings: [{ mode: "studio" }] }, { referenceImageUrls: ["asset"] }, { characterRef: "image://x" },
+    { duration: 1 }, { duration: 46 }, { duration: 2.5 }, { degraded: true }, { dialogueText: "喂" }, { title_content: "片名" },
+    { fields: { portraits: "image://img.jpg" } }, { duration: 5 }])("validates all inputs before spend %o", async patch => {
+    const { engine, fetchImpl } = engineFor();
+    await expect(writeTimedPrompts([draft(), { ...draft("B"), ...patch }], metadata(8), id, root, engine)).rejects.toThrow();
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+  it.each([0, 1.25, -1, 4, 4.5, 9, "1", null])("rejects non-monotone or imprecise boundaries %s", async endSec => {
+    const a = answer();
+    Object.assign(a.beats[0]!, { endSec });
+    await expect(writeTimedPrompts([draft()], metadata(), id, root, engineFor(a).engine)).rejects.toThrow("SPAN");
+  });
+  it.each(["前十秒", "2s", "00:03", "20 秒", "面部明亮", "【时间轴】", "2fps", "   ", "人脸", "眼神", "x".repeat(261)])(
+    "rejects independent timing or actor instructions %s", async text => {
+      const a = answer();
+      a.beats[1]!.camera = text;
+      await expect(writeTimedPrompts([draft()], metadata(), id, root, engineFor(a).engine)).rejects.toThrow("BEAT");
+    });
+  it.each(["wrong-id", "duration", "empty", "six", "extra", "missing", "duplicate", "raw", "actor"])(
+    "aborts without installing a partial result or dispatching another call %s", async variant => {
+      const prompts = [draft(), draft("B"), draft("C")], copy = structuredClone(prompts);
+      const b: Row = answer("B");
+      if (variant === "duration") Object.assign(b, answer("B", 3));
+      if (variant === "empty") b.beats = [];
+      if (variant === "six") b.beats = Array(6).fill(answer().beats[0]);
+      if (variant === "extra") b.dialogue = "偷换";
+      if (variant === "missing") delete b.scene;
+      if (variant === "wrong-id") b.shotId = "A";
+      if (variant === "actor") b.character = "演员出场";
+      const json = JSON.stringify(b);
+      const { engine, fetchImpl } = engineFor(answer(), variant === "duplicate" ? '{"shotId":"A",' + json.slice(1) : variant === "raw" ? "{}..." : b);
+      await expect(writeTimedPrompts(prompts, metadata(12), id, root, engine)).rejects.toThrow("HAPPYWAN_TIMED_");
+      expect(prompts).toEqual(copy);
+      expect(fetchImpl).toHaveBeenCalledTimes(2);
+    });
+  it("rejects a fake success envelope", async () => {
+    const engine = { reasonStructured: async () => ({ data: answer(), success: true, content: JSON.stringify(answer()) }) };
+    await expect(writeTimedPrompts([draft()], metadata(), id, root, engine as unknown as WorkloomLLMEngine)).rejects.toThrow("SOURCE_OR_ROUTE");
+  });
+  it("detects concurrent draft replacement without overwriting the new data", async () => {
+    const prompts = [draft()], { engine } = engineFor(answer());
+    const pending = writeTimedPrompts(prompts, metadata(), id, root, engine);
+    prompts[0]!.action = "changed";
+    await expect(pending).rejects.toThrow("SOURCE_OR_ROUTE");
+    expect(prompts[0]!.action).toBe("changed");
+  });
+});

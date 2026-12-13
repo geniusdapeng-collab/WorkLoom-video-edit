@@ -406,6 +406,9 @@ async function bindContractParams(source: Source, scope: Scope, workDir: string,
   if (contract.request.modelId !== model.id || contract.request.provider !== model.provider
     || contract.request.providerModel !== resolveProviderModel(model, env)) fail("PROMPT_CONTRACT_MODEL_MISMATCH", "渲染模型与 G6 已审模型版本不一致");
   const p = contract.request.parameters;
+  if (model.provider === "happywan" && p.fps !== 24) {
+    fail("PROMPT_CONTRACT_REQUEST_MISMATCH", "HappyWan 标准版只能核验默认 24 fps，须与 G6 的正式交付帧率一致");
+  }
   const expected: VideoGenParams = {
     durationSec: Number(p.duration_sec), aspectRatio: String(p.aspect_ratio), resolution: String(p.resolution),
     generateAudio: p.generate_audio as boolean, cameraFixed: p.camera_fixed as boolean,
@@ -754,6 +757,17 @@ export async function qualifyProductionShot(input: QualificationInput & { respon
     if (split && bodyBytes > SEEDANCE_WIRE_MAX_BYTES) fail("QUALIFICATION_REQUEST_TOO_LARGE", "完整 Seedance wire 超过供应商请求体上限");
     const wire = split ? { ref: `qualifications/${id}.wire.json`, bytes: bodyBytes, sha256: bodyJsonSha256 } : null;
     const reviewView = projectQualificationMedia(evidence, source);
+    if (model.provider === "happywan") {
+      // Output cadence is a provider default, verified again from usage at poll time.
+      // This evidence is for the reviewer only and never changes the wire bytes.
+      reviewView.outputFrameRate = {
+        contractFps: source.promptContract!.request.parameters.fps,
+        defaultFps: 24,
+        wireParameter: null,
+        source: "https://help.aliyun.com/zh/model-studio/happywan-video-generation-api-reference",
+        verification: "HappyWan 文生视频默认输出 24 fps。没有设置输出帧率的请求参数。提交前核对 G6 与文档默认值，提交后另验 usage.fps 和实际文件。",
+      };
+    }
     let evidenceJson = fullArchive;
     if (wire) {
       const { bodyJson: _projectedBodyJson, ...projected } = record(reviewView.compiledRequest, "供应商请求结构无效");

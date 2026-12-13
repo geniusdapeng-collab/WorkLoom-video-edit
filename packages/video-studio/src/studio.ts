@@ -36,6 +36,7 @@ import { assertFrozenProductionTiming } from "./frozen-production-duration.js";
 import { assertNoSpokenPromptPackage } from "./frozen-speech-policy.js";
 import { castEnhancementOptions } from "./no-cast-projection.js";
 import { assertNarrativeTitleFree, bindNarrativeOpening, narrativePackageCheck } from "./narrative-opening.js";
+import { writeTimedPrompts } from "./happywan-timed-writing.js";
 import { NarrativeTiming } from "./narrative-timing.js";
 import { narrativeProductionView, normalizeNarrativePrdContract } from "./narrative-prd-contract.js";
 import { creativeThemeInputView, normalizeCreativeThemeContract } from "./creative-theme-contract.js";
@@ -673,6 +674,9 @@ export class VideoStudio {
             prompts: Record<string, unknown>[],
           ) {
             checkOpening?.();
+            if (happyWanNarrative && titleFree && silent) {
+              await writeTimedPrompts(prompts, metadata, input.projectId, cfg.workDir, cfg.llm);
+            }
             const placedPortraitReferences = bindApprovedPrdPortraitSelection(prompts);
             const report = this._generatePromptsReport!(prompts)
               + (placedPortraitReferences ? `\n\n## 本次 G4 批准的定妆参考绑定（等待 G6 读取当前文件）\n\n${JSON.stringify(placedPortraitReferences)}\n` : "");

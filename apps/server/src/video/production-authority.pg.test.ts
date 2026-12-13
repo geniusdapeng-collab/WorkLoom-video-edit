@@ -135,15 +135,15 @@ describe.runIf(RUN_DB)("正式生成资格活库契约", () => {
     app, scope, actor: "MEM-ORIGINAL", projectId, shotId: "S1", modelId: "happywan",
     params: { aspectRatio: "16:9", resolution: "480p" }, mode: "auto" as const, env,
   });
-  async function installWanSource() {
+  async function installWanSource(fps = 24) {
     env.DASHSCOPE_API_KEY = "pg-test-dashscope";
     env.HAPPYWAN_WORKSPACE_ID = "ws-pg";
     env.PROMPT_CONTRACT_V2 = "enforce";
     const fields = Object.fromEntries(promptFieldPolicy("workloom.video-shot-card/v2", false).fields.map(field => [field.key, field.label + "具体内容"]));
-    Object.assign(fields, { portraits: "NONE", character: "本镜无人类角色出场，仅有红色浮标。", constraint: "16:9画幅，480p分辨率，24fps，MP4格式",
+    Object.assign(fields, { portraits: "NONE", character: "本镜无人类角色出场，仅有红色浮标。", constraint: `16:9画幅，480p分辨率，${fps}fps，MP4格式`,
       timeline: "T00:00至T00:05", camera_movement: "镜头沿水面缓慢侧移", dialogue: "无台词", negative: "no watermark" });
     const compiled = compilePromptShot({ shotId: "S1", duration: 5, fields }, {
-      delivery: { aspectRatio: "16:9", resolution: "480p", fps: 24, format: "mp4", generateAudio: true },
+      delivery: { aspectRatio: "16:9", resolution: "480p", fps, format: "mp4", generateAudio: true },
       model: { modelId: "happywan", provider: "happywan", providerModel: "happywan", version: "test",
         modes: ["t2v"], durationSec: { min: 2, max: 45 }, aspectRatios: ["16:9"], resolutions: ["480p"],
         cameraFixedSupported: false, maxReferenceImages: 0, maxPromptChars: 25000 },
@@ -170,6 +170,28 @@ describe.runIf(RUN_DB)("正式生成资格活库契约", () => {
     await writeFile(outputFile, bytes);
     await owner.query("UPDATE production_stage_runs SET output_sha256=$2 WHERE id=$1", [sourceId, renderSha256(bytes)]);
   }
+
+  it("与默认输出帧率不符的 HappyWan 合同在签发前拒绝，零审核和提交", async () => {
+    await installWanSource(30);
+    await expect(qualifyProductionShot(wanRequest())).rejects.toThrow("PROMPT_CONTRACT_REQUEST_MISMATCH");
+    expect(calls).toHaveLength(0);
+    expect(providerCalls).toBe(0);
+  });
+
+  it("HappyWan 评审区分已审帧率与协议默认值，不向供应商添加未支持的参数", async () => {
+    await installWanSource();
+    const q = await qualifyProductionShot(wanRequest());
+    const file = path.join(dir, "archive", scope.workspaceId, projectId, "qualifications", q.qualificationId);
+    const view = JSON.parse(await readFile(file + ".review.json", "utf8"));
+    const request = JSON.parse(await readFile(file + ".request.json", "utf8"));
+    expect(view.outputFrameRate).toMatchObject({ contractFps: 24, defaultFps: 24, wireParameter: null });
+    expect(view.outputFrameRate.source).toContain("aliyun.com/zh/model-studio/happywan-video-generation-api-reference");
+    expect(request.outputFrameRate).toBeUndefined();
+    expect(JSON.parse(request.compiledRequest.bodyJson).parameters).not.toHaveProperty("fps");
+    expect(view.compiledRequest.bodyJson).toEqual(request.compiledRequest.bodyJson);
+    expect(calls[0]?.body).toContain("outputFrameRate");
+    expect(providerCalls).toBe(0);
+  });
 
   it.each(["off", "shadow"])("HappyWan 不允许在 %s 下签发或凭旧资格派单", async mode => {
     await installWanSource();
