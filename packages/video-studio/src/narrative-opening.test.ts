@@ -62,7 +62,8 @@ describe("narrative opening policy", () => {
     expect(() => system.fieldGuard.normalizeAndValidate([{ ...original, scene: "" }])).toThrow("CONTENT_INVALID");
   });
   it.each([{ title_content: "画面标题" }, { fields: { titleAnimation: "滚动" } }, { prompt: "【副标题内容】标题" },
-    { enhanced_prompt: "【标题字体设计】黑体" }, { subtitle: "字幕" }, { titleOverlay: { mainTitle: "123" } }])(
+    { enhanced_prompt: "【标题字体设计】黑体" }, { subtitle: "字幕" }, { fields: { 主标题: "标题" } },
+    { opening: { title: "标题" } }, { blueprint: { opening: { titleAnimation: "标题动效" } } }, { titleOverlay: { mainTitle: "123" } }])(
     "rejects a title leak without silently deleting it %j", override => {
       const input = [shot(), { ...shot("SC02"), ...override }];
       const snapshot = structuredClone(input);

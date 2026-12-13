@@ -4,6 +4,7 @@ type Row = Record<string, unknown>;
 const record = (value: unknown): value is Row => !!value && typeof value === "object" && !Array.isArray(value);
 const retired = ["title_content", "subtitle_content", "title_animation", "title_font_design", "opening_audio_design"];
 const titleKeys = new Set(["title", "subtitle", "mainTitle", "subTitle", "titleOverlay", "title_overlay", "titleOverlayString",
+  "主标题", "副标题", "标题动画", "字体设计", "开场音效", "标题叠加",
   ...retired, ...retired.map(key => key.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase()))]);
 const labels = /【(?:主标题内容|副标题内容|标题动画设计|标题字体设计|开场音频设计)】|待片头优化器生成/u;
 
@@ -13,11 +14,11 @@ export function assertNarrativeTitleFree(value: unknown): asserts value is Row[]
     if (!record(shot) || (shot.fields !== undefined && !record(shot.fields))) {
       throw new Error("NARRATIVE_OPENING_INVALID: 逐镜字段结构异常");
     }
-    for (const row of [shot, shot.fields]) {
+    for (const row of [shot, shot.fields, shot.opening, shot._openingDesign, record(shot.blueprint) ? shot.blueprint.opening : null]) {
       if (!record(row)) continue;
       if (Object.entries(row).some(([key, item]) => titleKeys.has(key) && item != null
         && !(typeof item === "string" && !item.trim()))
-        || [row.prompt, row.enhanced_prompt, row.enhancedPrompt].some(text => typeof text === "string" && labels.test(text))) {
+        || [row.prompt, row.enhanced_prompt, row.enhancedPrompt, row.visualPrompt, row.renderPrompt].some(text => typeof text === "string" && labels.test(text))) {
         throw new Error("NARRATIVE_TITLE_CONFLICT: 第 " + (i + 1) + " 镜出现禁用的片头字段");
       }
     }
@@ -44,7 +45,8 @@ function bindFields(guard: Row, protect: Protect) {
   guard.normalizeAndValidate = (shots: unknown, context: unknown) => protect(() => {
     assertNarrativeTitleFree(shots);
     const args = [shots, context];
-    if (!shots.some(s => s.sceneType === "opening" || /^S?C?00($|-|_)/i.test(String(s.shotId)))) {
+    if (!shots.some(s => [s.sceneType, s.type, s.shotType].some(t => t === "opening" || t === "片头")
+      || /^S?C?00($|-|_)/i.test(String(s.id || s.shotId)))) {
       return Reflect.apply(normalize, guard, args);
     }
     const result = Reflect.apply(check, guard, args);
@@ -58,7 +60,7 @@ function bindFields(guard: Row, protect: Protect) {
     if (errors.length) throw new Error("NARRATIVE_OPENING_CONTENT_INVALID: " + errors.join(", "));
     return { shots: result.shots.map((normalized: Row, i: number) => {
       const original = shots[i]!;
-      if (normalized.shotId !== original.shotId) throw new Error("NARRATIVE_OPENING_ID_CHANGED");
+      if (normalized.shotId !== (original.shotId || original.id || original.shot_id)) throw new Error("NARRATIVE_OPENING_ID_CHANGED");
       return { ...normalized, sceneType: original.sceneType ?? normalized.sceneType,
         timeline: original.timeline ?? normalized.timeline };
     }), report: { ...result.report, passed: true, details, errors, warnings: details.flatMap((d: { warnings: string[] }) => d.warnings),
