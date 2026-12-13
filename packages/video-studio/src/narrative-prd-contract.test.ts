@@ -151,3 +151,46 @@ describe("narrative PRD contract", () => {
     expect(result.prd).toEqual(input);
   });
 });
+
+describe("explicit HappyWan narrative brief before G4", () => {
+  const requirements = { resolution: "480p", frameRate: 24, speechPolicy: "none", subtitleMode: "none",
+    nativeAudio: true, openWithCover: false, titleCard: false, durationToleranceFrames: 1 };
+  const brief = { duration: 30, aspectRatio: "16:9", platform: "通用", videoModelId: "happywan",
+    productionRequirements: requirements, requirements: "保持雨声，无配乐。" };
+  const context = { pipelineRoute: { kind: "narrative" }, customerOriginalIntent: "参考《自有片》", brief };
+  const source = {
+    productPositioning: { resolution: "1080p", frameRate: 30 },
+    visualSpecification: { visualReferences: ["《自有片》", "额外导演"] },
+    referenceCases: { filmReferences: ["编造影片"], adReferences: ["样本广告"], styleReferences: ["雨夜"] },
+    audioSpecification: { musicStyle: "低频垫底", voicePolicy: "解说", soundDesign: "雨打船舷" },
+    deliveryStandard: { deliverables: [{ item: "video_master", spec: "MP4/H.264, 1080p", priority: "required" }] },
+  };
+  it("aligns both output promises before review, preserves original sound and specified references", () => {
+    const result = normalizeNarrativePrdContract(source, context);
+    expect(result.prd).toMatchObject({
+      productPositioning: { resolution: "480p", frameRate: 24 },
+      visualSpecification: { visualReferences: ["《自有片》"] },
+      referenceCases: { filmReferences: [], adReferences: [], styleReferences: ["雨夜"] },
+      audioSpecification: { musicStyle: "无配乐", voicePolicy: "无对白、无旁白、无可辨识人声", soundDesign: "雨打船舷" },
+      deliveryStandard: { deliverables: expect.arrayContaining([
+        expect.objectContaining({ item: "video_master", spec: "MP4/H.264, 480p, 24fps" }),
+        expect.objectContaining({ item: "subtitle_policy", spec: "无字幕，不烧录、不旁挂" }),
+      ]) },
+    });
+    expect(source.productPositioning.resolution).toBe("1080p");
+    expect(result.changes).toContain("happywan-production-profile-bound");
+    expect(normalizeNarrativePrdContract(result.prd, context).prd.deliveryStandard).toEqual(result.prd.deliveryStandard);
+  });
+  it("keeps the music choice independent from a ban on speech", () => {
+    const result = normalizeNarrativePrdContract(source, { ...context, brief: { ...brief, requirements: "无配乐限制，保留原配乐" } });
+    expect(result.prd.audioSpecification).toMatchObject({ musicStyle: "低频垫底" });
+  });
+  it("does not invent a missing master, hide an alternate format or accept an invalid profile", () => {
+    const run = (deliverables: unknown[]) => normalizeNarrativePrdContract({ ...source, deliveryStandard: { deliverables } }, context);
+    for (const items of [[], [{item:"video_master",spec:"ProRes 4K"}], [...source.deliveryStandard.deliverables, ...source.deliveryStandard.deliverables]]) {
+      expect(() => run(items)).toThrow("NARRATIVE_DELIVERY_CONFLICT");
+    }
+    expect(() => normalizeNarrativePrdContract(source, { ...context, brief: { ...brief,
+      productionRequirements: { ...requirements, frameRate: 30 } } })).toThrow("PRD_PROFILE_INVALID");
+  });
+});

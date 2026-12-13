@@ -1,3 +1,5 @@
+import { normalizePrdProductionProfile } from "./prd-authority.js";
+
 type RecordValue = Record<string, unknown>;
 
 export interface NarrativePrdNormalization<T extends RecordValue = RecordValue> {
@@ -208,6 +210,42 @@ export function normalizeNarrativePrdContract(
     }
   }
   prd.visualSpecification = visual;
+
+  if (brief.videoModelId === "happywan") {
+    const profile = normalizePrdProductionProfile(metadata);
+    const delivery = isRecord(prd.deliveryStandard) ? prd.deliveryStandard : {};
+    const deliverables = list(delivery.deliverables).filter(isRecord);
+    const master = deliverables.filter(item => item.item === "video_master");
+    if (master.length !== 1 || !/^MP4\/H\.264, (?:1080p|480p(?:, 24fps)?)$/u.test(text(master[0]?.spec))) {
+      throw new Error("NARRATIVE_DELIVERY_CONFLICT: 无法将唯一的原生 MP4 主片模板绑定到本次制作要求");
+    }
+    // Apply the host profile to both native defaults before G4 and log this conversion.
+    positioning.resolution = profile.resolution;
+    positioning.frameRate = profile.frameRate;
+    master[0]!.spec = `MP4/H.264, ${profile.resolution}, ${profile.frameRate}fps`;
+    if (profile.subtitleMode === "none" && !deliverables.some(item => /subtitle/i.test(text(item.item)))) {
+      deliverables.push({ item: "subtitle_policy", priority: "required", spec: "无字幕，不烧录、不旁挂" });
+    }
+    delivery.deliverables = deliverables;
+    prd.deliveryStandard = delivery;
+    const audio = isRecord(prd.audioSpecification) ? prd.audioSpecification : {};
+    if (profile.speechPolicy === "none") audio.voicePolicy = "无对白、无旁白、无可辨识人声";
+    if (/(?:^|[。；，、,;\n])\s*(?:无配乐|不加配乐|无背景音乐)\s*(?:[。；，、,;\n]|$)/u.test(text(brief.requirements))) {
+      audio.musicStyle = "无配乐";
+    }
+    prd.audioSpecification = audio;
+    // The creative contract admits only named works actually supplied by the customer.
+    const original = text(metadata.customerOriginalIntent);
+    const cases = isRecord(prd.referenceCases) ? prd.referenceCases : {};
+    for (const [section, key] of [[visual, "visualReferences"], [cases, "filmReferences"], [cases, "adReferences"]] as const) {
+      if (!Array.isArray(section[key])) continue;
+      const refs = section[key];
+      const supplied = refs.filter(entry => text(entry) && original.includes(text(entry)));
+      if (supplied.length !== refs.length) changes.push("unrequested-named-references-excluded");
+      section[key] = supplied;
+    }
+    changes.push("happywan-production-profile-bound");
+  }
 
   const explicitSubtitleRequest = /字幕|旁挂|烧录|subtitle/i.test(text(metadata.customerOriginalIntent))
     || isRecord(brief.productionRequirements);
