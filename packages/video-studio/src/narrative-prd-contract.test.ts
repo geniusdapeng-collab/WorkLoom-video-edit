@@ -208,6 +208,24 @@ describe("HappyWan scenes and synchronous sound", () => {
       scenePlan: { scenes: ids.map((sceneId,i)=>({sceneId, sequence: i+1, audioRequirements: ["音"+i]})).reverse(),
         shotMapping: ids.map((sceneId,i)=>({sceneId,estimatedShots:i+1})).reverse() } };
   };
+  it.each(["全片无人物、无对白、无旁白、无配乐、无字幕、无可读文字。",
+    "全程无音乐、无对白。", "无人物、无背景音乐、无字卡", "无旁白、 不加配乐 、无字卡",
+    "全片不添加对白、旁白或背景音乐", "全片无配乐"])("applies a global ban in both the request and the G4 report (%s)", requirements => {
+    const meta = { ...ctx, brief: { ...brief, requirements } };
+    const base = { agent3: { _buildPrompt: (row: any) => JSON.stringify(row.sceneStructure) } };
+    const view = narrativeProductionView(base, meta) as typeof base;
+    expect(view.agent3._buildPrompt({})).toContain("musicStyle 也写无配乐");
+    const input = source();
+    expect(normalizeNarrativePrdContract(input, meta).prd.audioSpecification).toMatchObject({ musicStyle: "无配乐" });
+    expect(input.audioSpecification.musicStyle).toBe("弦乐");
+  });
+  it.each(["只在片头无旁白、无配乐，片尾保留弦乐", "开场无旁白、无配乐", "全片无人物、无配乐限制",
+    "全片无旁白、无音乐符号", "无配乐、无对白两种版本都需制作", "可选无配乐、无字幕"])(
+    "does not turn a local, optional or qualified list into a global music ban (%s)", requirements => {
+      const result = normalizeNarrativePrdContract(source(), { ...ctx, brief: { ...brief, requirements } });
+      expect(result.prd.audioSpecification).toMatchObject({ musicStyle: "弦乐" });
+    },
+  );
   it("projects both bookends into the native production prompt without changing the actual G3 data or generator", () => {
     const data = { upstreamFields: {}, sceneStructure: { sceneCount: 4, scenes: metadata._workloomRequirementContract.scenes.slice(1,3) } };
     const initial = structuredClone(data);

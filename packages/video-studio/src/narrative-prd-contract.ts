@@ -85,8 +85,13 @@ function contractScenes(metadata: RecordValue): RecordValue[] {
 function noMusic(requirements: unknown): boolean {
   return text(requirements).split(/[。；，,;\n]/u).some(part => {
     const clause = part.trim();
-    if (/^(?:无配乐|不加配乐|无背景音乐|无音乐)$/u.test(clause)) return true;
-    const list = /^(?:不出现|禁止出现|不加入|不添加)(.+)$/u.exec(clause)?.[1];
+    // A modifier on the first item can scope the entire list to one scene.
+    // Only bind a sequence of complete negative declarations.
+    const global = clause.replace(/^(?:全片|全程|整片|全视频)\s*/u, "");
+    const negatives = global.split("、").map(item => item.trim());
+    if (negatives.every(item => /^(?:无|不加)(?:人物|角色|人声|对白|台词|旁白|配音|音乐|配乐|背景音乐|标题卡|字卡|字幕|文字|可读文字)$/u.test(item))
+      && negatives.some(item => /^(?:无配乐|不加配乐|无背景音乐|无音乐)$/u.test(item))) return true;
+    const list = /^(?:不出现|禁止出现|不加入|不添加)(.+)$/u.exec(global)?.[1];
     return !!list && list.split(/、|或/u).some(item => /^(?:音乐|配乐|背景音乐)$/u.test(item.trim()));
   });
 }
