@@ -14,14 +14,14 @@ export function noCastNarrative(metadata: unknown): boolean {
 }
 
 export const negativePortrait = (v: unknown): boolean => typeof v === "string"
-  && /^(?:无(?:人物|角色)出场[，,](?:(?:本字段)?不适用(?:[，,]无定妆照路径)?|无定妆照)|无定妆照|不适用|无角色|全片无人|NONE|N\/A)[。.]?$/iu.test(v.trim());
+  && /^(?:无(?:人物|角色)(?:出场|出镜)[，,](?:(?:本字段)?不适用(?:[，,]无定妆照路径)?|无定妆照)|无定妆照|不适用|无角色|全片无人|NONE|N\/A)[。.]?$/iu.test(v.trim());
 
 export function noCastFormatView(shot: unknown): unknown {
   if (!object(shot) || !negativePortrait(shot.portraits) || !object(shot.fields)
     || !negativePortrait(shot.fields.portraits)) return shot;
   for (const source of [shot, shot.fields]) {
     if (typeof source.character !== "string"
-      || !/^(?:本镜|画面|全片)?无(?:任何|人类)?(?:人物|角色)(?:出场|[，,。；;]|$)/u.test(source.character.trim())) return shot;
+      || !/^(?:本镜|画面|全片)?无(?:任何|人类)?(?:人物|角色)(?:出场|出镜|[，,。；;]|$)/u.test(source.character.trim())) return shot;
     // The native shot normalizer uses the exact string NONE for an empty cast.
     if (source.characterRef && source.characterRef !== "NONE" && !(typeof source.characterRef === "string"
       && /^[^:/\\\n]+:\s*PENDING_GENERATION$/u.test(source.characterRef))) return shot;
@@ -30,4 +30,85 @@ export function noCastFormatView(shot: unknown): unknown {
   // Only the path-format validator receives this view. The real fields stay
   // present for completeness, semantic review, contract binding and G8.
   return { ...shot, portraits: undefined };
+}
+
+/** Keep cast-dependent decoration local to the verified production instance.
+ * Neither system contributes physical motion or continuity for objects. */
+export function castEnhancementOptions(metadata: unknown) {
+  return noCastNarrative(metadata) ? { behaviorAnchor: { enabled: false }, microMotion: { enabled: false } } : {};
+}
+
+const noPortrait = '固定为"无角色出场，不适用"';
+const objectAction = "只写物件或环境的可见变化、受力、轨迹和停顿";
+const objectRole = '以"无人物出场，"开头，用50至120字写画面主体的材质、位置及前后状态，不写人名、衣着或人的姿态';
+
+function replaceOnce(text: string, from: string, to: string): string {
+  const parts = text.split(from);
+  if (parts.length !== 2) throw new Error("NARRATIVE_NO_CAST_TEMPLATE_CHANGED: 原生无人镜头字段模板已变化");
+  return parts.join(to);
+}
+
+/** Bind the native *input* templates on an isolated fusion receiver. Never
+ * rewrite a model reply, a supplied asset, a checkpoint, or gate evidence. */
+export function bindNoCastFusion(scoped: Row, metadata: unknown): void {
+  if (!noCastNarrative(metadata)) return;
+  const brief = (metadata as Row).brief as Row;
+  const specs = brief.productionRequirements;
+  const ratio = brief.aspectRatio;
+  const fixed = object(specs) && specs.resolution === "480p" && specs.frameRate === 24
+    && (ratio === "16:9" || ratio === "9:16");
+  const bind = (key: string, boundary: string, adapt: (value: string, args: unknown[]) => string) => {
+    const native = scoped[key];
+    if (typeof native !== "function") throw new Error("NARRATIVE_NO_CAST_TEMPLATE_CHANGED: 缺少原生融合方法 " + key);
+    scoped[key] = (...args: unknown[]) => {
+      const value = Reflect.apply(native, scoped, args);
+      const i = typeof value === "string" ? value.lastIndexOf(boundary) : -1;
+      if (i < 0) throw new Error("NARRATIVE_NO_CAST_TEMPLATE_CHANGED: 无法定位原生融合模板 " + key);
+      return value.slice(0, i) + adapt(value.slice(i), args);
+    };
+  };
+  bind("_getSystemPrompt", "【25个字段】", text => {
+    let out = replaceOnce(text, "9. character: 角色身份/姿态/表情", "9. character: " + objectRole);
+    out = replaceOnce(out, "10. costume: 服装(颜色/款式/质地/配饰)", "10. costume: " + noPortrait);
+    out = replaceOnce(out, "11. makeup: 妆容发型", "11. makeup: " + noPortrait);
+    out = replaceOnce(out, "12. action: 具体动作(手势/步伐/视线)", "12. action: " + objectAction);
+    out = replaceOnce(out, "14. portraits: 定妆照路径(image://characters/...)", "14. portraits: " + noPortrait);
+    return replaceOnce(out, "24. character_constraint: 角色约束(只出现指定角色,禁止分身)",
+      "24. character_constraint: 仅出现原场景中的物件，禁止分身、克隆、人物或肢体入画，保持外观与位置一致");
+  });
+  bind("_buildBatchPrompt", "\n【字段最低字符数 - 硬性要求", text => {
+    const start = text.indexOf("【角色服装锁定 - 强制不可修改】");
+    const end = text.indexOf("【动作写实锁定 - 强制不可修改】");
+    if (start < 0 || end <= start) throw new Error("NARRATIVE_NO_CAST_TEMPLATE_CHANGED: 原生服装模板边界已变化");
+    let out = text.slice(0, start) + "【本次无人物】character " + objectRole
+      + "。服装、化妆和定妆照不计字数。portraits、costume、makeup 均" + noPortrait
+      + "，禁止虚构任何图片路径。\n\n" + text.slice(end);
+    out = replaceOnce(out, "示例角色站立讲台前,转身提起道具并示意", "镜内物体受力转动后缓慢停下");
+    out = replaceOnce(out, "咬绳→穿引→回绕→收紧→手腕一翻", "松弛→绷直→带动负载→回落");
+    out = replaceOnce(out, "手背老年斑与旧茧", "物件独特的磨损和材质");
+    out = replaceOnce(out, "主体面部明亮,阴影不死黑", "主体轮廓明亮，阴影细节清晰可见，无人物面部入画");
+    if (fixed) out = replaceOnce(out, 'constraint 固定为"16:9画幅，4K分辨率，24fps，MP4格式"(竖屏项目为9:16)',
+      'constraint 固定为"' + ratio + '画幅，480p分辨率，24fps，MP4格式"');
+    return out + "\n仅依据原分镜描写动作。用光线、速度与空间变化表现情绪。不得增加人物、姿势或参考图。";
+  });
+  bind("_buildFillPrompt", "\n## 本次只补齐以下字段", (text, args) => {
+    const missing = args[1];
+    if (!Array.isArray(missing)) throw new Error("NARRATIVE_NO_CAST_TEMPLATE_CHANGED: 缺失字段清单不合法");
+    for (const [field, before, after] of [
+      ["portraits", "定妆照引用 image://...", noPortrait], ["character", "角色外貌与姿态", objectRole],
+      ["costume", "服装材质款式", noPortrait], ["makeup", "妆造", noPortrait],
+      ["action", "≥120字符,肢体动作与走位", "≥120字符," + objectAction],
+    ] as const) {
+      const prefix = "- " + field + ":string,";
+      if (missing.includes(field)) text = replaceOnce(text, prefix + before, prefix + after);
+    }
+    return text;
+  });
+  // The optional actor rewrite requires visible human micro-expressions
+  // and spoken timecodes. It cannot serve an explicitly silent object film.
+  // Keep the complete first-pass model work, native checks and all real gates.
+  if (!object(scoped._semanticPass)) throw new Error("NARRATIVE_NO_CAST_TEMPLATE_CHANGED: 精炼器不可用");
+  const actorPass = Object.create(scoped._semanticPass) as Row;
+  actorPass.enabled = false;
+  scoped._semanticPass = actorPass;
 }

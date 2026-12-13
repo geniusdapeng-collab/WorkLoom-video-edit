@@ -34,6 +34,7 @@ import { captureRequirementTheme, requirementThemeApprovalPayload, requirementTh
 import { frozenSegmentContract, requirementHash } from "./requirement-contract.js";
 import { assertFrozenProductionTiming } from "./frozen-production-duration.js";
 import { assertNoSpokenPromptPackage } from "./frozen-speech-policy.js";
+import { castEnhancementOptions } from "./no-cast-projection.js";
 import { NarrativeTiming } from "./narrative-timing.js";
 import { normalizeNarrativePrdContract } from "./narrative-prd-contract.js";
 import { creativeThemeInputView, normalizeCreativeThemeContract } from "./creative-theme-contract.js";
@@ -575,6 +576,7 @@ export class VideoStudio {
 
         const system = new HyperrealitySystem({
           llmEngine: cfg.llm,
+          ...(happyWanNarrative ? castEnhancementOptions(metadata) : {}),
           productionEngine: {
             charactersDir,
             agentConfig: {

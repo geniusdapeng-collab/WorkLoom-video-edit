@@ -17,7 +17,7 @@
 import { existsSync, readFileSync, lstatSync, realpathSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
-import { noCastFormatView, noCastNarrative } from "./no-cast-projection.js";
+import { bindNoCastFusion, noCastFormatView, noCastNarrative } from "./no-cast-projection.js";
 import { bindNarrativeFusionCamera, bindNarrativeVisualPrompt } from "./narrative-camera-plan.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { dirname, isAbsolute, join, relative, sep, resolve as resolvePath } from "node:path";
@@ -2315,7 +2315,12 @@ export function installVendorPhase3FusionBridge(options: { log?: (line: string) 
         const silentNarrative = policy.narrative && policy.speechPolicy === "none";
         if (silentNarrative) {
           bindSilentNarrativeFusion(scoped);
-          if (noCastNarrative(options.currentMetadata?.())) bindNarrativeFusionCamera(scoped, shots);
+          const metadata = options.currentMetadata?.();
+          if (noCastNarrative(metadata)) {
+            bindNoCastFusion(scoped, metadata);
+            bindNarrativeFusionCamera(scoped, shots);
+            evidence.actorRefinement = "not_applicable";
+          }
         }
         if (this.healthMonitor) {
           this.healthMonitor.setLongTaskMode("ProductionEngine", true, remaining());
@@ -2341,7 +2346,8 @@ export function installVendorPhase3FusionBridge(options: { log?: (line: string) 
         }));
         requireBudget();
         const blueprintHash = cinematicSkillHash({ policy: PHASE3_FUSION_POLICY_VERSION, blueprint, registryHash, shots,
-          ...(silentNarrative ? { speechPolicy: "none" } : {}) });
+          ...(silentNarrative ? { speechPolicy: "none" } : {}),
+          ...(evidence.actorRefinement ? { noCastFusion: "v1" } : {}) });
         const pfResult = await scoped.process(this.cloneShots(shots), blueprint, { checkpointManager: this.checkpointManager, blueprintHash });
         if (remaining() <= 0) throw new CinematicSkillError("PHASE3_BUDGET_EXHAUSTED", "融合返回时阶段预算已耗尽");
         const updated = pfResult.shots;
