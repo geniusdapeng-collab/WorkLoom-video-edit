@@ -3,9 +3,9 @@
  *
  * 把"看不见的出片过程"变成可见操作台：
  *   ① 选模型（目录驱动，标注档位/供应商/是否接入）→ 选参数（时长/画幅/清晰度/音轨/首帧）
- *   ② 提交前看到报价（USD/CNY）与本月已花（超上限直接拒绝，提示换档或调额）
+ *   ② 提交前看到报价（USD/CNY）与本月占用（含在途）
  *   ③ 提交后进队列：状态、供应商、成本、mock/真实标识一眼可辨
- *   ④ 成片：入库后可播放/下载（签名 URL）；未入库标注"供应商 7 天保留"
+ *   ④ 成片：入库后可播放/下载（签名 URL），供应商链接可能过期
  *   ⑤ 发布：生成发布任务（G9 公网发布必审）→ 执行（本机 dry-run 明确标注，不冒充真实发布）
  *
  * 状态源：video.gen.catalog / video.gen.estimate / video.render.submit / video.render.poll /
@@ -18,6 +18,7 @@ import { Bridge } from "../../../shell/Bridge";
 import { useNavigationAccess } from "../../../shell/NavigationAccess";
 import { BannerAlert, EmptyState, Skeleton } from "../../../components/hud";
 import { PromptRepairCard } from "../components/PromptRepairCard";
+import { formatStudioPrice } from "../studio-price";
 
 interface ModelEntry {
   id: string;
@@ -118,7 +119,7 @@ export default function Studio() {
   const [g8Refresh, setG8Refresh] = useState(0);
   const [estimate, setEstimate] = useState<{
     usd: number | null; cny: number | null; unit: string; units: number;
-    allowed: boolean; reason: string | null; spentMonthCny: number; caps: { dailyCapCny: number | null; monthlyCapCny: number | null };
+    allowed: boolean; reason: string | null; monthCny: number; caps: { dailyCapCny: number | null; monthlyCapCny: number | null };
   } | null>(null);
 
   const [publishPlatform, setPublishPlatform] = useState<string>("douyin");
@@ -232,7 +233,7 @@ export default function Studio() {
         if (!alive) return;
         setEstimate({
           usd: r.estimate.usd, cny: r.estimate.cny, unit: r.estimate.unit, units: r.estimate.units,
-          allowed: r.allowed, reason: r.reason, spentMonthCny: r.spend.monthCny, caps: r.spend.caps,
+          allowed: r.allowed, reason: r.reason, monthCny: r.spend.monthCny, caps: r.spend.caps,
         });
       } catch {
         if (alive) setEstimate(null);
@@ -272,7 +273,7 @@ export default function Studio() {
         level: "info",
         text: result.deduped
           ? `该请求与已有任务重复（幂等命中）：${result.jobId}，未重复扣费。`
-          : `${result.mock ? "演示提交（未消耗额度）" : "真实渲染已提交"}：${result.provider} · ${result.durationSec}s${result.clamped ? "（已按模型上限夹紧）" : ""} · 预估 ${result.estUsd === null ? "未核价" : `$${result.estUsd} / ¥${result.estCny}`}`,
+          : `${result.mock ? "演示提交（未消耗额度）" : "真实渲染已提交"}：${result.provider} · ${result.durationSec}s${result.clamped ? "（已按模型上限夹紧）" : ""} · 预估 ${formatStudioPrice(result.estUsd, result.estCny, "/") ?? "未核价"}`,
       });
       await loadJobs(true);
     } catch (error) {
@@ -396,6 +397,7 @@ export default function Studio() {
   );
 
   /* ---------- 左栏：模型 + 参数 + 报价 + 提交 ---------- */
+  const estimatedPrice = estimate ? formatStudioPrice(estimate.usd, estimate.cny) : null;
   const left = (
     <>
       <div className="mb-2 px-1 text-[11px] tracking-[.2em] text-ink3">生成工作室</div>
@@ -489,16 +491,16 @@ export default function Studio() {
       <div className="mb-2 rounded-lg border border-gline bg-gold/5 p-3">
         <div className="text-micro text-ink3">预估成本</div>
         <div className="mt-0.5 text-body text-gold">
-          {estimate
-            ? (estimate.usd === null ? "未核价（以供应商账单为准）" : `$${estimate.usd} ≈ ¥${estimate.cny}`)
-            : "—"}
-          {estimate?.usd !== null && estimate?.usd !== undefined && model?.pricing?.promo && (
+          {estimate ? estimatedPrice ?? "未核价（以供应商账单为准）" : "—"}
+          {estimatedPrice !== null && model?.pricing?.promo && (
             <span className="ml-1 text-micro text-ink3">促销价</span>
           )}
         </div>
         <div className="mt-1 text-micro text-ink3">
-          本月已花 ¥{estimate?.spentMonthCny ?? 0}
-          {estimate?.caps.monthlyCapCny ? ` / 上限 ¥${estimate.caps.monthlyCapCny}` : "（未设上限）"}
+          本月占用（含在途） <span className="inline-block max-w-full break-words">
+            {estimate ? `¥${estimate.monthCny}` : "—"}
+            {estimate && (estimate.caps.monthlyCapCny != null ? ` / 上限 ¥${estimate.caps.monthlyCapCny}` : "（未设上限）")}
+          </span>
         </div>
         {estimate && !estimate.allowed && (
           <div className="mt-1 text-micro text-alert">{estimate.reason}</div>
@@ -558,7 +560,7 @@ export default function Studio() {
             <div className="mt-0.5 font-mono text-micro text-ink3">
               {j.est_cny !== null && `预估 ¥${j.est_cny}`}
               {j.actual_cny !== null && ` · 实际 ¥${j.actual_cny}`}
-              {!j.actual_cny && j.status === "done" && " · 未核价"}
+              {j.actual_cny === null && j.status === "done" && " · 未核价"}
             </div>
             {j.playUrl && (
               <video
@@ -570,7 +572,7 @@ export default function Studio() {
             )}
             <div className="mt-1 flex items-center justify-between text-micro text-ink3">
               <span>
-                {j.playUrlKind === "library" ? "已入库（自有媒体库）" : j.playUrlKind === "provider" ? "供应商链接（7 天保留）" : "待生成"}
+                {j.playUrlKind === "library" ? "已入库（自有媒体库）" : j.playUrlKind === "provider" ? "供应商链接（可能过期）" : "待生成"}
               </span>
               <span className="flex gap-1.5">
                 {j.playUrl && (
@@ -673,7 +675,7 @@ export default function Studio() {
             </div>
             <div className="mt-2 text-micro leading-relaxed text-ink3">
               · 服务审核完整生成请求。正式付费渲染须经人工授权，再单独提交，费用上限仍生效。
-              · 生成完成后点「立即刷新任务状态」触发轮询回填 + 成片入库（供应商只保留 7 天，入库后才算真交付）；
+              · 生成完成后点「立即刷新任务状态」将成片入库。下载链接可能过期，入库后才算交付。
               · 真实渲染会消耗供应商额度，界面上的"演示/促销价/未核价"标识以数据为准，不粉饰。
             </div>
           </div>

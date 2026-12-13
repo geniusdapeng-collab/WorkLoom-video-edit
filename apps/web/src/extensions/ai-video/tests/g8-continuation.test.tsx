@@ -3,7 +3,7 @@ import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter, useLocation } from "react-router";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-const fake = vi.hoisted(() => ({ qualify: vi.fn(), submit: vi.fn(), status: vi.fn(), decide: vi.fn(), canApprove: true, prompt: "inert exact scene prompt" }));
+const fake = vi.hoisted(() => ({ qualify: vi.fn(), submit: vi.fn(), status: vi.fn(), decide: vi.fn(), estimate: vi.fn(), jobs: vi.fn(), canApprove: true, prompt: "inert exact scene prompt" }));
 vi.mock("../../../lib/trpc", () => {
   const draft = { id: "RS-draft", project_id: "P1", shot_id: "S1", script_key: "D1", version: 1,
     status: "draft", md: "inert exact scene prompt", char_check: {}, diff_summary: null };
@@ -13,8 +13,8 @@ vi.mock("../../../lib/trpc", () => {
       prompt: fake.prompt, promptSha256: "a".repeat(64) }] }) }, qualifyShotReceipt: { mutate: fake.qualify }, g8Status: { query: fake.status } },
     gen: { catalog: { query: async () => ({ models: [{ id: "doubao-seedance-2-5", name: "Inert Seedance", provider: "seedance",
       modes: [], available: true, pricing: null, limits: { aspectRatios: ["16:9"], resolutions: ["720p"] } }] }) },
-      estimate: { query: async () => ({ estimate: { usd: 1, cny: 7.2 }, spend: { monthCny: 0, caps: {} }, allowed: true }) },
-      jobs: { query: async () => [] } },
+      estimate: { query: fake.estimate },
+      jobs: { query: fake.jobs } },
     render: { submit: { mutate: fake.submit } },
   } } };
 });
@@ -47,6 +47,8 @@ beforeEach(() => {
   status = null;
   fake.canApprove = true;
   fake.prompt = "inert exact scene prompt";
+  fake.estimate.mockReset().mockResolvedValue({ estimate: { usd: 1, cny: 7.2 }, spend: { monthCny: 0, caps: {} }, allowed: true });
+  fake.jobs.mockReset().mockResolvedValue([]);
   fake.qualify.mockReset().mockResolvedValue({ qualificationId: "PQ1", qualificationToken: "inert-q1" });
   fake.status.mockReset().mockImplementation(async () => ({ contract, ticket: status }));
   fake.submit.mockReset().mockImplementation(async (input: { g8ApprovalId?: string }) => {
@@ -61,8 +63,95 @@ beforeEach(() => {
 });
 afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
 
+const wanContract = { ...contract, modelId: "happywan", resolution: "480p" };
+function nativeQuote(allowed: boolean) {
+  fake.estimate.mockResolvedValue({
+    estimate: { usd: null, cny: 3 }, spend: { monthCny: allowed ? 0 : 8, caps: { monthlyCapCny: 9 } },
+    allowed, reason: allowed ? null : "超过本月上限",
+  });
+  fake.status.mockImplementation(async () => ({ contract: wanContract, ticket: status }));
+}
+
+it("shows the native CNY estimate next to the pending ticket without submitting it", async () => {
+  nativeQuote(true);
+  status = { ...ticket, modelId: wanContract.modelId, estimatedCny: 3, status: "pending" };
+  await act(async () => root.render(studio()));
+  expect(fake.estimate).toHaveBeenLastCalledWith({ modelId: "happywan", seconds: 10 });
+  expect(host.textContent).toContain("预估成本¥3");
+  expect(host.textContent).not.toContain("未核价（以供应商账单为准）");
+  expect(host.textContent).toContain("happywan · 10s · 预估 ¥3");
+  expect(button("提交已授权的付费渲染")).toBeUndefined();
+  expect(fake.decide).not.toHaveBeenCalled();
+  expect(fake.submit).not.toHaveBeenCalled();
+});
+
+it("preserves a native CNY quote when the approved shot is explicitly submitted", async () => {
+  nativeQuote(true);
+  status = { ...ticket, modelId: wanContract.modelId, estimatedCny: 3, status: "approved" };
+  fake.submit.mockImplementation(async () => {
+    status = { ...status, status: "submitted", jobId: "RJ-wan" };
+    return { jobId: "RJ-wan", mock: false, provider: "happywan", durationSec: 10, estUsd: null, estCny: 3 };
+  });
+  await act(async () => root.render(studio()));
+  expect(fake.submit).not.toHaveBeenCalled();
+  await act(async () => button("提交已授权的付费渲染")!.click());
+  expect(fake.submit).toHaveBeenCalledExactlyOnceWith({ g8ApprovalId: ticket.approvalId, allowOverage: false });
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain("happywan · 10s · 预估 ¥3");
+});
+
+it("keeps the server cost cap in force for native CNY pricing", async () => {
+  nativeQuote(false);
+  await act(async () => root.render(studio()));
+  expect(host.textContent).toContain("超过本月上限");
+  expect(host.textContent).toContain("本月占用（含在途） ¥8 / 上限 ¥9");
+  expect(host.textContent).not.toContain("本月已花");
+  expect(button("审核并申请付费授权")?.disabled).toBe(true);
+  await act(async () => button("审核并申请付费授权")!.click());
+  expect(fake.qualify).not.toHaveBeenCalled();
+  expect(fake.decide).not.toHaveBeenCalled();
+  expect(fake.submit).not.toHaveBeenCalled();
+  expect(host.textContent).toContain("预估成本¥3");
+});
+
+it("does not report a zero balance or an unlimited cap when the estimate fails", async () => {
+  fake.estimate.mockRejectedValue(new Error("estimate unavailable"));
+  await act(async () => root.render(studio()));
+  expect(host.textContent).toContain("本月占用（含在途） —");
+  expect(host.textContent).not.toContain("¥0");
+  expect(host.textContent).not.toContain("未设上限");
+});
+
+it("keeps a zero cap distinct from an unset cap", async () => {
+  fake.estimate.mockResolvedValue({
+    estimate: { usd: null, cny: 3 }, spend: { monthCny: 0, caps: { monthlyCapCny: 0 } }, allowed: false,
+  });
+  await act(async () => root.render(studio()));
+  expect(host.textContent).toContain("本月占用（含在途） ¥0 / 上限 ¥0");
+  expect(host.textContent).not.toContain("未设上限");
+});
+
+it("warns that provider links can expire and distinguishes stored media from a temporary result", async () => {
+  fake.jobs.mockResolvedValue([{ id: "RJ-remote", est_cny: 3, actual_cny: 3, status: "done", playUrlKind: "provider" },
+    { id: "RJ-local", est_cny: 3, actual_cny: 3, status: "done", playUrlKind: "library" }]);
+  await act(async () => root.render(studio()));
+  expect(host.textContent).toContain("下载链接可能过期，入库后才算交付");
+  expect(host.textContent).toContain("供应商链接（可能过期）");
+  expect(host.textContent).toContain("已入库（自有媒体库）");
+  expect(host.textContent).not.toContain("7 天");
+});
+
+it("distinguishes a settled zero from an unpriced completed job", async () => {
+  fake.jobs.mockResolvedValue([{ id: "RJ-zero", est_cny: 3, actual_cny: 0, status: "done" },
+    { id: "RJ-missing", est_cny: 2, actual_cny: null, status: "done" }]);
+  await act(async () => root.render(studio()));
+  expect(host.textContent).toContain("预估 ¥3 · 实际 ¥0");
+  expect(host.textContent).not.toContain("实际 ¥0 · 未核价");
+  expect(host.textContent).toContain("预估 ¥2 · 未核价");
+});
+
 it("reads the same ticket after reload and requires separate explicit approval and paid submission clicks", async () => {
   await act(async () => root.render(studio()));
+  expect(host.textContent).toContain("预估成本$1 ≈ ¥7.2");
   expect(host.textContent).toContain("1080p");
   expect(host.textContent).toContain("9:16");
   expect(button("审核并申请付费授权")?.disabled).toBe(false);
@@ -88,6 +177,7 @@ it("reads the same ticket after reload and requires separate explicit approval a
     [{ g8ApprovalId: ticket.approvalId, allowOverage: false }]]);
   expect(fake.qualify).toHaveBeenCalledTimes(1);
   expect(host.textContent).toContain("生成任务已受理");
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain("预估 $1 / ¥7.2");
   expect(host.textContent).toContain("RJ-original");
   expect(button("提交已授权的付费渲染")).toBeUndefined();
 });
