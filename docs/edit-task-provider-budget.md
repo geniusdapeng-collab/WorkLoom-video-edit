@@ -19,7 +19,7 @@
 
 默认不设任务级上限。需要限额时，在**网关进程**设置 `WORKLOOM_BUDGET_APPROVED_MICRO_CNY`，值为本次单独批准给该网关的人民币微元数，1 元等于 1,000,000 微元。使用不带前导零的正十进制安全整数。空串、零、负数、小数、科学计数和溢出均拒绝启动。只在客户端设置此变量无法约束网关。其他供应商和其他账本需要独立设限，分配前先从总额扣除给它们预留的金额。
 
-三种策略都在转发前同步检查「已结算金额 + 所有未结算预占 + 本次预占 ≤ 批准金额」，写入账本并同步到磁盘后才发出请求。超过限额返回 HTTP 429 和 `BUDGET_CNY_EXCEEDED`。本次不转发，先读回已有任务。账本不可写或结果未知时冻结新增提交。对已登记视频仍可查询任务结果。相同任务恢复时须保留同一份完整账本、任务号、端口、策略、范围、限额和供应商组合，不能改额、撤额或切换组合。新建空白账本无法追溯以前的支出。
+三种策略都在转发前同步检查「已结算金额 + 所有未结算预占 + 本次预占 ≤ 批准金额」，写入账本并同步到磁盘后才发出请求。超过限额返回 HTTP 429 和 `BUDGET_CNY_EXCEEDED`。本次不转发，先读回已有任务。账本不可写或结果未知时冻结新增提交。对已登记视频仍可查询任务结果。相同任务恢复时须保留同一份完整账本、任务号、端口、策略、范围、限额和供应商组合，不能直接改额、撤额或切换组合。另有明确书面决定的指定纯文字任务仅可按下文的一次性流程追加。新建空白账本无法追溯以前的支出。
 
 在开启限额的任务中，Flash 默认按[官方高峰价](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/)计算上界。每百万 token 的缓存未命中输入为 2 元，缓存命中输入为 0.04 元，输出为 8 元。保留业务请求的完整输出窗口。为覆盖本地输入估算误差，预占按「最大输出 × 8 + (1,048,576 − 最大输出) × 2」微元计算。最大输出 393,216 时单次预占 4,456,448 微元。回执到账即释放差额，根据实际用量和可核实的缓存命中量重新计算，向上取整到微元。没有命中明细时按未命中计，明细矛盾时保留预占并冻结。空闲时段账单可能更低。媒体按当前视频规格或图片数量估算，供应商回报超出预占时记录实际用量并冻结。网关只能约束经它转发的提交，实际费用和余额以供应商账单为准。
 
@@ -82,3 +82,45 @@
 4. 在任何新调用前回读 `GET /budget/status`。核对 `retained.hash` 和 `retained.maxMicroCny`，`usageVerified` 应为 `false`，该笔状态应为 `retained_unknown`。此时 `live=true`、`held=true`、`frozen=null`，原预占保留在 `reserved` 中，`remainingMicroCny` 与处理前一致。该笔用量仍未知，不能声称已结算、未扣费或提供了真实生成结果。账本拒绝对此笔追加结算、恢复可用额度或重发相同请求。新增请求仍需在剩余额度内完成预占，并遵循原有业务审批和审核。
 
 本地回归见 [永久预留专项测试](../scripts/tools/provider-budget-retention.test.ts) 和 [网关原有测试](../scripts/tools/provider-budget-gateway.test.ts)。
+
+## 另行批准后给原纯文字账本追加一次 2 元
+
+本流程只适用于原限额 11 元、`workflow-v2`、纯文字、已永久预留一笔未知费用的原账本。其余请求都必须已结算，且当前无冻结。**只有用户另行明确同意给该任务增加 2 元、累计总额 13 元后，才能执行。** 原有的 11 元授权、未知费用留款授权或工具访问权限均不包含这项决定。缺少专项授权时保持原启动参数和金额。本流程不会解除后续冻结、重新发送未知请求、改变输出窗口或给媒体追加预算。
+
+### 决定和证据
+
+1. 停止调用方和原网关，等在途请求处理结束。核对任务号、原限额、未结算笔数及永久预留记录。保留原账本的每一个字节，不迁移至新账本。
+2. 操作人独立核实用户、任务、用途、金额、授权范围及有效期，保存本次专项授权的**原始 UTF-8 文字证据**，不超过 65,536 字节。与下述决定文件同放在私有目录内。两份文件均须由当前用户持有、权限为 `0600`、普通文件且无软硬链接。不要放入请求正文、密钥或供应商凭据。
+3. 决定文件只允许下表 10 个字段，使用 `JSON.stringify` 紧凑格式，不带末尾换行，最大 4,096 字节。所有摘要为小写十六进制 SHA-256。网关核验文件字节、摘要、当前操作系统用户与账本，不具备独立认证用户真实身份或理解授权原文的能力。操作人仍须亲自核验原件。
+
+|字段|取值|
+|---|---|
+|`schema`|`workloom.increase-text-budget/v1`|
+|`task`|原账本任务号|
+|`hash`|原有 `retain.hash`|
+|`journalSha256`|追加前完整账本原始字节摘要，含最后一个 LF|
+|`operatorUid`|本机原账本操作者的数字 UID|
+|`fromMicroCny`|`11000000`|
+|`addMicroCny`|`2000000`|
+|`toMicroCny`|`13000000`|
+|`approvalSha256`|本次独立授权原件完整字节摘要，不能复用旧留款决定|
+|`at`|形成决定时的 Unix 毫秒时间戳，不早于已有事件且不得在未来|
+
+### 启动和恢复
+
+仅在已核实授权并生成上述两份私有文件后使用。以下例子沿用本文同一任务、路径及端口，实际执行须保持原值。先用 `shasum -a 256 /private/task/increase.json` 核对决定文件字节摘要，将结果的 64 位小写十六进制值单独保存在受控的启动配置中，独立于账本。保持原有网关凭据和纯文字配置，在原网关进程中设置下列参数。已授权的周末价或串行参数仍按各自条件显式传入。
+
+```bash
+export WORKLOOM_BUDGET_APPROVED_MICRO_CNY=11000000
+export WORKLOOM_BUDGET_INCREASE_SHA256="${APPROVED_DECISION_SHA256:?missing independently verified decision digest}"
+node --import tsx scripts/tools/provider-budget-gateway.mts \
+  --port 58797 --task EDIT-EXAMPLE-01 --journal /private/task/budget.jsonl \
+  --scope /private/task/scope.json --profile workflow-v2 \
+  --increase-text-budget /private/task/increase.json \
+  --increase-approval /private/task/approval.txt
+```
+
+- 两个文件参数只允许同次提供一次，不能同时使用 `--retain-unknown-cost`。核验成功后，在原账本末尾追加且仅追加一条 `increase-text-budget` 事件，写盘后对后续请求生效。原有预占、结算、预留、摘要与文件头均不变。
+- 发出任何新请求前用本地令牌查询 `GET /budget/status`。核对 `increase.fromMicroCny` 为 11,000,000、`increase.addMicroCny` 为 2,000,000、`approvedMicroCny` 和 `increase.toMicroCny` 为 13,000,000。若尚无新增提交，`remainingMicroCny` 恰比之前多 2,000,000。确认 `retained.hash` 和 `retained.maxMicroCny` 不变，`usageVerified=false`。不得将原预留当作可用余额。
+- 后续正常恢复去掉两个文件参数，继续使用**原始 11 元环境值和独立固定的决定摘要**。不从账本反推或自动更新授权摘要。摘要缺失、账本前缀漂移、重复追加、操作者不匹配、授权证据不符、错误地把原环境值改成 13 元，均会被拒绝。旧账本无需任何新增参数，旧版网关不能重放新事件。
+- 新增错误码为 `BUDGET_INCREASE_INVALID` 和 `BUDGET_INCREASE_MISMATCH`。遇错先停发，检查原始文件、范围和审批依据。写入结果不明时先按恢复方式核验，禁止重复提交决定、换账本或删除旧记录。详见[一次性追加专项测试](../scripts/tools/provider-budget-increase.test.ts)。

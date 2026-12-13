@@ -9,7 +9,9 @@ function parseArgs(args: string[]) {
   for (let i = 0; i < args.length; i += 2) {
     const option = args[i];
     const value = args[i + 1];
-    check(option && ["--port", "--task", "--journal", "--scope", "--profile", "--retain-unknown-cost", "--flash-weekend-cst", "--serialize-text"].includes(option) && value && !value.startsWith("--") && !values.has(option),
+    check(option && ["--port", "--task", "--journal", "--scope", "--profile", "--retain-unknown-cost",
+      "--flash-weekend-cst", "--serialize-text", "--increase-text-budget", "--increase-approval"].includes(option)
+      && value && !value.startsWith("--") && !values.has(option),
       "BUDGET_GATEWAY_ARGUMENTS_INVALID", 503);
     values.set(option, value);
   }
@@ -20,17 +22,25 @@ function parseArgs(args: string[]) {
   const scope: unknown = scopePath ? JSON.parse(readFileSync(scopePath, "utf8")) : undefined;
   const decision = values.get("--retain-unknown-cost");
   const flashWeekendCst = values.get("--flash-weekend-cst");
-  if (decision || flashWeekendCst) check(values.has("--task") && scopePath && values.get("--profile") === "workflow-v2",
+  const decisionPath = values.get("--increase-text-budget");
+  const approvalPath = values.get("--increase-approval");
+  const sha256 = process.env.WORKLOOM_BUDGET_INCREASE_SHA256;
+  const increase = decisionPath || approvalPath || sha256 !== undefined
+    ? { decisionPath: decisionPath && resolve(decisionPath), approvalPath: approvalPath && resolve(approvalPath), sha256 }
+    : undefined;
+  if (decision || flashWeekendCst || increase) check(values.has("--task") && scopePath && values.get("--profile") === "workflow-v2",
     "BUDGET_GATEWAY_ARGUMENTS_INVALID", 503);
   const serial = values.get("--serialize-text");
   check(serial === undefined || serial === "1", "BUDGET_GATEWAY_ARGUMENTS_INVALID", 503);
-  return { port, serializeText: serial === "1", flashWeekendCst, ...(decision ? { retainUnknownCostPath: resolve(decision) } : {}), task: values.get("--task") ?? "local-task", journalPath: resolve(journal), scope, profile: values.get("--profile") };
+  return { port, increase, serializeText: serial === "1", flashWeekendCst, ...(decision ? { retainUnknownCostPath: resolve(decision) } : {}), task: values.get("--task") ?? "local-task", journalPath: resolve(journal), scope, profile: values.get("--profile") };
 }
 
 async function main() {
   if (process.argv.length === 3 && process.argv[2] === "--help") {
     console.log("Usage: node --import tsx scripts/tools/provider-budget-gateway.mts --port PORT --journal PATH [--task ID] [--scope FILE] [--profile case|workflow|workflow-v2]");
     console.log("With separate approval only: --retain-unknown-cost PRIVATE_DECISION_JSON (existing capped text-only workflow-v2 journal).");
+    console.log("With new approval only: --increase-text-budget PRIVATE_DECISION --increase-approval PRIVATE_EVIDENCE");
+    console.log("Pin WORKLOOM_BUDGET_INCREASE_SHA256 on increase and recovery. Keep the original 11000000 micro-CNY limit.");
     console.log("With verified weekend pricing: --flash-weekend-cst 2026-12-13 (capped text-only workflow-v2, before 23:00 UTC+8).");
     console.log("With capped text only: --serialize-text 1 (one request at a time, up to 4 waiting for at most 90 seconds).");
     console.log("Optional: WORKLOOM_BUDGET_APPROVED_MICRO_CNY (positive integer). Omit WORKLOOM_BUDGET_ARK_API_KEY for text only.");

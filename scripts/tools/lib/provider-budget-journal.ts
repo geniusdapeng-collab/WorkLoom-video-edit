@@ -47,7 +47,54 @@ const RETAIN_SCHEMA = "workloom.retain-unknown-llm-cost/v1";
 type RetentionDecision = { schema: typeof RETAIN_SCHEMA; task: string; hash: string; journalSha256: string;
   maxMicroCny: number; decisionSha256: string };
 type Retain = RetentionDecision & { type: "retain"; at: number };
-type Event = Reserve | Ack | Settle | Freeze | Retain;
+const INCREASE_SCHEMA = "workloom.increase-text-budget/v1";
+const ORIGINAL_LIMIT = 11_000_000;
+const ADDITIONAL_LIMIT = 2_000_000;
+type IncreaseDecision = { schema: typeof INCREASE_SCHEMA; task: string; hash: string; journalSha256: string;
+  operatorUid: number; fromMicroCny: number; addMicroCny: number; toMicroCny: number; approvalSha256: string; at: number };
+type Increase = IncreaseDecision & { type: "increase-text-budget" };
+export type IncreaseOptions = { decisionPath?: string; approvalPath?: string; sha256?: string };
+type Event = Reserve | Ack | Settle | Freeze | Retain | Increase;
+
+function validIncrease(value: unknown): value is IncreaseDecision {
+  return record(value) && Object.keys(value).length === 10 && value.schema === INCREASE_SCHEMA
+    && safeTaskId(value.task) && safeHash(value.hash) && safeHash(value.journalSha256) && safeHash(value.approvalSha256)
+    && safeInteger(value.operatorUid) && value.operatorUid === process.getuid?.() && safeInteger(value.at, 1)
+    && value.fromMicroCny === ORIGINAL_LIMIT && value.addMicroCny === ADDITIONAL_LIMIT
+    && value.toMicroCny === ORIGINAL_LIMIT + ADDITIONAL_LIMIT;
+}
+
+// Both artifacts are private, bounded, ordinary files. Only their digests and
+// the fixed decision fields are retained. The operator verifies human consent.
+function readIncreaseFile(path: string, maxBytes: number): Buffer {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const stat = fstatSync(fd);
+    check(stat.isFile() && stat.nlink === 1 && stat.uid === process.getuid?.() && (stat.mode & 0o777) === 0o600
+      && stat.size > 0 && stat.size <= maxBytes, "BUDGET_INCREASE_INVALID", 503);
+    const bytes = readFileSync(fd);
+    const raw = bytes.toString("utf8");
+    check(bytes.length === stat.size && bytes.equals(Buffer.from(raw)) && raw.trim(), "BUDGET_INCREASE_INVALID", 503);
+    return bytes;
+  } finally { closeSync(fd); }
+}
+
+function readIncrease(options: IncreaseOptions): Increase | undefined {
+  try {
+    check(safeHash(options.sha256), "BUDGET_INCREASE_INVALID", 503);
+    if (options.decisionPath === undefined && options.approvalPath === undefined) return undefined;
+    check(options.decisionPath && options.approvalPath, "BUDGET_INCREASE_INVALID", 503);
+    const bytes = readIncreaseFile(options.decisionPath, 4096);
+    const raw = bytes.toString("utf8");
+    const decision: unknown = JSON.parse(raw);
+    check(validIncrease(decision) && raw === JSON.stringify(decision) && digest(bytes) === options.sha256
+      && digest(readIncreaseFile(options.approvalPath, 65_536)) === decision.approvalSha256,
+    "BUDGET_INCREASE_INVALID", 503);
+    return { type: "increase-text-budget", ...decision };
+  } catch {
+    throw new BudgetError("BUDGET_INCREASE_INVALID", 503);
+  }
+}
 
 function validDecision(value: unknown): value is RetentionDecision {
   return record(value) && value.schema === RETAIN_SCHEMA && safeTaskId(value.task) && safeHash(value.hash)
@@ -152,6 +199,11 @@ function parseEvent(raw: string, capped: boolean): Event {
       && JSON.stringify(row) === raw, "BUDGET_JOURNAL_INVALID", 503);
     return { type: row.type, hash: row.hash, at: row.at, usage: row.usage };
   }
+  if (row.type === "increase-text-budget") {
+    const { type, ...decision } = row;
+    check(validIncrease(decision) && JSON.stringify({ type, ...decision }) === raw, "BUDGET_INCREASE_INVALID", 503);
+    return { type, ...decision };
+  }
   if (row.type === "retain") {
     const { type, at, ...decision } = row;
     check(validDecision(decision) && Object.keys(decision).length === 6 && JSON.stringify(row) === raw,
@@ -173,13 +225,18 @@ export class BudgetJournal {
   private readonly byImage = new Map<string, ImageProof>();
   private freezeEvent: Freeze | undefined;
   private retained: Retain | undefined;
+  private increase: Increase | undefined;
   private writeFailed = false;
 
   private constructor(private readonly fd: number, private readonly header: Header, private readonly now: () => number,
     private readonly path: string, private journalSize: number, private readonly weekend: boolean) {}
 
   static open(path: string, port: number, task: string, scope: BudgetScope, now: () => number, profile: BudgetProfile = "case",
-    approvedMicroCny: number | null = null, textOnly = false, retainUnknownCostPath?: string, flashWeekendCst?: string): BudgetJournal {
+    approvedMicroCny: number | null = null, textOnly = false, retainUnknownCostPath?: string, flashWeekendCst?: string,
+    increase?: IncreaseOptions): BudgetJournal {
+    if (increase !== undefined) check(increase && retainUnknownCostPath === undefined && textOnly && profile === "workflow-v2"
+      && approvedMicroCny === ORIGINAL_LIMIT, "BUDGET_INCREASE_INVALID", 503);
+    const pendingIncrease = increase === undefined ? undefined : readIncrease(increase);
     const weekend = flashWeekendCst !== undefined;
     if (weekend) check(flashWeekendCst === WEEKEND_RATE.day && DEEPSEEK_MODEL === WEEKEND_RATE.model
       && profile === "workflow-v2" && textOnly && approvedMicroCny !== null && weekendAdmission(now()),
@@ -195,9 +252,10 @@ export class BudgetJournal {
     let fd: number;
     let created = false;
     try {
-      // An opt-in can only refer to an already frozen, existing journal.
-      fd = openSync(path, decision ? flags : flags | constants.O_CREAT | constants.O_EXCL, 0o600);
-      created = !decision;
+      // Neither kind of decision can create a journal or replace its original header.
+      const existingOnly = decision || increase;
+      fd = openSync(path, existingOnly ? flags : flags | constants.O_CREAT | constants.O_EXCL, 0o600);
+      created = !existingOnly;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw new BudgetError("BUDGET_JOURNAL_UNAVAILABLE", 503);
       fd = openSync(path, flags);
@@ -232,6 +290,7 @@ export class BudgetJournal {
         ...(limits.profile === undefined ? { caps: caps as TaskCaps } : { profile: limits.profile, caps: caps as WorkflowTaskCaps }),
       }, now, path, stat.size, weekend);
       let prefixLength = Buffer.byteLength(first!) + 1;
+      let latestAt = header.at;
       for (const line of rest) {
         const event = parseEvent(line, approvedMicroCny !== null);
         if (event.type === "reserve-weekend") check(profile === "workflow-v2" && textOnly && event.at >= header.at,
@@ -239,8 +298,9 @@ export class BudgetJournal {
         if (approval && (event.type === "reserve" || event.type === "reserve-weekend")) {
           check(!journal.frozen && (!textOnly || event.claim.kind === "llm") && matchesRequest(event, profile, scope),
             "BUDGET_JOURNAL_INVALID", 503);
-          if (approvedMicroCny !== null) check(event.claim.microCny === costAtRate(approvedReservation(event.claim), event.type === "reserve-weekend")
-            && event.claim.microCny <= approvedMicroCny - journal.counters().usage.microCny, "BUDGET_JOURNAL_INVALID", 503);
+          const limit = journal.currentLimit;
+          if (limit !== null) check(event.claim.microCny === costAtRate(approvedReservation(event.claim), event.type === "reserve-weekend")
+            && event.claim.microCny <= limit - journal.counters().usage.microCny, "BUDGET_JOURNAL_INVALID", 503);
         }
         if (approval && (event.type === "settle" || event.type === "settle-weekend")) {
           const entry = journal.find(event.hash);
@@ -248,9 +308,19 @@ export class BudgetJournal {
             && (!exceededClaim(entry.claim, event.usage) || journal.frozen), "BUDGET_JOURNAL_INVALID", 503);
         }
         if (event.type === "retain") journal.verifyRetention(event, digest(bytes.subarray(0, prefixLength)));
+        if (event.type === "increase-text-budget") {
+          journal.verifyIncrease(event, digest(bytes.subarray(0, prefixLength)), increase?.sha256, latestAt);
+        }
+        latestAt = Math.max(latestAt, event.at);
         journal.apply(event);
         prefixLength += Buffer.byteLength(line) + 1;
       }
+      if (pendingIncrease) {
+        journal.verifyIncrease(pendingIncrease, digest(bytes), increase?.sha256, latestAt);
+        check(!journal.expired, "BUDGET_INCREASE_MISMATCH", 503);
+        journal.write(pendingIncrease);
+      }
+      if (increase) check(journal.increase, "BUDGET_INCREASE_MISMATCH", 503);
       if (decision) {
         const event: Retain = { ...decision, type: "retain", at: now() };
         journal.verifyRetention(event, digest(bytes));
@@ -264,6 +334,27 @@ export class BudgetJournal {
       closeSync(fd);
       throw error instanceof BudgetError ? error : new BudgetError("BUDGET_JOURNAL_INVALID", 503);
     }
+  }
+
+  private get currentLimit(): number | null {
+    return this.increase?.toMicroCny ?? this.header.approval?.approvedMicroCny ?? null;
+  }
+
+  private verifyIncrease(event: Increase, prefixSha256: string, pin: string | undefined, latestAt: number): void {
+    const { type, ...decision } = event;
+    const retained = this.retained;
+    const { usage } = this.counters();
+    const unsettled = [...this.byHash.values()].filter(entry => !entry.usage);
+    const held = unsettled[0];
+    check(!this.increase && !this.frozen && validIncrease(decision) && safeHash(pin) && digest(JSON.stringify(decision)) === pin
+      && this.header.schema === BOUND_SCHEMA && this.header.profile === "workflow-v2" && this.header.approval?.textOnly
+      && this.header.approval.approvedMicroCny === event.fromMicroCny && usage.microCny <= event.fromMicroCny
+      && event.task === this.header.task && event.journalSha256 === prefixSha256 && event.at >= latestAt
+      && safeInteger(this.now(), event.at) && retained && retained.hash === event.hash
+      && event.approvalSha256 !== retained.decisionSha256 && event.approvalSha256 !== prefixSha256
+      && unsettled.length === 1 && held?.hash === retained.hash && held.claim.kind === "llm"
+      && held.claim.microCny === retained.maxMicroCny && usage.reservedMicroCny === retained.maxMicroCny,
+    "BUDGET_INCREASE_MISMATCH", 503);
   }
 
   private verifyRetention(event: Retain, prefixSha256: string): void {
@@ -329,6 +420,8 @@ export class BudgetJournal {
       // bound. Neither replay nor a later settlement can turn it into credit.
       this.retained = event;
       this.freezeEvent = undefined;
+    } else if (event.type === "increase-text-budget") {
+      this.increase = event;
     } else if (event.type === "freeze") {
       valid(!this.freezeEvent && this.retained?.hash !== event.hash);
       this.freezeEvent = event;
@@ -363,7 +456,7 @@ export class BudgetJournal {
     check(!this.byHash.has(hash), "BUDGET_DUPLICATE_REQUEST", 409);
     const { usage, estimatedCost } = this.counters();
     const { caps } = this.header;
-    const approved = this.header.approval?.approvedMicroCny ?? null;
+    const approved = this.currentLimit;
     if (this.header.approval?.textOnly) check(claim.kind === "llm", "BUDGET_MEDIA_DISABLED", 403);
     if (approved !== null) {
       const microCny = costAtRate(approvedReservation(claim), this.weekend);
@@ -475,7 +568,7 @@ export class BudgetJournal {
     const expired = this.expired;
     const requests = [...this.byHash.values()];
     const holds = requests.filter((entry) => !entry.usage);
-    const approvedMicroCny = this.header.approval?.approvedMicroCny ?? null;
+    const approvedMicroCny = this.currentLimit;
     return { schema: JOURNAL_SCHEMA, task: this.header.task, openedAt: this.header.at, deadlineAt: this.deadline,
       ...(this.weekend ? { flashWeekendCst: WEEKEND_RATE.day, flashWeekendCutoffAt: WEEKEND_CUTOFF } : {}),
       ...(this.header.approval ? { journalSchema: this.header.schema, textOnly: this.header.approval.textOnly, approvedMicroCny,
@@ -487,6 +580,8 @@ export class BudgetJournal {
         settledLlmTokens: { input: settledLlmInputTokens, output: settledLlmOutputTokens } } : {}),
       consumed: { llmGrossTokens: usage.settledLlmGrossTokens, microCny: usage.settledMicroCny },
       reserved: { llmGrossTokens: usage.llmGrossTokens - usage.settledLlmGrossTokens, microCny: usage.reservedMicroCny, calls: holds.length },
+      ...(this.increase ? { increase: { fromMicroCny: this.increase.fromMicroCny, addMicroCny: this.increase.addMicroCny,
+        toMicroCny: this.increase.toMicroCny, at: this.increase.at } } : {}),
       ...(this.retained ? { retained: { hash: this.retained.hash, maxMicroCny: this.retained.maxMicroCny,
         usageVerified: false, at: this.retained.at } } : {}),
       receipts: requests.map((entry) => ({ wireSha256: entry.wireSha256, kind: entry.claim.kind,
