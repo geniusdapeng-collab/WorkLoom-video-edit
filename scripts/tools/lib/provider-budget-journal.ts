@@ -112,7 +112,51 @@ function readRenewal(options: RenewalOptions): ReviewDecision | undefined {
   return decision;
 }
 
-function validReviewBody(body: unknown, phase: ReviewDecision, target: ReviewTarget): boolean {
+// A changed review artifact for a rejected shot is neither a media retry
+// nor a new text allowance. Its original admission stays consumed.
+const CORRECTION_SCHEMA = "workloom.camera-review-evidence/v1";
+type CorrectionDecision = {
+  schema: typeof CORRECTION_SCHEMA; task: string; journalSha256: string; reviewSha256: string;
+  approvalSha256: string; failureSha256: string; promptSha256: string; verificationSha256: string;
+  operatorUid: number; at: number; shotId: string; projectId: string; payloadHash: string;
+  qualificationId: string; sourceStageRunId: string; hash: string;
+};
+type Correction = CorrectionDecision & { type: "camera-review-evidence" };
+export type CorrectionOptions = IncreaseOptions & { failurePath?: string };
+
+function validCorrection(x: unknown): x is CorrectionDecision {
+  return record(x) && x.schema === CORRECTION_SCHEMA && Object.keys(x).length === 16
+    && safeInteger(x.operatorUid) && x.operatorUid === process.getuid?.() && safeInteger(x.at, 1)
+    && safeTaskId(x.task) && safeTaskId(x.shotId) && safeTaskId(x.projectId) && safeTaskId(x.sourceStageRunId)
+    && typeof x.qualificationId === "string" && /^PQ-[0-9a-f]{8}$/.test(x.qualificationId)
+    && [x.journalSha256, x.reviewSha256, x.approvalSha256, x.failureSha256, x.promptSha256,
+      x.verificationSha256, x.payloadHash, x.hash].every(v => safeHash(v));
+}
+
+function readCorrection(options: CorrectionOptions): CorrectionDecision | undefined {
+  const code = "BUDGET_CORRECTION_INVALID";
+  const d = readChange(options, validCorrection, code);
+  if (!d) {
+    check(options.failurePath === undefined, code, 503);
+    return;
+  }
+  try {
+    check(options.failurePath, code, 503);
+    const bytes = readChangeFile(options.failurePath, 65536, code);
+    const summary: unknown = JSON.parse(bytes.toString("utf8"));
+    check(digest(bytes) === d.failureSha256 && record(summary) && summary.mode === "service-production"
+      && summary.projectId === d.projectId && summary.sourceStageRunId === d.sourceStageRunId && summary.status === "unverified"
+      && summary.modelId === "happywan" && Array.isArray(summary.shots) && summary.shots.length === 1, code, 503);
+    const row: unknown = summary.shots[0];
+    check(record(row) && row.shotId === d.shotId && row.promptSha256 === d.promptSha256 && row.status === "unverified"
+      && row.sourceStageRunId === d.sourceStageRunId && !row.approvalId && !row.taskId && !row.jobId && !row.assetId
+      && typeof row.error === "string" && row.error.startsWith("SERVICE_REJECTED: PRODUCTION_REVIEW_REJECTED:")
+      && row.error.includes("cameraFixed=false"), code, 503);
+  } catch { throw new BudgetError(code, 503); }
+  return d;
+}
+
+function validReviewBody(body: unknown, phase: ReviewDecision, target: ReviewTarget, correction?: Correction): boolean {
   if (!record(body) || !Array.isArray(body.messages) || body.messages.length !== 1
     || body.messages[0]?.role !== "user") return false;
   const parts = body.messages[0].content;
@@ -134,6 +178,13 @@ function validReviewBody(body: unknown, phase: ReviewDecision, target: ReviewTar
     if (!record(view) || JSON.stringify(view) !== raw || !record(view.script) || !record(view.compiledRequest)
       || !record(view.wireRequest)) return false;
     const compiled = view.compiledRequest;
+    if (correction) {
+      const camera = view.cameraControl;
+      if (!record(camera) || camera.mode !== "prompt-only" || camera.wireParameter !== null
+        || typeof camera.verification !== "string" || digest(camera.verification) !== correction.verificationSha256
+        || !record(view.params) || view.params.cameraFixed !== false || context.qualificationId === correction.qualificationId
+        || typeof view.script.md !== "string" || digest(view.script.md) !== correction.promptSha256) return false;
+    }
     return view.shotId === target.shotId && view.script.shot_id === target.shotId && view.script.project_id === phase.projectId
       && view.sourceStageRunId === phase.sourceStageRunId && view.sourceOutputSha256 === phase.sourceOutputSha256
       && compiled.provider === "happywan" && compiled.providerModel === "happywan"
@@ -143,7 +194,7 @@ function validReviewBody(body: unknown, phase: ReviewDecision, target: ReviewTar
   } catch { return false; }
 }
 
-type Event = ReviewRenewal | FinalWindow | Reserve | Ack | Settle | Freeze | Retain | Increase | Allocation | Rebalance;
+type Event = Correction | ReviewRenewal | FinalWindow | Reserve | Ack | Settle | Freeze | Retain | Increase | Allocation | Rebalance;
 
 function validRebalance(value: unknown): value is RebalanceDecision {
   return record(value) && Object.keys(value).length === 14 && value.schema === REBALANCE_SCHEMA
@@ -187,7 +238,7 @@ function readChangeFile(path: string, maxBytes: number, code: string): Buffer {
   } finally { closeSync(fd); }
 }
 
-function readChange<T extends IncreaseDecision | AllocationDecision | RebalanceDecision | FinalDecision | ReviewDecision>(
+function readChange<T extends IncreaseDecision | AllocationDecision | RebalanceDecision | FinalDecision | ReviewDecision | CorrectionDecision>(
   options: IncreaseOptions, validate: (value: unknown) => value is T, code: string,
 ): T | undefined {
   try {
@@ -309,6 +360,11 @@ function parseEvent(raw: string, capped: boolean): Event {
       && JSON.stringify(row) === raw, "BUDGET_JOURNAL_INVALID", 503);
     return { type: row.type, hash: row.hash, at: row.at, usage: row.usage };
   }
+  if (row.type === "camera-review-evidence") {
+    const { type, ...decision } = row;
+    check(validCorrection(decision) && JSON.stringify({ type, ...decision }) === raw, "BUDGET_CORRECTION_INVALID", 503);
+    return { type, ...decision };
+  }
   if (row.type === "expired-prompt-review") {
     const { type, ...decision } = row;
     check(validReview(decision) && JSON.stringify({ type, ...decision }) === raw, "BUDGET_REVIEW_INVALID", 503);
@@ -362,6 +418,9 @@ export class BudgetJournal {
   private finalUsed = false;
   private review?: ReviewRenewal;
   private reviewed = 0;
+  private correction?: Correction;
+  private corrected = false;
+  private readonly reviewHashes: string[] = [];
   private writeFailed = false;
 
   private constructor(private readonly fd: number, private readonly header: Header, private readonly now: () => number,
@@ -370,7 +429,7 @@ export class BudgetJournal {
   static open(path: string, port: number, task: string, scope: BudgetScope, now: () => number, profile: BudgetProfile = "case",
     approvedMicroCny: number | null = null, textOnly = false, retainUnknownCostPath?: string, flashWeekendCst?: string,
     increase?: IncreaseOptions, allocation?: IncreaseOptions, rebalance?: IncreaseOptions,
-    finalWindow?: IncreaseOptions, renewal?: RenewalOptions): BudgetJournal {
+    finalWindow?: IncreaseOptions, renewal?: RenewalOptions, correction?: CorrectionOptions): BudgetJournal {
     if (increase !== undefined) check(increase && retainUnknownCostPath === undefined && textOnly && profile === "workflow-v2"
       && approvedMicroCny === ORIGINAL_LIMIT, "BUDGET_INCREASE_INVALID", 503);
     if (allocation !== undefined) check(allocation && increase && increase.decisionPath === undefined
@@ -384,6 +443,10 @@ export class BudgetJournal {
     "BUDGET_FINAL_WINDOW_INVALID", 503);
     if (renewal !== undefined) check(renewal && finalWindow && finalWindow.decisionPath === undefined
       && finalWindow.approvalPath === undefined && renewal.sha256 !== finalWindow.sha256, "BUDGET_REVIEW_INVALID", 503);
+    if (correction !== undefined) check(correction && renewal && renewal.decisionPath === undefined
+      && renewal.approvalPath === undefined && renewal.consentPath === undefined && correction.sha256 !== renewal.sha256,
+    "BUDGET_CORRECTION_INVALID", 503);
+    const pendingCorrection = correction === undefined ? undefined : readCorrection(correction);
     const pendingReview = renewal === undefined ? undefined : readRenewal(renewal);
     const pendingFinal = finalWindow === undefined ? undefined : readChange(finalWindow, validFinal, "BUDGET_FINAL_WINDOW_INVALID");
     const pendingRebalance = rebalance === undefined ? undefined : readChange(rebalance, validRebalance, "BUDGET_REBALANCE_INVALID");
@@ -478,6 +541,9 @@ export class BudgetJournal {
         if (event.type === "expired-prompt-review") {
           journal.verifyReview(event, digest(bytes.subarray(0, prefixLength)), renewal?.sha256, finalWindow?.sha256, latestAt);
         }
+        if (event.type === "camera-review-evidence") {
+          journal.verifyCorrection(event, digest(bytes.subarray(0, prefixLength)), correction?.sha256, renewal?.sha256, latestAt);
+        }
         latestAt = Math.max(latestAt, event.at);
         journal.apply(event);
         prefixLength += Buffer.byteLength(line) + 1;
@@ -517,6 +583,13 @@ export class BudgetJournal {
         journal.write(event);
       }
       if (renewal) check(journal.review, "BUDGET_REVIEW_MISMATCH", 503);
+      if (pendingCorrection) {
+        const event: Correction = { type: "camera-review-evidence", ...pendingCorrection };
+        journal.verifyCorrection(event, digest(bytes), correction?.sha256, renewal?.sha256, latestAt);
+        check(weekend && !journal.expired, "BUDGET_CORRECTION_MISMATCH", 503);
+        journal.write(event);
+      }
+      if (correction) check(journal.correction, "BUDGET_CORRECTION_MISMATCH", 503);
       if (decision) {
         const event: Retain = { ...decision, type: "retain", at: now() };
         journal.verifyRetention(event, digest(bytes));
@@ -558,10 +631,31 @@ export class BudgetJournal {
     "BUDGET_REVIEW_MISMATCH", 503);
   }
 
-  private verifyReviewSlot(weekend: boolean, at: number, hash: string, wire: string): void {
-    check(this.review && this.reviewed < this.review.shots.length, "BUDGET_REVIEW_EXHAUSTED", 429);
-    check(weekend && at >= this.review.at && hash === digest(DEEPSEEK_CHAT_PATH + "\n" + wire)
+  private verifyCorrection(event: Correction, prefix: string, pin: string | undefined,
+    reviewPin: string | undefined, latestAt: number): void {
+    const { type, ...d } = event;
+    const phase = this.review;
+    const index = phase?.shots.findIndex(x => x.shotId === d.shotId && x.payloadHash === d.payloadHash) ?? -1;
+    const { usage } = this.counters();
+    check(!this.correction && !this.frozen && this.retained && phase && validCorrection(d)
+      && phase.shots.length === this.reviewed && index >= 0 && this.reviewHashes[index] === d.hash
+      && this.find(d.hash)?.usage?.kind === "llm" && safeHash(pin) && digest(JSON.stringify(d)) === pin
+      && d.journalSha256 === prefix && d.reviewSha256 === reviewPin && d.approvalSha256 === phase.consentSha256
+      && d.task === phase.task && d.projectId === phase.projectId && d.sourceStageRunId === phase.sourceStageRunId
+      && d.at >= latestAt && weekendAdmission(d.at) && safeInteger(this.now(), d.at)
+      && usage.reservedMicroCny === this.retained.maxMicroCny
+      && usage.microCny + costAtRate(this.retained.maxMicroCny, true) <= phase.textMicroCny,
+    "BUDGET_CORRECTION_MISMATCH", 503);
+  }
+
+  private verifyReviewSlot(weekend: boolean, at: number, hash: string, wire: string): ReviewTarget {
+    const target = this.correction
+      ? !this.corrected && this.review?.shots.find(x => x.shotId === this.correction?.shotId)
+      : this.review?.shots[this.reviewed];
+    check(target && this.review, "BUDGET_REVIEW_EXHAUSTED", 429);
+    check(weekend && at >= (this.correction?.at ?? this.review.at) && hash === digest(DEEPSEEK_CHAT_PATH + "\n" + wire)
       && this.counters().usage.reservedMicroCny === this.retained?.maxMicroCny, "BUDGET_REVIEW_SCOPE", 403);
+    return target;
   }
 
   // Only the exact shortfall for one full native window may come from unused
@@ -687,8 +781,11 @@ export class BudgetJournal {
     const valid = (condition: unknown) => check(condition, "BUDGET_JOURNAL_INVALID", 503);
     if (event.type === "reserve" || event.type === "reserve-weekend") {
       valid(!previous);
-      if (this.review) this.reviewed++;
-      else if (this.finalWindow) this.finalUsed = true;
+      if (this.correction) this.corrected = true;
+      else if (this.review) {
+        this.reviewed++;
+        this.reviewHashes.push(event.hash);
+      } else if (this.finalWindow) this.finalUsed = true;
       this.byHash.set(event.hash, { hash: event.hash, wireSha256: event.wireSha256, claim: event.claim,
         ...(event.type === "reserve-weekend" ? { weekendAt: event.at } : {}) });
       return;
@@ -717,6 +814,8 @@ export class BudgetJournal {
       this.rebalance = event;
     } else if (event.type === "final-text-window") {
       this.finalWindow = event;
+    } else if (event.type === "camera-review-evidence") {
+      this.correction = event;
     } else if (event.type === "expired-prompt-review") {
       this.review = event;
     } else if (event.type === "freeze") {
@@ -751,8 +850,8 @@ export class BudgetJournal {
     check(!this.frozen, "BUDGET_FROZEN", 423);
     check(!this.expired, "BUDGET_DEADLINE_EXCEEDED", 423);
     if (this.review) {
-      this.verifyReviewSlot(this.weekend, this.now(), hash, wireSha256);
-      check(validReviewBody(body, this.review, this.review.shots[this.reviewed]!)
+      const target = this.verifyReviewSlot(this.weekend, this.now(), hash, wireSha256);
+      check(validReviewBody(body, this.review, target, this.correction)
         && digest(JSON.stringify(body)) === wireSha256, "BUDGET_REVIEW_SCOPE", 403);
     } else check(!this.finalUsed, "BUDGET_FINAL_WINDOW_USED", 429);
     check(!this.byHash.has(hash), "BUDGET_DUPLICATE_REQUEST", 409);
@@ -884,6 +983,7 @@ export class BudgetJournal {
         settledLlmTokens: { input: settledLlmInputTokens, output: settledLlmOutputTokens } } : {}),
       consumed: { llmGrossTokens: usage.settledLlmGrossTokens, microCny: usage.settledMicroCny },
       reserved: { llmGrossTokens: usage.llmGrossTokens - usage.settledLlmGrossTokens, microCny: usage.reservedMicroCny, calls: holds.length },
+      ...(this.correction ? { cameraEvidence: { used: this.corrected, shotId: this.correction.shotId, at: this.correction.at } } : {}),
       ...(this.review ? { expiredReview: { admitted: this.reviewed, total: this.review.shots.length,
         projectId: this.review.projectId, sourceStageRunId: this.review.sourceStageRunId,
         videoMicroCny: this.review.videoMicroCny, totalMicroCny: this.review.totalMicroCny, at: this.review.at } } : {}),

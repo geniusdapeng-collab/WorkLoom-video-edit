@@ -445,8 +445,9 @@ describe("explicit last native text reservation with an immutable overall cap", 
       textMicroCny: 19_000_000, videoMicroCny: total - 19_000_000 };
     const pin = { sha256: opts.sha256 };
     const authorize = (patch: object = {}) => ({ ...f.save({ ...change, ...patch }, "renew"), consentPath });
-    const start = (options?: IncreaseOptions & { consentPath?: string }) => BudgetJournal.open(f.path, 12347, task,
-      scope, now, "workflow-v2", original, true, undefined, "2026-12-13", f.increase, f.allocation, f.pin, pin, options);
+    const start = (options?: IncreaseOptions & { consentPath?: string }, correction?: IncreaseOptions & { failurePath?: string }) =>
+      BudgetJournal.open(f.path, 12347, task, scope, now, "workflow-v2", original, true, undefined, "2026-12-13",
+        f.increase, f.allocation, f.pin, pin, options, correction);
     function packet(i: number, patch: object = {}) {
       const target = shots[i-1]!;
       const view = { shotId: target.shotId, script: { shot_id: target.shotId, project_id: "test" },
@@ -466,8 +467,85 @@ describe("explicit last native text reservation with an immutable overall cap", 
       journal.reserve(key, wire, claim, request);
       return key;
     }
-    return { f, before, change, authorize, start, packet, submit };
+    return { f, before, change, authorize, start, packet, submit, consentPath };
   }
+
+  function correctedFixture() {
+    const { f, authorize, change, start, packet, submit, consentPath } = expiredFixture();
+    const op = authorize({ textMicroCny: 20_900_000, videoMicroCny: 9_100_000 });
+    const journal = start(op);
+    const reservation = submit(journal, packet(1));
+    journal.settle(reservation, { ...receipt, microCny: paid / 2 });
+    journal.settle(submit(journal, packet(2)), { ...receipt, microCny: paid / 2 });
+    journal.close();
+    const prefix = readFileSync(f.path);
+    const failurePath = f.path + ".rejected";
+    const prompt = "locked camera";
+    const failed = { mode: "service-production", modelId: "happywan", projectId: "test", sourceStageRunId: "stage",
+      status: "unverified", shots: [{ shotId: "shot1", promptSha256: digest(prompt), status: "unverified",
+        sourceStageRunId: "stage", error: "SERVICE_REJECTED: PRODUCTION_REVIEW_REJECTED: cameraFixed=false" }] };
+    writeFileSync(failurePath, JSON.stringify(failed), { mode: 0o600 });
+    const correction = { schema: "workloom.camera-review-evidence/v1", task, at: now(), operatorUid: process.getuid!(),
+      projectId: "test", sourceStageRunId: "stage", shotId: "shot1", payloadHash: change.shots[0]!.payloadHash,
+      journalSha256: digest(prefix), reviewSha256: op.sha256, approvalSha256: digest(readFileSync(consentPath)),
+      failureSha256: digest(JSON.stringify(failed)), promptSha256: digest(prompt), verificationSha256: digest("description"),
+      qualificationId: "PQ-01234567", hash: reservation };
+    const decide = (patch: object = {}) => ({ ...f.save({ ...correction, ...patch }, "camera"), approvalPath: consentPath, failurePath });
+    const reopen = (change?: IncreaseOptions & { failurePath?: string }) => start({ sha256: op.sha256 }, change);
+    const body = (extra: object = {}) => packet(1, { params: { cameraFixed: false },
+      cameraControl: { wireParameter: null, mode: "prompt-only", verification: "description" },
+      script: { shot_id: "shot1", project_id: "test", md: prompt }, ...extra });
+    return { f, failed, failurePath, decide, reopen, body, packet, submit, prefix };
+  }
+
+  it("admits exactly one new camera evidence view while preserving the original money and spent slots", () => {
+    const { f, decide, reopen, body, packet, submit, prefix } = correctedFixture();
+    const options = decide();
+    const j = reopen(options);
+    expect(j.status()).toMatchObject({ approvedMicroCny: 20_900_000, expiredReview: { admitted: 2, total: 2 },
+      cameraEvidence: { used: false, shotId: "shot1" }, reserved: { microCny: hold, calls: 1 } });
+    for (const bad of [packet(1), packet(2), body({ cameraControl: null }), body({ params: { cameraFixed: true } }),
+      body({ script: { shot_id: "shot1", project_id: "test", md: "changed" } }), body({ compiledRequest: null })]) {
+      expect(() => submit(j, bad)).toThrow("BUDGET_REVIEW_SCOPE");
+    }
+    const key = submit(j, body());
+    expect(() => submit(j, body())).toThrow("BUDGET_REVIEW_EXHAUSTED");
+    j.settle(key, { ...receipt, microCny: paid / 2 });
+    j.close();
+    expect(() => reopen()).toThrow("BUDGET_CORRECTION");
+    expect(() => reopen(options)).toThrow("BUDGET_CORRECTION");
+    const replay = reopen({ sha256: options.sha256 });
+    expect(replay.status().cameraEvidence?.used).toBe(true);
+    expect(() => submit(replay, body())).toThrow("BUDGET_REVIEW_EXHAUSTED");
+    replay.close();
+    expect(readFileSync(f.path).subarray(0, prefix.length)).toEqual(prefix);
+  });
+
+  it("requires a real rejection record without an existing job and refuses an unbound decision", () => {
+    const { f, decide, reopen, failed, failurePath, prefix } = correctedFixture();
+    for (const patch of [{ at: now() + 1 }, { shotId: "shot2" }, { projectId: "elsewhere" },
+      { hash: digest("other") }, { reviewSha256: digest("other") }, { payloadHash: digest("other") },
+      { task: "other" }, { journalSha256: digest("other") }, { totalMicroCny: total + 1 }]) {
+      expect(() => reopen(decide(patch))).toThrow("BUDGET_CORRECTION");
+    }
+    for (const patch of [{ jobId: "existing" }, { error: "timeout" }, { approvalId: "pending" }, { status: "done" }]) {
+      const raw = JSON.stringify({ ...failed, shots: [{ ...failed.shots[0], ...patch }] });
+      writeFileSync(failurePath, raw);
+      expect(() => reopen(decide({ failureSha256: digest(raw) }))).toThrow("BUDGET_CORRECTION");
+    }
+    expect(readFileSync(f.path)).toEqual(prefix);
+  });
+
+  it("keeps an interrupted correction frozen on restart", () => {
+    const { decide, reopen, submit, body } = correctedFixture();
+    const opts = decide();
+    const j = reopen(opts);
+    submit(j, body());
+    j.close();
+    const replay = reopen({ sha256: opts.sha256 });
+    expect(replay.frozen).toBe("BUDGET_INTERRUPTED_WITHOUT_RECEIPT");
+    replay.close();
+  });
 
   it("requires a distinct instruction and never restores general writing or a prior slot", () => {
     const { start, authorize, packet, submit, f } = expiredFixture();

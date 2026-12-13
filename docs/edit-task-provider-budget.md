@@ -209,3 +209,13 @@ node --import tsx scripts/tools/provider-budget-gateway.mts \
 采用上一节的字段和文件保护，更新账本前缀、时间、原文字限额、剩余和总额内分配，使用 `workloom.expired-prompt-review/v1`。另加末笔决定原件摘要 `finalSha256`、新人工指令原件摘要 `consentSha256`、`projectId`、`sourceStageRunId`、`sourceOutputSha256` 及按执行顺序排列的 `shots`。每镜只有 `shotId`、`payloadHash`、`bodyJsonSha256`、`approvalId` 和毫秒时刻 `expiredAt`。上限十镜，仍受决定文件 4096 字节上限约束。原总额、独立视频硬限、留款及计价不变。不得通过变更原决定解决余额不足。
 
 固定第五个独立摘要 `WORKLOOM_BUDGET_REVIEW_SHA256`，仅首次加 `--expired-prompt-review <复审决定> --review-original-approval <原授权证据> --review-human-consent <新人工指令>`。重启保留摘要，去掉三个文件参数。先核对 `finalWindow.used=true`、`expiredReview.admitted=0`、剩余额度与镜头总数。只在前述已核价时段内接受按序、逐镜、完整文字监制请求。首笔预占即占用该镜次数，回执异常冻结，不支持重发。确认最终服务请求正文、来源、时长、报价和人工许可与原指令逐一匹配后，按新有效凭据走正式 G8 流程。此记录不授予媒体派单权限。
+
+### 因机位参数解释错误而补正审核证据
+
+HappyWan 纯文生视频由提示词描述固定机位或运动。内部 `cameraFixed=false` 表示没有启用模型的专用参数，不表示必须移动。原生生产服务在 `reviewView.cameraControl` 中写明这一点。一致性判定仍须按完整镜头卡与供应商正文进行。实际到达画面的运动须另行观片。
+
+仅在上一节已完成、仍有一个完整文字窗口的余额、旧监制因上述字段明确拒绝、已有授权允许承担该次新证据审核时适用。默认关闭。它不增加金额、不重发原审核、不开放新的写稿动作。预算网关只接受一次已绑定的机位解释补正，不能自动判定权限或查数据库。操作者需先核对原批准、原服务的拒绝结果及档案，确认原镜从未取得派单、在途或未知结果，并核实资格、脚本正文、报价、载荷与原授权的对应关系。原失败记录需保留。仅在新证据通过监制、服务签发新票、原始供应商正文逐字相同且仍在授权范围内时，方可按正式流程单独登记这张票。
+
+停止写入，记录剩余、保留款及当前账本摘要。沿用上述私有文件保护和旧摘要。新决定使用 `schema=workloom.camera-review-evidence/v1`，字段为 `task, operatorUid, at, journalSha256, reviewSha256, approvalSha256, failureSha256, promptSha256, verificationSha256, shotId, projectId, payloadHash, sourceStageRunId, qualificationId, hash`。`reviewSha256` 为上一节决定的摘要，`approvalSha256` 为该决定中人工指令的摘要。`failureSha256` 对应无派单的单镜失败 CLI 汇总，`qualificationId` 对应失败资格，`hash` 对应同镜已结算文字审核的预占哈希。`verificationSha256` 为新评审视图中 `cameraControl.verification` 的 UTF-8 字节摘要。
+
+独立固定 `WORKLOOM_BUDGET_CAMERA_SHA256` 为新决定的 SHA-256，首次启动加 `--camera-evidence <决定> --camera-consent <原人工指令> --camera-failure <失败汇总>`。重启只保留摘要。查询 `cameraEvidence.shotId` 和 `cameraEvidence.used`，对比限额、原已用次数和保留款。补正请求只调整评审证据，原内容、镜号、实际供应商载荷及有效票据的要求不变。预占后本次机会用尽，中断保留原预占并冻结。

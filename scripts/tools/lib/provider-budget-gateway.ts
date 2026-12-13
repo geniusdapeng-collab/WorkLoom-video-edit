@@ -3,7 +3,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { request as httpsRequest } from "node:https";
 import type { AddressInfo } from "node:net";
 import { Readable } from "node:stream";
-import { BudgetJournal, type IncreaseOptions, type RenewalOptions, type Reservation } from "./provider-budget-journal.js";
+import { BudgetJournal, type CorrectionOptions, type IncreaseOptions, type RenewalOptions, type Reservation } from "./provider-budget-journal.js";
 import {
   ARK_IMAGE_PATH, ARK_VIDEO_PATH, BudgetError, check, compileClaim, DEEPSEEK_CHAT_PATH, DEEPSEEK_MODEL, DEEPSEEK_RESPONSES_PATH, digest,
   exceededClaim, normalizeApprovedMicroCny, normalizeBudgetProfile, normalizeBudgetScope, record, responsesSettlement, safeTaskId, SEEDANCE_MODEL, SEEDREAM_MODEL, settlementFor,
@@ -33,6 +33,7 @@ interface GatewayOptions {
   rebalance?: IncreaseOptions;
   finalWindow?: IncreaseOptions;
   renewal?: RenewalOptions;
+  correction?: CorrectionOptions;
   flashWeekendCst?: string;
   serializeText?: boolean;
   clientToken: string;
@@ -470,7 +471,8 @@ export async function startProviderBudgetGateway(options: GatewayOptions) {
   const port = (server.address() as AddressInfo).port;
   try {
     journal = BudgetJournal.open(options.journalPath, port, options.task, scope, now, profile, approvedMicroCny, textOnly,
-      options.retainUnknownCostPath, options.flashWeekendCst, options.increase, options.allocation, options.rebalance, options.finalWindow, options.renewal);
+      options.retainUnknownCostPath, options.flashWeekendCst, options.increase, options.allocation, options.rebalance,
+      options.finalWindow, options.renewal, options.correction);
   } catch (error) {
     server.close();
     throw error;
