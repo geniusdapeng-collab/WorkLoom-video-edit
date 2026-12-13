@@ -268,14 +268,46 @@ export function pickCharacterPortrait(index: PortraitIndexLike | null, shot: Sho
 
 /* ================= 主流程 ================= */
 
+// An ignored or malformed scope flag must never turn a single-shot request into a full render.
+function validateServiceArgs(args: string[]): void {
+  const switches = new Set(["--list-models", "--no-audio", "--camera-fixed"]);
+  const options = new Set(["--project", "--model", "--only", "--max-estimated-cny", "--resume-g8-from",
+    "--summary-out", "--aspect", "--resolution", "--seed", "--service-tier", "--poll-rounds", "--poll-interval-ms"]);
+  const seen = new Set<string>();
+  const reject = (): never => { throw new Error("RENDER_ARGUMENT_INVALID：使用独立参数名和值，范围及金额不可为空或重复"); };
+  for (let i = 0; i < args.length; i++) {
+    const key = args[i]!;
+    if (seen.has(key)) reject();
+    seen.add(key);
+    if (switches.has(key)) continue;
+    if (!options.has(key)) reject();
+    const value = args[++i] ?? "";
+    if (!value.trim() || value.startsWith("--") || value !== value.trim()) reject();
+    if (key === "--only") {
+      const ids = value.split(",").map(id => id.trim());
+      if (ids.some(id => !id) || new Set(ids).size !== ids.length) reject();
+    }
+    if (key === "--max-estimated-cny" && !/^(?:0|[1-9]\d*)(?:\.\d{1,2})?$/.test(value)) reject();
+    if (["--seed", "--poll-rounds", "--poll-interval-ms"].includes(key)
+      && (!/^-?\d+$/.test(value) || !Number.isSafeInteger(Number(value)))) reject();
+  }
+  if (seen.has("--resume-g8-from") && (!seen.has("--only") || arg("--only").includes(",")
+    || !seen.has("--summary-out") || !seen.has("--max-estimated-cny") || seen.has("--list-models"))) reject();
+}
+
 const dryRun = flag("--dry-run");
+if (dryRun && process.argv.some(value => /^--resume-g8-from(?:=|$)/.test(value))) {
+  throw new Error("RENDER_ARGUMENT_INVALID：本地预览不消费审批");
+}
 const projectId = arg("--project");
 const shotsFile = arg("--shots");
 const modelId = arg("--model", dryRun ? "doubao-seedance-2-5" : "");
 const only = arg("--only").split(",").map((value) => value.trim()).filter(Boolean);
 if (!dryRun) {
-  const client = new ProductionClient({ api: API, token: TOKEN });
+
   if (flag("--list-models")) {
+    validateServiceArgs(process.argv.slice(2));
+    const client = new ProductionClient({ api: API, token: TOKEN });
     console.log(JSON.stringify(await client.request("video.gen.catalog", { kind: "video", includeUnavailable: false }, "GET"), null, 2));
     process.exit(0);
   }
@@ -283,6 +315,8 @@ if (!dryRun) {
   const forbidden = ["--shots", "--refs", "--total-seconds", "--max-shot-seconds", "--allow-spec-fail", "--allow-missing-portrait", "--allow-overage", "--chain-last-frame"];
   const supplied = forbidden.filter(flag);
   if (supplied.length) throw new Error(`LOCAL_PRODUCTION_OVERRIDE_REJECTED: ${supplied.join(", ")} 只适用于本地诊断或旧接口；正式生成只消费服务当前原稿与计划时长。本地镜头文件用 --dry-run 预览。`);
+  validateServiceArgs(process.argv.slice(2));
+  const client = new ProductionClient({ api: API, token: TOKEN });
   const summaryPath = resolve(REPO_ROOT, arg("--summary-out", `outputs/${projectId}/render-summary.json`));
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/.test(projectId) || projectId.includes("..")) throw new Error("PROJECT_ID_INVALID");
   let continuation: { resumeG8?: import("../../packages/video-studio/src/production-client.js").ProductionProjectResult } = {};
@@ -295,8 +329,15 @@ if (!dryRun) {
     }
     continuation = { resumeG8: JSON.parse(readFileSync(receipt, "utf8")) };
   }
+  let initialized = false;
   const save = (value: unknown): void => {
     mkdirSync(dirname(summaryPath), { recursive: true });
+    if (!initialized) {
+      // Exclusive before any paid review. A second invocation cannot replace an approval in progress.
+      writeFileSync(summaryPath, JSON.stringify(value, null, 2) + "\n", { flag: "wx", mode: 0o600 });
+      initialized = true;
+      return;
+    }
     const temp = `${summaryPath}.${randomUUID()}.tmp`;
     try { writeFileSync(temp, JSON.stringify(value, null, 2) + "\n", { flag: "wx", mode: 0o600 }); renameSync(temp, summaryPath); }
     finally { rmSync(temp, { force: true }); }

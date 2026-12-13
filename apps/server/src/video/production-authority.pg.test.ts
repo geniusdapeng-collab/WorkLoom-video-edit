@@ -6,13 +6,14 @@ import { mkdtemp, mkdir, writeFile, realpath, rm, readFile } from "node:fs/promi
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { gatewayAppend } from "@workloom/base/workdata";
-import { authorizeRenderSubmission, loadQualifiedRenderInput, qualifyProductionShot } from "./production-authority.js";
+import { requireOrConsumeG8Approval } from "./g8-approval.js";
+import { productionG8Status, recoverG8Qualification, authorizeRenderSubmission, loadQualifiedRenderInput, qualifyProductionShot } from "./production-authority.js";
 import { prepareMarketingFacts, finalizeMarketingFacts } from "./marketing-authority.js";
 import { renderSha256 } from "./gen/compiled-request.js";
 import { submitGenJob } from "./gen/submit.js";
 import { projectRunLockKey } from "./archive-host.js";
 import { pollRenderJobs } from "./render-poller.js";
-import { DEEPSEEK_FLASH_MODEL } from "@hyperreality/video-studio";
+import { compilePromptShot, promptFieldPolicy, DEEPSEEK_FLASH_MODEL } from "@hyperreality/video-studio";
 
 const RUN_DB = process.env.RUN_DB_TESTS === "1" && Boolean(process.env.DATABASE_APP_URL);
 describe.runIf(RUN_DB)("正式生成资格活库契约", () => {
@@ -130,13 +131,130 @@ describe.runIf(RUN_DB)("正式生成资格活库契约", () => {
     return { root, prepared, output, outputFile };
   }
 
-  it("HappyWan 北京资格与请求一致，断线和服务重连只查询原任务，按人民币结转", async () => {
+  const wanRequest = () => ({
+    app, scope, actor: "MEM-ORIGINAL", projectId, shotId: "S1", modelId: "happywan",
+    params: { aspectRatio: "16:9", resolution: "480p" }, mode: "auto" as const, env,
+  });
+  async function installWanSource() {
     env.DASHSCOPE_API_KEY = "pg-test-dashscope";
     env.HAPPYWAN_WORKSPACE_ID = "ws-pg";
-    const endpoint = "https://ws-pg.cn-beijing.maas.aliyuncs.com/api/v1";
-    const request = { app, scope, actor: "MEM-ORIGINAL", projectId, shotId: "S1", modelId: "happywan",
-      params: { aspectRatio: "16:9", resolution: "480p" }, mode: "manual" as const, env };
+    env.PROMPT_CONTRACT_V2 = "enforce";
+    const fields = Object.fromEntries(promptFieldPolicy("workloom.video-shot-card/v2", false).fields.map(field => [field.key, field.label + "具体内容"]));
+    Object.assign(fields, { portraits: "NONE", character: "本镜无人类角色出场，仅有红色浮标。", constraint: "16:9画幅，480p分辨率，24fps，MP4格式",
+      timeline: "T00:00至T00:05", camera_movement: "镜头沿水面缓慢侧移", dialogue: "无台词", negative: "no watermark" });
+    const compiled = compilePromptShot({ shotId: "S1", duration: 5, fields }, {
+      delivery: { aspectRatio: "16:9", resolution: "480p", fps: 24, format: "mp4", generateAudio: true },
+      model: { modelId: "happywan", provider: "happywan", providerModel: "happywan", version: "test",
+        modes: ["t2v"], durationSec: { min: 2, max: 45 }, aspectRatios: ["16:9"], resolutions: ["480p"],
+        cameraFixedSupported: false, maxReferenceImages: 0, maxPromptChars: 25000 },
+      assets: [],
+    });
+    expect(compiled.hardErrors).toEqual([]);
+    const folder = path.join(dir, "archive", scope.workspaceId, projectId, "stages/preproduction");
+    const promptsFile = path.join(folder, "attempt-1.prompts.json"), outputFile = path.join(folder, "attempt-1.output.json");
+    const contractFile = path.join(dir, "workspaces", scope.workspaceId, "gates", projectId, "attempt-1", "prompt-quality", "prompt-contract-S1.json");
+    await mkdir(path.dirname(contractFile), { recursive: true });
+    const contract = JSON.stringify(compiled.contract);
+    await writeFile(contractFile, contract);
+    const prompts = JSON.parse(await readFile(promptsFile, "utf8")), output = JSON.parse(await readFile(outputFile, "utf8"));
+    Object.assign(prompts.shots[0], { fields: compiled.fieldValues, prompt: compiled.prompt });
+    const promptBytes = JSON.stringify(prompts);
+    await writeFile(promptsFile, promptBytes);
+    output.promptsSha256 = renderSha256(promptBytes);
+    const g6 = output.productionEvidence.gates[4], g7 = output.productionEvidence.gates[5];
+    g6.evidence.push({ path: contractFile, sha256: renderSha256(contract), scope: "complete-text" });
+    const { shotId, fieldSchema, fieldCount, fieldsSha256, promptSha256, requestSha256 } = compiled.contract;
+    g6.promptContract = g7.promptContract = [{ shotId, fieldSchema, fieldCount, fieldsSha256, promptSha256, requestSha256 }];
+    g7.renderEligibility = { eligible: true };
+    const bytes = JSON.stringify(output);
+    await writeFile(outputFile, bytes);
+    await owner.query("UPDATE production_stage_runs SET output_sha256=$2 WHERE id=$1", [sourceId, renderSha256(bytes)]);
+  }
+
+  it.each(["off", "shadow"])("HappyWan 不允许在 %s 下签发或凭旧资格派单", async mode => {
+    await installWanSource();
+    const request = wanRequest();
     const q = await qualifyProductionShot(request);
+    const loaded = await input(q.qualificationToken);
+    const disabled = { ...env, PROMPT_CONTRACT_V2: mode };
+    await expect(qualifyProductionShot({ ...request, env: disabled })).rejects.toThrow("G8_APPROVAL_UNAVAILABLE");
+    await expect(loadQualifiedRenderInput(app, scope, q.qualificationToken, disabled)).rejects.toThrow("G8_APPROVAL_UNAVAILABLE");
+    await expect(submitGenJob({ ...loaded, env: disabled })).rejects.toThrow("G8_APPROVAL_UNAVAILABLE");
+    expect(calls).toHaveLength(1);
+    expect(providerCalls).toBe(0);
+  });
+
+  it("HappyWan 当前审批一经建立，未消费前禁止直派与重复签发，获批只披露对应公开身份", async () => {
+    await installWanSource();
+    const request = wanRequest(), q = await qualifyProductionShot(request);
+    const loaded = await input(q.qualificationToken);
+    expect(await qualifyProductionShot(request)).toEqual(q);
+    await expect(submitGenJob(loaded)).rejects.toThrow("G8_APPROVAL_REQUIRED");
+    const native = { ...loaded, estimatedCny: 1.5, allowOverage: false };
+    const { approvalId } = await requireOrConsumeG8Approval(native);
+    const pending = await productionG8Status(request);
+    expect(pending.ticket?.status).toBe("pending");
+    expect(pending.ticket).not.toHaveProperty("qualificationId");
+    await expect(qualifyProductionShot(request)).rejects.toThrow("G8_CONTINUATION_REQUIRED");
+    await expect(submitGenJob(loaded)).rejects.toThrow("G8_APPROVAL_REQUIRED");
+    await approveFixture(approvalId);
+    const approved = await productionG8Status(request);
+    expect(approved.ticket).toMatchObject({ status: "approved", approvalId, scriptId: q.scriptId,
+      scriptVersion: q.scriptVersion, qualificationId: q.qualificationId, payloadHash: q.payloadHash, requestHash: q.requestHash });
+    expect(JSON.stringify(approved)).not.toContain(q.qualificationToken);
+    await expect(qualifyProductionShot({ ...request, mode: "manual" })).rejects.toThrow("G8_CONTINUATION_REQUIRED");
+    await expect(submitGenJob(loaded)).rejects.toThrow("G8_APPROVAL_REQUIRED");
+    await requireOrConsumeG8Approval({ ...native, approvalId });
+    await expect(qualifyProductionShot(request)).rejects.toThrow("G8_CONTINUATION_REQUIRED");
+    expect(calls).toHaveLength(1);
+    expect(providerCalls).toBe(0);
+  });
+
+  it("HappyWan 供应商响应中断时只保留在途记录，不能跨模式重签或再次发单", async () => {
+    await installWanSource();
+    const request = wanRequest(), q = await qualifyProductionShot(request);
+    const native = { ...await input(q.qualificationToken), estimatedCny: 1.5, allowOverage: false };
+    const { approvalId } = await requireOrConsumeG8Approval(native);
+    await approveFixture(approvalId);
+    await requireOrConsumeG8Approval({ ...native, approvalId });
+    const sent = vi.fn(async () => { throw new Error("connection lost"); });
+    vi.stubGlobal("fetch", sent);
+    await expect(submitGenJob(native)).rejects.toThrow("SUBMISSION_UNKNOWN");
+    expect((await productionG8Status(request)).ticket?.status).toBe("outcome_unknown");
+    await expect(qualifyProductionShot({ ...request, mode: "manual" })).rejects.toThrow("G8_CONTINUATION_REQUIRED");
+    await expect(recoverG8Qualification({ app, scope, approvalId, env })).rejects.toThrow("G8_APPROVAL_NOT_RESUMABLE");
+    await expect(submitGenJob(native)).rejects.toThrow("SUBMISSION_UNVERIFIED");
+    expect(sent).toHaveBeenCalledTimes(1);
+  });
+
+  it("HappyWan 已消费授权的金额与当前报价不一致时拒绝直派", async () => {
+    await installWanSource();
+    const request = wanRequest(), q = await qualifyProductionShot(request);
+    const native = { ...await input(q.qualificationToken), estimatedCny: 0.01, allowOverage: false };
+    const { approvalId } = await requireOrConsumeG8Approval(native);
+    await approveFixture(approvalId);
+    await requireOrConsumeG8Approval({ ...native, approvalId });
+    await expect(submitGenJob(native)).rejects.toThrow("G8_APPROVAL_PAYLOAD_MISMATCH");
+    expect(providerCalls).toBe(0);
+  });
+
+  async function approveFixture(approvalId: string) {
+    const approved = await owner.query(
+      "UPDATE approvals SET status='approved' WHERE approval_id=$1 AND workspace_id=$2 AND tenant_id=$3 AND status='pending'",
+      [approvalId, scope.workspaceId, scope.tenantId]);
+    expect(approved.rowCount).toBe(1);
+  }
+
+  it("HappyWan 北京资格与请求一致，断线和服务重连只查询原任务，按人民币结转", async () => {
+    await installWanSource();
+    const endpoint = "https://ws-pg.cn-beijing.maas.aliyuncs.com/api/v1";
+    const request = wanRequest(), q = await qualifyProductionShot(request);
+    const native = { ...await input(q.qualificationToken), estimatedCny: 1.5, allowOverage: false };
+    const { approvalId } = await requireOrConsumeG8Approval(native);
+    await approveFixture(approvalId);
+    const recovered = await recoverG8Qualification({ app, scope, approvalId, env });
+    expect(recovered).toBe(q.qualificationToken);
+    expect((await requireOrConsumeG8Approval({ ...native, approvalId })).status).toBe("approved");
     const task = "wan-" + suffix;
     const posts: string[] = [], queries: string[] = [];
     vi.stubGlobal("fetch", vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
@@ -151,7 +269,8 @@ describe.runIf(RUN_DB)("正式生成资格活库契约", () => {
         video_url: "https://dashscope-result-bj.oss-cn-beijing.aliyuncs.com/test.mp4" },
         usage: { model: "happywan", video_count: 1, SR: 480, fps: 24, duration: 5, output_video_duration: 5, input_video_duration: 0, ratio: "16:9" } });
     }));
-    const submitted = await submitGenJob(await input(q.qualificationToken));
+    const submitted = await submitGenJob(await input(recovered));
+    await expect(qualifyProductionShot(request)).rejects.toThrow("G8_CONTINUATION_REQUIRED");
     expect(submitted).toMatchObject({ mock: false, provider: "happywan", estCny: 1.5, taskId: task });
     const stored = (await owner.query("SELECT compiled_request FROM production_qualifications WHERE id=$1", [q.qualificationId])).rows[0];
     expect(posts).toEqual([stored.compiled_request.bodyJson]);
@@ -168,6 +287,10 @@ describe.runIf(RUN_DB)("正式生成资格活库契约", () => {
     await poll();
     expect(await read()).toEqual({ status: "done", task_id: task, cny: 1.5 });
     expect(queries).toEqual([endpoint + "/tasks/" + task, endpoint + "/tasks/" + task]);
+    const replay = { ...env, PROMPT_CONTRACT_V2: "off" };
+    const accepted = await loadQualifiedRenderInput(app, scope, recovered, replay);
+    expect(accepted.reconciliationOnly).toBe(true);
+    expect((await submitGenJob({ ...native, env: replay })).deduped).toBe(true);
     expect(posts).toHaveLength(1);
   });
   it.each([[false, false, false], [false, true, false], [true, false, false], [true, true, false], [false, true, true]] as const)(

@@ -14,6 +14,7 @@ vi.mock("../production-authority.js", () => ({ authorizeRenderSubmission: async 
 } }));
 const providers = vi.hoisted(() => ({ submit: vi.fn() }));
 vi.mock("./providers.js", () => ({ videoGenPool: () => new Map([
+  ["happywan", { healthy: async () => true, submit: providers.submit }],
   ["seedance", { healthy: async () => true, submit: providers.submit }],
 ]) }));
 const RUN_DB = process.env.RUN_DB_TESTS === "1" && Boolean(process.env.DATABASE_APP_URL);
@@ -92,6 +93,51 @@ describe.runIf(RUN_DB)("生成预占与接受回执活库契约", () => {
     } } as unknown as pg.Pool;
   }
 
+  it("工作区并发新镜预占共享金额，提交未知保留，确定拒绝后释放", async () => {
+    const isolated = new SubmissionLedger(app, other);
+    const candidate = async () => isolated.reserve(reserveInput(await script(other, otherProjectId)));
+    const caps = { dailyCapCny: 0.30, monthlyCapCny: 0.30 };
+    const hold = { caps, estCny: 0.10 };
+    const rows = await Promise.all(Array.from({length: 8}, candidate));
+    const results = await Promise.allSettled(rows.map((row, i) => isolated.claim(row, "worker-" + i, hold)));
+    const passed = results.flatMap((r, i) => r.status === "fulfilled" && r.value ? [i] : []);
+    expect(passed).toHaveLength(3);
+    for (const result of results) if (result.status === "rejected") expect(result.reason.code).toBe("RENDER_CAP_EXCEEDED");
+    const first = passed[0]!, second = passed[1]!;
+    expect(await isolated.claim(rows[first]!, "another", hold)).toBeNull();
+    await isolated.recordFailure(rows[first]!.id, "worker-" + first, "unknown", "network");
+    const fourth = await candidate();
+    await expect(isolated.claim(fourth, "next", hold)).rejects.toThrow("RENDER_CAP_EXCEEDED");
+    expect((await isolated.read(fourth.id))?.state).toBe("reserved");
+    await isolated.recordFailure(rows[second]!.id, "worker-" + second, "rejected", "not accepted");
+    await expect(isolated.claim(fourth, "next", hold)).resolves.toMatchObject({state:"submitting"});
+    await expect(isolated.claim(await candidate(), "bad", { ...hold, estCny: null })).rejects.toThrow("RENDER_COST_UNVERIFIED");
+    await expect(isolated.claim(await candidate(), "bad", { ...hold, estCny: 0.001 })).rejects.toThrow("RENDER_COST_UNVERIFIED");
+  });
+  it("真实新派单按报价锁定在途，已结不双算，已接受重放不占新增额度", async () => {
+    const { getModel } = await import("./catalog.js");
+    const { estimateCost, checkCostCaps } = await import("./cost.js");
+    expect(checkCostCaps({ spentDayCny: 0.1, spentMonthCny: 0.1, estCny: 0.2,
+      caps: {dailyCapCny:0.3, monthlyCapCny:0.3} }).allowed).toBe(true);
+    const quote = estimateCost(getModel("happywan")!, {seconds:5}).cny!;
+    expect(quote).toBeGreaterThan(0);
+    const input = async () => {
+      const item = submitInput(await script());
+      return { ...item, modelId: "happywan", params: { durationSec: 5, aspectRatio: "16:9", resolution: "480p", generateAudio: true },
+        env: { HAPPYWAN_WORKSPACE_ID: "mock-space", VIDEO_DAILY_CAP_CNY: String(quote * 2) } };
+    };
+    const a = await input(), b = await input(), c = await input();
+    const accepted = await submitGenJob(a);
+    const credit = async (amount: number) => owner.query(
+      "INSERT INTO budget_ledger (workspace_id, project_id, cost_kind, amount, idempotency_key) VALUES ($1,$2,'render',$3,$4)",
+      [scope.workspaceId,projectId,amount,"render:"+accepted.jobId]);
+    await owner.query("UPDATE render_jobs SET status='done',actual_cny=$1 WHERE id=$2", [quote,accepted.jobId]);
+    await credit(quote);
+    await submitGenJob(b);
+    await expect(submitGenJob(c)).rejects.toThrow("RENDER_CAP_EXCEEDED");
+    expect((await submitGenJob(a)).deduped).toBe(true);
+    expect(providers.submit).toHaveBeenCalledTimes(2);
+  });
   it("16 个并发预占同 key 得同一行；16 个 CAS 只认领一次", async () => {
     const source = await script();
     const rows = await Promise.all(Array.from({ length: 16 }, () => ledger.reserve(reserveInput(source))));

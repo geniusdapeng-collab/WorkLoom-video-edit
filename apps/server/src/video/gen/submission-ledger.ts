@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import type pg from "pg";
 import type { EventDraft } from "@workloom/base/workdata";
 import { newId } from "@workloom/shared";
+import { checkCostCaps, readRenderExposure, RENDER_EXPOSURE_SQL, type CostCaps } from "./cost.js";
 import type { AppPool, Scope } from "./db.js";
 
 export class SubmissionError extends Error {
@@ -54,6 +55,12 @@ export interface SubmissionReceipt {
   events: EventDraft[];
 }
 
+interface RenderHold {
+  phase: "render-hold";
+  estCny: number;
+  mock: false;
+}
+
 export interface SubmissionRow extends pg.QueryResultRow {
   id: string;
   tenant_id: string;
@@ -69,7 +76,7 @@ export interface SubmissionRow extends pg.QueryResultRow {
   provider: string | null;
   provider_model: string | null;
   task_id: string | null;
-  receipt: SubmissionReceipt | null;
+  receipt: SubmissionReceipt | RenderHold | null;
   last_error: string | null;
   dispatch_count: number;
 }
@@ -81,7 +88,7 @@ export class SubmissionLedger {
     const client = await this.app.connect();
     let discard = false;
     try {
-      await client.query("BEGIN");
+      await client.query("BEGIN ISOLATION LEVEL READ COMMITTED");
       await client.query("SELECT set_config('app.workspace_id', $1, true)", [this.scope.workspaceId]);
       await client.query("SELECT set_config('app.tenant_id', $1, true)", [this.scope.tenantId]);
       const result = await fn(client);
@@ -160,12 +167,33 @@ export class SubmissionLedger {
     });
   }
 
-  async claim(row: SubmissionRow, ownerToken: string): Promise<SubmissionRow | null> {
+  async claim(row: SubmissionRow, ownerToken: string, budget?: { caps: CostCaps; estCny: number | null }): Promise<SubmissionRow | null> {
     return this.transaction(async (client) => {
+      let hold: RenderHold | null = null;
+      if (budget && (budget.caps.dailyCapCny !== null || budget.caps.monthlyCapCny !== null)) {
+        // Acquire the lock in a separate statement. After waiting, READ COMMITTED
+        // sees the preceding claimant's committed hold, even for another project.
+        await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", [
+          JSON.stringify(["render-cost", this.scope.tenantId, this.scope.workspaceId]),
+        ]);
+        const current = await client.query("SELECT state FROM generation_submissions WHERE tenant_id=$1 AND workspace_id=$2 AND id=$3 FOR UPDATE",
+          [this.scope.tenantId, this.scope.workspaceId, row.id]);
+        if (current.rows[0]?.state !== "reserved") return null;
+        const { estCny, caps } = budget;
+        if (estCny === null || estCny <= 0 || !Number.isSafeInteger(Math.round(estCny * 100)) || Math.round(estCny * 100) / 100 !== estCny) {
+          throw new SubmissionError("RENDER_COST_UNVERIFIED", "已设置渲染限额，须先取得可核对的整分报价");
+        }
+        const view = await client.query<{day:string;month:string;unknown:string}>(RENDER_EXPOSURE_SQL,
+          [this.scope.workspaceId, this.scope.tenantId]);
+        const exposure = readRenderExposure(view.rows[0]);
+        const limit = checkCostCaps({ spentDayCny: exposure.day, spentMonthCny: exposure.month, estCny, caps });
+        if (!limit.allowed) throw new SubmissionError("RENDER_CAP_EXCEEDED", "已结及在途总额将超限，未派单。已消费的审批不可复用");
+        hold = { phase: "render-hold", estCny, mock: false };
+      }
       const changed = await client.query<SubmissionRow>(
-        `UPDATE generation_submissions SET state='submitting', owner_token=$4, updated_at=now()
+        `UPDATE generation_submissions SET state='submitting', owner_token=$4, receipt=$5::jsonb, updated_at=now()
           WHERE tenant_id=$1 AND workspace_id=$2 AND id=$3 AND state='reserved' RETURNING *`,
-        [this.scope.tenantId, this.scope.workspaceId, row.id, ownerToken],
+        [this.scope.tenantId, this.scope.workspaceId, row.id, ownerToken, hold ? JSON.stringify(hold) : null],
       );
       return changed.rows[0] ?? null;
     });
@@ -217,7 +245,7 @@ export class SubmissionLedger {
         [this.scope.tenantId, this.scope.workspaceId, id],
       );
       const row = selected.rows[0];
-      if (!row || !["accepted", "finalized"].includes(row.state) || !row.receipt) {
+      if (!row || !["accepted", "finalized"].includes(row.state) || !row.receipt || "phase" in row.receipt) {
         throw new SubmissionError("SUBMISSION_UNVERIFIED", "供应商接受回执尚未核实，禁止重发");
       }
       if (row.state === "finalized") return { receipt: row.receipt, deduped: true };

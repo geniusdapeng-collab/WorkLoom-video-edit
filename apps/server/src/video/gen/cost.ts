@@ -84,8 +84,17 @@ export function checkCostCaps(args: {
   const { spentDayCny, spentMonthCny, estCny, caps } = args;
   const capsConfigured = caps.monthlyCapCny !== null || caps.dailyCapCny !== null;
   const missingPrice = "该模型未核价：预估按 0 计，可能低估，请以供应商账单为准";
-  const overMonth = caps.monthlyCapCny !== null && spentMonthCny + (estCny ?? 0) > caps.monthlyCapCny;
-  const overDay = caps.dailyCapCny !== null && spentDayCny + (estCny ?? 0) > caps.dailyCapCny;
+  const over = (amount: number, cap: number | null): boolean => {
+    if (cap === null) return false;
+    const quote = estCny ?? 0;
+    const fen = [amount, quote, cap].map(n => Math.round(n * 100));
+    if ([amount, quote, cap].every((n, i) => Number.isSafeInteger(fen[i]) && fen[i]! / 100 === n)) {
+      return fen[0]! + fen[1]! > fen[2]!;
+    }
+    return amount + quote > cap;
+  };
+  const overMonth = over(spentMonthCny, caps.monthlyCapCny);
+  const overDay = over(spentDayCny, caps.dailyCapCny);
   if (overMonth || overDay) {
     const which = overMonth
       ? `本月渲染成本将达 ¥${(spentMonthCny + (estCny ?? 0)).toFixed(2)}，超过上限 ¥${caps.monthlyCapCny!.toFixed(2)}`
@@ -101,8 +110,63 @@ export function checkCostCaps(args: {
   };
 }
 
+/**
+ * One snapshot includes both the settlement and the remaining risk. A handoff
+ * from accepted -> job -> budget_ledger must neither lose nor duplicate spend.
+ * Unsettled calls still count across accounting periods, including timeouts.
+ */
+export const RENDER_EXPOSURE_SQL = `
+  WITH ledger AS (
+    SELECT amount, currency, occurred_at, idempotency_key
+    FROM budget_ledger WHERE workspace_id=$1 AND cost_kind='render'
+  ), exposure AS (
+    SELECT s.job_id,
+      CASE WHEN jsonb_typeof(s.receipt->'estCny')='number'
+        THEN (s.receipt->>'estCny')::numeric END AS estimate, NULL::numeric AS actual
+    FROM generation_submissions s
+    WHERE s.workspace_id=$1 AND s.tenant_id=$2
+      AND (s.state IN ('submitting','unknown','accepted') OR
+        (s.state='finalized' AND NOT EXISTS (
+          SELECT 1 FROM render_jobs j WHERE j.workspace_id=s.workspace_id AND j.id=s.job_id
+            AND j.project_id=s.project_id AND j.script_id=s.script_id AND j.script_version=s.script_version)))
+      AND (s.receipt->'mock') IS DISTINCT FROM 'true'::jsonb
+    UNION ALL
+    SELECT j.id, j.est_cny, j.actual_cny FROM render_jobs j
+      WHERE j.workspace_id=$1 AND NOT j.mock
+        AND (j.provider IS NULL OR j.provider NOT IN ('whiteboard-local','remotion-local'))
+  ), held AS (
+    SELECT e.*, l.amount
+    FROM exposure e LEFT JOIN ledger l ON l.idempotency_key='render:' || e.job_id
+    WHERE l.idempotency_key IS NULL OR l.amount <= 0 OR l.currency <> 'CNY'
+      OR (e.actual IS NOT NULL AND e.actual <> l.amount)
+  ), pending AS (
+    SELECT COALESCE(SUM(GREATEST(estimate, actual, 0)),0) AS amount,
+       COUNT(*) FILTER (WHERE estimate IS NULL OR estimate <= 0 OR actual < 0 OR amount <> 0) AS unknown
+    FROM held
+  )
+  SELECT
+    (p.amount + COALESCE(SUM(l.amount) FILTER (WHERE l.occurred_at >= date_trunc('day', now())),0))::text AS day,
+    (p.amount + COALESCE(SUM(l.amount) FILTER (WHERE l.occurred_at >= date_trunc('month', now())),0))::text AS month,
+    (p.unknown + COUNT(*) FILTER (WHERE l.currency <> 'CNY'))::text AS unknown
+  FROM pending p LEFT JOIN ledger l ON true GROUP BY p.amount,p.unknown
+`;
+
+export function readRenderExposure(row: {day:string;month:string;unknown:string} | undefined) {
+  if (!row || row.unknown !== "0") throw new Error("RENDER_COST_UNVERIFIED: 仍有未核价、未对账或币种不符的渲染任务");
+  const day = Number(row.day), month = Number(row.month);
+  if (![day, month].every(n => Number.isSafeInteger(Math.round(n * 100)) && Math.round(n * 100) / 100 === n)) {
+    throw new Error("RENDER_COST_UNVERIFIED: 工作区渲染金额不是可核对的整分数");
+  }
+  return { day, month };
+}
+
 /** 本月/今日渲染成本（budget_ledger 投影；cost_kind='render'，按 occurred_at 归属） */
 export async function renderSpendCny(app: ReturnType<typeof getAppPool>, scope: Scope): Promise<{ month: number; day: number }> {
+  const caps = costCaps();
+  if (caps.dailyCapCny !== null || caps.monthlyCapCny !== null) {
+    const [row] = await scopedQuery<{day:string;month:string;unknown:string}>(app, scope, RENDER_EXPOSURE_SQL, [scope.workspaceId, scope.tenantId]);
+    return readRenderExposure(row);
+  }
   const rows = await scopedQuery<{ month: string | null; day: string | null }>(
     app, scope,
     `SELECT

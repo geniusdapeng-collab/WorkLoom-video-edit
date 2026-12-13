@@ -8,7 +8,7 @@ import { GenSubmissionError, GatewayEventSink, currentWindow } from "@workloom/b
 import type { RuleImpact } from "@workloom/base/fence-engine";
 import { newId } from "@workloom/shared";
 import { getModel, findFallbackModels, resolveProviderModel } from "./catalog.js";
-import { estimateCost } from "./cost.js";
+import { costCaps, estimateCost } from "./cost.js";
 import { videoGenPool } from "./providers.js";
 import type { VideoGenParams } from "./types.js";
 import type { Scope } from "./db.js";
@@ -167,7 +167,11 @@ async function submitWithLedger(input: SubmitGenJobInput, authorization: Awaited
   if (authorization?.reconciliationOnly) throw pending(row, "SUBMISSION_UNVERIFIED");
 
   const owner = newId("GSO");
-  const claimed = await ledger.claim(row, owner);
+  // A qualified request has one immutable provider. Local engines and mocks
+  // have no paid remote call to reserve.
+  const claimed = await ledger.claim(row, owner, authorization ? {
+    caps: costCaps(env), estCny: estimateCost(model, { seconds: params.durationSec }).cny,
+  } : undefined);
   if (!claimed) {
     const raced = await ledger.read(row.id);
     if (raced?.state === "accepted" || raced?.state === "finalized") return finalize(raced, true);

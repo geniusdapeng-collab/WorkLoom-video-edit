@@ -44,7 +44,7 @@ export class ProductionClient {
   safeError(error: unknown): string {
     let message = error instanceof Error ? error.message : String(error);
     for (const secret of this.secrets) message = message.split(secret).join("[redacted]");
-    return message.slice(0, 1200);
+    return message.replace(/https?:\/\/[^\s"<>]+/giu, "[redacted-url]").slice(0, 1200);
   }
   async request<T>(route: string, input: unknown, method: "GET" | "POST" = "POST"): Promise<T> {
     if (!(route === "video.production.g8Status" && method === "GET") && !/^video\.(production|render|gen)\.[A-Za-z]+$/.test(route)) throw new ProductionClientError("ROUTE_INVALID", "Only production service routes are permitted");
@@ -107,6 +107,7 @@ async function resumeApproval(client: ProductionClient, previous: ProductionProj
   if (previous?.mode !== "service-production" || previous.projectId !== source.projectId || previous.modelId !== modelId
     || previous.sourceStageRunId !== source.sourceStageRunId || previous.sourceAttempt !== source.sourceAttempt
     || !prior || saved.length !== 1 || prior.status !== "awaiting_approval" || prior.taskId || prior.jobId
+    || prior.sourceStageRunId !== row.sourceStageRunId || prior.sourceAttempt !== row.sourceAttempt
     || prior.promptSha256 !== row.promptSha256 || prior.seconds !== row.seconds || prior.estimatedCny !== row.estimatedCny
     || typeof prior.approvalId !== "string" || !/^apr-[a-f0-9]{20}$/.test(prior.approvalId)
     || typeof prior.scriptId !== "string" || !prior.scriptId || !Number.isSafeInteger(prior.scriptVersion) || !(prior.scriptVersion! > 0)
@@ -116,6 +117,8 @@ async function resumeApproval(client: ProductionClient, previous: ProductionProj
   const {contract, ticket} = status;
   if (ticket.status !== "approved" || ticket.approvalId !== prior.approvalId || ticket.modelId !== modelId
     || contract.modelId !== modelId || ticket.shotId !== row.shotId || ticket.requestHash !== prior.requestHash
+    || ticket.qualificationId !== prior.qualificationId || ticket.payloadHash !== prior.payloadHash
+    || ticket.scriptId !== prior.scriptId || ticket.scriptVersion !== prior.scriptVersion
     || ticket.allowOverage !== false || ticket.jobId !== null || ticket.durationSec !== row.seconds || ticket.estimatedCny !== row.estimatedCny
     || typeof ticket.expiresAt !== "string" || !(Date.parse(ticket.expiresAt) > Date.now())
     || Object.entries(params).some(([k,v]) => !["aspectRatio","resolution","generateAudio"].includes(k) || v !== contract[k])) throw invalid();
@@ -166,6 +169,21 @@ export async function renderServiceProject(input: {
     row.estimatedCny = quote.estimate.cny; result.estimatedCny = totalFen / 100;
   }
   if (input.maxEstimatedCny !== undefined && result.estimatedCny > input.maxEstimatedCny) throw new ProductionClientError("BUDGET_EXCEEDED", `Estimate ${result.estimatedCny} exceeds ${input.maxEstimatedCny}`);
+  // Check the whole selection before replacing a previous summary or requesting a new review.
+  // The issuing service repeats this check under the exclusive project lease.
+  if (input.modelId === "happywan" && !input.resumeG8) {
+    for (const { shotId } of shots) {
+      const status = await input.client.request<unknown>("video.production.g8Status", { projectId: input.projectId, shotId }, "GET");
+      if (!obj(status) || !obj(status.contract) || status.contract.modelId !== input.modelId) {
+        throw new ProductionClientError("G8_APPROVAL_UNAVAILABLE", "HappyWan requires an enforced service contract for this shot");
+      }
+      const ticket = status.ticket;
+      if (ticket !== null && (!obj(ticket) || ticket.shotId !== shotId
+        || typeof ticket.status !== "string" || !["stale", "expired", "rejected"].includes(ticket.status))) {
+        throw new ProductionClientError("G8_CONTINUATION_REQUIRED", "Check the existing approval or job for " + shotId + " before requesting another review");
+      }
+    }
+  }
   await persist();
   for (const [index, shot] of shots.entries()) {
     const row = result.shots[index]!; let submitting = false;
@@ -220,12 +238,13 @@ export async function renderServiceProject(input: {
         if (matches.length !== 1 || job.project_id !== input.projectId || job.script_id !== row.scriptId || job.script_version !== row.scriptVersion || job.task_id !== row.taskId || job.mock !== false) throw new ProductionClientError("JOB_IDENTITY_MISMATCH", "Job receipt does not match the submitted service revision");
         if (job.status === "done") {
           // The server can commit provider success before a failed local download is repaired.
-          if (typeof job.asset_id !== "string" || !job.asset_id || typeof job.local_path !== "string" || !job.local_path) {
+          if (typeof job.asset_id !== "string" || !job.asset_id || typeof job.local_path !== "string" || !job.local_path.trim()
+            || /^(?:[a-z][\w+.-]*:\/\/|\/\/)|[?#\x00-\x1f]/iu.test(job.local_path.trim())) {
             row.error = "MEDIA_UNVERIFIED: generation has no persisted media receipt";
             continue;
           }
           delete row.error;
-          row.status = "done"; row.assetId = job.asset_id; row.localPath = job.local_path; row.resultUrl = typeof job.result_url === "string" ? job.result_url : null;
+          row.status = "done"; row.assetId = job.asset_id; row.localPath = job.local_path; row.resultUrl = null;
           row.actualCny = typeof job.actual_cny === "number" && Number.isFinite(job.actual_cny) ? job.actual_cny : null;
         } else if (job.status === "failed") { row.status = "failed"; row.error = "SERVICE_GENERATION_FAILED: inspect the service job receipt before retry"; }
         else if (["submitted", "rendering"].includes(String(job.status))) row.status = job.status as "submitted" | "rendering";
