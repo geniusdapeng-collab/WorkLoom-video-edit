@@ -29,6 +29,7 @@ interface GatewayOptions {
   /** Explicit operator decision, accepted only while reopening the original journal. */
   retainUnknownCostPath?: string;
   flashWeekendCst?: string;
+  serializeText?: boolean;
   clientToken: string;
   deepSeekApiKey: string;
   arkApiKey?: string;
@@ -194,6 +195,79 @@ const directProviderFetch: typeof fetch = (url, init) => new Promise((resolve, r
   outgoing.end(body);
 });
 
+// Keep only validated requests in memory. A queued request has no reservation
+// and can be removed without changing the append-only journal.
+class SerialTextQueue {
+  private readonly waiting = new Map<string, { run: () => void; cancel: (error: BudgetError) => void }>();
+  private readonly maxWaiting = 4;
+  private readonly maxWaitMs = 90_000;
+  private queuedBytes = 0;
+  private active?: Promise<void>;
+  private stopped = false;
+
+  constructor(private readonly now: () => number) {}
+
+  status() {
+    return { active: !!this.active, waiting: this.waiting.size, maxWaiting: this.maxWaiting, maxWaitMs: this.maxWaitMs };
+  }
+
+  submit(hash: string, length: number, response: ServerResponse, dispatch: () => Promise<void>): Promise<void> {
+    check(!this.stopped, "BUDGET_GATEWAY_STOPPING", 503);
+    check(!this.waiting.has(hash), "BUDGET_DUPLICATE_REQUEST", 409);
+    check(this.waiting.size < this.maxWaiting && length <= MAX_LLM_BODY_BYTES - this.queuedBytes,
+      "BUDGET_TEXT_QUEUE_FULL", 429);
+    const start = this.now();
+    const monotonic = performance.now();
+    return new Promise<void>((resolve, reject) => {
+      const remove = () => {
+        this.waiting.delete(hash);
+        this.queuedBytes -= length;
+        clearTimeout(timer);
+        response.off("close", disconnected);
+      };
+      const cancel = (error: BudgetError) => {
+        remove();
+        reject(error);
+      };
+      const disconnected = () => cancel(new BudgetError("BUDGET_TEXT_DISCONNECTED", 408));
+      const expired = () => cancel(new BudgetError("BUDGET_TEXT_QUEUE_TIMEOUT", 408));
+      const timer = setTimeout(expired, this.maxWaitMs);
+      const run = () => {
+        if (response.destroyed || response.writableEnded || !response.socket?.writable || response.socket.readableEnded) {
+          disconnected();
+        } else {
+          const elapsed = this.now() - start;
+          if (elapsed >= 0 && elapsed < this.maxWaitMs && performance.now() - monotonic < this.maxWaitMs) {
+            remove();
+            this.active = dispatch().then(resolve, reject).finally(() => {
+              this.active = undefined;
+              // Allow socket close events to remove abandoned requests first.
+              setImmediate(() => this.next());
+            });
+            return;
+          }
+          expired();
+        }
+        this.next();
+      };
+      this.waiting.set(hash, { run, cancel });
+      this.queuedBytes += length;
+      response.once("close", disconnected);
+      this.next();
+    });
+  }
+
+  private next() {
+    if (!this.active && !this.stopped) this.waiting.values().next().value?.run();
+  }
+
+  stop() {
+    this.stopped = true;
+    for (const ticket of this.waiting.values()) ticket.cancel(new BudgetError("BUDGET_GATEWAY_STOPPING", 503));
+    return this.active;
+  }
+}
+
 export async function startProviderBudgetGateway(options: GatewayOptions) {
   check(Number.isInteger(options.port) && options.port >= 0 && options.port <= 65535 && safeTaskId(options.task),
     "BUDGET_GATEWAY_OPTIONS_INVALID", 503);
@@ -211,6 +285,9 @@ export async function startProviderBudgetGateway(options: GatewayOptions) {
       "BUDGET_WORKFLOW_SCOPE_REQUIRED", 503);
   }
   const now = options.now ?? Date.now;
+  check(options.serializeText === undefined || options.serializeText === false ||
+    (options.serializeText === true && textOnly && approvedMicroCny !== null), "BUDGET_TEXT_QUEUE_INVALID", 503);
+  const serial = options.serializeText ? new SerialTextQueue(now) : undefined;
   const fetcher = options.fetchImpl ?? directProviderFetch;
   const inFlightPolls = new Map<string, Promise<Upstream>>();
   let journal: BudgetJournal | undefined;
@@ -297,27 +374,31 @@ export async function startProviderBudgetGateway(options: GatewayOptions) {
     }
     check(!existing, "BUDGET_DUPLICATE_REQUEST", 409);
 
-    // Synchronous validation + append + fsync. No dispatch can enter the
-    // event loop between this admission decision and the durable reservation.
-    store.reserve(hash, wireSha256, claim);
-    try {
-      const maxDuration = claim.kind === "video" ? VIDEO_ACK_TIMEOUT_MS : SYNCHRONOUS_TIMEOUT_MS;
-      const remaining = store.deadline === null ? maxDuration : Math.min(maxDuration, store.deadline - now());
-      const upstream = await forward("POST", path, store.dispatchTimeout(hash, remaining), bytes);
-      if (claim.kind === "video") {
-        check(safeTaskId(upstream.value.id), "BUDGET_UPSTREAM_TASK_UNVERIFIED", 502);
-        store.accept(hash, upstream.value.id);
-      } else {
-        const usage = path === DEEPSEEK_RESPONSES_PATH ? responsesSettlement(upstream.value, approvedMicroCny !== null)
-          : settlementFor(claim, upstream.value, undefined, approvedMicroCny !== null);
-        const entry = store.find(hash);
-        check(entry && usage, "BUDGET_UPSTREAM_USAGE_UNVERIFIED", 502);
-        settle(store, entry, entry.weekendAt === undefined ? usage : weekendUsage(usage, upstream.value.usage));
+    const dispatch = async () => {
+      // Synchronous validation + append + fsync. No dispatch can enter the
+      // event loop between this admission decision and the durable reservation.
+      store.reserve(hash, wireSha256, claim);
+      try {
+        const maxDuration = claim.kind === "video" ? VIDEO_ACK_TIMEOUT_MS : SYNCHRONOUS_TIMEOUT_MS;
+        const remaining = store.deadline === null ? maxDuration : Math.min(maxDuration, store.deadline - now());
+        const upstream = await forward("POST", path, store.dispatchTimeout(hash, remaining), bytes);
+        if (claim.kind === "video") {
+          check(safeTaskId(upstream.value.id), "BUDGET_UPSTREAM_TASK_UNVERIFIED", 502);
+          store.accept(hash, upstream.value.id);
+        } else {
+          const usage = path === DEEPSEEK_RESPONSES_PATH ? responsesSettlement(upstream.value, approvedMicroCny !== null)
+            : settlementFor(claim, upstream.value, undefined, approvedMicroCny !== null);
+          const entry = store.find(hash);
+          check(entry && usage, "BUDGET_UPSTREAM_USAGE_UNVERIFIED", 502);
+          settle(store, entry, entry.weekendAt === undefined ? usage : weekendUsage(usage, upstream.value.usage));
+        }
+        sendUpstream(response, upstream);
+      } catch (error) {
+        freezeOutcome(store, hash, error);
       }
-      sendUpstream(response, upstream);
-    } catch (error) {
-      freezeOutcome(store, hash, error);
-    }
+    };
+    if (serial) return serial.submit(hash, bytes.length, response, dispatch);
+    return dispatch();
   }
 
   async function handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
@@ -331,7 +412,7 @@ export async function startProviderBudgetGateway(options: GatewayOptions) {
     if (request.method === "GET") {
       if (path === "/budget/status") {
         const status = store.status();
-        sendJson(response, 200, { ...status, phaseRelays: {
+        sendJson(response, 200, { ...status, ...(serial ? { textQueue: serial.status() } : {}), phaseRelays: {
           llm: { model: DEEPSEEK_MODEL, path: DEEPSEEK_CHAT_PATH, configured: true, admitted: status.usage.llmCalls,
             ...(profile === "workflow-v2" ? { structuredScenePath: DEEPSEEK_RESPONSES_PATH } : {}) },
           image: { model: SEEDREAM_MODEL, path: ARK_IMAGE_PATH, configured: !textOnly, admitted: status.usage.imageCalls },
@@ -396,10 +477,13 @@ export async function startProviderBudgetGateway(options: GatewayOptions) {
     baseUrl: `http://127.0.0.1:${port}`,
     close() {
       closePromise ??= new Promise<void>((resolve, reject) => {
+        const drained = serial?.stop();
         server.close((error) => {
-          journal?.close();
-          if (error) reject(error);
-          else resolve();
+          // An already dispatched text call may outlive a disconnected client.
+          void Promise.resolve(drained).then(() => {
+            journal?.close();
+            if (error) throw error;
+          }).then(resolve, reject);
         });
       });
       return closePromise;

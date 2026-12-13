@@ -39,6 +39,15 @@
 
 启动后用本地令牌回读 `GET /budget/status`。启用限额或纯文字时，账本文件采用 v2，旧网关不能重新打开。状态接口沿用 v1，附加 `journalSchema`、`approvedMicroCny`、`remainingMicroCny` 和 `textOnly`。检查显式额度时读取顶层 `approvedMicroCny`，`caps` 仍描述原策略默认值。纯文字时 `phaseRelays.llm.configured` 为真，`image.configured` 和 `video.configured` 均为假。任何实际值与授权不符时停止。
 
+### 并发文字请求依次扣款
+
+同一批文字请求若同时预占会超过已批额度，可在原有**纯文字且明确限额**的网关启动参数后增加 `--serialize-text 1`。未指定时保留原并发逻辑。参数只接受 `1`，提供媒体密钥或未设置限额会拒绝启动。它不改变任务限额、预留款项、模型、原生输出窗口、计价策略或业务审批。
+
+- Chat 与 Responses 共用一条队列。按请求上传并完成格式、原生窗口及范围校验的顺序，上一笔预占、转发和结算结束后才允许下一笔预占。等待中的请求不占用金额，出队时按原账本重新检查冻结、时间、余额和重复提交。队列不自动重试。
+- 每次最多等待 4 笔，等待中的原始请求字节合计最多 48 MiB，每笔最多等待 90 秒。超限返回 HTTP 429 `BUDGET_TEXT_QUEUE_FULL`，等待超时返回 HTTP 408 `BUDGET_TEXT_QUEUE_TIMEOUT`。等待中客户端断开、超时或网关停止会移除该笔，不发送且不写预占。等候队列仅在内存中存在，重启不重放。
+- 请求已发出后客户端断开，网关仍处理该笔回执。结果未知时保留预占并冻结，后续请求禁止发出。客户端超时本身无法判断请求是否已发出。先核对原账本与原始请求摘要，切勿重发。
+- `GET /budget/status` 与 `GET /models` 可独立查询。开启时前者额外提供 `textQueue.active`、`waiting`、`maxWaiting` 和 `maxWaitMs`，分别表示是否正处理一笔、等待笔数、等待数上限及等待时限（毫秒）。[串行专项回归](../scripts/tools/provider-budget-serial.test.ts)使用本地模拟供应商。
+
 ## 整片工作流用量
 
 在已授权的整片工作流中，使用新任务号和新账本，并在上述命令追加 `--profile workflow`。必须明确指定 `--scope` 中的镜头秒数、画幅和分辨率。账本会保存策略和范围，恢复时必须选择同一策略。
