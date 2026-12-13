@@ -6,6 +6,7 @@ import { assertNoSpokenPromptPackage } from "./frozen-speech-policy.js";
 import { assertNarrativeTitleFree } from "./narrative-opening.js";
 import { noCastNarrative } from "./no-cast-projection.js";
 import { parseStrictSceneJsonObject } from "./scene-json-comma-recovery.js";
+import { normalizeDiscoveryTiming } from "./requirement-contract.js";
 import type { PreproductionResult } from "./studio.js";
 
 type Row = Record<string, unknown>;
@@ -57,6 +58,41 @@ function readDirection(raw: string | undefined, source: NarrativeDraft): CutDire
   return Object.freeze({ pin: value.pin, continuity: value.continuity, cuts: Object.freeze(cuts) });
 }
 
+/** Reuse the current discovery rule on legacy model hypotheses only. Bind
+ * both full lists to their structured originals, including labels and order.
+ * Never search and replace arbitrary text in a customer brief or a scene. */
+export function revisionAudience(stages: Row, originals: NarrativeDraft["reports"], target: number) {
+  const reports = { ...originals }, changed: string[] = [];
+  const discovery = stages.requirementDiscovery, generation = stages.prdGeneration;
+  if (!row(discovery) || !row(discovery.data) || !row(discovery.data.audienceProfile)) return { reports, changed };
+  const audience = discovery.data.audienceProfile;
+  const projected = structuredClone(audience);
+  normalizeDiscoveryTiming(target, structuredClone(discovery.data.sceneStructure), projected, [], true);
+  for (const [field, header, label] of [
+    ["emotionTriggers", "**情绪触发点**", "- **情绪触发**："],
+    ["contentExpectations", "**内容期望**", "- **内容期望**："],
+  ] as const) {
+    const before = audience[field], after = projected[field];
+    if (isDeepStrictEqual(before, after)) continue;
+    requireDraft(Array.isArray(before) && Array.isArray(after) && before.length === after.length
+      && before.every(s => typeof s === "string" && !!s.trim() && !/[\r\n]/u.test(s))
+      && row(generation) && row(generation.data) && row(generation.data.audienceProfile)
+      && isDeepStrictEqual(before, generation.data.audienceProfile[field]), "AUDIENCE_PROFILE");
+    for (const gate of ["G3_INSIGHT", "G4_PRD"] as const) {
+      const format = (items: string[]) => gate === "G3_INSIGHT"
+        ? header + "\n" + items.map((s, i) => String(i + 1) + ". " + s).join("\n")
+        : label + items.join(", ");
+      const source = "\n" + reports[gate] + "\n";
+      const needle = "\n" + format(before) + "\n";
+      const offset = source.indexOf(needle);
+      requireDraft(offset >= 0 && offset === source.lastIndexOf(needle), "AUDIENCE_REPORT");
+      reports[gate] = source.slice(1, offset + 1) + format(after) + source.slice(offset + needle.length - 1, -1);
+    }
+    changed.push(field);
+  }
+  return { reports, changed };
+}
+
 /** An archive is creative input only. Run today's reviews over the actual
  * reports. Use the normal Studio writer, compiler and final guard. */
 export async function reviseNarrativeDraft(input: {
@@ -69,7 +105,7 @@ export async function reviseNarrativeDraft(input: {
   requireDraft(enabled() && projectId && source.projectId === projectId && source.runId && source.sourceStageRunId
     && Number.isSafeInteger(source.sourceAttempt) && source.sourceAttempt > 0
     && /^[a-f0-9]{64}$/u.test(source.sourceOutputSha256), "SCOPE");
-  const { shots, reports } = structuredClone({ shots: source.shots, reports: source.reports });
+  const { shots, reports, stages: oldStages } = structuredClone({ shots: source.shots, reports: source.reports, stages: source.stages });
   const raw = process.env.WORKLOOM_HAPPYWAN_CUT_NOTES;
   const direction = readDirection(raw, source);
   const identity = { sourceAttempt: source.sourceAttempt, sourceOutputSha256: source.sourceOutputSha256,
@@ -86,21 +122,24 @@ export async function reviseNarrativeDraft(input: {
       && Number.isSafeInteger(s.duration) && s.duration >= input.min && s.duration <= input.max)
     && shots.reduce((n, s) => n + Number(s.duration), 0) === target, "TIMING");
   requireDraft(reviews.every(([key]) => typeof reports[key] === "string" && reports[key].trim()), "REPORTS");
+  const revision = revisionAudience(oldStages, reports, target);
   assertNarrativeTitleFree(shots);
   assertNoSpokenPromptPackage(shots, "REVISION_SOURCE");
   const current = async () => {
     await source.assertCurrent();
     requireDraft(enabled() && raw === process.env.WORKLOOM_HAPPYWAN_CUT_NOTES
       && (!direction || direction.pin === process.env.WORKLOOM_HAPPYWAN_REVISION)
-      && isDeepStrictEqual(shots, source.shots) && isDeepStrictEqual(reports, source.reports)
+      && isDeepStrictEqual(shots, source.shots) && isDeepStrictEqual(reports, source.reports) && isDeepStrictEqual(oldStages, source.stages)
       && guard.enabled === true && guard.strictMode === true && guard.check === check, "CHANGED");
   };
   const stages: Row = { narrativeRevision: { ...identity, ...(direction ? { direction } : {}),
+    audienceProjection: revision.changed,
     reused: ["story", "shotOrder", "duration", "draftFields"] } };
   const confirmations: Row = {};
   const rejected = (): PreproductionResult => ({ success: false, stages, confirmations });
   const started = Date.now();
-  const header = "本轮为镜头提示词修订。沿用原剧本与原剪辑时长，重审以下完整原件和修订边界。"
+  const header = "本轮为镜头提示词修订。沿用原剧本与原剪辑时长，重审以下完整新稿和修订边界。"
+    + (revision.changed.length ? "已按本片实际长度将模型受众假设中的不适用时段改为场景节点，客户原文及场景时长不变。" : "")
     + "修订聚焦同一主体外观、空间焦点、动作和运镜时段、原声的连续性，不新增镜头或人物。\n"
     + "本次从剧本动作与物件重做曝光、构图与镜内切分。先锁定首个清晰外观，再从上一镜终态向前推进；原稿的控制参数和通用人像模板均不作新镜头指令。请核验前后镜是否有相互冲突的物理要求。\n"
     + "原分镜时长（秒）：" + JSON.stringify(shots.map(s => [s.shotId, s.duration]))
@@ -108,7 +147,7 @@ export async function reviseNarrativeDraft(input: {
       + JSON.stringify({ continuity: direction.continuity, cuts: direction.cuts }) : "");
   for (const [gate, type, key] of reviews) {
     await current();
-    const verdict = await handler({ type, content: header + "\n\n" + reports[gate], runId: null });
+    const verdict = await handler({ type, content: header + "\n\n" + revision.reports[gate], runId: null });
     confirmations[key] = verdict;
     if (verdict.approved !== true || verdict.fatal) return rejected();
   }

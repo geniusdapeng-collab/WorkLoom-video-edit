@@ -166,7 +166,7 @@ export async function writeTimedPrompts(
       ...(previous ? { previousRevisedShot: { subject: previous.character, action: previous.action,
         consistency: previous.consistency, transition: previous.transition } } : {}),
       shotId: shot.shotId, duration: shot.duration, sceneType: shot.sceneType,
-      fields: direction ? { props: f.props, mood: f.mood, negative: f.negative }
+      fields: direction ? { mood: f.mood, negative: f.negative }
         : { scene: f.scene, character: f.character, props: f.props, action: f.action, mood: f.mood, negative: f.negative } };
     const shape = { shotId: shot.shotId, ...Object.fromEntries(creative.map(k => [k, ""])),
       beats: [{ endSec: shot.duration, action: "", camera: "" }] };

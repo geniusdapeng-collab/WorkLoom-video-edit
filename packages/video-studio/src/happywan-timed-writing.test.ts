@@ -299,6 +299,7 @@ describe("historical draft inside the native Studio gate loop", () => {
       { shotId: "S2", note: "从半开处继续，暖光落在左侧石壁。" },
     ] };
     ctx.source.shots[1]!.fields.character = "无人物出场，旧稿三角形红色灯罩";
+    ctx.source.shots[0]!.fields.props = "三角形红色灯罩";
     vi.stubEnv("WORKLOOM_HAPPYWAN_REVISION", pin);
     vi.stubEnv("WORKLOOM_HAPPYWAN_CUT_NOTES", JSON.stringify(notes));
     return { ...ctx, notes };
@@ -348,4 +349,52 @@ describe("historical draft inside the native Studio gate loop", () => {
       await expect(run()).rejects.toThrow("NARRATIVE_REVISION_");
       expect(fetchImpl).not.toHaveBeenCalled();
     });
+
+  function staleAudience() {
+    const ctx = withDirection();
+    const trigger = "水滴锁住前50秒的注意力", expectation = "第2-9秒水面泛光";
+    const profile = { emotionTriggers: [trigger, "前3秒有悬念"], contentExpectations: [expectation] };
+    const sceneStructure = { opening: { duration: 4 }, scenes: [], ending: { duration: 6 }, totalDuration: 10 };
+    const prd = structuredClone(profile);
+    ctx.source.stages = { requirementDiscovery: { data: { sceneStructure, audienceProfile: profile } },
+      prdGeneration: { data: { audienceProfile: prd } } };
+    ctx.source.reports.G3_INSIGHT = "客户原话：提前50秒到达\n**情绪触发点**\n1. " + trigger
+      + "\n2. 前3秒有悬念\n\n**内容期望**\n1. " + expectation + "\n原场景：第2-9秒";
+    ctx.source.reports.G4_PRD = "客户原话：提前50秒到达\n- **情绪触发**：" + trigger
+      + ", 前3秒有悬念\n- **内容期望**：" + expectation + "\n原场景：第2-9秒";
+    return { ...ctx, prd };
+  }
+  it("projects only matching modeled spans into both new reports while preserving the original records", async () => {
+    const { run, cfg, source } = staleAudience();
+    const before = structuredClone({ stages: source.stages, reports: source.reports });
+    const seen: string[] = [];
+    cfg.onApproval = async req => {
+      if (["G3_INSIGHT", "G4_PRD"].includes(req.gate)) seen.push(req.contentMd);
+      return { approved: true };
+    };
+    const result = await run();
+    expect(result.success).toBe(true);
+    expect(seen).toHaveLength(2);
+    for (const t of seen) {
+      for (const phrase of ["提前50秒到达", "原场景：第2-9秒", "前3秒有悬念", "锁住已审场景节点的注意力", "已审场景节点水面泛光"]) {
+        expect(t).toContain(phrase);
+      }
+      expect(t).not.toContain("锁住前50秒");
+    }
+    expect(source.stages).toEqual(before.stages);
+    expect(source.reports).toEqual(before.reports);
+    expect(result.stages?.narrativeRevision).toMatchObject({ audienceProjection: ["emotionTriggers", "contentExpectations"] });
+  });
+  it.each(["mismatch", "duplicate", "unbound", "changed"])("refuses ambiguous or changed historical timing %s", async issue => {
+    const { run, source, cfg, prd, fetchImpl } = staleAudience();
+    if (issue === "mismatch") prd.emotionTriggers[0] = "改写";
+    if (issue === "duplicate") source.reports.G3_INSIGHT += "\n" + source.reports.G3_INSIGHT;
+    if (issue === "unbound") source.reports.G4_PRD = "缺失";
+    if (issue === "changed") cfg.onApproval = async () => {
+      prd.emotionTriggers[0] = "改写";
+      return { approved: true };
+    };
+    await expect(run()).rejects.toThrow("NARRATIVE_REVISION_");
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
 });
