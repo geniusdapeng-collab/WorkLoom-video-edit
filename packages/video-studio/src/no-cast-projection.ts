@@ -22,7 +22,8 @@ export function noCastFormatView(shot: unknown): unknown {
   for (const source of [shot, shot.fields]) {
     if (typeof source.character !== "string"
       || !/^(?:本镜|画面|全片)?无(?:任何|人类)?(?:人物|角色)(?:出场|[，,。；;]|$)/u.test(source.character.trim())) return shot;
-    if (source.characterRef && !(typeof source.characterRef === "string"
+    // The native shot normalizer uses the exact string NONE for an empty cast.
+    if (source.characterRef && source.characterRef !== "NONE" && !(typeof source.characterRef === "string"
       && /^[^:/\\\n]+:\s*PENDING_GENERATION$/u.test(source.characterRef))) return shot;
     if (source.portraitBindings || source.referenceImageUrls || source.portraitPath) return shot;
   }

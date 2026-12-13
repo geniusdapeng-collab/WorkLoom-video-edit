@@ -26,6 +26,21 @@ describe("narrative HappyWan no-cast native field checks", () => {
     } finally { restore(); }
     expect(check(row)).toHaveLength(1);
   });
+  it("preserves the native NONE sentinel without treating similarly named assets as empty", () => {
+    const restore = installVendorFieldQualityBridge({ currentMetadata: () => metadata });
+    try {
+      const shot = { ...row, characterRef: "NONE", fields: { ...row.fields, characterRef: "NONE" } };
+      const result = new RuleRepairer().repair(shot, { issues: check(shot) }, prd);
+      expect(result.repaired.fields.portraits).toBe(marker);
+      expect(result.actions).toHaveLength(0);
+      for (const ref of ["NONE.png", "NONE:asset", "NONE/path", "none", "image://characters/NONE"]) {
+        expect(check({ ...shot, characterRef: ref })).toHaveLength(1);
+        expect(check({ ...shot, fields: { ...shot.fields, characterRef: ref } })).toHaveLength(1);
+      }
+      expect(check({ ...shot, portraitBindings: [{ id: "actual" }] })).toHaveLength(1);
+      expect(check({ ...shot, fields: { ...shot.fields, portraitPath: "actual.png" } })).toHaveLength(1);
+    } finally { restore(); }
+  });
   it("does not prefix a truncated scene JSON fragment or remove a real style", () => {
     const restore = installVendorFieldQualityBridge({ currentMetadata: () => metadata });
     try {
