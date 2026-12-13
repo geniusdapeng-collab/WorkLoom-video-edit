@@ -525,11 +525,16 @@ export function normalizeDiscoveryTiming(
   const noCompetitorEvidence = restrictions.some((restriction) => /竞品|对比|市场领先/u.test(restriction));
   const normalizeAudienceText = (value: unknown): unknown => {
     if (typeof value !== "string") return value;
-    let next = value.replace(/第\s*\d+(?:\.\d+)?\s*秒/gu, "已审场景节点");
+    // Project the whole inferred time span at once, including the optional
+    // unit on its left endpoint. Scene actions and the original brief stay intact.
+    const next = value.replace(
+      /第\s*\d+(?:\.\d+)?\s*(?:(?:秒\s*)?[-–—~～至到]\s*(?:第\s*)?\d+(?:\.\d+)?\s*)?秒(?!表(?![现达演示述明情征露]))/gu,
+      "已审场景节点",
+    );
     if (noCompetitorEvidence && /竞品|其他产品|别人|市场|首创|首次|第一次|领先|唯一|满屏.*话术|没在吹|吹/u.test(next)) {
       return "创作假设，待验证：只依据已审官方原文描述本品；不推断竞品、市场首创、领先地位或其他产品的表现";
     }
-    if (noCompetitorEvidence && !/^创作假设|^待验证/u.test(next)) next = `创作假设，待验证：${next}`;
+    if (noCompetitorEvidence && !/^创作假设|^待验证/u.test(next)) return `创作假设，待验证：${next}`;
     return next;
   };
   if (audience && Array.isArray(audience.emotionTriggers)) {
@@ -539,11 +544,13 @@ export function normalizeDiscoveryTiming(
       changes.push("audience-timing-projected-to-scenes");
     }
   }
-  if (audience && noCompetitorEvidence && Array.isArray(audience.contentExpectations)) {
+  if (audience && Array.isArray(audience.contentExpectations)) {
     const expectations = audience.contentExpectations.map(normalizeAudienceText);
     if (JSON.stringify(expectations) !== JSON.stringify(audience.contentExpectations)) {
       audience.contentExpectations = expectations;
-      changes.push("unsupported-audience-market-claims-removed");
+      changes.push(noCompetitorEvidence
+        ? "unsupported-audience-market-claims-removed"
+        : "audience-expectation-timing-projected-to-scenes");
     }
   }
   return { changes, previousDuration, normalizedDuration: target };
