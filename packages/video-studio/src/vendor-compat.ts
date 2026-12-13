@@ -17,6 +17,7 @@
 import { existsSync, readFileSync, lstatSync, realpathSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
+import { bindSingleShotFusion } from "./single-shot-fusion.js";
 import { bindNoCastFusion, noCastFormatView, noCastNarrative } from "./no-cast-projection.js";
 import { bindNarrativeFusionCamera, bindNarrativeVisualPrompt } from "./narrative-camera-plan.js";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -2319,6 +2320,7 @@ export function installVendorPhase3FusionBridge(options: { log?: (line: string) 
           if (noCastNarrative(metadata)) {
             bindNoCastFusion(scoped, metadata);
             bindNarrativeFusionCamera(scoped, shots);
+            bindSingleShotFusion(scoped);
             evidence.actorRefinement = "not_applicable";
           }
         }
@@ -2347,7 +2349,7 @@ export function installVendorPhase3FusionBridge(options: { log?: (line: string) 
         requireBudget();
         const blueprintHash = cinematicSkillHash({ policy: PHASE3_FUSION_POLICY_VERSION, blueprint, registryHash, shots,
           ...(silentNarrative ? { speechPolicy: "none" } : {}),
-          ...(evidence.actorRefinement ? { noCastFusion: "v1" } : {}) });
+          ...(evidence.actorRefinement ? { noCastFusion: "v2" } : {}) });
         const pfResult = await scoped.process(this.cloneShots(shots), blueprint, { checkpointManager: this.checkpointManager, blueprintHash });
         if (remaining() <= 0) throw new CinematicSkillError("PHASE3_BUDGET_EXHAUSTED", "融合返回时阶段预算已耗尽");
         const updated = pfResult.shots;
@@ -2371,7 +2373,7 @@ export function installVendorPhase3FusionBridge(options: { log?: (line: string) 
               ? shot.enhanced_prompt
               : "";
           const degradedFields = shot.degradedFields ?? shot.degraded_fields ?? shot._degradedFields;
-          const explicitDegradation = Boolean(shot.degradedReason ?? shot.degraded_reason ?? shot.error)
+          const explicitDegradation = Boolean(shot.degradeReason || shot.degradedReason || shot.degraded_reason || shot.error)
             || (Array.isArray(degradedFields) && degradedFields.length > 0)
             || (degradedFields && typeof degradedFields === "object" && Object.keys(degradedFields).length > 0);
           if (!id || !expectedIds.has(id) || outputIds.has(id) || explicitDegradation || !prompt) {

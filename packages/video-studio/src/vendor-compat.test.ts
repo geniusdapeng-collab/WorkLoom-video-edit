@@ -922,11 +922,17 @@ try { await makePhase({ process: async shots => {
  counters.fusion++;
  return { shots: shots.map(s => ({ ...s, prompt: "【场景】合法完整提示词。", degraded: true, degradedFields: ["scene"] })), degraded: false, stats: { failed: 0, total: 1 } };
 } }).execute(makeState()); } catch (e) { explicitError = e.message; }
+let nativeReasonError = null;
+try { await makePhase({ process: async shots => ({
+  shots: shots.map(s => ({ ...s, prompt: "【场景】只有规则填充值。", degraded: true, degradeReason: "主LLM超时,通过重试补全生成" })),
+  degraded: false, stats: { failed: 0, total: 1 }
+}) }).execute(makeState()); } catch (e) { nativeReasonError = e.message; }
 uninstall();
-console.log("RESULT " + JSON.stringify({ inheritedSuccess: inherited.success, inheritedDegraded: inherited.shots[0].degraded, explicitError }));
+console.log("RESULT " + JSON.stringify({ inheritedSuccess: inherited.success, inheritedDegraded: inherited.shots[0].degraded, explicitError, nativeReasonError }));
 `));
     expect(result).toMatchObject({ inheritedSuccess: true, inheritedDegraded: false });
     expect(String(result.explicitError)).toContain("explicitDegradation=true");
+    expect(String(result.nativeReasonError)).toContain("explicitDegradation=true");
   }, 90_000);
 
   it("真实 vendor 的融合请求生成器收到实际技能正文，负面禁词不被误判", () => {
