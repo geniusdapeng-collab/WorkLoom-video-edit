@@ -107,6 +107,12 @@ export function loadModelDurationLimits(modelId: string): { min: number; max: nu
   const model = doc.models.find((m) => m.id === modelId);
   if (!model) throw new Error(`媒体目录里没有模型 ${modelId}（${path}）：请先登记供应商能力`);
   const limits = model.limits?.durationSec ?? {};
+  // 显式 HappyWan 没有兼容旧目录的默认时长带。缺任一界限都不能证明可提交。
+  if (modelId === "happywan" && (limits.min === undefined || limits.max === undefined
+    || !Number.isSafeInteger(limits.min) || !Number.isSafeInteger(limits.max)
+    || limits.min < 1 || limits.min > limits.max)) {
+    throw new Error("DURATION_CATALOG_INVALID: HappyWan 媒体目录须明确有效的单镜整数秒上下限");
+  }
   return {
     min: limits.min ?? 4,
     max: limits.max ?? 15,

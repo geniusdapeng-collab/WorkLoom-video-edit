@@ -11,7 +11,7 @@
  */
 
 import { createRequire } from "node:module";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -27,15 +27,20 @@ import {
   installVendorRequirementContractBridge,
   withRequirementContractScope,
 } from "./requirement-contract-bridge.js";
-import { preparePrdAuthority, type PrdAuthority, type PrdMarketingAuthority } from "./prd-authority.js";
+import { normalizePrdProductionProfile, preparePrdAuthority, type PrdAuthority, type PrdMarketingAuthority } from "./prd-authority.js";
 import { assertPrdAuthorityBridge, bindApprovedPrdPortraitSelection, installVendorPrdAuthorityBridge, installVendorPrdProductionBridge, withPrdAuthorityScope } from "./prd-authority-bridge.js";
 import { preparePrdPortraitReferenceSelection, preparePrdPortraitSources } from "./prd-portrait-source.js";
 import { captureRequirementTheme, requirementThemeApprovalPayload, requirementThemeUsageBoundary, type RequirementApprovedTheme } from "./requirement-authority.js";
 import { frozenSegmentContract, requirementHash } from "./requirement-contract.js";
 import { assertFrozenProductionTiming } from "./frozen-production-duration.js";
 import { assertNoSpokenPromptPackage } from "./frozen-speech-policy.js";
-import { normalizeNarrativePrdContract } from "./narrative-prd-contract.js";
-import { normalizeCreativeThemeContract } from "./creative-theme-contract.js";
+import { castEnhancementOptions } from "./no-cast-projection.js";
+import { assertNarrativeTitleFree, bindNarrativeOpening, narrativePackageCheck } from "./narrative-opening.js";
+import { writeTimedPrompts } from "./happywan-timed-writing.js";
+import { reviseNarrativeDraft, type CutDirection, type NarrativeDraft } from "./narrative-draft-revision.js";
+import { NarrativeTiming } from "./narrative-timing.js";
+import { narrativeProductionView, normalizeNarrativePrdContract } from "./narrative-prd-contract.js";
+import { creativeThemeInputView, normalizeCreativeThemeContract } from "./creative-theme-contract.js";
 import {
   buildMarketingPreproductionReport,
   isAbstractMarketingIntent,
@@ -168,6 +173,8 @@ export type StudioPortraitConfig =
 
 export interface StudioConfig {
   llm: WorkloomLLMEngine;
+  /** Server-verified historical input. Never populated from HTTP metadata. */
+  narrativeDraft?: NarrativeDraft;
   /** 项目工作目录（checkpoints / characters / confirmations 等运行产物根） */
   workDir: string;
   onApproval: ApprovalCallback;
@@ -189,8 +196,7 @@ export interface StudioConfig {
   /** 运行期日志（默认 console.log） */
   log?: (line: string) => void;
   /**
-   * 镜头时长策略（2026-09-23）：默认从媒体目录读取模型能力（Seedance 2.5 实测 4–30s），
-   * 并把 vendor 的三处 15s 口径统一放宽，避免"计划能拍、提交被拒"或节奏被悄悄夹紧。
+   * 默认读取媒体目录。显式 HappyWan 叙事任务使用自己的能力范围，宿主可进一步收窄。
    */
   durationPolicy?: { maxSingleShotSeconds?: number; minSingleShotSeconds?: number };
   /**
@@ -322,6 +328,21 @@ export class VideoStudio {
     const brief = metadata.brief && typeof metadata.brief === "object"
       ? metadata.brief as Record<string, unknown>
       : {};
+    // Only a validated, explicit policy may change narrative speech handling.
+    // Capture it from the private copy before the first vendor call.
+    const requirements = brief.productionRequirements;
+    const declaredSpeech = requirements && typeof requirements === "object" && Object.hasOwn(requirements, "speechPolicy");
+    const titleDisabled = requirements && typeof requirements === "object" && Object.hasOwn(requirements, "titleCard")
+      && (requirements as Record<string, unknown>).titleCard === false;
+    const happyWanNarrative = !input.isMarketing && brief.videoModelId === "happywan";
+    const profile = prdAuthority?.profile ?? (declaredSpeech || titleDisabled || happyWanNarrative ? normalizePrdProductionProfile(metadata) : undefined);
+    const titleFree = !input.isMarketing && profile?.titleCard === false;
+    const silent = profile?.speechPolicy === "none";
+    if (cfg.narrativeDraft && (!happyWanNarrative || !titleFree || !silent || !noPeople
+      || cfg.deferRender !== true || cfg.portraits?.enabled !== false || cfg.dataMining
+      || profile?.resolution !== "480p" || profile?.frameRate !== 24)) {
+      throw new Error("NARRATIVE_REVISION_POLICY");
+    }
     const requestedDuration = Number(prdAuthority?.profile.targetDuration ?? brief.duration ?? 0);
     const frozenSegments = prdAuthority
       ? frozenSegmentContract((prdAuthority.metadata.brief ?? {}) as Record<string, unknown>, requestedDuration)
@@ -342,7 +363,8 @@ export class VideoStudio {
       if (frozenSegments && (gate === "G6_PROMPT" || gate === "G7_FINAL")) {
         assertFrozenProductionTiming(req.structured, frozenSegments, gate, false);
       }
-      if (prdAuthority?.profile.speechPolicy === "none" && (gate === "G6_PROMPT" || gate === "G7_FINAL")) {
+      if (titleFree && (gate === "G6_PROMPT" || gate === "G7_FINAL")) assertNarrativeTitleFree(req.structured);
+      if (silent && (gate === "G6_PROMPT" || gate === "G7_FINAL")) {
         assertNoSpokenPromptPackage(req.structured, gate, req.content);
       }
       const normalizedPrompt = input.isMarketing && gate === "G6_PROMPT"
@@ -413,7 +435,7 @@ export class VideoStudio {
          * 字段质检桥：Phase 3.5 对结构化 timeline 崩 `tl.match` / `result.reports` 缺失导致整套质检失败
          * （真机：FieldGuard 默认模板覆盖 6 镜并标记降级）。入参归一 + 结果兜底。
          */
-        keep(installSharedBridge("vendor-field-quality", () => installVendorFieldQualityBridge({ log: logVendorCompatibility })));
+        keep(installSharedBridge("vendor-field-quality", () => installVendorFieldQualityBridge({ log: logVendorCompatibility, currentMetadata: currentRequirementMetadata })));
         /**
          * 微动作桥：`_extractCameraDistance` 只读 `camera`（实际字段是 camera_movement）+ 模板缺 neutral
          * → 真机两次 run 均 0/6 增强（环节空转）。补齐字段映射与 neutral 模板。
@@ -429,7 +451,7 @@ export class VideoStudio {
          * 最终被 PipelineGuard 严格模式拦下、整条 run 无产物。用 vendor 自己的组装器按字段重建，
          * 并标记 promptRebuilt（非静默兜底）。
          */
-        keep(installVendorPromptRebuildBridge({ log: logVendorCompatibility }));
+        keep(installVendorPromptRebuildBridge({ log: logVendorCompatibility, currentMetadata: currentRequirementMetadata }));
         /** 需求洞察 _fillDefaults 修复（数组保形 + 消除 const 重赋值，静态审计发现） */
         keep(installSharedBridge("vendor-discovery-fix", () => installVendorDiscoveryFixBridge({ log: logVendorCompatibility })));
         keep(installSharedBridge("vendor-requirement-contract-v1", () => installVendorRequirementContractBridge(
@@ -444,15 +466,20 @@ export class VideoStudio {
         }
         /** Phase 3 后融合链路深栈诊断（vendor 内部 catch 会吞掉栈帧） */
         keep(installSharedBridge("vendor-phase-internals", () => installVendorPhaseInternalsDiagnostics({ log: logVendorCompatibility })));
-        /** 镜头内音频纪律（禁止 BGM）与时长策略（模型能力 4–30s）两条产品口径 */
+        /** 镜头内音频纪律（禁止 BGM）与本次运行的模型时长策略 */
         keep(installSharedBridge("vendor-audio-discipline", () => installVendorAudioDisciplineBridge({
           clause: AUDIO_DISCIPLINE_CLAUSE,
           negativeTerms: AUDIO_NEGATIVE_TERMS,
           log: logVendorCompatibility
         })));
-        const durationRules = loadDurationRules();
+        // 原生剧本决定节奏；只把选定模型的边界交给已有投影器，避免提前抹平短镜头。
+        const durationRules = loadDurationRules(happyWanNarrative ? "happywan" : undefined);
         const maxSingleShot = cfg.durationPolicy?.maxSingleShotSeconds ?? durationRules.modelMax;
         const minSingleShot = cfg.durationPolicy?.minSingleShotSeconds ?? durationRules.modelMin;
+        if (happyWanNarrative && (!Number.isSafeInteger(minSingleShot) || !Number.isSafeInteger(maxSingleShot)
+          || minSingleShot < durationRules.modelMin || maxSingleShot > durationRules.modelMax || minSingleShot > maxSingleShot)) {
+          throw new Error("DURATION_POLICY_INVALID: HappyWan 单镜时长须在媒体目录范围内，且上下限为有效整数秒");
+        }
         /**
          * 桥按"进程级共享 + 引用计数"安装（T-2026-0925-0001）：
          * 预生产 run 允许并发，而桥是进程全局的；若每个 run 各自装卸，
@@ -471,15 +498,16 @@ export class VideoStudio {
          * 全部收敛到宿主投影器；`WORKLOOM_DURATION_PROJECTION=off` 可一键回到原行为（回滚开关）。
          */
         const projectionEnabled = (process.env.WORKLOOM_DURATION_PROJECTION ?? "on") !== "off";
-        if ((frozenSegments || prdAuthority?.profile.speechPolicy === "none") && !projectionEnabled) {
+        if ((frozenSegments || silent) && !projectionEnabled) {
           throw new Error("FROZEN_PRODUCTION_CONTRACT_UNVERIFIED: 本次明确剧本要求须启用原生制作检查");
         }
         let lastProjectedTarget: number | null = null;
         const projectionOptions: DurationProjectionBridgeOptions = {
+          ...(happyWanNarrative ? { narrativeTiming: new NarrativeTiming(() => currentRequirementMetadata()?._workloomRequirementContract) } : {}),
           minShotSeconds: minSingleShot,
           maxShotSeconds: maxSingleShot,
           ...(frozenSegments ? { frozenSegments } : {}),
-          ...(prdAuthority?.profile.speechPolicy === "none" ? { speechPolicy: "none" as const } : {}),
+          ...(silent ? { speechPolicy: "none" as const, narrative: !prdAuthority } : {}),
           log,
           onEvent: (event) => {
             if (typeof event.targetSeconds === "number" && event.targetSeconds > 0) {
@@ -491,6 +519,13 @@ export class VideoStudio {
               runId,
               payload: {
                 source: event.source,
+                modelId: durationRules.modelId,
+                minShotSeconds: minSingleShot,
+                maxShotSeconds: maxSingleShot,
+                shotDurations: event.shots.map(({ shotId, planSeconds, seconds, voiceFloorSeconds, planSource,
+                  startSeconds, endSeconds, sourceSceneId, sourceSeconds, sourceActionCount, sceneOverlaps }) =>
+                  ({ shotId, planSeconds, seconds, voiceFloorSeconds, planSource, startSeconds, endSeconds,
+                    sourceSceneId, sourceSeconds, sourceActionCount, sceneOverlaps })),
                 targetSeconds: event.targetSeconds,
                 totalSeconds: event.totalSeconds,
                 raised: event.shots.filter((shot) => shot.raised).map((shot) => shot.shotId),
@@ -508,7 +543,7 @@ export class VideoStudio {
           : () => undefined);
         if (!projectionEnabled) log("[studio] 时长投影桥已按 WORKLOOM_DURATION_PROJECTION=off 关闭（回滚态）");
         log(
-          `[studio] 时长策略：单镜 ${minSingleShot}–${maxSingleShot}s（模型目录口径，Seedance 2.5 实测上限 30s）`
+          `[studio] 时长策略：单镜 ${minSingleShot}–${maxSingleShot}s（${durationRules.modelId} 目录 ${durationRules.modelMin}–${durationRules.modelMax}s）`
           + `；口径清单 ${durationRules.sources.length} 条（在用 ${durationRules.sources.filter((s) => s.live).length} / 未接线 ${durationRules.nonLive.length}）`
         );
         if (!durationRules.aligned) {
@@ -555,6 +590,7 @@ export class VideoStudio {
 
         const system = new HyperrealitySystem({
           llmEngine: cfg.llm,
+          ...(happyWanNarrative ? castEnhancementOptions(metadata) : {}),
           productionEngine: {
             charactersDir,
             agentConfig: {
@@ -565,8 +601,10 @@ export class VideoStudio {
               fastModel: cfg.llm.fastModel,
               totalDeadlineMs: cfg.totalDeadlineMs ?? 3_600_000,
               promptFusionConcurrency: 1,
-              checkpointDir: path.join(cfg.workDir, "checkpoints", input.projectId),
-              enableResume: !prdAuthority
+              // Per-shot caches ignore enableResume. A fresh directory also keeps
+              // failed title-free attempts out of ordinary and concurrent runs.
+              checkpointDir: path.join(cfg.workDir, "checkpoints", input.projectId, ...(titleFree ? [randomUUID()] : [])),
+              enableResume: !prdAuthority && !silent && !titleFree
             }
           },
           scriptEngine: { charactersDir },
@@ -574,6 +612,7 @@ export class VideoStudio {
           charactersDir,
           durationConstraint: { maxSingleShot, minSingleShot }
         });
+        const checkOpening = titleFree ? bindNarrativeOpening(system, metadata) : undefined;
         if (input.isMarketing && noPeople && isAbstractMarketingIntent(input.intent)) {
           const guard = (system as unknown as { pipelineGuard?: { check?: unknown } }).pipelineGuard;
           if (!guard || typeof guard.check !== "function") {
@@ -641,7 +680,15 @@ export class VideoStudio {
           structuredSystem._confirmPrompts = async function confirmPromptsWithStructuredPackage(
             this: typeof structuredSystem,
             prompts: Record<string, unknown>[],
+            direction?: CutDirection, validateRevision?: () => Promise<void>,
           ) {
+            checkOpening?.();
+            if (happyWanNarrative && titleFree && silent) {
+              const written = await writeTimedPrompts(prompts, metadata, input.projectId, cfg.workDir, cfg.llm,
+                cfg.narrativeDraft ? validateRevision ?? cfg.narrativeDraft.assertCurrent : undefined,
+                cfg.narrativeDraft ? direction : undefined);
+              if (cfg.narrativeDraft && written !== true) throw new Error("NARRATIVE_REVISION_WRITER_REQUIRED");
+            }
             const placedPortraitReferences = bindApprovedPrdPortraitSelection(prompts);
             const report = this._generatePromptsReport!(prompts)
               + (placedPortraitReferences ? `\n\n## 本次 G4 批准的定妆参考绑定（等待 G6 读取当前文件）\n\n${JSON.stringify(placedPortraitReferences)}\n` : "");
@@ -670,6 +717,8 @@ export class VideoStudio {
             timing: Record<string, unknown> | null,
             confirmations: Record<string, unknown> | null,
           ) {
+            checkOpening?.();
+            if (titleFree) assertNarrativeTitleFree(productionResult.shots);
             const report = this._generatePreproductionReport!(productionResult, scriptResult, timing, confirmations);
             const verdict = await handler({
               type: "preproduction",
@@ -707,7 +756,8 @@ export class VideoStudio {
           this: Record<string, unknown>,
           themeInput: string,
         ): Promise<Record<string, unknown>> {
-          const generated = await Reflect.apply(originalThemeGenerate, this, [themeInput]);
+          const receiver = prdAuthority ? this : creativeThemeInputView(this, metadata);
+          const generated = await Reflect.apply(originalThemeGenerate, receiver, [themeInput]);
           validateRequirementAuthority?.();
           const normalized = normalizeCreativeThemeContract(generated, metadata, prdAuthority ? requirementThemeUsageBoundary(prdAuthority) : "");
           if (normalized.changes.length > 0) {
@@ -728,8 +778,11 @@ export class VideoStudio {
             this: Record<string, unknown>,
             discoveryResult: Record<string, unknown>,
           ): Promise<Record<string, unknown>> {
-            const generated = await Reflect.apply(originalGenerate, this, [discoveryResult]);
             const scopedMetadata = currentRequirementMetadata() ?? metadata;
+            const receiver = narrativeProductionView(this, scopedMetadata, {
+              minShotSeconds: minSingleShot, maxShotSeconds: maxSingleShot,
+            });
+            const generated = await Reflect.apply(originalGenerate, receiver, [discoveryResult]);
             const normalized = normalizeNarrativePrdContract(generated, scopedMetadata);
             if (normalized.changes.length > 0) {
               log(`[studio] 叙事 PRD 合同归一：${normalized.changes.join("、")}`);
@@ -788,10 +841,14 @@ export class VideoStudio {
           log(`[studio] 定妆照真实出图已启用（${modelName}，产物根 ${charactersDir}）`);
         }
         const nativeResult = await withVendorDurationProjectionScope(projectionOptions, () => withPrdAuthorityScope(prdAuthority, () => withRequirementContractScope(metadata, () => withPortraitArchivePlan(portraitRuntime, () =>
-          system.create(input.intent, metadata, createOptions)
+          cfg.narrativeDraft
+            ? reviseNarrativeDraft({ source: cfg.narrativeDraft, projectId: input.projectId, metadata,
+                workDir: cfg.workDir, target: requestedDuration, min: minSingleShot, max: maxSingleShot, handler, system })
+            : system.create(input.intent, metadata, createOptions)
         ), prdAuthority ? { authority: prdAuthority, validateAuthority: validateRequirementAuthority!,
           approvedTheme: () => approvedRequirementTheme && structuredClone(approvedRequirementTheme) } : undefined), validateRequirementAuthority,
           prdAuthority ? () => approvedRequirementTheme && structuredClone(approvedRequirementTheme) : undefined));
+        checkOpening?.();
         const normalizedResult = input.isMarketing
           ? normalizeMarketingPromptResult(nativeResult, promptOptions)
           : { value: nativeResult, changes: [] as string[] };
@@ -840,9 +897,10 @@ export class VideoStudio {
                   "../../../vendor/supermickey/hyperreality-system/engines/production-engine/agents/prompt-delivery-guard.js"
                 )
               ) as { PromptDeliveryGuard: new () => { verifyPackage: (list: unknown[], options?: Record<string, unknown>) => { pass: boolean; issues: string[] } } };
-              const check = new guardMod.PromptDeliveryGuard().verifyPackage(shots, {
+              const nativeCheck = new guardMod.PromptDeliveryGuard().verifyPackage(shots, {
                 targetDuration: lastProjectedTarget ?? undefined
               });
+              const check = titleFree ? narrativePackageCheck(nativeCheck) : nativeCheck;
               await emit({
                 kind: "pipeline.duration.package_check",
                 projectId: input.projectId,

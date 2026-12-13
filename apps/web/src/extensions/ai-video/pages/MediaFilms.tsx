@@ -4,11 +4,12 @@
  * 数据源：`video.media.films`（kind='final_cut' 时间线 + 项目 + 发布任务状态）。
  * 关键交互：按项目筛选 / 播放 / 看提示词与来源（母版 or 变体、是否重剪产出）/ 回链生产页与制片档案。
  */
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router";
 import { ensureDemoLogin, trpc } from "../../../lib/trpc";
 import { BannerAlert, EmptyState, Skeleton } from "../../../components/hud";
 import { PageExitLink } from "../../../shell/PageExitLink";
+import { FilmReview, filmLabel, mediaEdition } from "../components/FilmReview";
 
 interface FilmRow {
   id: string;
@@ -35,7 +36,10 @@ export default function MediaFilms() {
   const [error, setError] = useState<string | null>(null);
   const [projectFilter, setProjectFilter] = useState("");
   const [selected, setSelected] = useState<FilmRow | null>(null);
-  const [detail, setDetail] = useState<{ prompt: string | null; provenance: Record<string, unknown>; archive: { relative: string; exists: boolean } | null } | null>(null);
+  const detailRequest = useRef(0);
+  const [reviewOpen, setReviewOpen] = useState(false);
+  const [detailBusy, setDetailBusy] = useState(false);
+  const [detail, setDetail] = useState<{ version: number; url: string | null; prompt: string | null; provenance: Record<string, unknown>; archive: { relative: string; exists: boolean } | null } | null>(null);
 
   const load = useCallback(async (mode: "reset" | "more") => {
     if (mode === "reset") setLoading(true);
@@ -66,17 +70,21 @@ export default function MediaFilms() {
   }, [items]);
 
   const open = useCallback(async (film: FilmRow) => {
+    const request = ++detailRequest.current;
     setSelected(film);
     setDetail(null);
+    setReviewOpen(false);
+    setDetailBusy(true);
     try {
       const d = await trpc.video.media.get.query({ id: film.id });
-      setDetail({
-        prompt: (d as { prompt: string | null }).prompt,
-        provenance: (d as { provenance: Record<string, unknown> }).provenance,
-        archive: (d as { archive: { relative: string; exists: boolean } | null }).archive,
-      });
+      if (request !== detailRequest.current) return;
+      if (d.id !== film.id || d.kind !== "final_cut") throw new Error("成片信息有变化，请刷新后重试。");
+      setDetail({ version: d.version, url: d.url, prompt: d.prompt, provenance: d.provenance, archive: d.archive });
+      setReviewOpen(Boolean(d.url));
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (request === detailRequest.current) setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (request === detailRequest.current) setDetailBusy(false);
     }
   }, []);
 
@@ -139,14 +147,14 @@ export default function MediaFilms() {
                 >
                   <div className="relative aspect-video bg-black/30">
                     {film.thumbUrl
-                      ? <img src={film.thumbUrl} alt={film.title ?? film.id} className="h-full w-full object-cover" loading="lazy" />
+                      ? <img src={film.thumbUrl} alt={filmLabel(film.title)} className="h-full w-full object-cover" loading="lazy" />
                       : <div className="flex h-full items-center justify-center text-caption text-ink3">成片</div>}
                     {film.durationSeconds !== null
                       ? <span className="absolute bottom-1 right-1 rounded bg-black/60 px-1.5 py-0.5 text-[10px] text-white">{film.durationSeconds.toFixed(1)}s</span>
                       : null}
                   </div>
                   <div className="space-y-1 p-2">
-                    <div className="line-clamp-1 text-caption font-bold text-ink">{film.title ?? film.id}</div>
+                    <div className="line-clamp-1 text-caption font-bold text-ink">{filmLabel(film.title)}</div>
                     <div className="flex flex-wrap gap-1 text-[10px] text-ink3">
                       {film.pipelineKind ? <span className="rounded bg-line/40 px-1.5 py-0.5">{PIPELINE_LABEL[film.pipelineKind]}</span> : null}
                       {film.sourceType === "recut" ? <span className="rounded bg-line/40 px-1.5 py-0.5">重剪</span> : null}
@@ -177,11 +185,25 @@ export default function MediaFilms() {
       {selected ? (
         <div className="rounded-xl border border-line bg-card p-3">
           <div className="flex items-center justify-between">
-            <div className="text-body font-bold text-ink">{selected.title ?? selected.id}</div>
-            <button type="button" className="cursor-pointer text-caption text-ink3" onClick={() => setSelected(null)}>关闭</button>
+            <div className="text-body font-bold text-ink">{filmLabel(selected.title)}</div>
+            <button type="button" className="cursor-pointer text-caption text-ink3" onClick={() => { detailRequest.current++; setSelected(null); setDetail(null); setReviewOpen(false); }}>关闭</button>
           </div>
-          <div className="mt-2 grid gap-3 lg:grid-cols-2">
-            {selected.url ? <video controls src={selected.url} className="w-full rounded-lg" /> : <div className="text-caption text-ink3">本机媒体仓没有该文件（云端素材可先点播触发按需拉取）。</div>}
+          <div className="mt-2 grid gap-3">
+            {detailBusy ? <div role="status" className="text-caption text-ink3">正在读取成片…</div> : (
+              <div className="flex flex-wrap items-center gap-2 text-caption">
+                {detail && !detail.url ? <span className="text-ink3">本机媒体仓没有该文件，请同步后重试。</span> : null}
+                <button type="button" className="rounded border border-line px-3 py-2 text-ink2 hover:text-holo active:opacity-75"
+                  onClick={() => void open(selected)}>{detail?.url ? "逐镜验片" : "重新读取成片"}</button>
+              </div>
+            )}
+            {reviewOpen && detail?.url ? (
+              <FilmReview
+                src={detail.url} title={filmLabel(selected.title, filmLabel(selected.projectTitle))}
+                duration={selected.durationSeconds ?? undefined} edition={mediaEdition(detail.provenance, detail.version)}
+                sourceLabel={selected.sourceType === "recut" ? "重剪成片" : "成片历史"}
+                onClose={() => setReviewOpen(false)}
+              />
+            ) : null}
             <div className="space-y-2 text-caption text-ink3">
               <div>素材 id：{selected.id}</div>
               {selected.projectId ? (

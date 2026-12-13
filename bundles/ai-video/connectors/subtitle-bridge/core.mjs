@@ -492,8 +492,13 @@ export function recommendSize({ scene, resolution, font, catalog = loadFontCatal
   const orientationKey = resolution[1] > resolution[0] ? "portrait" : resolution[1] < resolution[0] ? "landscape" : "square";
   const orientationScale = Number(rules.orientation?.[orientationKey] ?? 1);
   const raw = short * ratio * tierScale * orientationScale * adjust * multiplier;
-  const minPx = Number(rules.minPx?.[scene] ?? 0);
-  const maxPx = Math.max(minPx, Math.round(short * Number(rules.maxRatio?.[scene] ?? 1)));
+  const preferredMinPx = Number(rules.minPx?.[scene] ?? 0);
+  const limit = short * Number(rules.maxRatio?.[scene] ?? 1);
+  // 小画幅下字幕、弹幕的固定下限可能超出短边比例上限。取能放下的最大整数字号，
+  // 让实际样式、选型依据与版式复检一致。正常画幅和其他场景沿用原夹取规则。
+  const constrained = (scene === "字幕" || scene === "弹幕") && preferredMinPx > limit;
+  const minPx = constrained ? Math.max(1, Math.floor(limit)) : preferredMinPx;
+  const maxPx = constrained ? minPx : Math.max(minPx, Math.round(limit));
   const size = Math.min(Math.max(Math.round(raw), Math.round(minPx)), maxPx);
   return {
     sizePx: size,

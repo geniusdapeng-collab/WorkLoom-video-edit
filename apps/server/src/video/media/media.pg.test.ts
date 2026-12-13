@@ -325,7 +325,7 @@ describe.runIf(RUN_DB)("媒资库活库契约", () => {
   }, 60_000);
 
   it("⑥ 复用匹配：同主题命中 clip，归档/成片不进候选", async () => {
-    // 同一条提示词 → trgm 相似度 1.0，必然命中（这是"复用不重渲"的地基）
+    // 即使数据库的字符分类无法为中文提取三元组，同一条提示词也应命中。
     const hits = await mods.findReusable(getAppPool(), scope, {
       prompt: "主持人在实验室里讲解折叠电煮锅的加热结构", limit: 5,
     });
@@ -334,6 +334,41 @@ describe.runIf(RUN_DB)("媒资库活库契约", () => {
     // 不相干的提示词不该被硬凑成命中
     const unrelated = await mods.findReusable(getAppPool(), scope, { prompt: "深海潜水的鲸鱼", limit: 5 });
     expect(unrelated.map((hit) => hit.assetId)).not.toContain(clipIds[0]);
+  }, 60_000);
+
+  it("⑥ 复用匹配：中日韩文本精确命中，混排同编号和无权限素材不误召回", async () => {
+    const title = "とうきょう";
+    const prompt = "푸른바다";
+    const mixed = "北极冰川@5";
+    const register = async (name: string, text: string, label?: string) => mods.registerLocalAsset(
+      getAppPool(), getGatewayPool(), scope, {
+        absPath: await writeFixtureFile(`${name}.mp4`, name), kind: "clip", title: label,
+        prompt: text, durationSeconds: 5, aspectRatio: "16:9", tags: ["复用"],
+        projectId, by: "vitest", probe: false, thumbnail: false,
+      },
+    );
+    const clip = await register("reuse-cjk", prompt, title);
+    const numbered = await register("reuse-mixed", mixed);
+    const latin = await register("reuse-latin", "Lighthouse");
+    const lookup = (text: string, filters: Partial<Parameters<typeof mods.findReusable>[2]> = {}) =>
+      mods.findReusable(getAppPool(), scope, { prompt: text, tags: ["复用"], ...filters });
+    for (const text of [prompt, title]) {
+      const result = await lookup(text, { durationSec: 6, aspectRatio: "16:9" });
+      expect(result).toHaveLength(1);
+      expect(result[0]).toMatchObject({ assetId: clip.assetId, similarity: 1 });
+    }
+    expect((await lookup(mixed))[0]?.assetId).toBe(numbered.assetId);
+    expect(await lookup("采茶少女@5")).toEqual([]);
+    expect((await lookup("Lighthous"))[0]?.assetId).toBe(latin.assetId);
+    expect(await lookup("  ")).toEqual([]);
+    expect(await lookup(prompt, { minSimilarity: 1 })).toEqual([]);
+    expect(await lookup(prompt, { projectId })).toEqual([]);
+    expect(await lookup(title, { tags: ["别的标签"] })).toEqual([]);
+    expect(await lookup(title, { durationSec: 7 })).toEqual([]);
+    expect(await lookup(prompt, { aspectRatio: "9:16" })).toEqual([]);
+    expect(await mods.findReusable(getAppPool(), otherScope, { prompt })).toEqual([]);
+    await mods.archiveAsset(getAppPool(), scope, { assetId: clip.assetId, by: "MEM-T" });
+    expect(await lookup(prompt)).toEqual([]);
   }, 60_000);
 
   it("⑦ 上传：配额闸 + 归属/指纹复核", async () => {

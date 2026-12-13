@@ -2,6 +2,7 @@
 /**
  * 服务项目出片：当前预生产档案 → 最终请求资格 → canonical提交 → 轮询入库。
  * 正式生产：--project <id> --model <目录id> [--only S1,S2] [--max-estimated-cny N]
+ * G8 人工审批后用 --resume-g8-from <原汇总> --only <单个镜头> --max-estimated-cny <上限> --summary-out <新汇总>。
  * 先用 --list-models 查询当前服务目录。WORKLOOM_API/WORKLOOM_TOKEN 提供服务地址与作用域凭据。
  * 本地预览：--dry-run --shots <shots.json> --project <preview-id>；只做文本诊断，不授予生产资格。
  * 真实提交不再把本地文件写入CMS或夹紧服务计划；未知回执不会自动再次提交。
@@ -23,7 +24,7 @@ import {
   validateShotDurations,
   type ShotSpecReport
 } from "../../packages/video-studio/src/index.js";
-import type { PortraitIndexLike as PackagePortraitIndexLike } from "../../packages/video-studio/src/index.js";
+import type { PortraitIndexLike } from "../../packages/video-studio/src/index.js";
 
 import { ProductionClient, renderServiceProject } from "../../packages/video-studio/src/production-client.js";
 import { randomUUID } from "node:crypto";
@@ -246,17 +247,13 @@ const cinematographyKbCache = new Map<string, unknown>();
 
 /* ================= 定妆照索引 ================= */
 
-interface PortraitIndexLike {
-  characters?: Record<string, { id?: string; name?: string; files?: Record<string, string> }>;
-}
-
 function loadPortraitIndex(projectId: string, workDir: string): PortraitIndexLike | null {
   const file = resolve(workDir, "characters", projectId, "portrait-index.json");
   if (!existsSync(file)) return null;
   try {
     return JSON.parse(readFileSync(file, "utf8")) as PortraitIndexLike;
-  } catch {
-    return null;
+  } catch (error) {
+    throw new Error("定妆照索引读取失败，无法判断已登记角色和商品", { cause: error });
   }
 }
 
@@ -266,19 +263,51 @@ function loadPortraitIndex(projectId: string, workDir: string): PortraitIndexLik
  * 现在委托给 `packages/video-studio/src/portrait-binding.ts`（纯函数，带单测）。
  */
 export function pickCharacterPortrait(index: PortraitIndexLike | null, shot: ShotCard): string | null {
-  return pickCharacterPortraitFromIndex(index as PackagePortraitIndexLike | null, shot).file;
+  return pickCharacterPortraitFromIndex(index, shot).file;
 }
 
 /* ================= 主流程 ================= */
 
+// An ignored or malformed scope flag must never turn a single-shot request into a full render.
+function validateServiceArgs(args: string[]): void {
+  const switches = new Set(["--list-models", "--no-audio", "--camera-fixed"]);
+  const options = new Set(["--project", "--model", "--only", "--max-estimated-cny", "--resume-g8-from",
+    "--summary-out", "--aspect", "--resolution", "--seed", "--service-tier", "--poll-rounds", "--poll-interval-ms"]);
+  const seen = new Set<string>();
+  const reject = (): never => { throw new Error("RENDER_ARGUMENT_INVALID：使用独立参数名和值，范围及金额不可为空或重复"); };
+  for (let i = 0; i < args.length; i++) {
+    const key = args[i]!;
+    if (seen.has(key)) reject();
+    seen.add(key);
+    if (switches.has(key)) continue;
+    if (!options.has(key)) reject();
+    const value = args[++i] ?? "";
+    if (!value.trim() || value.startsWith("--") || value !== value.trim()) reject();
+    if (key === "--only") {
+      const ids = value.split(",").map(id => id.trim());
+      if (ids.some(id => !id) || new Set(ids).size !== ids.length) reject();
+    }
+    if (key === "--max-estimated-cny" && !/^(?:0|[1-9]\d*)(?:\.\d{1,2})?$/.test(value)) reject();
+    if (["--seed", "--poll-rounds", "--poll-interval-ms"].includes(key)
+      && (!/^-?\d+$/.test(value) || !Number.isSafeInteger(Number(value)))) reject();
+  }
+  if (seen.has("--resume-g8-from") && (!seen.has("--only") || arg("--only").includes(",")
+    || !seen.has("--summary-out") || !seen.has("--max-estimated-cny") || seen.has("--list-models"))) reject();
+}
+
 const dryRun = flag("--dry-run");
+if (dryRun && process.argv.some(value => /^--resume-g8-from(?:=|$)/.test(value))) {
+  throw new Error("RENDER_ARGUMENT_INVALID：本地预览不消费审批");
+}
 const projectId = arg("--project");
 const shotsFile = arg("--shots");
 const modelId = arg("--model", dryRun ? "doubao-seedance-2-5" : "");
 const only = arg("--only").split(",").map((value) => value.trim()).filter(Boolean);
 if (!dryRun) {
-  const client = new ProductionClient({ api: API, token: TOKEN });
+
   if (flag("--list-models")) {
+    validateServiceArgs(process.argv.slice(2));
+    const client = new ProductionClient({ api: API, token: TOKEN });
     console.log(JSON.stringify(await client.request("video.gen.catalog", { kind: "video", includeUnavailable: false }, "GET"), null, 2));
     process.exit(0);
   }
@@ -286,16 +315,35 @@ if (!dryRun) {
   const forbidden = ["--shots", "--refs", "--total-seconds", "--max-shot-seconds", "--allow-spec-fail", "--allow-missing-portrait", "--allow-overage", "--chain-last-frame"];
   const supplied = forbidden.filter(flag);
   if (supplied.length) throw new Error(`LOCAL_PRODUCTION_OVERRIDE_REJECTED: ${supplied.join(", ")} 只适用于本地诊断或旧接口；正式生成只消费服务当前原稿与计划时长。本地镜头文件用 --dry-run 预览。`);
+  validateServiceArgs(process.argv.slice(2));
+  const client = new ProductionClient({ api: API, token: TOKEN });
   const summaryPath = resolve(REPO_ROOT, arg("--summary-out", `outputs/${projectId}/render-summary.json`));
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/.test(projectId) || projectId.includes("..")) throw new Error("PROJECT_ID_INVALID");
+  let continuation: { resumeG8?: import("../../packages/video-studio/src/production-client.js").ProductionProjectResult } = {};
+  if (flag("--resume-g8-from")) {
+    const receipt = resolve(REPO_ROOT, arg("--resume-g8-from"));
+    if (!flag("--summary-out") || existsSync(summaryPath) || !arg("--summary-out") || !arg("--max-estimated-cny")
+      || receipt === summaryPath || !statSync(receipt).isFile() || statSync(receipt).size > 2_000_000
+      || process.argv.filter(value => value === "--resume-g8-from").length !== 1) {
+      throw new Error("G8_RESUME_INVALID：保留原回执，显式指定单镜上限和新汇总路径");
+    }
+    continuation = { resumeG8: JSON.parse(readFileSync(receipt, "utf8")) };
+  }
+  let initialized = false;
   const save = (value: unknown): void => {
     mkdirSync(dirname(summaryPath), { recursive: true });
+    if (!initialized) {
+      // Exclusive before any paid review. A second invocation cannot replace an approval in progress.
+      writeFileSync(summaryPath, JSON.stringify(value, null, 2) + "\n", { flag: "wx", mode: 0o600 });
+      initialized = true;
+      return;
+    }
     const temp = `${summaryPath}.${randomUUID()}.tmp`;
     try { writeFileSync(temp, JSON.stringify(value, null, 2) + "\n", { flag: "wx", mode: 0o600 }); renameSync(temp, summaryPath); }
     finally { rmSync(temp, { force: true }); }
   };
   try {
-    const result = await renderServiceProject({ client, projectId, modelId, only,
+    const result = await renderServiceProject({ client, projectId, modelId, only, ...continuation,
       params: { ...(flag("--aspect") ? { aspectRatio: arg("--aspect") } : {}), ...(flag("--resolution") ? { resolution: arg("--resolution") } : {}),
         ...(flag("--seed") ? { seed: Number(arg("--seed")) } : {}), ...(flag("--service-tier") ? { serviceTier: arg("--service-tier") } : {}),
         ...(flag("--camera-fixed") ? { cameraFixed: true } : {}), ...(flag("--no-audio") ? { generateAudio: false } : {}) },
@@ -345,7 +393,7 @@ const durationPlan = allocateShotDurations(shots, {
 });
 const durations = durationPlan.map;
 const durationValidation = validateShotDurations(
-  shots.map((s) => ({ shotId: s.shotId, duration: durations.get(s.shotId), sceneType: s.sceneType })),
+  shots.map((s) => ({ shotId: s.shotId, duration: durations.get(s.shotId), sceneType: typeof s.sceneType === "string" ? s.sceneType : undefined })),
   { targetTotalSeconds: totalSeconds, modelId }
 );
 console.log(`项目 ${projectId} | 镜头 ${shots.length} 个 | 目标总时长 ${totalSeconds}s | 参考图 ${refFiles.length} 张 | 定妆照索引 ${portraitIndex ? "有" : "无"}`);
@@ -427,7 +475,7 @@ for (const shot of shots) {
     portraitPick = { file: portrait, matchedBy: "archive", character: first?.name };
   } else {
     sourceLabel = "项目索引";
-    const pick = pickCharacterPortraitFromIndex(portraitIndex as PackagePortraitIndexLike | null, shot);
+    const pick = pickCharacterPortraitFromIndex(portraitIndex, shot);
     portraitPick = pick;
     portrait = pick.file;
     const venue = pickVenueRefs(shot, refFiles, portrait ? 3 : 4);
@@ -436,7 +484,7 @@ for (const shot of shots) {
     planNote = composed.note;
     usedCharacters = portrait ? [{ id: pick.character ?? "unknown", name: pick.character ?? "未命名", angle: "front" }] : [];
   }
-  const characterCount = Object.keys((portraitIndex as PackagePortraitIndexLike | null)?.characters ?? {}).length;
+  const characterCount = Object.keys((portraitIndex)?.characters ?? {}).length;
   /** 镜头卡自己声明了出镜角色（`character`/`characters`/`character_ref` 任一非空）也算"需要人物参考" */
   const declaresCharacter = Boolean(
     [shot.character, shot.character_ref, shot.characterRef]

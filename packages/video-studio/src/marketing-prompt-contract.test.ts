@@ -315,6 +315,35 @@ describe("marketing normalization audit regressions", () => {
 
 describe("marketing explicit delivery canvas", () => {
   it.each([
+    ["16:9", "854x480"], ["9:16", "480x854"], ["1:1", "640x640"],
+    ["4:3", "752x560"], ["3:4", "560x752"], ["21:9", "992x432"],
+  ])("maps HappyWan 480p to the provider's exact %s canvas", (aspect, pixels) => {
+    expect(marketingDeliveryCanvas("480p", aspect)).toBe(pixels);
+  });
+
+  it.each(["", "4:5", "__proto__"])("does not guess a HappyWan canvas for %s", aspect => {
+    expect(() => marketingDeliveryCanvas("480p", aspect)).toThrow("MARKETING_CANVAS_INVALID");
+  });
+
+  it("preserves the HappyWan canvas and frame rate in both G6 and G7", () => {
+    const profile = { ...options, abstractOnly: true, frameRate: 24, aspectRatio: "16:9", resolution: "480p" } as const;
+    const shots = [{ shotId: "opening", duration: 4, prompt: "" }];
+    const prompts = normalizeMarketingPromptList(shots, profile);
+    const report = buildMarketingPreproductionReport({ productionResult: { shots, prompts }, options: profile });
+    for (const text of [prompts[0]!.prompt, report]) {
+      expect(text).toContain("【约束】16:9 画幅，854x480，24fps");
+      expect(text).toContain("【技术交付】854x480，16:9，24fps");
+      expect(text).not.toMatch(/1080p|4K|3840x2160|1920x1080|30fps/);
+    }
+  });
+
+  it.each([undefined, 25, 30, 60] as const)("rejects HappyWan frame-rate drift (%s)", frameRate => {
+    expect(() => normalizeMarketingPromptList([{ shotId: "opening", duration: 4 }], {
+      ...options, abstractOnly: true, resolution: "480p", aspectRatio: "16:9", frameRate,
+    })).toThrow("MARKETING_CANVAS_INVALID");
+  });
+
+  it.each([
     ["1080p", "9:16", "1080x1920"], ["4K", "9:16", "2160x3840"],
     ["1080p", "16:9", "1920x1080"], ["4K", "16:9", "3840x2160"],
     ["1080p", "1:1", "1080x1080"], ["4K", "1:1", "2160x2160"],

@@ -14,7 +14,7 @@ skills:
   - cinematography-kb
   - bullet-time-shotcraft
 tools:
-  - { name: cineread.index,    access: read,  desc: 知识库索引与缺篇体检（19 篇 / 394 条映射） }
+  - { name: cineread.index,    access: read,  desc: 知识库索引与缺篇体检（20 篇 / 394 条映射） }
   - { name: cineread.search,   access: read,  desc: 按意图检索提示词写法（中英双语，可直接落字段） }
   - { name: cineread.aperture, access: read,  desc: 按场景推荐光圈档（f 值 → 画面语言，OPTICS-001 口径） }
   - { name: cineread.recipe,   access: read,  desc: 情绪配方（NARR-001）→ 联合检索各专题细节 }

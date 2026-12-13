@@ -2682,9 +2682,13 @@ describe("approved production authority at native technical and title seams", ()
     { aspect: "9:16", resolution: "1080p", fps: 30, pixels: "1080x1920" },
     { aspect: "16:9", resolution: "4K", fps: 25, pixels: "3840x2160" },
     { aspect: "1:1", resolution: "1080p", fps: 60, pixels: "1080x1080" },
+    { aspect: "16:9", resolution: "480p", fps: 24, pixels: "854x480" },
+    { aspect: "9:16", resolution: "480p", fps: 24, pixels: "480x854" },
+    { aspect: "1:1", resolution: "480p", fps: 24, pixels: "640x640" },
   ])("uses explicit native technical template $aspect/$resolution/$fps without mutating shared settings or creative constraints", async ({ aspect, resolution, fps, pixels }) => {
     const value = fixture(`TECH-${fps}`), h = productionHarness();
     requirementRecord(value.metadata.brief, "brief").aspectRatio = aspect;
+    if (resolution === "480p") requirementRecord(value.metadata.brief, "brief").videoModelId = "happywan";
     Object.assign(requirementRecord(requirementRecord(value.metadata.brief, "brief").productionRequirements, "profile"), { resolution, frameRate: fps });
     refreshContract(value);
     const run = h.make(value); run.refiner._shotConstraintTemplate = "平台错误画像，4K分辨率，24fps";

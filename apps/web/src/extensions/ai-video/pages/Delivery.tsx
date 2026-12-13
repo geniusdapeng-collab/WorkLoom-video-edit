@@ -15,6 +15,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router";
 import { ensureDemoLogin, trpc } from "../../../lib/trpc";
 import { BannerAlert, EmptyState, Skeleton } from "../../../components/hud";
+import { FilmReview, filmLabel } from "../components/FilmReview";
 
 interface PackageSummary {
   dir: string;
@@ -334,9 +335,12 @@ export default function Delivery() {
    * 走 `video.delivery.artifact`（路径监狱 + 8MB 页内上限）：拿得到的转成 data URL，
    * 超上限的记成错误文案 → 界面提示"用本地播放器打开 <包内路径>"，不硬搬大文件。
    */
-  const [artifacts, setArtifacts] = useState<Record<string, string>>({});
+  // 同名 ref 可以出现在不同交付包、不同修订中。只展示当前详情这一次取到的文件。
+  const [artifacts, setArtifacts] = useState<{ owner: PackageDetail; files: Map<string, string> } | null>(null);
+  const [reviewVariant, setReviewVariant] = useState<VariantView | null>(null);
   useEffect(() => {
-    setArtifacts({});
+    setArtifacts(null);
+    setReviewVariant(null);
     if (!detail || !activeDir || detail.dir !== activeDir) return;
     const refs = [
       detail.master.ref,
@@ -347,32 +351,38 @@ export default function Delivery() {
     const unique = [...new Set(refs)];
     let cancelled = false;
     void (async () => {
-      const next: Record<string, string> = {};
+      const files = new Map<string, string>();
       for (const ref of unique) {
+        if (cancelled) return;
         try {
           const payload = await trpc.video.delivery.artifact.query({ dir: activeDir, ref }) as unknown as {
             base64: string; contentType: string;
           };
-          next[ref] = `data:${payload.contentType};base64,${payload.base64}`;
+          if (!payload.base64) throw new Error("交付文件为空");
+          files.set(ref, `data:${payload.contentType};base64,${payload.base64}`);
         } catch (error) {
-          next[ref] = `error:${error instanceof Error ? error.message : String(error)}`;
+          files.set(ref, `error:${error instanceof Error ? error.message : String(error)}`);
         }
+        if (!cancelled) setArtifacts({ owner: detail, files: new Map(files) });
       }
-      if (!cancelled) setArtifacts((current) => ({ ...current, ...next }));
     })();
     return () => { cancelled = true; };
   }, [detail, activeDir]);
 
-  const artifactUrl = useCallback((ref: string | null | undefined): string | null => {
-    if (!ref || detail?.dir !== activeDir) return null;
-    const value = artifacts[ref];
-    return value && !value.startsWith("error:") ? value : null;
-  }, [artifacts, detail?.dir, activeDir]);
-  const artifactError = useCallback((ref: string | null | undefined): string | null => {
-    if (!ref || detail?.dir !== activeDir) return null;
-    const value = artifacts[ref];
+  const files = artifacts?.owner === detail && detail?.dir === activeDir ? artifacts.files : null;
+  const artifactUrl = (ref: string | null | undefined): string | null => {
+    const value = ref && files?.get(ref);
+    return value?.startsWith("data:") ? value : null;
+  };
+  const artifactError = (ref: string | null | undefined): string | null => {
+    const value = ref && files?.get(ref);
     return value?.startsWith("error:") ? value.slice(6) : null;
-  }, [artifacts, detail?.dir, activeDir]);
+  };
+  const variant = reviewVariant && detail?.variants.includes(reviewVariant) ? reviewVariant : null;
+  const variantUrl = artifactUrl(variant?.videoRef);
+  const masterUrl = artifactUrl(detail?.master.ref);
+  const revision = detail?.revision ? ` · v${detail.revision}` : "";
+  const reviewStatus = detail?.trustStatus === "verified" ? "终审通过" : detail?.trustStatus === "invalid" ? "需重新核验" : "草稿待终审";
 
   if (!ready) {
     return (
@@ -405,7 +415,7 @@ export default function Delivery() {
         </div>
         <button
           type="button"
-          className="rounded border border-line px-3 py-1 text-sm text-ink2 hover:border-holo/60 hover:text-holo"
+          className="max-sm:mx-auto rounded border border-line px-3 py-1 text-sm text-ink2 hover:border-holo/60 hover:text-holo"
           onClick={() => { void loadList(); if (activeDir) void loadDetail(activeDir); }}
         >
           刷新
@@ -423,8 +433,9 @@ export default function Delivery() {
         </div>
       ) : null}
 
-      <div className="grid gap-4 lg:grid-cols-[300px_1fr]">
-        <aside className="space-y-2">
+      {/* 两侧导航会占去可用宽度。按剩余空间换行，避免窄桌面上把播放器挤成一条。 */}
+      <div className="flex flex-wrap items-start gap-4">
+        <aside className="max-h-[50vh] min-w-0 flex-[1_1_260px] space-y-2 overflow-y-auto">
           <div className="text-xs uppercase tracking-wide text-ink4">交付包（{packages.length}）</div>
           {packages.length === 0 ? (
             <div className="rounded border border-line/60 p-3 text-sm text-ink3">
@@ -439,7 +450,7 @@ export default function Delivery() {
               className={`w-full rounded border p-3 text-left transition ${row.dir === activeDir ? "border-holo/60 bg-holo/5" : "border-line/60 hover:border-line"}`}
             >
               <div className="flex items-center justify-between gap-2">
-                <span className="font-orb text-sm text-ink">{row.title}</span>
+                <span className="font-orb text-sm text-ink">{filmLabel(row.title)}</span>
                 <span className={`rounded border px-1.5 py-0.5 text-[11px] ${row.passed ? "border-go/45 text-go" : "border-alert/55 text-alert"}`}>
                   {row.trustStatus === "verified" ? "终审通过" : row.trustStatus === "invalid" ? "需重新核验" : "草稿待终审"}
                 </span>
@@ -455,8 +466,8 @@ export default function Delivery() {
           ))}
         </aside>
 
-        <section className="space-y-4">
-          {!detail ? (
+        <section className="min-w-0 flex-[4_1_550px] space-y-4">
+          {!detail || detail.dir !== activeDir ? (
             <EmptyState icon="🎬" title="先选一个交付包" hint="左栏选包后，这里会显示母版、旁挂字幕、几个风格版本与差异实测。" />
           ) : (
             <>
@@ -478,15 +489,23 @@ export default function Delivery() {
                       {detail.master.duration ? ` · ${detail.master.duration}s` : ""}
                     </span>
                   </div>
-                  {artifactUrl(detail.master.ref) ? (
-                    <a className="text-xs text-holo underline" href={artifactUrl(detail.master.ref)!} download={`${active?.dir ?? "master"}-master.mp4`}>下载母版</a>
+                  {masterUrl ? (
+                    <a className="text-xs text-holo underline" href={masterUrl} download={`${active?.dir ?? "master"}-master.mp4`}>下载母版</a>
                   ) : null}
                 </div>
-                <div className="mt-2 grid gap-2 md:grid-cols-2">
-                  {artifactUrl(detail.master.ref) ? (
-                    <video className="w-full rounded border border-line/50" src={artifactUrl(detail.master.ref)!} controls preload="metadata" />
+                <div className="mt-2 space-y-3">
+                  {variant && variantUrl ? (
+                    <FilmReview key="variant" src={variantUrl} title={detail.title}
+                      edition={filmLabel(variant.name, "变体") + revision} duration={variant.duration ?? undefined}
+                      fps={detail.fps ?? undefined} sourceLabel={reviewStatus} onClose={() => setReviewVariant(null)} />
+                  ) : masterUrl ? (
+                    <FilmReview key="master" src={masterUrl} title={detail.title}
+                      edition={"母版" + revision} duration={detail.master.duration ?? undefined}
+                      fps={detail.fps ?? undefined} sourceLabel={reviewStatus} />
+                  ) : detail.master.ref && !artifactError(detail.master.ref) ? (
+                    <div role="status" className="text-xs text-ink3">正在读取母版…</div>
                   ) : (
-                    <div className="text-xs text-ink3">
+                    <div role="alert" className="break-all text-xs text-ink3">
                       {artifactError(detail.master.ref) ?? "母版文件缺失"}
                       {detail.master.path ? <div className="mt-1 text-ink4">本地路径：{detail.master.path}</div> : null}
                     </div>
@@ -530,7 +549,7 @@ export default function Delivery() {
 
               <div className="space-y-2">
                 <div className="text-xs uppercase tracking-wide text-ink4">风格版本（挑一个）</div>
-                <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+                <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,220px),1fr))] gap-3">
                   {detail.variants.map((variant) => (
                     <article
                       key={variant.id}
@@ -570,6 +589,15 @@ export default function Delivery() {
                         </div>
                       ) : null}
                       <div className="mt-3 flex flex-wrap items-center gap-2">
+                        {artifactUrl(variant.videoRef) ? (
+                          <button type="button" data-testid={`delivery-review-${variant.id}`}
+                            className="rounded border border-line px-2 py-1 text-xs text-ink2 hover:text-holo active:opacity-75"
+                            onClick={() => setReviewVariant(variant)}>逐镜验片</button>
+                        ) : variant.videoRef && !artifactError(variant.videoRef) ? (
+                          <span role="status" className="text-xs text-ink3">正在读取版本…</span>
+                        ) : (
+                          <span className="break-all text-xs text-ink3">{artifactError(variant.videoRef) ?? "暂时没有可播放的版本"}</span>
+                        )}
                         <button
                           type="button"
                           data-testid={`delivery-select-${variant.id}`}
@@ -591,7 +619,7 @@ export default function Delivery() {
                 </div>
               </div>
 
-              <div className="grid gap-3 lg:grid-cols-2">
+              <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,280px),1fr))] gap-3">
                 <div className="rounded border border-line/60 p-3">
                   <div className="text-xs uppercase tracking-wide text-ink4">版本差异（实测，不是声明）</div>
                   <table className="mt-2 w-full text-xs text-ink3">

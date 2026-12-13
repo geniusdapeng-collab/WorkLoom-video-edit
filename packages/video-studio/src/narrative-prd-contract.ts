@@ -1,3 +1,5 @@
+import { normalizePrdProductionProfile } from "./prd-authority.js";
+
 type RecordValue = Record<string, unknown>;
 
 export interface NarrativePrdNormalization<T extends RecordValue = RecordValue> {
@@ -80,6 +82,119 @@ function contractScenes(metadata: RecordValue): RecordValue[] {
   return list(contract?.scenes).filter(isRecord);
 }
 
+function noMusic(requirements: unknown): boolean {
+  return text(requirements).split(/[。；，,;\n]/u).some(part => {
+    const clause = part.trim();
+    // A modifier on the first item can scope the entire list to one scene.
+    // Only bind a sequence of complete negative declarations.
+    const global = clause.replace(/^(?:全片|全程|整片|全视频)\s*/u, "");
+    const negatives = global.split("、").map(item => item.trim());
+    if (negatives.every(item => /^(?:无|不加)(?:人物|角色|人声|对白|台词|旁白|配音|音乐|配乐|背景音乐|标题卡|字卡|字幕|文字|可读文字)$/u.test(item))
+      && negatives.some(item => /^(?:无配乐|不加配乐|无背景音乐|无音乐)$/u.test(item))) return true;
+    const list = /^(?:不出现|禁止出现|不加入|不添加)(.+)$/u.exec(global)?.[1];
+    return !!list && list.split(/、|或/u).some(item => /^(?:音乐|配乐|背景音乐)$/u.test(item.trim()));
+  });
+}
+
+const productionId = (index: number) => "SC" + String(index + 1).padStart(2, "0");
+
+interface ShotBounds {
+  minShotSeconds: number;
+  maxShotSeconds: number;
+}
+
+// Bounds are not a shot plan. Preserve fractional scene beats and all raw
+// camera hints. Only the writer and the final projection choose actual cuts.
+function estimateCapacity(seconds: number, bounds: ShotBounds): string | undefined {
+  const { minShotSeconds: min, maxShotSeconds: max } = bounds;
+  if (!Number.isSafeInteger(min) || min < 1 || !Number.isSafeInteger(max) || max < min) {
+    throw new Error("DURATION_POLICY_INVALID: 预估镜数缺少有效的单镜时长范围");
+  }
+  const lower = Math.ceil(seconds / max);
+  const upper = Math.floor(seconds / min);
+  return Number.isFinite(seconds) && lower > 0 && lower <= upper ? `${lower}–${upper}` : undefined;
+}
+
+/** Only the native production-specification prompt enumerates the middle
+ * scenes alone. Give it a private ordered view, including both bookends. */
+export function narrativeProductionView(generator: RecordValue, metadata: unknown, bounds?: ShotBounds): RecordValue {
+  if (!isRecord(metadata) || !isRecord(metadata.pipelineRoute) || metadata.pipelineRoute.kind !== "narrative"
+    || !isRecord(metadata.brief) || metadata.brief.videoModelId !== "happywan") return generator;
+  const scenes = contractScenes(metadata);
+  if (!scenes.length) return generator;
+  const agent = generator.agent3;
+  if (!isRecord(agent) || typeof agent._buildPrompt !== "function") throw new Error("NARRATIVE_PRODUCTION_AGENT_UNAVAILABLE");
+  const build = agent._buildPrompt;
+  const profile = normalizePrdProductionProfile(metadata);
+  // Match the existing projection's whole-second total. Do not round each beat.
+  const capacity = bounds && profile.targetDuration !== undefined
+    ? estimateCapacity(Math.round(profile.targetDuration), bounds) : undefined;
+  if (bounds && profile.targetDuration !== undefined && !capacity) {
+    throw new Error("DURATION_TARGET_UNREACHABLE: 总时长无法按本次单镜上下限拆分");
+  }
+  const directions = [
+    "严格输出一个合法 JSON 对象。字符串内使用中文引号，属性名用英文双引号，不要尾逗号。音效与景别提示写具体短句。",
+    "按各场情绪节点设计，保留高潮所在场次和之后的舒缓段。镜头建议数量与景别提示条数相符，光线写明色温和方向。",
+    "场景详情已含首尾。按方括号内的编号写 sceneId，场景和 shotMapping 各一项对应一个编号。不要增删场景。",
+    bounds && capacity ? `每镜 ${bounds.minShotSeconds}–${bounds.maxShotSeconds} 整秒，全片独立镜头可行范围 ${capacity}。按各场动作与时长预估 estimatedShots。容量只表示时长边界，勿照抄示例镜数或把景别变化逐个算作切镜。最终切点由编剧按已审约束确定。` : "",
+    "audioRequirements 逐场对应本场动作。soundDesign 写清如何按动作时点核验声音起止与画面同步，保留原始声音要求。",
+    profile.speechPolicy === "none" ? "全程无对白、无旁白、无可辨识人声。dialogue 为空字符串。" : "",
+    noMusic(metadata.brief.requirements) ? "无配乐，musicStyle 也写无配乐，音频参考只列环境与动作音效。" : "",
+    isRecord(metadata.builtinCharacterSelection) && metadata.builtinCharacterSelection.mode === "none"
+      && !list(metadata.characters).length ? "本片明确无人，characters 是空数组。" : "",
+  ].filter(Boolean).join("\n");
+  const view = Object.create(generator) as RecordValue;
+  const scoped = Object.create(agent) as RecordValue;
+  // The model and the generator both catch errors and substitute the same
+  // unrelated three-beat template. Neither may go to another paid review.
+  scoped.fallback = () => { throw new Error("NARRATIVE_PRODUCTION_FALLBACK: 制作规格未完成，不能用默认模板送审"); };
+  scoped._buildPrompt = function(this: RecordValue, discovery: RecordValue, ...args: unknown[]) {
+    const original = isRecord(discovery.sceneStructure) ? discovery.sceneStructure : {};
+    const nodes = [original.opening, ...list(original.scenes), original.ending];
+    const ordered = scenes.map((scene, index) => {
+      const source = nodes[index];
+      const beat = nodes.length === scenes.length && isRecord(source)
+        && text(source.purpose) === text(scene.purpose) && source.duration === scene.duration
+        && /^(setup|rising|climax|falling|resolution|twist)$/u.test(text(source.emotionalBeat))
+        ? text(source.emotionalBeat) : "";
+      const props = list(scene.props).filter(isRecord).map(prop=>text(prop.description)).filter(Boolean);
+      const actions = list(scene.actions).filter(isRecord).map(action=>text(action.description)).filter(Boolean);
+      const range = bounds && typeof scene.duration === "number" ? estimateCapacity(scene.duration, bounds) : undefined;
+      const hint = !bounds ? "" : range ? "独立拆镜容量 " + range + "。" : "不足独立拆镜，保留动作供编剧结合相邻场次安排。";
+      return { duration: scene.duration,
+        purpose: "[" + productionId(index) + "] " + hint + (beat ? "情绪节点 " + beat + "。" : "") + text(scene.purpose)
+          + (props.length ? "。物件：" + props.join("、") : "") + "。动作：" + actions.join("、") };
+    });
+    const input = { ...discovery, sceneStructure: { ...original, sceneCount: ordered.length, scenes: ordered } };
+    const prompt = Reflect.apply(build, this, [input, ...args]);
+    if (typeof prompt !== "string" || !prompt.trim()) throw new Error("NARRATIVE_PRODUCTION_PROMPT_INVALID");
+    return prompt + "\n\n" + directions;
+  };
+  view.agent3 = scoped;
+  return view;
+}
+
+/** Scene IDs, not array positions, own sound cues and camera hints. Reject
+ * incomplete sets and ambiguous aliases before the report is reviewed. */
+function orderedProductionRows(rows: RecordValue[], scenes: RecordValue[], kind: "scenes" | "shotMapping"): RecordValue[] {
+  const failure = () => new Error("NARRATIVE_SCENE_BINDING_INVALID: " + kind + " 与已审场景无法一一对应");
+  if (rows.length !== scenes.length) throw failure();
+  const ids = scenes.map(scene => text(scene.id));
+  if (ids.some(id => !id) || new Set(ids).size !== ids.length) throw failure();
+  const byId = new Map(rows.map(row => [text(row.sceneId), row]));
+  if (byId.size !== rows.length) throw failure();
+  const nativeIds = scenes.map((_,i)=>productionId(i));
+  const native = nativeIds.every(id => byId.has(id));
+  const canonical = ids.every(id => byId.has(id));
+  if (!native && !canonical) throw failure();
+  if (native && canonical && ids.some((id,i)=>id !== nativeIds[i])) throw failure();
+  return (canonical ? ids : nativeIds).map((id,i) => {
+    const row = byId.get(id)!;
+    if (row.sequence !== undefined && row.sequence !== i + 1) throw failure();
+    return row;
+  });
+}
+
 function stripUnrequestedSubtitleClauses(value: unknown): string {
   const original = text(value);
   if (!original) return "";
@@ -148,8 +263,11 @@ export function normalizeNarrativePrdContract(
     const scenePlan = isRecord(prd.scenePlan) ? prd.scenePlan : {};
     const previousScenes = list(scenePlan.scenes).filter(isRecord);
     const previousMapping = list(scenePlan.shotMapping).filter(isRecord);
+    const orderedScenes = brief.videoModelId === "happywan" ? orderedProductionRows(previousScenes, scenes, "scenes") : null;
+    const hints = brief.videoModelId === "happywan" ? orderedProductionRows(previousMapping, scenes, "shotMapping") : null;
+    if (orderedScenes) changes.push("scene-sound-bound-by-id");
     const normalizedScenes = scenes.map((scene, index) => {
-      const previous = previousScenes.find((entry) => text(entry.sceneId) === text(scene.id)) ?? previousScenes[index] ?? {};
+      const previous = orderedScenes?.[index] ?? previousScenes.find((entry) => text(entry.sceneId) === text(scene.id)) ?? previousScenes[index] ?? {};
       const keyElements = list(scene.keyElements).map(text).filter(Boolean);
       const props = list(scene.props).filter(isRecord);
       const actions = list(scene.actions).filter(isRecord);
@@ -171,7 +289,7 @@ export function normalizeNarrativePrdContract(
       };
     });
     const mapping = scenes.map((scene, index) => {
-      const previous = previousMapping.find((entry) => text(entry.sceneId) === text(scene.id)) ?? previousMapping[index] ?? {};
+      const previous = hints?.[index] ?? previousMapping.find((entry) => text(entry.sceneId) === text(scene.id)) ?? previousMapping[index] ?? {};
       return { ...previous, sceneId: text(scene.id) };
     });
     if (JSON.stringify(previousScenes) !== JSON.stringify(normalizedScenes)
@@ -208,6 +326,42 @@ export function normalizeNarrativePrdContract(
     }
   }
   prd.visualSpecification = visual;
+
+  if (brief.videoModelId === "happywan") {
+    const profile = normalizePrdProductionProfile(metadata);
+    const delivery = isRecord(prd.deliveryStandard) ? prd.deliveryStandard : {};
+    const deliverables = list(delivery.deliverables).filter(isRecord);
+    const master = deliverables.filter(item => item.item === "video_master");
+    if (master.length !== 1 || !/^MP4\/H\.264, (?:1080p|480p(?:, 24fps)?)$/u.test(text(master[0]?.spec))) {
+      throw new Error("NARRATIVE_DELIVERY_CONFLICT: 无法将唯一的原生 MP4 主片模板绑定到本次制作要求");
+    }
+    // Apply the host profile to both native defaults before G4 and log this conversion.
+    positioning.resolution = profile.resolution;
+    positioning.frameRate = profile.frameRate;
+    master[0]!.spec = `MP4/H.264, ${profile.resolution}, ${profile.frameRate}fps`;
+    if (profile.subtitleMode === "none" && !deliverables.some(item => /subtitle/i.test(text(item.item)))) {
+      deliverables.push({ item: "subtitle_policy", priority: "required", spec: "无字幕，不烧录、不旁挂" });
+    }
+    delivery.deliverables = deliverables;
+    prd.deliveryStandard = delivery;
+    const audio = isRecord(prd.audioSpecification) ? prd.audioSpecification : {};
+    if (profile.speechPolicy === "none") audio.voicePolicy = "无对白、无旁白、无可辨识人声";
+    if (noMusic(brief.requirements)) {
+      audio.musicStyle = "无配乐";
+    }
+    prd.audioSpecification = audio;
+    // The creative contract admits only named works actually supplied by the customer.
+    const original = text(metadata.customerOriginalIntent);
+    const cases = isRecord(prd.referenceCases) ? prd.referenceCases : {};
+    for (const [section, key] of [[visual, "visualReferences"], [cases, "filmReferences"], [cases, "adReferences"]] as const) {
+      if (!Array.isArray(section[key])) continue;
+      const refs = section[key];
+      const supplied = refs.filter(entry => text(entry) && original.includes(text(entry)));
+      if (supplied.length !== refs.length) changes.push("unrequested-named-references-excluded");
+      section[key] = supplied;
+    }
+    changes.push("happywan-production-profile-bound");
+  }
 
   const explicitSubtitleRequest = /字幕|旁挂|烧录|subtitle/i.test(text(metadata.customerOriginalIntent))
     || isRecord(brief.productionRequirements);

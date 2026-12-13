@@ -3,7 +3,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync, realpathSyn
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
-  AUTO_GATES, GATE_PRODUCER_STAGE, appliedApprovalFeedback, gateDeterministicChecks, portraitGateEvidence, portraitReviewManifest,
+  AUTO_GATES, GATE_PRODUCER_STAGE, GATE_RUBRIC, appliedApprovalFeedback, gateDeterministicChecks, portraitGateEvidence, portraitReviewManifest,
   renderSubmitAutoAllowed, systemAutoApprovalEnabled,
 } from "./gate-policy.js";
 let dir: string;
@@ -74,6 +74,17 @@ describe("版本化系统自动裁决", () => {
     expect(manifest.files.every((entry) => entry.sha256.length === 64)).toBe(true);
     expect(f.files.front).toBeTruthy();
   });
+});
+
+it("主题、需求与成片前审查按证据阶段核对时长，保留已锁定的逐镜承诺", () => {
+  expect(GATE_RUBRIC.G2_THEME?.join(" ")).toContain("后续分镜");
+  const review = GATE_RUBRIC.G4_PRD?.join(" ");
+  expect(review).toContain("逐场核算");
+  expect(review).toContain("冻结");
+  expect(review).toContain("逐镜核对");
+  expect(review).toContain("冲突");
+  expect(GATE_RUBRIC.G6_PROMPT?.join(" ")).toContain("字段 schema");
+  expect(GATE_RUBRIC.G7_FINAL?.join(" ")).toContain("任何漂移");
 });
 
 it("营销G1允许合法JSON空值，拒绝仅摘要或旧自报档案", () => {

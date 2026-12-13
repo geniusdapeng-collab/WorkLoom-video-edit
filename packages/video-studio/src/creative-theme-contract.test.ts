@@ -1,7 +1,7 @@
 import { writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { describe, expect, it } from "vitest";
-import { normalizeCreativeThemeContract } from "./creative-theme-contract.js";
+import { creativeThemeInputView, normalizeCreativeThemeContract } from "./creative-theme-contract.js";
 import { preparePrdAuthority } from "./prd-authority.js";
 import { digest, prdFixture } from "./prd-authority.test-support.js";
 import { requirementAuthorityPrompt, requirementThemeUsageBoundary } from "./requirement-authority.js";
@@ -204,4 +204,108 @@ describe("G2 source-bound usage boundary", () => {
     const normalized = normalizeCreativeThemeContract(result(), { ...fixture.metadata, usageBoundary: roadUse });
     expect((normalized.result.tasks as Array<Record<string, unknown>>)[0]!.special_notes).not.toContain(roadUse);
   }));
+});
+
+describe("G2 无人物叙事输入", () => {
+  const title = "雾中回声";
+  const description = "雨中的蓝艇靠近礁石，浮标牵动灯塔的传动链。光线照亮航道，小艇向左转弯。";
+  const metadata = {
+    pipelineRoute: { kind: "narrative" }, builtinCharacterSelection: { mode: "none" }, characters: [],
+    brief: { videoModelId: "happywan", character: "none", title, description, duration: 30 },
+    customerOriginalIntent: "制作一条复杂的 30 秒短片。",
+  };
+  const story = `制作叙事短片《${title}》，横屏16:9，精确30秒。${description.repeat(4)}相邻画面通过同一物体、运动方向或光线相接。创意主题的视觉风格只写低机位、色彩和材质。`;
+  const style = "参考罗杰·狄金斯式冷蓝雨夜与琥珀硬光，低机位实物摄影，湿润金属质感。";
+  const native = () => {
+    const Generator = CreativeThemeGenerator as unknown as new () => {
+      inputParser: { parse(text: string): { scene: string } };
+      fieldCompleter: { _inferTypeWeighted(text: string): string | null; _generateSpecialNotes(type: string, anchors: string[]): string };
+      typeResolver: { cacheEnabled: boolean };
+      llmEngine?: { generate(prompt: string): Promise<{ success: boolean; content: string }> };
+      generate(input: string): Promise<{ _originalStoryText: string; quality: unknown; tasks: [{ special_notes: string }] }>;
+      generateConfirmationSummary(result: unknown): string;
+    };
+    const generator = new Generator();
+    generator.typeResolver.cacheEnabled = false;
+    return generator;
+  };
+
+  it("uses the native nonrandom extraction with the full story, bound title and non-character default notes", async () => {
+    const generator = native(), prompts: string[] = [];
+    generator.llmEngine = { generate: async (prompt: string) => {
+      prompts.push(prompt);
+      return { success: true, content: JSON.stringify({ type: "艺术实验", theme: "模型给出的不同名称", visual_style: style }) };
+    } };
+    const view = creativeThemeInputView(generator, metadata);
+    const raw = await generator.generate.call(view, story);
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toContain(story);
+    expect(prompts[0]).not.toContain("主角（一个具体的人）");
+    expect(prompts[0]).not.toContain("必须点名可参考的影片");
+    expect(raw._originalStoryText).toBe(story);
+    expect(raw.tasks[0]).toMatchObject({ theme: title, type: "艺术实验", description });
+    expect(raw.tasks[0].special_notes).not.toContain("角色动作需流畅自然");
+    expect(raw.tasks[0].special_notes).toContain("光照需自然真实");
+    const normalized = normalizeCreativeThemeContract(raw, metadata);
+    const summary = generator.generateConfirmationSummary(normalized.result);
+    expect(summary).toContain(title);
+    expect(summary).not.toContain("罗杰·狄金斯");
+    expect(normalized.result._originalStoryText).toBe(story);
+    expect(normalized.result.quality).toEqual(raw.quality);
+    expect(generator.inputParser.parse(story).scene).toBe("C");
+    expect(generator.fieldCompleter._inferTypeWeighted(story)).toBe("运动竞技");
+    expect(generator.fieldCompleter._generateSpecialNotes("艺术实验", [])).toContain("角色动作需流畅自然");
+    expect(view.inputParser.parse("随机推荐一个创意主题").scene).toBe("C");
+  });
+
+  it("reserves the camera exception for cinematography and preserves explicit sports and unrelated projects", () => {
+    const generator = native(), view = creativeThemeInputView(generator, metadata);
+    const classify = (input: string) => view.fieldCompleter._inferTypeWeighted(input);
+    expect(classify(story)).not.toBe("运动竞技");
+    expect(classify("摄影机运动穿过浓雾，镜头运动方向向左")).not.toBe("运动竞技");
+    expect(classify("篮球运动，两个篮球在无人场地相遇。镜头运动方向向左")).toBe("运动竞技");
+    expect(classify("体育比赛，竞技冠军。画面运动方向要一致")).toBe("运动竞技");
+    expect(classify("运动员冲线")).toBe("运动竞技");
+    expect(creativeThemeInputView(generator, { ...metadata, pipelineRoute: { kind: "marketing" } })).toBe(generator);
+    expect(creativeThemeInputView(generator, { ...metadata, characters: [{ id: "A" }] })).toBe(generator);
+  });
+
+  it("isolates overlapping titles and preserves the native error flag, even after the retry", async () => {
+    const generator = native();
+    let failed = 0;
+    generator.llmEngine = { generate: async (prompt: string) => {
+      if (prompt.endsWith("临时故障")) {
+        ++failed;
+        return { success: false, content: "" };
+      }
+      return { success: true, content: JSON.stringify({ type: "运动竞技", special_notes: "仅保留车辆与雨滴。" }) };
+    } };
+    const one = creativeThemeInputView(generator, metadata);
+    const second = creativeThemeInputView(generator, { ...metadata, brief: { ...metadata.brief, title: "冲线" } });
+    const [first, other] = await Promise.all([
+      one.generate(story + "体育比赛。临时故障"),
+      second.generate("制作叙事短片《冲线》，运动竞技。车轮沿着画面运动方向行进。"),
+    ]);
+    expect(failed).toBe(2);
+    expect(first.tasks[0]).toMatchObject({ theme: title, _degraded: "llm_extract_failed" });
+    expect(other.tasks[0]).toMatchObject({ theme: "冲线", type: "运动竞技", special_notes: "仅保留车辆与雨滴。" });
+  });
+
+  it("drops only the unsupplied cinematographer reference and preserves the lighting, source and review", () => {
+    const input = { _originalStoryText: story, quality: { passed: false }, tasks: [
+      { visual_style: style, special_notes: "人物剪影与无人设定冲突，须交审核", _degraded: "failure" },
+    ] };
+    const normalized = normalizeCreativeThemeContract(input, metadata);
+    expect(normalized.result.tasks).toMatchObject([{ visual_style: "冷蓝雨夜与琥珀硬光，低机位实物摄影，湿润金属质感。",
+      special_notes: expect.stringContaining("人物剪影与无人设定冲突"), _degraded: "failure" }]);
+    expect(normalized.result.quality).toEqual({ passed: false });
+    expect(input.tasks[0]!.visual_style).toBe(style);
+    for (const field of ["customerOriginalIntent", "_originalStoryText", "requirements"]) {
+      const requested = "摄影参考罗杰·狄金斯";
+      const result = normalizeCreativeThemeContract({ ...input, ...(field === "_originalStoryText" ? { _originalStoryText: requested } : {}) },
+        { ...metadata, ...(field === "customerOriginalIntent" ? { customerOriginalIntent: requested } : {}),
+          brief: { ...metadata.brief, ...(field === "requirements" ? { requirements: requested } : {}) } });
+      expect(result.result.tasks).toMatchObject([{ visual_style: style }]);
+    }
+  });
 });

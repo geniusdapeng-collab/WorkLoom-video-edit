@@ -1,4 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it, vi } from "vitest";
 import {
   allocateShotDurations,
   durationRulesMarkdown,
@@ -133,5 +136,34 @@ describe("镜头时长规则（真机实测 4–30s）", () => {
     expect(inventory).toContain("`platform-profiles-shot-band`");
     expect(inventory).toContain("所有**在用**口径都已放宽到模型上限");
     expect(inventory).toContain("未接线口径：");
+  });
+});
+
+describe("HappyWan duration catalog", () => {
+  it("reads the actual wired model limits and leaves the default route unchanged", () => {
+    expect(loadDurationRules("happywan")).toMatchObject({ modelId: "happywan", modelMin: 2, modelMax: 45, aligned: true });
+    expect(loadDurationRules()).toMatchObject({ modelId: "doubao-seedance-2-5", modelMin: 4, modelMax: 30 });
+  });
+
+  it("requires explicit valid HappyWan bounds instead of silently borrowing legacy defaults", () => {
+    const root = mkdtempSync(join(tmpdir(), "wl-duration-catalog-"));
+    const catalog = join(root, "catalog.json");
+    const write = (durationSec: unknown) => writeFileSync(catalog, JSON.stringify({ models: [
+      { id: "happywan", limits: { durationSec } }, { id: "other" }
+    ] }));
+    try {
+      vi.stubEnv("WORKLOOM_MEDIA_CATALOG", catalog);
+      for (const limits of [undefined, { min: 2 }, { max: 45 }, { min: 0, max: 45 },
+        { min: 5, max: 4 }, { min: 2, max: 45.5 }, { min: "2", max: 45 }]) {
+        write(limits);
+        expect(() => loadModelDurationLimits("happywan")).toThrow("DURATION_CATALOG_INVALID");
+      }
+      write({ min: 3, max: 12, default: 6 });
+      expect(loadModelDurationLimits("happywan")).toEqual({ min: 3, max: 12, default: 6 });
+      expect(loadModelDurationLimits("other")).toEqual({ min: 4, max: 15, default: 5 });
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

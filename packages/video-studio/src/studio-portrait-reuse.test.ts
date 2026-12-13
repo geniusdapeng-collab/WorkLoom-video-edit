@@ -30,6 +30,7 @@ vi.mock("./vendor-requirement-entry.js", () => ({
   })
 }));
 vi.mock("./requirement-contract-bridge.js", () => ({
+  currentRequirementMetadata: () => undefined,
   assertRequirementContractBridge: () => undefined,
   installVendorRequirementContractBridge: () => () => undefined,
   withRequirementContractScope: (_metadata: unknown, operation: () => unknown) => operation()

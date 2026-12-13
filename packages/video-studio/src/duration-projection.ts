@@ -2,7 +2,7 @@
  * duration-projection.ts —— 镜头时长**单点守恒投影器**（唯一允许改时长的宿主位置）
  *
  * 背景（本仓实测问题，均有代码出处）：
- *   · 生成端 prompt 不含任何时长规则（`script-generator.js:266-278`），单镜可产出 3s 或 54s；
+ *   · 原生编剧按情节决定时长，未绑定模型能力时单镜可产出 3s 或 54s；
  *   · 总量对齐允许单镜 3–60s（`:1314-1315`），越出模型能力 4–30s；
  *   · 台词修复与运行期权重表重分配互不感知（`duration-constraint-manager.js:112-143`），
  *     实测把已修好的台词适配整体抹平（critical 0 → 2）；
@@ -15,7 +15,7 @@
  *   ① DialogueTimingCalculator 的朗读时长（含情绪语速、标点 0.3s/个、句末 0.5s/句）
  *   ② 交付闸的台词占比规则：台词秒数 ÷ MAX_DIALOGUE_RATIO(0.8)
  *      （`prompt-delivery-guard.js:117-121`：dialogueSec > duration × 0.8 即报 issue）
- *   ③ 单句极限语速：Σ(每句非标点字数) ÷ LIMIT(4.5)
+ *   ③ 单句极限语速：复算原生等分后取整的分句窗口，逐句校验 LIMIT(4.5)
  *      （`prompt-delivery-guard.js:100-115`：units / segSec > limit 即报 issue）
  */
 import { createRequire } from "node:module";
@@ -48,6 +48,7 @@ export interface ProjectionShotInput {
 export interface ProjectionEntry {
   shotId: string;
   planSeconds: number;
+  planSource: "duration" | "timing.duration" | "timing.interval";
   seconds: number;
   voiceFloorSeconds: number;
   /** 下限来自哪一条规则（诊断用） */
@@ -61,13 +62,14 @@ export type ProjectionResult =
       ok: true;
       entries: ProjectionEntry[];
       totalSeconds: number;
-      /** 投影器抬高的镜头（计划时长低于硬下限） */
+      /** 实际时长超过原计划的镜头，包括语音抬升和片长变化。 */
       raisedShotIds: string[];
     }
   | {
       ok: false;
       error: "INFEASIBLE";
-      reason: "voice-floor-exceeds-target" | "voice-floor-exceeds-model" | "capacity-below-target";
+      reason: "voice-floor-exceeds-target" | "voice-floor-exceeds-model" | "capacity-below-target"
+        | "model-floor-exceeds-target" | "dialogue-windows-infeasible";
       overloadSeconds: number;
       entries: ProjectionEntry[];
       suggestions: string[];
@@ -217,6 +219,40 @@ export function extractDialogueLines(dialogue: unknown): string[] {
 
 /* ============================ 台词硬下限 ============================ */
 
+/** Native PromptFusion splits the rendered blocks at rounded equal-time cuts. */
+function dialogueWindows(shot: ProjectionShotInput): number[] {
+  const blocks = (shot.dialogue as { blocks?: unknown[] } | undefined)?.blocks;
+  if (!Array.isArray(blocks) || blocks.length < 2) return [];
+  return blocks.map(block => {
+    const row = block as { line?: unknown; text?: unknown } | null;
+    return countVisibleUnits(String(row?.line ?? row?.text ?? ""));
+  });
+}
+
+function fitsDialogueWindows(units: number[], seconds: number): boolean {
+  if (!units.length) return true;
+  const span = seconds / units.length, limit = loadSpeechRate().LIMIT;
+  return units.every((size, index) => {
+    const window = Math.round((index + 1) * span) - Math.round(index * span);
+    return window >= 1 && size <= limit * window;
+  });
+}
+
+export function fitsFixedDialogueWindows(shot: ProjectionShotInput, seconds: number): boolean {
+  return fitsDialogueWindows(dialogueWindows(shot), seconds);
+}
+
+function firstDialogueWindow(units: number[]): number {
+  if (!units.length) return 0;
+  const longest = units.reduce((a, b) => Math.max(a, b), 0);
+  const need = Math.max(1, Math.ceil(longest / loadSpeechRate().LIMIT));
+  // Each allocated block has either floor(d/n) or ceil(d/n) seconds.
+  for (let d = Math.max(units.length, (need - 1) * units.length + 1); d < need * units.length; d++) {
+    if (fitsDialogueWindows(units, d)) return d;
+  }
+  return need * units.length;
+}
+
 export interface VoiceFloor {
   seconds: number;
   driver: ProjectionEntry["floorDriver"];
@@ -238,9 +274,11 @@ export function computeVoiceFloor(shot: ProjectionShotInput, emotionRaw?: string
   const dialogueSeconds = lines.length
     ? Math.max(0, Number(calculator.calculateDuration(shot.dialogue, RATE_KEY_TO_CALCULATOR_WORD[rateKey])) || 0)
     : 0;
-  const visibleUnits = lines.reduce((sum, line) => sum + countVisibleUnits(line), 0);
+  const windows = dialogueWindows(shot);
+  const visibleUnits = Math.max(lines.reduce((sum, line) => sum + countVisibleUnits(line), 0),
+    windows.reduce((sum, count) => sum + count, 0));
   const ratioSeconds = visibleUnits > 0 ? visibleUnits / speech.NORMAL / speech.MAX_DIALOGUE_RATIO : 0;
-  const lineLimitSeconds = visibleUnits > 0 ? visibleUnits / speech.LIMIT : 0;
+  const lineLimitSeconds = Math.max(visibleUnits / speech.LIMIT, firstDialogueWindow(windows));
   const candidates: Array<{ seconds: number; driver: ProjectionEntry["floorDriver"] }> = [
     { seconds: dialogueSeconds, driver: "dialogue-seconds" },
     { seconds: ratioSeconds, driver: "ratio-0.8" },
@@ -258,45 +296,155 @@ export function computeVoiceFloor(shot: ProjectionShotInput, emotionRaw?: string
 
 /* ============================ 守恒投影 ============================ */
 
+type Plan = Pick<ProjectionEntry, "planSeconds" | "planSource">;
+
+function positiveSeconds(value: unknown): number | undefined {
+  if (typeof value !== "number" && (typeof value !== "string" || !/^\d+(?:\.\d+)?$/.test(value.trim()))) return;
+  const seconds = Number(value);
+  return Number.isFinite(seconds) && seconds >= Number.EPSILON && seconds <= Number.MAX_SAFE_INTEGER ? seconds : undefined;
+}
+
+/** Read the authored duration before rounding. The interval also works for a zero start. */
+export function readShotPlan(shot: Pick<ProjectionShotInput, "duration" | "timing">): Plan | undefined {
+  const direct = positiveSeconds(shot.duration);
+  if (direct) return { planSeconds: direct, planSource: "duration" };
+  const nested = positiveSeconds(shot.timing?.duration);
+  if (nested) return { planSeconds: nested, planSource: "timing.duration" };
+  const start = shot.timing?.start, end = shot.timing?.end;
+  if (typeof start === "number" && start >= 0 && typeof end === "number" && end > start && positiveSeconds(end - start)) {
+    return { planSeconds: end - start, planSource: "timing.interval" };
+  }
+}
+
+function verifyShotIds(ids: string[]): void {
+  if (ids.some(id => typeof id !== "string" || !id.trim()) || new Set(ids).size !== ids.length) {
+    throw new Error("DURATION_SHOT_ID_INVALID: 镜头标识缺失或重复，无法逐镜关联");
+  }
+}
+
 /**
- * 在硬约束下求"最接近计划"的整数秒方案。
- * 硬约束：d[i] ≥ max(modelMin, voiceFloor[i])；d[i] ≤ modelMax；Σd = target。
- * 采用"先落硬下限、再用最大余数法把余量按计划缺口分配"的确定性算法（同输入必同输出）。
+ * Preserve relative pacing by solving sum(clamp(scale * plan, floor, max)) = target.
+ * The sum is continuous and monotone. Only the unbound shots change proportionally.
+ * Integer rounding uses largest remainders, splitting ties across the original sequence.
  */
+function fitPacing(entries: ProjectionEntry[], target: number, max: number): void {
+  if (entries.every(entry => Number.isInteger(entry.planSeconds) && entry.seconds <= entry.planSeconds && entry.planSeconds <= max)
+      && entries.reduce((sum, entry) => sum + entry.planSeconds, 0) === target) {
+    for (const entry of entries) entry.seconds = entry.planSeconds;
+    return;
+  }
+
+  const scaled = (entry: ProjectionEntry, factor: number) =>
+    Math.max(entry.seconds, Math.min(max, entry.planSeconds * factor));
+  let low = 0, high = 1;
+  const totalAt = (factor: number) => entries.reduce((sum, entry) => sum + scaled(entry, factor), 0);
+  while (totalAt(high) < target) {
+    low = high;
+    high *= 2;
+  }
+  for (let i = 0; i < 64; i += 1) {
+    const mid = low + (high - low) / 2;
+    if (mid === low || mid === high) break;
+    if (totalAt(mid) < target) low = mid;
+    else high = mid;
+  }
+
+  const groups = new Map<number, ProjectionEntry[]>();
+  let remaining = target;
+  for (const entry of entries) {
+    const ideal = scaled(entry, high);
+    entry.seconds = Math.floor(ideal);
+    remaining -= entry.seconds;
+    if (entry.seconds >= max) continue;
+    // Equal mathematical fractions can differ by a few ulps after scaling.
+    const fraction = Math.round((ideal - entry.seconds) * 1e10);
+    const bucket = groups.get(fraction) ?? [];
+    bucket.push(entry);
+    groups.set(fraction, bucket);
+  }
+  for (const [, bucket] of [...groups].sort(([a], [b]) => b - a)) {
+    if (remaining === 0) break;
+    const take = Math.min(remaining, bucket.length);
+    for (const [index, entry] of bucket.entries()) {
+      const before = Math.round(index * take / bucket.length);
+      const after = Math.round((index + 1) * take / bucket.length);
+      entry.seconds += after - before;
+    }
+    remaining -= take;
+  }
+  if (remaining !== 0) throw new Error("DURATION_ROUNDING_INVALID: 整数秒投影未守恒");
+}
+
+/**
+ * Rounding can shrink a middle block as the shot grows (three blocks at 13s
+ * give 4/5/4, at 14s give 5/4/5). Only for such a conflict, search the finite
+ * set of legal integer cuts, minimizing squared changes to the pacing result.
+ */
+function fitDialogueWindows(entries: ProjectionEntry[], shots: ProjectionShotInput[], target: number, min: number, max: number): boolean {
+  const windows = shots.map(dialogueWindows);
+  if (entries.every((entry, i) => fitsDialogueWindows(windows[i]!, entry.seconds))) return true;
+  const suffix = [0];
+  for (let i = entries.length - 1; i >= 0; i--) {
+    suffix.push(suffix.at(-1)! + Math.max(min, entries[i]!.voiceFloorSeconds));
+  }
+  let states = new Map([[0, { cost: 0, values: [] as number[] }]]);
+  for (const [i, entry] of entries.entries()) {
+    const next = new Map<number, { cost: number; values: number[] }>();
+    for (const [spent, state] of states) {
+      const rest = entries.length - i - 1;
+      const lo = Math.max(min, entry.voiceFloorSeconds, target - spent - rest * max);
+      const hi = Math.min(max, target - spent - suffix[rest]!);
+      for (let d = lo; d <= hi; d++) {
+        if (!fitsDialogueWindows(windows[i]!, d)) continue;
+        const cost = state.cost + (d - entry.seconds) ** 2;
+        if ((next.get(spent + d)?.cost ?? Infinity) <= cost) continue;
+        next.set(spent + d, { cost, values: [...state.values, d] });
+      }
+    }
+    states = next;
+  }
+  const solution = states.get(target);
+  if (!solution) return false;
+  entries.forEach((entry, i) => { entry.seconds = solution.values[i]!; });
+  return true;
+}
+
+/** Integer seconds with d[i] ≥ max(modelMin, voiceFloor[i]), d[i] ≤ modelMax and Σd = target. */
 export function projectShotDurations(shots: ProjectionShotInput[], options: ProjectionOptions): ProjectionResult {
   const min = Number(options.minSeconds ?? 4);
   const max = Number(options.maxSeconds ?? 30);
   const target = Math.round(Number(options.targetSeconds));
-  if (!Number.isFinite(target) || target <= 0) {
+  if (!Number.isSafeInteger(target) || target <= 0) {
     throw new TypeError(`[duration-projection] targetSeconds 必须为正数，收到 ${options.targetSeconds}`);
   }
-  if (min > max) throw new TypeError(`[duration-projection] min(${min}) > max(${max})`);
-  if (shots.length === 0) {
-    return { ok: true, entries: [], totalSeconds: 0, raisedShotIds: [] };
+  if (!Number.isSafeInteger(min) || min <= 0 || !Number.isSafeInteger(max) || min > max) {
+    throw new TypeError(`[duration-projection] 非法整数秒范围 [${min}, ${max}]`);
   }
-
-  const floors = shots.map((shot) => {
+  verifyShotIds(shots.map(shot => shot.shotId));
+  const entries: ProjectionEntry[] = shots.map(shot => {
+    const plan = readShotPlan(shot);
+    if (!plan) throw new Error(`DURATION_PLAN_MISSING: ${shot.shotId} 缺少可验证的计划时长或起止区间`);
     const floor = computeVoiceFloor(shot, shot.emotion ?? shot.mood);
-    const plan = Math.round(Number(shot.duration ?? shot.timing?.duration ?? floor.seconds) || 0);
-    const bound = options.enforceVoiceFloor === false ? Math.max(plan, 0) : floor.seconds;
-    return { shot, floor, lower: Math.max(min, options.enforceVoiceFloor === false ? Math.min(max, bound) : bound) };
-  });
-  const lowerSum = floors.reduce((sum, f) => sum + f.lower, 0);
-  const capacity = shots.length * max;
-
-  const entries: ProjectionEntry[] = floors.map(({ shot, floor, lower }) => {
-    const plan = Math.round(Number(shot.duration ?? shot.timing?.duration ?? lower) || lower);
     return {
       shotId: shot.shotId,
-      planSeconds: plan,
-      seconds: lower,
+      ...plan,
+      seconds: options.enforceVoiceFloor === false ? min : Math.max(min, floor.seconds),
       voiceFloorSeconds: floor.seconds,
       floorDriver: floor.driver,
       raised: false,
       lowered: false,
     };
   });
+  const lowerSum = entries.reduce((sum, entry) => sum + entry.seconds, 0);
+  const capacity = shots.length * max;
 
+  if (entries.length * min > target) {
+    return {
+      ok: false, error: "INFEASIBLE", reason: "model-floor-exceeds-target",
+      overloadSeconds: entries.length * min - target, entries,
+      suggestions: [`${entries.length} 镜 × 模型下限 ${min}s > 目标 ${target}s，请重新规划镜数或片长`],
+    };
+  }
   const oversizedVoices = entries.filter((entry) => options.enforceVoiceFloor !== false && entry.voiceFloorSeconds > max);
   if (oversizedVoices.length > 0) {
     return {
@@ -340,43 +488,12 @@ export function projectShotDurations(shots: ProjectionShotInput[], options: Proj
     };
   }
 
-  let remaining = target - lowerSum;
-  // 按"计划缺口"分配余量；缺口为 0 的镜头进入等权补充轮次
-  const order = entries
-    .map((entry, index) => ({ entry, index }))
-    .sort((a, b) => {
-      const gapA = Math.max(0, a.entry.planSeconds - a.entry.seconds);
-      const gapB = Math.max(0, b.entry.planSeconds - b.entry.seconds);
-      if (gapB !== gapA) return gapB - gapA;
-      return a.entry.shotId.localeCompare(b.entry.shotId);
-    });
-
-  let guard = 0;
-  while (remaining > 0 && guard < shots.length * (max + 2)) {
-    guard += 1;
-    let moved = false;
-    for (const { entry } of order) {
-      if (remaining <= 0) break;
-      const room = max - entry.seconds;
-      if (room <= 0) continue;
-      const gap = Math.max(0, entry.planSeconds - entry.seconds);
-      const step = gap > 0 ? Math.min(gap, room, remaining) : Math.min(1, room, remaining);
-      if (step <= 0) continue;
-      entry.seconds += step;
-      remaining -= step;
-      moved = true;
-    }
-    if (!moved) break;
-  }
-
-  if (remaining > 0) {
+  fitPacing(entries, target, max);
+  if (options.enforceVoiceFloor !== false && !fitDialogueWindows(entries, shots, target, min, max)) {
     return {
-      ok: false,
-      error: "INFEASIBLE",
-      reason: "capacity-below-target",
-      overloadSeconds: remaining,
-      entries,
-      suggestions: [`余量 ${remaining}s 无法在 [${min}, ${max}] 区间内分配，请调整目标或镜头数`],
+      ok: false, error: "INFEASIBLE", reason: "dialogue-windows-infeasible",
+      overloadSeconds: 0, entries,
+      suggestions: ["台词分句窗口与目标时长冲突，请重新安排镜头和台词节奏"],
     };
   }
 
@@ -400,15 +517,19 @@ export function applyProjectedDurations<T extends { shotId?: string; duration?: 
   shots: T[],
   entries: ProjectionEntry[]
 ): T[] {
+  verifyShotIds(entries.map(entry => entry.shotId));
+  verifyShotIds(shots.map((shot, index) => String(shot.shotId ?? index)));
+  if (entries.length !== shots.length) throw new Error("DURATION_SHOT_ID_INVALID: 镜头与投影条数不一致");
   const byId = new Map(entries.map((entry) => [entry.shotId, entry]));
   let cursor = 0;
   return shots.map((shot, index) => {
     const entry = byId.get(String(shot.shotId ?? index));
-    const seconds = Math.round(Number(entry?.seconds ?? shot.timing?.duration ?? shot.duration ?? 0));
+    if (!entry) throw new Error("DURATION_SHOT_ID_INVALID: 逐镜时长与来源标识不匹配");
+    const seconds = entry.seconds;
     const next = {
       ...shot,
       duration: seconds,
-      timing: { start: cursor, duration: seconds, end: cursor + seconds },
+      timing: { ...shot.timing, start: cursor, duration: seconds, end: cursor + seconds },
     } as T;
     cursor += seconds;
     return next;

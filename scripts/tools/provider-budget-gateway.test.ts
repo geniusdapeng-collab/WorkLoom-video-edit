@@ -42,11 +42,13 @@ function location() {
   return join(dir, "journal.jsonl");
 }
 
-async function gate(fetchImpl: typeof fetch, options: { journalPath?: string; scope?: unknown; port?: number; now?: () => number; task?: string; profile?: string } = {}) {
+async function gate(fetchImpl: typeof fetch, options: { journalPath?: string; scope?: unknown; port?: number; now?: () => number; task?: string; profile?: string;
+  approvedMicroCny?: unknown; textOnly?: boolean } = {}) {
   const journalPath = options.journalPath ?? location();
   const server = await startProviderBudgetGateway({
     task: options.task ?? TASK, port: options.port ?? 0, journalPath, clientToken: CLIENT,
-    deepSeekApiKey: DEEPSEEK, arkApiKey: ARK, fetchImpl, scope: options.scope, now: options.now, profile: options.profile,
+    deepSeekApiKey: DEEPSEEK, arkApiKey: options.textOnly ? undefined : ARK, fetchImpl, scope: options.scope,
+    now: options.now, profile: options.profile, approvedMicroCny: options.approvedMicroCny,
   });
   close.push(() => server.close());
   return { server, journalPath };
@@ -126,6 +128,140 @@ const deferred = () => {
 };
 
 describe("task-local provider budget gateway", () => {
+  const textScope = { video: { seconds: 30, ratio: "16:9", resolution: "480p" } };
+  const fullHold = (1_048_576 - 393_216) * 2 + 393_216 * 8;
+
+  it.each(["case", "workflow", "workflow-v2"])("enforces the approved cumulative ceiling across concurrent and settled calls in %s", async (profile) => {
+    const approvedMicroCny = fullHold * 2;
+    const first = deferred();
+    const release = deferred();
+    const upstream = vi.fn(async () => {
+      if (upstream.mock.calls.length === 1) {
+        first.release();
+        await release.promise;
+      }
+      return llmResponse();
+    });
+    const { server, journalPath } = await gate(upstream, { profile, scope: videoScope, approvedMicroCny });
+    const pending = call(server, DEEPSEEK_CHAT_PATH, llm("in flight"));
+    try {
+      await first.promise;
+      expect((await call(server, "/budget/status")).data).toMatchObject({ approvedMicroCny,
+        reserved: { calls: 1, microCny: fullHold }, remainingMicroCny: fullHold });
+      expect((await call(server, DEEPSEEK_CHAT_PATH, llm("fits exactly"))).status).toBe(200);
+      const before = readFileSync(journalPath, "utf8");
+      const blocked = await call(server, DEEPSEEK_CHAT_PATH, llm("over the limit"));
+      expect(blocked.status).toBe(429);
+      expect(code(blocked)).toBe("BUDGET_CNY_EXCEEDED");
+      expect(readFileSync(journalPath, "utf8")).toBe(before);
+      expect(upstream).toHaveBeenCalledTimes(2);
+    } finally {
+      release.release();
+      await pending;
+    }
+    expect((await call(server, DEEPSEEK_CHAT_PATH, llm("now released"))).status).toBe(200);
+  });
+
+  it("rejects malformed, empty and unsafe approval values without opening a relay", async () => {
+    const upstream = vi.fn(async () => llmResponse());
+    for (const approvedMicroCny of ["", " ", "0", 0, null, "-1", 1.5, "1e7", "1.0", "100 ", "9007199254740992"]) {
+      await expect(gate(upstream, { approvedMicroCny })).rejects.toThrow("BUDGET_APPROVED_CNY_INVALID");
+    }
+    expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it("runs a text-only 480p scope and refuses image, video and readback before contacting any other provider", async () => {
+    const upstream = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      expect(new URL(String(url)).origin).toBe("https://api.deepseek.com");
+      expect(init?.headers).toMatchObject({ authorization: `Bearer ${DEEPSEEK}` });
+      return String(url).endsWith(responsesPath) ? Response.json(responsesBody()) : llmResponse();
+    });
+    const options = { profile: "workflow-v2", scope: textScope, approvedMicroCny: "11000000" };
+    await expect(gate(upstream, options)).rejects.toThrow("BUDGET_SCOPE_INVALID");
+    const { server } = await gate(upstream, { ...options, textOnly: true });
+    expect((await call(server, "/budget/status")).data).toMatchObject({ approvedMicroCny: 11_000_000,
+      phaseRelays: { llm: { configured: true }, image: { configured: false }, video: { configured: false } } });
+    expect((await call(server, DEEPSEEK_CHAT_PATH, llm())).status).toBe(200);
+    expect((await call(server, responsesPath, strictRisk())).status).toBe(200);
+    expect(code(await call(server, ARK_IMAGE_PATH, image()))).toBe("BUDGET_MEDIA_DISABLED");
+    expect(code(await call(server, ARK_VIDEO_PATH, video()))).toBe("BUDGET_MEDIA_DISABLED");
+    expect(code(await call(server, `${ARK_VIDEO_PATH}/any-task`))).toBe("BUDGET_MEDIA_DISABLED");
+    expect((await call(server, "/budget/status")).data).toMatchObject({ usage: { imageCalls: 0, videoCalls: 0, llmCalls: 2 } });
+    expect(upstream).toHaveBeenCalledTimes(2);
+  });
+
+  it("binds the approval and enabled providers on recovery and accounts for outstanding media in workflow-v2", async () => {
+    const upstream = vi.fn(async () => Response.json({ id: "accepted-shot" }));
+    const options = { profile: "workflow-v2", scope: videoScope, approvedMicroCny: 37_422_000 + fullHold - 1 };
+    const first = await gate(upstream, options);
+    expect((await call(first.server, ARK_VIDEO_PATH, video())).status).toBe(200);
+    await first.server.close();
+    const restart = { ...options, journalPath: first.journalPath, port: first.server.port };
+    for (const patch of [{ approvedMicroCny: undefined }, { approvedMicroCny: options.approvedMicroCny + 1 }, { textOnly: true }]) {
+      await expect(gate(upstream, { ...restart, ...patch })).rejects.toThrow("BUDGET_JOURNAL_SCOPE_MISMATCH");
+    }
+    const { server } = await gate(upstream, restart);
+    expect(code(await call(server, responsesPath, strictRisk()))).toBe("BUDGET_CNY_EXCEEDED");
+    expect(code(await call(server, DEEPSEEK_CHAT_PATH, llm()))).toBe("BUDGET_CNY_EXCEEDED");
+    expect(upstream).toHaveBeenCalledTimes(1);
+  });
+
+  it("settles verified cache hits at peak Flash rates rounded up, and freezes conflicting usage", async () => {
+    const upstream = vi.fn(async (url: string | URL | Request) => String(url).endsWith(responsesPath)
+      ? Response.json({ ...responsesBody(), usage: { ...responsesBody().usage, input_tokens_details: { cached_tokens: 26 } } })
+      : Response.json({ model: DEEPSEEK_MODEL, choices: [{}], usage: { prompt_tokens: 32, completion_tokens: 1,
+        total_tokens: 33, prompt_cache_hit_tokens: 25, prompt_cache_miss_tokens: upstream.mock.calls.length === 1 ? 7 : 8 } }));
+    const options = { profile: "workflow-v2", scope: videoScope, approvedMicroCny: fullHold + 193 };
+    const first = await gate(upstream, options);
+    expect((await call(first.server, DEEPSEEK_CHAT_PATH, llm("hit"))).status).toBe(200);
+    expect((await call(first.server, responsesPath, strictRisk())).status).toBe(200);
+    await first.server.close();
+    const { server } = await gate(upstream, { ...options, journalPath: first.journalPath, port: first.server.port });
+    expect((await call(server, "/budget/status")).data).toMatchObject({ consumed: { microCny: 23 + 170 }, remainingMicroCny: fullHold });
+    expect(code(await call(server, DEEPSEEK_CHAT_PATH, llm("bad usage")))).toBe("BUDGET_OUTCOME_UNKNOWN");
+    expect((await call(server, "/budget/status")).data).toMatchObject({ state: "frozen", reserved: { microCny: fullHold } });
+  });
+
+  it("refuses a missing or modified active journal before dispatch", async () => {
+    const upstream = vi.fn(async () => llmResponse());
+    for (const remove of [true, false]) {
+      const { server, journalPath } = await gate(upstream, { approvedMicroCny: fullHold });
+      if (remove) rmSync(journalPath);
+      else writeFileSync(journalPath, "");
+      expect(code(await call(server, DEEPSEEK_CHAT_PATH, llm()))).toBe("BUDGET_JOURNAL_WRITE_FAILED");
+      expect((await call(server, "/budget/status")).data.state).toBe("frozen");
+    }
+    expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it("rejects an unbound request hash, incorrect reserve or invalid media charge on capped replay", async () => {
+    const upstream = vi.fn(async () => imageResponse());
+    const options = { profile: "workflow", scope: videoScope, approvedMicroCny: 600_000 };
+    const { server, journalPath } = await gate(upstream, options);
+    expect((await call(server, ARK_IMAGE_PATH, image())).status).toBe(200);
+    await server.close();
+    const restart = { ...options, port: server.port, journalPath };
+    const journal = readFileSync(journalPath, "utf8");
+    for (const [prior, replacement] of [[digest(JSON.stringify(image())), digest("different-wire")],
+      ['"microCny":600000', '"microCny":1'], ['"microCny":300000', '"microCny":0']] as const) {
+      const changed = journal.replace(prior, replacement);
+      expect(changed).not.toBe(journal);
+      writeFileSync(journalPath, changed);
+      await expect(gate(upstream, restart)).rejects.toThrow("BUDGET_JOURNAL_INVALID");
+    }
+    expect(upstream).toHaveBeenCalledTimes(1);
+  });
+
+  it("pins text-only recovery even without an explicit monetary ceiling", async () => {
+    const upstream = vi.fn(async () => llmResponse());
+    const { server, journalPath } = await gate(upstream, { textOnly: true });
+    const status = (await call(server, "/budget/status")).data;
+    expect(status).toMatchObject({ textOnly: true, approvedMicroCny: null, remainingMicroCny: null });
+    await server.close();
+    await expect(gate(upstream, { port: server.port, journalPath })).rejects.toThrow("BUDGET_JOURNAL_SCOPE_MISMATCH");
+    expect(upstream).not.toHaveBeenCalled();
+  });
+
   it("accepts the actual Edit adapter wire formats through the localhost entry point", async () => {
     const calls: Array<{ method: string | undefined; path: string; body?: string }> = [];
     const upstream = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {

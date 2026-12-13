@@ -55,6 +55,8 @@ export interface ModelPricing {
   unit: "second" | "image" | "request";
   /** 单价（USD）；null = 供应商未公开/未核价 → 预估缺失，UI 与闸门按"未核价"处理 */
   usd: number | null;
+  /** 原生人民币单价。与美元单价互斥。 */
+  cny?: number;
   /** 促销价标记（价目随促销波动，UI 提示"促销价"） */
   promo?: boolean;
   /** 核价日期（ISO 日期）；超过 30 天 UI 标"价格待核" */

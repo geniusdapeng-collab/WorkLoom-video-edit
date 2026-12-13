@@ -302,7 +302,7 @@ describe("authorized title-card applicability and frozen delivery", () => {
     expect(compiled.contract.request.parameters).toMatchObject({ aspect_ratio: "9:16", resolution: "1080p", fps: 30, format: "mp4" });
     expect(compilePromptShot({ ...source, fields: compiled.fieldValues }, options).contract.fieldsSha256)
       .toBe(compiled.contract.fieldsSha256);
-    expect(source.fields.constraint).toBe("9:16画幅，4K分辨率，24fps，MP4格式");
+    expect(source.fields?.constraint).toBe("9:16画幅，4K分辨率，24fps，MP4格式");
     const ambiguous = shot({ fields: { ...contentFields, constraint: `${source.fields.constraint}；用其他播放速度。` } });
     expect(compilePromptShot(ambiguous, { ...options, applyFrozenDelivery: true }).hardErrors)
       .toContainEqual(expect.objectContaining({ code: "HARD_CONSTRAINT_FPS_CONFLICT" }));
@@ -337,5 +337,50 @@ describe("authorized title-card applicability and frozen delivery", () => {
     expect(recompiled.contract).toEqual(compiled.contract);
     const authoredAnnotation = `${authorAudio}；${partial}机械设备的报警节奏。`;
     expect(compilePromptShot(withAudio(authoredAnnotation), options).request.technical.audio).toBe(authoredAnnotation);
+  });
+});
+
+describe("HappyWan narrative native defaults", () => {
+  const wan = { ...options, assets: [], titleCard: false,
+    model: { ...model, provider: "happywan", providerModel: "happywan", modelId: "happywan",
+      modes: ["t2v"], cameraFixedSupported: false, resolutions: ["480p"], maxReferenceImages: 0 },
+    delivery: { ...options.delivery, aspectRatio: "16:9", resolution: "480p", fps: 24 } };
+  const native = (portraits: string, character = "本镜无人类角色出场，仅有红色浮标。", constraint = "16:9画幅，4K分辨率，24fps，MP4格式") =>
+    shot({ portraits, fields: { ...contentFields, portraits, character, constraint } });
+  it.each(["无角色出场，不适用", "无角色出场，不适用。", "无角色出场，不适用，无定妆照路径。", "无角色出场，无定妆照。", "无人物出场，本字段不适用"])("uses exact negative portrait declaration %s", marker => {
+    const source = native(marker);
+    const compiled = compilePromptShot(source, wan);
+    expect(compiled.hardErrors).toEqual([]);
+    expect(compiled.fieldValues.portraits).toBe("NONE");
+    expect(compiled.fieldValues.constraint).toBe("16:9画幅，480p分辨率，24fps，MP4格式");
+    expect(compilePromptShot({ ...source, fields: compiled.fieldValues }, wan).contract).toEqual(compiled.contract);
+    expect(source.fields?.constraint).toContain("4K");
+  });
+  it.each([
+    ["9:16画幅，4K分辨率，24fps，MP4格式", "HARD_CONSTRAINT_ASPECT_CONFLICT"],
+    ["16:9画幅，1920×1080，24fps，MP4格式", "HARD_CONSTRAINT_RESOLUTION_CONFLICT"],
+    ["16:9画幅，1440p，24fps，MP4格式", "HARD_CONSTRAINT_RESOLUTION_CONFLICT"],
+    ["16:9画幅，480p，30fps，MP4格式", "HARD_CONSTRAINT_FPS_CONFLICT"],
+  ])("preserves an explicit technical mismatch %s", (constraint, code) => {
+    expect(compilePromptShot(native("无角色出场，不适用", undefined, constraint), wan).hardErrors)
+      .toContainEqual(expect.objectContaining({ code }));
+  });
+  it.each([["1:1","640x640"],["9:16","480×854"],["16:9","854x480"]])("uses the catalog canvas at %s", (aspectRatio, canvas) => {
+    const profile = { ...wan, delivery: { ...wan.delivery, aspectRatio }, model: { ...wan.model, aspectRatios: [aspectRatio] } };
+    expect(compilePromptShot(native("无角色出场，不适用", undefined, `${aspectRatio}画幅，${canvas}，24fps`), profile).hardErrors).toEqual([]);
+  });
+  it("does not project other models onto the native profile", () => {
+    const result = compilePromptShot(native("无角色出场，不适用"), { ...wan, model: { ...wan.model, modelId: "other" } });
+    expect(result.hardErrors).toContainEqual(expect.objectContaining({ code: "HARD_ASSET_MISSING" }));
+    expect(result.fieldValues.constraint).toContain("4K");
+  });
+  it("does not ignore an authored 4K requirement, a conflicting character or an actual portrait", () => {
+    expect(compilePromptShot(native("无角色出场，不适用", undefined, "必须交付4K分辨率，24fps"), wan).hardErrors)
+      .toContainEqual(expect.objectContaining({code:"HARD_CONSTRAINT_RESOLUTION_CONFLICT"}));
+    for (const row of [native("/characters/character/portrait_v1.png"), native("无角色出场，不适用，image://characters/a"), native("无角色出场，不适用", "林夏推门走进来")]) {
+      expect(compilePromptShot(row, wan).hardErrors).toContainEqual(expect.objectContaining({code:"HARD_ASSET_MISSING"}));
+    }
+    expect(compilePromptShot(native("无角色出场，不适用"), { ...wan, assets }).hardErrors)
+      .toContainEqual(expect.objectContaining({code:"HARD_ASSET_NOTA_AMBIGUOUS"}));
   });
 });

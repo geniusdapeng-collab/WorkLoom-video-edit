@@ -23,9 +23,10 @@ import { createHash } from "node:crypto";
 import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import {
-  inferEditIntent, planAutoCaptions, planAutoRhythm, assertRhythmStory, type IntentAnalysisDoc, type RhythmStory, type RhythmAnalysis, type EditTimeline,
+  inferEditIntent, planAutoCaptions, planAutoRhythm, planAutoTimeline, assertRhythmStory, type IntentAnalysisDoc, type RhythmStory, type RhythmAnalysis, type EditTimeline,
 } from "../../packages/video-studio/src/edit/index.js";
 
+import type { EditReview } from "./lib/edit-film-review.mts";
 import { prepareRhythmMusic, rhythmMusicLibraryRoots, assertRhythmOutputOutsideMusicLibraries, assertRhythmFreshWorkspace, claimRhythmWorkspace } from "./lib/edit-rhythm-media.mts";
 
 const REPO_ROOT = resolve(import.meta.dirname ?? process.cwd(), "../..");
@@ -61,10 +62,10 @@ function runTool(script: string, args: string[]): { stdout: string; stderr: stri
 /** 从执行器 `--json` 输出里取最后一个 JSON 对象（用于把关键结论写进总回执） */
 function lastJson(stdout: string): unknown {
   const start = stdout.lastIndexOf("\n{");
-  if (start < 0) return null;
   try {
-    return JSON.parse(stdout.slice(start + 1));
-  } catch {
+    return JSON.parse(stdout.slice(start + 1).trim());
+  } catch (error) {
+    console.warn(`⚠ 无法解析后期摘要，${error instanceof Error ? error.message : String(error)}`);
     return null;
   }
 }
@@ -154,8 +155,9 @@ async function main(): Promise<void> {
   step({ step: "intent", ok: true, outputs: [intentPath], summary: { platform: intent.platform, durationBand: intent.durationBand, pacing: intent.pacingProfile, topics: intent.topicCandidates.map((topic) => topic.title) } });
 
   // ③ 自动排片
-  const targetSeconds = arg("--duration")
-    ? Number(arg("--duration"))
+  const storyBand = story.rhythm?.durationBand;
+  let targetSeconds = arg("--duration") ? Number(arg("--duration"))
+    : storyBand ? (storyBand.minSeconds + storyBand.maxSeconds) / 2
     : Math.round((intent.durationBand.minSeconds + intent.durationBand.maxSeconds) / 2);
   const sources = await Promise.all(inputs.map(async (input, index) => {
     const analysis = analyses[index]!;
@@ -171,12 +173,7 @@ async function main(): Promise<void> {
     };
   }));
   story.rhythm ??= {};
-  story.rhythm.durationBand ??= arg("--duration")
-    ? { minSeconds: targetSeconds * 0.95, maxSeconds: targetSeconds * 1.05 }
-    : intent.durationBand;
-  const music = await prepareRhythmMusic({ story, timeline: { target: { durationSeconds: targetSeconds, durationBand: story.rhythm.durationBand }, audioDesign: { originalAudioPolicy: "keep", bgm: { needed: !flag("--no-bgm") } } } as EditTimeline,
-    outDir: join(workDir, "rhythm"), ffmpeg: process.env.WL_FFMPEG ?? "ffmpeg", ffprobe: process.env.WL_FFPROBE ?? "ffprobe" });
-  const plan = planAutoRhythm({
+  const planInput = {
     sources,
     timelineId: `auto-${Date.now().toString(36)}`,
     filmId: arg("--title") || null,
@@ -187,7 +184,25 @@ async function main(): Promise<void> {
       platform: intent.platform,
     },
     pacing: intent.pacingProfile,
-  }, { story, analyses: analyses as RhythmAnalysis[], bgmNeeded: !flag("--no-bgm"), ...(music ? { music } : {}) });
+  };
+  // An inferred platform minimum can exceed the entire usable draft of a short home video.
+  // Only adapt an unrequested natural rough cut. Explicit story bands and durations are binding.
+  if (!arg("--duration") && !storyBand && (!story.rhythm.mode || ["natural", "auto"].includes(story.rhythm.mode))
+    && !story.rhythm.opening && !story.rhythm.ending) {
+    const capacity = planAutoTimeline(planInput).plannedSeconds;
+    if (capacity > 0 && capacity < intent.durationBand.minSeconds) {
+      targetSeconds = capacity;
+      planInput.target.durationSeconds = capacity;
+      story.rhythm.durationBand = { minSeconds: capacity, maxSeconds: capacity };
+      step({ step: "duration-fit", ok: true, outputs: [], summary: { capacity, reason: "平台建议下限超过可用素材，按原速试剪" } });
+    }
+  }
+  story.rhythm.durationBand ??= arg("--duration")
+    ? { minSeconds: targetSeconds * 0.95, maxSeconds: targetSeconds * 1.05 }
+    : { minSeconds: intent.durationBand.minSeconds, maxSeconds: intent.durationBand.maxSeconds };
+  const music = await prepareRhythmMusic({ story, timeline: { target: { durationSeconds: targetSeconds, durationBand: story.rhythm.durationBand }, audioDesign: { originalAudioPolicy: "keep", bgm: { needed: !flag("--no-bgm") } } } as EditTimeline,
+    outDir: join(workDir, "rhythm"), ffmpeg: process.env.WL_FFMPEG ?? "ffmpeg", ffprobe: process.env.WL_FFPROBE ?? "ffprobe" });
+  const plan = planAutoRhythm(planInput, { story, analyses: analyses as RhythmAnalysis[], bgmNeeded: !flag("--no-bgm"), ...(music ? { music } : {}) });
   if (plan.timeline.segments.length === 0) throw new Error("自动排片没有选出任何镜头：检查素材是否可解码、是否有 ≥1s 的镜头");
   const timelinePath = join(outDir, "auto.timeline.json");
   const planPath = join(outDir, "auto-plan.json");
@@ -227,6 +242,7 @@ async function main(): Promise<void> {
 
   // ⑦ 正式后期（调色/字幕/配乐/封面/多变体；可跳过）
   let deliveryDir: string | null = null;
+  let review: EditReview | null = null;
   if (!flag("--skip-post")) {
     deliveryDir = join(outDir, "delivery");
     const variants = arg("--variants", "warm-story,clean-tech");
@@ -249,16 +265,20 @@ async function main(): Promise<void> {
       coverAtSource?: unknown;
       segmentColor?: unknown;
       bgmPlacement?: unknown;
+      review?: EditReview;
     } | null;
+    review = postSummary?.review ?? { path: null, items: [], warnings: ["后期未返回逐镜验片回执"] };
+    for (const warning of review.warnings) console.warn(`⚠ ${warning}`);
     step({
       step: "post",
       ok: true,
-      outputs: [deliveryDir, join(deliveryDir, "delivery-manifest.json")],
+      outputs: [deliveryDir, join(deliveryDir, "delivery-manifest.json"), ...review.items.map(item => item.path)],
       summary: postSummary
         ? {
           coverAtSource: postSummary.coverAtSource ?? null,
           segmentColor: postSummary.segmentColor ?? null,
           bgmPlacement: postSummary.bgmPlacement ?? null,
+          review,
         }
         : null,
     });
@@ -268,7 +288,7 @@ async function main(): Promise<void> {
     schema: "workloom.video-edit/auto-receipt/v1",
     inputs,
     outDir,
-    target: { platform: intent.platform, durationBand: intent.durationBand, pacing: intent.pacingProfile, requestedSeconds: targetSeconds },
+    target: { platform: intent.platform, durationBand: plan.timeline.rhythmDirection.durationBand, pacing: intent.pacingProfile, requestedSeconds: targetSeconds },
     plan: {
       segments: plan.timeline.segments.length,
       plannedSeconds: plan.plannedSeconds,
@@ -279,6 +299,7 @@ async function main(): Promise<void> {
     subtitle: { cues: captionPlan.cues, silentSegments: captionPlan.gaps, report: subtitleReportPath },
     roughcut: roughcutPath,
     deliveryDir,
+    review,
     steps,
     notes: [
       "自动粗剪不含镜头理解/创意评审：要更懂内容的版本，请先跑 understand/highlight/creative 再用 edit:post 出片",
@@ -296,6 +317,7 @@ async function main(): Promise<void> {
     console.log(`  平台「${intent.platform}」· 节奏 ${intent.pacingProfile} · 字幕 ${captionPlan.cues} 条（${captionPlan.gaps.length} 段无语音留空）`);
     if (roughcutPath) console.log(`  粗剪：${roughcutPath}`);
     if (deliveryDir) console.log(`  交付包：${deliveryDir}（含多变体/封面/调色/配乐/软字幕轨）`);
+    for (const item of review?.items ?? []) console.log(`  逐镜验片（${item.scope}） ${item.path}`);
     for (const note of plan.notes) console.log(`  · ${note}`);
     console.log(`  回执：${receiptPath}`);
   }

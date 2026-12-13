@@ -20,7 +20,7 @@ import { renderSha256, supportsCompiledRequest } from "./gen/compiled-request.js
 import { downloadToMediaStore, registerRenderedClip } from "./gen/ingest.js";
 import { scopedQuery } from "./gen/db.js";
 import { findModelByProviderModel } from "./gen/catalog.js";
-import { recordRenderCost, usdCnyRate } from "./gen/cost.js";
+import { estimateCost, recordRenderCost, usdCnyRate } from "./gen/cost.js";
 import { classifyProviderError, logStageOutcome, type ArchiveStore, type StageLedgerWriter } from "@hyperreality/video-studio";
 import { makeStageArchive } from "./archive-host.js";
 
@@ -358,8 +358,11 @@ export async function pollRenderJobs(
         const actualUnits = result.actualUnits ?? null;
         let actualUsd: number | null = recovering && job.actual_usd !== null ? Number(job.actual_usd) : null;
         let actualCny: number | null = recovering && job.actual_cny !== null ? Number(job.actual_cny) : null;
-        let pricingMode: "catalog" | "unknown" = actualUsd === null ? "unknown" : "catalog";
-        if (!recovering && done && catalogModel?.pricing?.usd != null && actualUnits !== null) {
+        let pricingMode: "catalog" | "unknown" = actualCny === null ? "unknown" : "catalog";
+        if (!recovering && done && catalogModel?.pricing?.cny != null && actualUnits !== null) {
+          actualCny = estimateCost(catalogModel, { seconds: actualUnits }).cny;
+          pricingMode = "catalog";
+        } else if (!recovering && done && catalogModel?.pricing?.usd != null && actualUnits !== null) {
           actualUsd = Math.round(catalogModel.pricing.usd * actualUnits * 10000) / 10000;
           actualCny = Math.round(actualUsd * usdCnyRate() * 100) / 100;
           pricingMode = "catalog";

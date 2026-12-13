@@ -25,7 +25,7 @@
  */
 import { createHash } from "node:crypto";
 import { createReadStream, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import {
   analysisFromTranscriptDoc, applyTalkSelection, buildTalkCaptionDoc, buildTalkTimeline, computeTalkStats, planTalkCut,
   talkCuesToSrt, validateEditTimeline, validateTalkCut, type TalkCutPlan, type TalkEmotionDoc,
@@ -60,11 +60,12 @@ async function main(): Promise<void> {
   const outDir = abs(outDirArg);
   mkdirSync(outDir, { recursive: true });
 
-  const transcript = JSON.parse(readFileSync(transcriptFile, "utf8")) as TalkTranscriptDoc;
+  const raw = readFileSync(transcriptFile, "utf8");
+  const transcript = JSON.parse(raw) as TalkTranscriptDoc;
   if (transcript.schemaVersion !== "workloom.video-edit/talk-transcript/v1") {
     throw new Error(`逐字稿契约版本不符：${String(transcript.schemaVersion)}`);
   }
-  const emotion = JSON.parse(readFileSync(emotionFile, "utf8")) as TalkEmotionDoc;
+  const emotion = JSON.parse(readFileSync(emotionFile, "utf8")) as TalkEmotionDoc & { source?: { transcriptSha256?: string } };
   if (emotion.schemaVersion !== "workloom.video-edit/talk-emotion/v1") {
     throw new Error(`情绪画像契约版本不符：${String(emotion.schemaVersion)}`);
   }
@@ -73,13 +74,20 @@ async function main(): Promise<void> {
    * 用错稿/错情绪（例如上一次录制的 emotion.json）会让峰值保护窗落在不相干的句子上，
    * 这是"看不出报错、成片全歪"的静默事故。
    */
-  const emotionSentenceIds = new Set(emotion.curve.map((point) => point.sentenceId));
-  const missingEmotion = transcript.sentences.filter((sentence) => !emotionSentenceIds.has(sentence.id)).map((sentence) => sentence.id);
-  if (missingEmotion.length > 0) {
-    throw new Error(
-      `情绪画像与逐字稿不是同一批句子：${missingEmotion.slice(0, 5).join("、")}${missingEmotion.length > 5 ? ` 等 ${missingEmotion.length} 句` : ""} 缺情绪曲线。`
-      + "请用同一份 talk.transcript.json 重跑 pnpm edit:talk-emotion。",
-    );
+  const ms = (time: number) => Math.round(time * 1000);
+  const starts = new Map(transcript.sentences.map(s => [s.id, ms(s.start)]));
+  const mismatch = starts.size !== transcript.sentences.length || emotion.curve.length !== starts.size
+    || emotion.prosody.sentences.length !== starts.size
+    || transcript.sentences.some((s, index) => {
+      const point = emotion.curve[index]!;
+      const prosody = emotion.prosody.sentences[index]!;
+      return s.id !== point.sentenceId || s.id !== prosody.sentenceId || s.text !== prosody.text
+        || ms(s.start) !== ms(point.t) || ms(s.start) !== ms(prosody.start) || ms(s.end) !== ms(prosody.end);
+    })
+    || emotion.peaks.some(peak => starts.get(peak.sentenceId) !== ms(peak.t));
+  const fingerprint = emotion.source?.transcriptSha256;
+  if (mismatch || (fingerprint && fingerprint !== createHash("sha256").update(raw).digest("hex"))) {
+    throw new Error("情绪画像与逐字稿的指纹、句子编号、原文或时间不一致，请用同一份逐字稿重新生成情绪画像");
   }
 
   /** 精度门槛：句级/估算稿不允许直接进剪辑决策（会切进词里），必须显式放行。 */
@@ -96,6 +104,10 @@ async function main(): Promise<void> {
     throw new Error(`口播素材不在本地：${sourcePath}——时间轴必须能追溯到源素材（G-ED3），请先用 --source 指定原件路径`);
   }
   const sourceSha256 = await sha256File(sourcePath);
+  if (transcript.asset.sha256 !== sourceSha256 || transcript.backend.engine === "imported-transcript-only"
+    || transcript.backend.engineNote?.includes("本次没有源视频")) {
+    throw new Error("原片指纹与逐字稿未绑定或不一致，请用同一份素材 --input 和校对稿 --transcript 重新生成逐字稿");
+  }
 
   const sentences: TalkSentence[] = transcript.sentences.map((sentence) => ({
     id: sentence.id,
@@ -244,7 +256,7 @@ async function main(): Promise<void> {
   if (flag("--json")) {
     console.log(JSON.stringify(summary, null, 2));
   } else {
-    console.log(`✓ 口播精剪决策完成：保留 ${plan.metrics.keptSeconds}s / 原 ${stats.speechSeconds + stats.pauseSeconds}s（删 ${plan.metrics.removedSeconds}s）`);
+    console.log(`✓ 口播精剪决策完成：保留 ${plan.metrics.keptSeconds}s / 原 ${sentences[sentences.length - 1]!.end}s（删 ${plan.metrics.removedSeconds}s）`);
     console.log(`  段数 ${summary.segments} · 字幕 ${summary.cues} 条 · 跳切遮盖 ${punchIn === "alternate" ? "交替推近" : "关闭"}`);
     console.log(`  语气词保留率 ${plan.metrics.fillerKeepRate}（下限 ${plan.options.fillerKeepRateFloor}）· 停顿保留率 ${plan.metrics.pauseKeepRate}（下限 ${plan.options.pauseKeepRateFloor}）· 平滑风险 ${plan.metrics.smoothingRisk}`);
     console.log(`  人味信号保留 ${plan.metrics.humanSignalsKept} 处（自纠/笑点/修辞强调/下限回补）`);

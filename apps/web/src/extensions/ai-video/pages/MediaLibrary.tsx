@@ -16,6 +16,7 @@ import { useNavigate } from "react-router";
 import { ensureDemoLogin, trpc } from "../../../lib/trpc";
 import { BannerAlert, EmptyState, Skeleton } from "../../../components/hud";
 import { PageExitLink } from "../../../shell/PageExitLink";
+import { FilmReview, filmLabel, mediaEdition } from "../components/FilmReview";
 
 const KIND_LABEL: Record<string, string> = {
   clip: "镜头", final_cut: "成片", portrait: "定妆照", cover: "封面",
@@ -90,6 +91,8 @@ export default function MediaLibrary() {
   const [notice, setNotice] = useState<string | null>(null);
   const [selected, setSelected] = useState<MediaDetail | null>(null);
   const [detailBusy, setDetailBusy] = useState(false);
+  const detailRequest = useRef(0);
+  const [reviewOpen, setReviewOpen] = useState(false);
   const [tagDraft, setTagDraft] = useState("");
   const [tagGroups, setTagGroups] = useState<Array<{ group: string; tags: Array<{ name: string; usage: number }> }>>([]);
   const [tray, setTray] = useState<string[]>([]);
@@ -151,16 +154,22 @@ export default function MediaLibrary() {
   useEffect(() => { void loadSide(); }, [loadSide]);
 
   const openDetail = useCallback(async (id: string) => {
+    const request = ++detailRequest.current;
     setDetailBusy(true);
+    setReviewOpen(false);
     try {
       await ensureDemoLogin();
+      if (request !== detailRequest.current) return;
       const detail = await trpc.video.media.get.query({ id });
+      if (request !== detailRequest.current) return;
+      if (detail.id !== id) throw new Error("素材信息有变化，请刷新后重试。");
       setSelected(detail as MediaDetail);
+      setReviewOpen(detail.kind === "final_cut" && Boolean(detail.url));
       setTagDraft((detail.tags ?? []).join("、"));
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (request === detailRequest.current) setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setDetailBusy(false);
+      if (request === detailRequest.current) setDetailBusy(false);
     }
   }, []);
 
@@ -169,7 +178,7 @@ export default function MediaLibrary() {
     const tags = tagDraft.split(/[、,，\s]+/).map((t) => t.trim()).filter(Boolean).slice(0, 20);
     try {
       await trpc.video.media.updateMeta.mutate({ id: selected.id, tags });
-      setSelected({ ...selected, tags });
+      setSelected((current) => current?.id === selected.id ? { ...current, tags } : current);
       setNotice(`标签已保存（${tags.length} 个）`);
       void loadSide();
       void load("reset");
@@ -183,7 +192,7 @@ export default function MediaLibrary() {
     try {
       await trpc.video.media.archive.mutate({ id: selected.id });
       setNotice(`素材已归档：${selected.title ?? selected.id}`);
-      setSelected(null);
+      setSelected((current) => current?.id === selected.id ? null : current);
       void load("reset");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -378,8 +387,8 @@ export default function MediaLibrary() {
         </div>
       </div>
 
-      <div className="grid grid-cols-1 gap-3 lg:grid-cols-[minmax(0,2fr)_minmax(320px,1fr)]">
-        <div>
+      <div className="flex flex-wrap gap-3">
+        <div className="min-w-0 flex-[2_1_450px]">
           {loading ? <Skeleton count={4} variant="card" label="正在加载媒资" /> : null}
           {!loading && items.length === 0 ? (
             <EmptyState
@@ -387,16 +396,23 @@ export default function MediaLibrary() {
               description="片子跑完之后镜头片段/定妆照会自动入库；也可以直接上传本地素材。"
             />
           ) : null}
-          <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-4">
+          <div className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,120px),1fr))] gap-3">
             {items.map((item) => (
               <div
                 key={item.id}
                 className={`group cursor-pointer overflow-hidden rounded-xl border bg-card ${selected?.id === item.id ? "border-holo/60" : "border-line"}`}
+                tabIndex={0}
+                onKeyDown={(event) => {
+                  if (event.target === event.currentTarget && (event.key === "Enter" || event.key === " ")) {
+                    event.preventDefault();
+                    void openDetail(item.id);
+                  }
+                }}
                 onClick={() => void openDetail(item.id)}
               >
                 <div className="relative aspect-video bg-black/30">
                   {item.thumbUrl
-                    ? <img src={item.thumbUrl} alt={item.title ?? item.id} className="h-full w-full object-cover" loading="lazy" />
+                    ? <img src={item.thumbUrl} alt={item.kind === "final_cut" ? filmLabel(item.title) : item.title ?? item.id} className="h-full w-full object-cover" loading="lazy" />
                     : <div className="flex h-full items-center justify-center text-caption text-ink3">{KIND_LABEL[item.kind] ?? item.kind}</div>}
                   {item.durationSeconds !== null ? (
                     <span className="absolute bottom-1 right-1 rounded bg-black/60 px-1.5 py-0.5 text-[10px] text-white">{fmtDuration(item.durationSeconds)}</span>
@@ -418,7 +434,7 @@ export default function MediaLibrary() {
                     {item.sourceType === "recut" ? <span className="rounded bg-line/40 px-1.5 py-0.5">重剪</span> : null}
                     {!item.hasLocalFile ? <span className="rounded bg-amber-500/20 px-1.5 py-0.5">文件未在本机</span> : null}
                   </div>
-                  <div className="line-clamp-1 text-caption font-bold text-ink">{item.title ?? item.id}</div>
+                  <div className="line-clamp-1 text-caption font-bold text-ink">{item.kind === "final_cut" ? filmLabel(item.title) : item.title ?? item.id}</div>
                   <div className="line-clamp-2 text-[11px] text-ink3">{item.prompt ?? "（无提示词）"}</div>
                 </div>
               </div>
@@ -436,15 +452,32 @@ export default function MediaLibrary() {
           ) : null}
         </div>
 
-        <aside className="space-y-3">
+        <aside className="min-w-0 flex-[1_1_320px] space-y-3">
           <div className="rounded-xl border border-line bg-card p-3">
             <div className="text-body font-bold text-ink">详情</div>
+            {detailBusy ? <div role="status" className="mt-2 text-caption text-ink3">正在读取详情…</div> : null}
             {!selected ? (
               <div className="mt-2 text-caption text-ink3">在左侧点选一条素材查看提示词、版本链与归档操作。</div>
             ) : (
               <div className="mt-2 space-y-2">
-                <div className="text-caption font-bold text-ink">{selected.title ?? selected.id}</div>
-                {selected.kind === "upload_audio" ? (
+                <div className="text-caption font-bold text-ink">{selected.kind === "final_cut" ? filmLabel(selected.title) : selected.title ?? selected.id}</div>
+                {selected.kind === "final_cut" ? (
+                  selected.url ? (
+                    <>
+                      <button type="button" disabled={detailBusy}
+                        className="w-full rounded border border-line px-3 py-2 text-caption text-ink2 hover:text-holo active:opacity-75 disabled:opacity-40"
+                        onClick={() => setReviewOpen(true)}>逐镜验片</button>
+                      {reviewOpen ? (
+                        <FilmReview
+                          src={selected.url} title={filmLabel(selected.title, filmLabel(selected.project?.title))}
+                          duration={selected.durationSeconds ?? undefined} edition={mediaEdition(selected.provenance, selected.version)}
+                          sourceLabel={selected.sourceType === "recut" ? "重剪成片" : "媒资库"}
+                          onClose={() => setReviewOpen(false)}
+                        />
+                      ) : null}
+                    </>
+                  ) : <div className="text-caption text-ink3">成片暂不可用，请同步后重新选择。</div>
+                ) : selected.kind === "upload_audio" ? (
                   selected.url ? <audio controls src={selected.url} className="w-full" /> : null
                 ) : selected.kind.startsWith("upload_image") || ["portrait", "cover", "product_image", "reference_image"].includes(selected.kind) ? (
                   selected.url ? <img src={selected.url} alt={selected.title ?? selected.id} className="w-full rounded-lg" /> : null
@@ -543,7 +576,6 @@ export default function MediaLibrary() {
                     </a>
                   ) : null}
                 </div>
-                {detailBusy ? <div className="text-[11px] text-ink3">正在读取详情…</div> : null}
               </div>
             )}
           </div>

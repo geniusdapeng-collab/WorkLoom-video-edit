@@ -473,7 +473,7 @@
             "minLength": 1
           },
           "minItems": 2,
-          "maxItems": 6
+          "maxItems": 12
         },
         "startSeconds": {
           "type": "number",
@@ -490,7 +490,7 @@
             "minimum": 0
           },
           "minItems": 2,
-          "maxItems": 6
+          "maxItems": 12
         }
       }
     },

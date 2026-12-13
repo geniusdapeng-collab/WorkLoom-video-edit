@@ -19,6 +19,7 @@
  *     [--subtitle-persistent-style-json '{"outlinePx":2,"sideMarginPx":65}'] # 顶部持续层的描边和侧边距 \
  *     [--danmaku <items.json> | --auto-danmaku | --no-danmaku] \
  *     [--aspect 9:16|16:9|1:1|4:5] [--resolution 720p|1080p|2160p] [--quality hd|uhd] \
+ *     [--assembly-mode post-only --assembly-reason "<理由>" --stages compose,master --resolution 480p] # 仅限原生 480p 本地后期
  *     [--enhance-kind live-action|animation] [--enhance-engine-dir <本地引擎目录>] \
  *     [--fps 30] [--frame-interp auto|fps|blend|motion] [--max-attempts 2] \
  *     [--keys-file ~/.workloom/live.env] [--brief <brief.json>] [--no-resume] [--dry-run]
@@ -228,9 +229,14 @@ const ASPECT = arg("--aspect", typeof sourceDocument.aspect === "string" ? sourc
  * `--resolution 2160p` 是旧参数风格的交付档别名，不传给模型提示词。
  */
 const REQUESTED_RESOLUTION = arg("--resolution", typeof sourceDocument.resolution === "string" ? sourceDocument.resolution : "1080p");
+const POST_ONLY_ASSEMBLY = arg("--assembly-mode", "") === "post-only";
+const NATIVE_480P_ASSEMBLY = !WORKER_RUNTIME && POST_ONLY_ASSEMBLY && REQUESTED_RESOLUTION === "480p";
 const QUALITY_ARG = arg("--quality", "");
-if (!["720p", "1080p", "2160p"].includes(REQUESTED_RESOLUTION)) {
+if (!NATIVE_480P_ASSEMBLY && !["720p", "1080p", "2160p"].includes(REQUESTED_RESOLUTION)) {
   throw new Error(`--resolution 不支持 ${REQUESTED_RESOLUTION}（可选 720p / 1080p / 2160p）`);
+}
+if (NATIVE_480P_ASSEMBLY && (QUALITY_ARG || flag("--enhance") || flag("--enhance-engine-dir"))) {
+  throw new Error("NATIVE_480P_QUALITY_CONFLICT: 原生 480p 后期不能同时指定 HD/UHD 或超分");
 }
 if (QUALITY_ARG && !["hd", "uhd"].includes(QUALITY_ARG)) {
   throw new Error(`--quality 不支持 ${QUALITY_ARG}（可选 hd / uhd）`);
@@ -238,8 +244,9 @@ if (QUALITY_ARG && !["hd", "uhd"].includes(QUALITY_ARG)) {
 if (REQUESTED_RESOLUTION === "2160p" && QUALITY_ARG === "hd") {
   throw new Error("--resolution 2160p 与 --quality hd 冲突");
 }
-type FilmQuality = "hd" | "uhd";
-const QUALITY: FilmQuality = (QUALITY_ARG || (REQUESTED_RESOLUTION === "2160p" ? "uhd" : "hd")) as FilmQuality;
+type FilmQuality = "native" | "hd" | "uhd";
+const QUALITY: FilmQuality = NATIVE_480P_ASSEMBLY ? "native"
+  : (QUALITY_ARG || (REQUESTED_RESOLUTION === "2160p" ? "uhd" : "hd")) as FilmQuality;
 const SOURCE_RESOLUTION = REQUESTED_RESOLUTION === "2160p" ? "1080p" : REQUESTED_RESOLUTION;
 const OUTPUT_RESOLUTION = QUALITY === "uhd" ? "2160p" : SOURCE_RESOLUTION;
 /** UHD 全套交付文件先留在与正式目录同卷的源版本暂存区，交付门全过后整体发布。 */
@@ -253,19 +260,20 @@ function publicDeliveryPath(path: string): string {
   }
   return join(PUBLIC_RELEASE_DIR, rel);
 }
-/** 以短边为 720/1080/2160，四种交付画幅用同一个推导口径。 */
+/** 原生 480p 先按短边推导偶数预览尺寸，正式合成必须使用逐镜实测画布。 */
 function dimensionsFor(aspect: string, resolution: string): { width: number; height: number } {
   const shortEdge = Number(resolution.replace(/p$/, ""));
   const ratio: Record<string, [number, number]> = {
     "9:16": [9, 16], "16:9": [16, 9], "1:1": [1, 1], "4:5": [4, 5]
   };
   const pair = ratio[aspect];
-  if (!pair || ![720, 1080, 2160].includes(shortEdge)) {
+  if (!pair || ![480, 720, 1080, 2160].includes(shortEdge)) {
     throw new Error(`不支持画幅/分辨率组合：${aspect} ${resolution}`);
   }
   const [x, y] = pair;
-  const width = Math.round(shortEdge * x / Math.min(x, y));
-  const height = Math.round(shortEdge * y / Math.min(x, y));
+  const unit = shortEdge === 480 ? 2 : 1;
+  const width = Math.round(shortEdge * x / Math.min(x, y) / unit) * unit;
+  const height = Math.round(shortEdge * y / Math.min(x, y) / unit) * unit;
   if (width % 2 !== 0 || height % 2 !== 0) throw new Error(`编码尺寸必须为偶数：${width}x${height}`);
   return { width, height };
 }
@@ -377,7 +385,6 @@ const MATERIAL_POST_ONLY = flag("--material-post-only");
  *   3 交付清单里标 assemblyMode=post-only、shotReceiptsMissing=[…]。
  * 目的：把"绕开管线、手工做封面/BGM"这条歪路堵死——要么走完整链并留痕，要么不做。
  */
-const POST_ONLY_ASSEMBLY = arg("--assembly-mode", "") === "post-only";
 const POST_ONLY_REASON = arg("--assembly-reason", "").trim();
 if (POST_ONLY_ASSEMBLY && POST_ONLY_REASON.length < 8) {
   throw new Error("post-only 组装必须显式给出 --assembly-reason \"<至少 8 字原因>\"（说明源镜头为何没有本片回执）");
@@ -585,6 +592,14 @@ const SUBTITLE_MODE = (() => {
 
 const VALID_STAGES = new Set(["cine-kb", "continuity", "micromotion", "spec", "plates", "material-gen", "videos", "voice", "compose", "color", "subtitle", "danmaku", "bgm", "sfx", "cover", "mux", "master", "deliver", "revise"]);
 for (const stage of STAGES) if (!VALID_STAGES.has(stage)) throw new Error(`UNKNOWN_STAGE: ${stage}`);
+// Reject generation stages before the known-task recovery loop has any opportunity to query a provider.
+if (NATIVE_480P_ASSEMBLY && (
+  !["compose", "master", "deliver"].some(stage => STAGES.has(stage))
+  || ["cine-kb", "continuity", "micromotion", "spec", "plates", "material-gen", "videos", "revise"].some(stage => STAGES.has(stage))
+  || flag("--narration-unified") || flag("--unified-narration")
+)) {
+  throw new Error("NATIVE_480P_POST_STAGES_REQUIRED: 原生 480p 仅可指定后期步骤，例如 --stages compose,master");
+}
 if (STAGES.has("deliver")) STAGES.add("master");
 assertSelectedShotStageScope(STAGES, ONLY);
 if (PERSISTENT_SUBTITLE_TEXT && STAGES.has("mux") && sourceDocument.shots?.length
@@ -637,7 +652,20 @@ function pinGenerationSources(files: string[], ids: string[]): void {
   });
   const native: [number, number] = [Math.max(...facts.map(row => row.width)), Math.max(...facts.map(row => row.height))];
   generationNativeResolution = native;
-  if (!process.argv.includes("--resolution") && !process.argv.includes("--quality")) {
+  if (NATIVE_480P_ASSEMBLY) {
+    // Permit up to 3% deviation from the declared aspect for encoder alignment (e.g. 832x480).
+    // No resizing, padding, mixing canvas sizes or replacing a requested native soundtrack with silence.
+    const [x, y] = ASPECT.split(":").map(Number);
+    for (const [index, row] of facts.entries()) {
+      if (Math.min(row.width, row.height) !== 480 || row.width % 2 || row.height % 2
+        || row.width !== native[0] || row.height !== native[1] || Math.abs(row.width * y! / (row.height * x!) - 1) > 0.03) {
+        throw new Error(`NATIVE_480P_SOURCE_MISMATCH: ${ids[index]} ${row.width}x${row.height}，要求统一的 ${ASPECT} 原生 480p`);
+      }
+      if (REQUESTED_NATIVE_AUDIO === "1" && !row.hasAudio) throw new Error(`NATIVE_480P_AUDIO_MISSING: ${ids[index]}`);
+    }
+    OUTPUT_SIZE.width = native[0]; OUTPUT_SIZE.height = native[1];
+    log(`原生 480p 合成画布：${native[0]}x${native[1]}，${files.length} 镜尺寸一致`);
+  } else if (!process.argv.includes("--resolution") && !process.argv.includes("--quality")) {
     // 4:2:0 export needs even axes. Pad upward by at most one pixel, never shrink the native picture.
     OUTPUT_SIZE.width = Math.ceil(native[0] / 2) * 2; OUTPUT_SIZE.height = Math.ceil(native[1] / 2) * 2;
   }
@@ -1820,6 +1848,8 @@ const totalSeconds = Number(shotlist.durationSeconds ?? shots.reduce((sum, s) =>
  */
 let expectedMasterSeconds = Number(Math.max(1, totalSeconds - transitionLoss).toFixed(3));
 /** 剪辑网格（真实切点，秒）：配乐卡点与 BPM 反推的事实依据（去掉片尾那一个点） */
+let reviewCuts: ReturnType<typeof import("./lib/film-review.mts").composedReviewCuts> = [];
+let reviewMasterIntro = 0;
 let CUT_GRID: number[] = (() => {
   /**
    * 2026-09-25 南昌片真机修正：早先这里只是"各镜时长累加"，**没有扣逐刀转场的重叠**。
@@ -2774,7 +2804,8 @@ function portraitVideoInputs(shot: ShotCard): {
     const wardrobeHint = wardrobeId ? `；服装 ${wardrobeId} 必须有独立、已验收的定妆照版本` : "";
     throw new Error(`PORTRAIT_REFERENCE_VERSION_INVALID: ${shot.shotId}; ${current?.verification.issues.join("；") || "当前角色版本无效"}${wardrobeHint}`);
   }
-  const version = current.activeSet.version;
+  const activeSet = current.activeSet;
+  const version = activeSet.version;
   const sealedWardrobeId = typeof current.activeSet.wardrobe?.id === "string" ? current.activeSet.wardrobe.id : undefined;
   if (wardrobeId && sealedWardrobeId !== wardrobeId) {
     throw new Error(`PORTRAIT_WARDROBE_REFERENCE_MISSING: ${shot.shotId}; 服装 ${wardrobeId} 没有已封存定妆照版本`);
@@ -2886,7 +2917,7 @@ function portraitVideoInputs(shot: ShotCard): {
       paths.push(file, angleProvenanceFile, dispatchFile);
     } else {
       const expected = acceptedRenderProof?.artifacts?.[angle];
-      const angleRequest = current.activeSet.angleRequests?.[angle];
+      const angleRequest = activeSet.angleRequests?.[angle];
       if (!expected || expected.sha256 !== artifact.sha256 || expected.bytes !== artifact.bytes
         || !/^[a-f0-9]{64}$/.test(angleRequest ?? "")) {
         throw new Error(`PORTRAIT_REFERENCE_RENDER_DERIVED_BYTES_CHANGED: ${angle}`);
@@ -3061,7 +3092,8 @@ function srtTime(seconds: number): string {
  */
 /* ================= 主流程 ================= */
 
-log(`项目 ${PROJECT}｜镜头 ${shots.length} 个｜目标 ${totalSeconds}s｜${ASPECT} 源 ${SOURCE_RESOLUTION} → 交付 ${OUTPUT_RESOLUTION} (${OUTPUT_SIZE.width}x${OUTPUT_SIZE.height})@${FPS}fps`);
+log(`项目 ${PROJECT}｜镜头 ${shots.length} 个｜目标 ${totalSeconds}s｜${ASPECT} 源 ${SOURCE_RESOLUTION} → 交付 ${OUTPUT_RESOLUTION} (${OUTPUT_SIZE.width}x${OUTPUT_SIZE.height})@${FPS}fps`
+  + (NATIVE_480P_ASSEMBLY ? "（预估画布，合成时按实测尺寸锁定）" : ""));
 log(`需求意图：${PRODUCTION_INTENT.directives.length} 条硬约束 · 运动 ${PRODUCTION_INTENT.motion.profile} · 合同 ${PRODUCTION_INTENT.contractSha256.slice(0, 12)} · 帧率转换 ${FRAME_INTERP_MODE}`);
 log(`媒体工具：ffmpeg=${FFMPEG}｜ffprobe=${FFPROBE}`);
 log(`后期缓存：${POST_DIR}｜交付目录：${OUT_DIR}`);
@@ -5729,6 +5761,13 @@ if (STAGES.has("compose") && !DRY_RUN) {
       // Downstream quality gates must bind the composer's realized timeline. Source
       // probes include the final frame's duration and can differ by one cadence step
       // per shot after 24→30 fps conversion.
+      try {
+        const receipt = JSON.parse(readFileSync(master.replace(/\.mp4$/i, "") + ".av-sync.json", "utf8"));
+        const { composedReviewCuts } = await import("./lib/film-review.mts");
+        reviewCuts = composedReviewCuts(receipt, await sha256UhdAsset(master), requestedOrder, shots);
+      } catch (error) {
+        log("⚠ 未取得合成切点，验片页将使用整片播放。"+(error instanceof Error ? error.message : String(error)));
+      }
       expectedMasterSeconds = Number(composedTimelineSeconds.toFixed(6));
     }
     record({
@@ -5827,7 +5866,7 @@ async function readPersistentSubtitleProof(reportFile: string | undefined, input
     const text = readFileSync(ass, "utf8"), events = parseAssEvents(text).filter((event: { style: string }) => event.style === "Title");
     const { name: _name, ...style } = proof.style;
     const binding = createHash("sha256").update(STABLE_JSON({ event: events[0], style })).digest("hex");
-    if (events.length !== 1 || events[0].start !== proof.start || events[0].end !== proof.end || events[0].text !== proof.assText
+    if (events.length !== 1 || !events[0] || events[0].start !== proof.start || events[0].end !== proof.end || events[0].text !== proof.assText
       || !text.split(/\r?\n/u).includes(styleLine("Title", style)) || binding !== proof.compositionSha256
       || sha256FileSync(ass) !== proof.assSha256) throw new Error("persistent ASS event/style/SHA differs");
     return { ok: true, detail: `实际视频0–${videoSeconds}s持续文字层与ASS事件、样式、SHA一致`, proof, ass };
@@ -6788,6 +6827,7 @@ if (STAGES.has("cover") && existsSync(colored)) {
       if (Number(withCoverInfo.width) !== OUTPUT_SIZE.width || Number(withCoverInfo.height) !== OUTPUT_SIZE.height) {
         throw new Error(`片头合成尺寸 ${withCoverInfo.width}x${withCoverInfo.height}，要求 ${OUTPUT_SIZE.width}x${OUTPUT_SIZE.height}`);
       }
+      reviewMasterIntro = Number(cardInfo.videoDuration ?? cardInfo.duration ?? COVER_INTRO_SECONDS);
       scored = withCover;
       expectedMasterSeconds = Number(withCoverInfo.duration ?? expectedMasterSeconds + COVER_INTRO_SECONDS);
       log(`  ⇢ 封面已合成进片头：${withCover}（封面卡 ${COVER_INTRO_SECONDS.toFixed(2)}s + 正片，总时长 ${Number(probe(withCover).duration ?? 0).toFixed(2)}s）`);
@@ -6945,6 +6985,45 @@ if (STAGES.has("master") && !DRY_RUN) {
   log(`✅ 候选母版通过当前字节与实际加工回执检查：${finalPath}`);
 }
 
+// Publish the review page beside the matching, final MP4. A player failure is
+// ancillary and never re-enters the provider workflow or relaxes a quality gate.
+async function stageFilmReviews(masterPath: string, variants: Array<{
+  id: string; label: string; path: string; complete?: { path: string; introSeconds: number } | null;
+}> = []) {
+  const brief = sourceMetadata.brief as Record<string, unknown> | undefined;
+  const source = sourceDocument.source as Record<string, unknown> | undefined;
+  const attempt = Number(source?.attempt);
+  const title = typeof brief?.title === "string" && brief.title.trim() ? brief.title : shotlist.title || PROJECT;
+  const model = typeof brief?.videoModelId === "string" && /^[a-z0-9_-]+$/iu.test(brief.videoModelId)
+    ? (brief.videoModelId === "happywan" ? "HappyWan" : brief.videoModelId) : "AI 视频";
+  const sourceLabel = model + (Number.isSafeInteger(attempt) && attempt>0 ? " · 第 "+attempt+" 版" : "");
+  const files: string[] = [];
+  const warnings: string[] = [];
+  const items: Array<import("./lib/film-review.mts").FilmReviewReceipt & { file:string; scope:string }> = [];
+  const forms = [{ scope:"master", file:masterPath, edition:"母版", intro:reviewMasterIntro },
+    ...variants.map(v => ({scope:v.id, file:v.complete?.path ?? v.path, edition:v.label,
+      intro:v.complete?.introSeconds ?? 0}))];
+  for (const form of forms) {
+    try {
+      const { writeFilmReview, offsetReviewCuts } = await import("./lib/film-review.mts");
+      const receipt = await writeFilmReview({ file:form.file, title, sourceLabel, edition:form.edition,
+        cuts:offsetReviewCuts(reviewCuts,form.intro), ffmpeg:FFMPEG, ffprobe:FFPROBE });
+      if (receipt.videoSha256 !== await sha256UhdAsset(form.file) || receipt.sha256 !== await sha256UhdAsset(receipt.path)) {
+        throw new Error("FILM_REVIEW_CONTENT_CHANGED");
+      }
+      items.push({ ...receipt, scope:form.scope, file:publicDeliveryPath(form.file), path:publicDeliveryPath(receipt.path) });
+      files.push(receipt.path);
+      warnings.push(...receipt.warnings.map(warning => form.scope+" · "+warning));
+    } catch (error) {
+      warnings.push(form.scope+" 逐镜验片页生成失败，仍可打开 MP4。");
+      log("⚠ "+warnings[warnings.length-1]+" "+(error instanceof Error ? error.message : String(error)));
+    }
+  }
+  const path = items.find(item => item.scope === "master")?.path ?? items[0]?.path ?? null;
+  return {files, review:{path,items,warnings}};
+}
+
+
 if (STAGES.has("master") && !STAGES.has("deliver") && !DRY_RUN) {
   if (!masterGenerationQuality || !existsSync(deliverablePath)) throw new Error("GENERATION_MASTER_CANDIDATE_UNVERIFIED");
   const sidecars: string[] = [];
@@ -6958,10 +7037,13 @@ if (STAGES.has("master") && !STAGES.has("deliver") && !DRY_RUN) {
   }
   const accepted = await inspectCurrentGeneration("master-release", "master", deliverablePath, [], sidecars);
   const media = generationArtifacts("master", deliverablePath, [], sidecars).map(row => resolve(OUT_DIR, row.path));
-  const content = [...new Set([...media.filter(file => file.startsWith(OUT_DIR + sep)), ...sidecars, ...accepted.files])];
+  const {files:reviewFiles, review} = await stageFilmReviews(deliverablePath);
+  const content = [...new Set([...media.filter(file => file.startsWith(OUT_DIR + sep)), ...sidecars, ...accepted.files, ...reviewFiles])];
   const manifestFile = join(OUT_DIR, `${PROJECT}-delivery-manifest.json`);
   const manifest = { schemaVersion: "workloom.generation-delivery/v1", projectId: PROJECT, scope: "master",
+    review,
     masterOnly: true, deliveryPolicy: "single-master", variants: [], sourceShotlistSha256: sourceFileHash,
+    ...(NATIVE_480P_ASSEMBLY ? { assembly: { mode: "post-only", reason: POST_ONLY_REASON, shotReceiptsMissing: postOnlyMissingReceipts } } : {}),
     productionIntent: {
       schemaVersion: PRODUCTION_INTENT.schemaVersion,
       contractSha256: PRODUCTION_INTENT.contractSha256,
@@ -7263,17 +7345,18 @@ if (STAGES.has("deliver") && !DRY_RUN && (QUALITY !== "uhd" || masterApprovedFor
   const renderLedger = buildRenderLedger(readStageHistory());
   const renderLedgerFile = join(OUT_DIR, `${PROJECT}-render-ledger.md`);
   writeFileSync(renderLedgerFile, renderLedgerMarkdown(renderLedger), "utf8");
+  const deliveryGenerationQuality = await inspectCurrentGeneration("delivery", "delivery", deliverablePath, variantManifest, stagedSubtitles);
+  const {files:reviewFiles, review} = await stageFilmReviews(deliverablePath, variantManifest);
   const stagedContentAssets = [...new Set([deliverablePath, ...stagedSubtitles,
     ...variantManifest.flatMap((variant) => [variant.path, ...(variant.cover ? [variant.cover.path] : []), ...(variant.complete ? [variant.complete.path] : [])]),
     ...(existsSync(coverFile) ? [coverFile] : []),
     ...(softsubFile ? [softsubFile] : []),
     ...(existsSync(withCover) && stageApproved("cover-intro") ? [withCover] : []),
-    renderLedgerFile,
+    renderLedgerFile, ...reviewFiles,
   ])];
   const assetHashes = QUALITY === "uhd"
     ? await Promise.all(stagedContentAssets.map(async (path) => ({ path: publicDeliveryPath(path), sha256: await sha256UhdAsset(path) })))
     : stagedContentAssets.map((path) => ({ path: publicDeliveryPath(path), sha256: sha256FileSync(path) }));
-  const deliveryGenerationQuality = await inspectCurrentGeneration("delivery", "delivery", deliverablePath, variantManifest, stagedSubtitles);
   for (const file of deliveryGenerationQuality.files) {
     if (!stagedContentAssets.includes(file)) { stagedContentAssets.push(file); assetHashes.push({ path: publicDeliveryPath(file), sha256: await sha256UhdAsset(file) }); }
   }
@@ -7312,7 +7395,7 @@ if (STAGES.has("deliver") && !DRY_RUN && (QUALITY !== "uhd" || masterApprovedFor
     distinctness: null,
     samples: [],
     at: stamp()
-  }), assets: assetHashes, sourceShotlistSha256: sourceFileHash, generationQuality: deliveryGenerationQuality.manifest,
+  }), review, assets: assetHashes, sourceShotlistSha256: sourceFileHash, generationQuality: deliveryGenerationQuality.manifest,
   productionIntent: {
     schemaVersion: PRODUCTION_INTENT.schemaVersion,
     contractSha256: PRODUCTION_INTENT.contractSha256,

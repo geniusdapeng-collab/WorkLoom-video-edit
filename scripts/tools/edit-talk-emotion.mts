@@ -18,7 +18,8 @@
  * `--labels` 形如 `{"labels":[{"sentenceId":"s001","valence":0.4,"label":"笃定","laughter":false}]}`，
  * 亦支持纯数组。
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
 import {
   analyzeTalkTranscript, buildEmotionCurve, type LoudnessLikePoint, type TalkEmotionLabelInput,
@@ -38,11 +39,16 @@ function main(): void {
   if (!transcriptPath) throw new Error("用法：pnpm edit:talk-emotion -- --transcript <talk.transcript.json> --out <talk.emotion.json>");
   const transcriptFile = abs(transcriptPath);
   if (!existsSync(transcriptFile)) throw new Error(`逐字稿不存在：${transcriptFile}`);
-  const transcript = JSON.parse(readFileSync(transcriptFile, "utf8")) as TalkTranscriptDoc;
+  const raw = readFileSync(transcriptFile, "utf8");
+  const transcript = JSON.parse(raw) as TalkTranscriptDoc;
   if (transcript.schemaVersion !== "workloom.video-edit/talk-transcript/v1") {
     throw new Error(`逐字稿契约版本不符：${String(transcript.schemaVersion)}（请用 pnpm edit:talk-asr 重新产出）`);
   }
-  const outPath = abs(arg("--out", transcriptFile.replace(/\.transcript\.json$/u, ".emotion.json")));
+  const outPath = abs(arg("--out", transcriptFile.replace(/(?:\.transcript)?\.json$/iu, "") + ".emotion.json"));
+  if (existsSync(outPath)) {
+    const input = statSync(transcriptFile), output = statSync(outPath);
+    if (input.dev === output.dev && input.ino === output.ino) throw new Error("情绪输出文件不能覆盖逐字稿");
+  }
 
   /** 逐字稿里的标记就是事实源：重跑分析会因浮点/次序差异与产物漂移，这里只重建句子表。 */
   const sentences: TalkSentence[] = transcript.sentences.map((sentence) => ({
@@ -93,6 +99,7 @@ function main(): void {
     ...emotion,
     source: {
       transcript: transcriptFile,
+      transcriptSha256: createHash("sha256").update(raw).digest("hex"),
       transcriptChannel: transcript.backend.channel,
       transcriptPrecision: transcript.backend.precision,
       envelope: envelope ? `${envelope.length} 点（edit:probe）` : null,

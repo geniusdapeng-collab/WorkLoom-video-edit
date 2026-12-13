@@ -8,11 +8,11 @@ import { GenSubmissionError, GatewayEventSink, currentWindow } from "@workloom/b
 import type { RuleImpact } from "@workloom/base/fence-engine";
 import { newId } from "@workloom/shared";
 import { getModel, findFallbackModels, resolveProviderModel } from "./catalog.js";
-import { estimateCost } from "./cost.js";
+import { costCaps, estimateCost } from "./cost.js";
 import { videoGenPool } from "./providers.js";
 import type { VideoGenParams } from "./types.js";
 import type { Scope } from "./db.js";
-import { SubmissionError, SubmissionLedger, submissionRequestHash, type SubmissionReceipt, type SubmissionRow } from "./submission-ledger.js";
+import { happyWanProjectCapFen, SubmissionError, SubmissionLedger, submissionRequestHash, type SubmissionReceipt, type SubmissionRow } from "./submission-ledger.js";
 import { buildRenderPrompt, renderSha256 } from "./compiled-request.js";
 import { authorizeRenderSubmission } from "../production-authority.js";
 
@@ -68,7 +68,7 @@ export interface SubmitGenJobResult {
 }
 
 function publicResult(receipt: SubmissionReceipt, row: SubmissionRow, deduped: boolean): SubmitGenJobResult {
-  const { events: _events, qualifiedEndpointSha256: _endpointProof, ...result } = receipt;
+  const { events: _events, qualifiedEndpointSha256: _endpointProof, happyWanProjectCapFen: _projectCap, ...result } = receipt;
   return { ...result, deduped, idempotencyKey: row.idempotency_key, requestHash: row.request_hash };
 }
 
@@ -167,7 +167,13 @@ async function submitWithLedger(input: SubmitGenJobInput, authorization: Awaited
   if (authorization?.reconciliationOnly) throw pending(row, "SUBMISSION_UNVERIFIED");
 
   const owner = newId("GSO");
-  const claimed = await ledger.claim(row, owner);
+  // A qualified request has one immutable provider. Local engines and mocks
+  // have no paid remote call to reserve.
+  const claimed = await ledger.claim(row, owner, authorization ? {
+    caps: costCaps(env), estCny: estimateCost(model, { seconds: params.durationSec }).cny,
+    ...(model.provider === "happywan" ? { happyWan: { seconds: params.durationSec ?? 0,
+      projectCapFen: happyWanProjectCapFen(env.HAPPYWAN_PROJECT_CAP_CNY) } } : {}),
+  } : undefined);
   if (!claimed) {
     const raced = await ledger.read(row.id);
     if (raced?.state === "accepted" || raced?.state === "finalized") return finalize(raced, true);
@@ -262,7 +268,7 @@ async function submitWithLedger(input: SubmitGenJobInput, authorization: Awaited
         degraded,
       },
       basis: [mock ? "G8 已过，mock 提交（无供应商密钥，不触真实生成）" : `G8 已过，供应商已接受：${selected.provider}`,
-        `报价口径：${est.usd === null ? "未核价（以供应商账单为准）" : `$${est.usd} ≈ ¥${est.cny}`}`],
+        `报价口径：${est.cny === null ? "未核价（以供应商账单为准）" : est.usd === null ? `¥${est.cny}` : `$${est.usd} ≈ ¥${est.cny}`}`],
     },
     rule_impact: input.fenceImpacts as EventDraft["rule_impact"],
     receipt: { synced: false },
@@ -270,6 +276,7 @@ async function submitWithLedger(input: SubmitGenJobInput, authorization: Awaited
   const receipt: SubmissionReceipt = {
     jobId: row.job_id, taskId, provider: selected.provider, providerModel: selected.providerModel,
     mock, estUsd: est.usd, estCny: est.cny, degraded, events,
+    ...(selected.provider === "happywan" ? { happyWanProjectCapFen: claimed.receipt?.happyWanProjectCapFen } : {}),
     ...(authorization ? { qualifiedEndpointSha256: renderSha256(authorization.compiled.endpoint) } : {}),
   };
   try {

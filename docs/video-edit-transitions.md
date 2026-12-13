@@ -112,6 +112,8 @@ pnpm edit:post -- --timeline film.timeline.json --out-dir outputs/edit/delivery-
 `params` 支持：`direction`（left/right/up/down，wipe 与 whip_pan 有效）、`xfade`（**点名**具体引擎转场，例如 `hlslice`，
 此时变体 intentMap 不得覆盖——计划回执里 `resolvedBy=plan-explicit`）、`easing`（native/smooth）。
 
+跨场景组时，显式 `cut`、`match_cut` 和 `jump_cut` 都保持硬切。即使同时填了 `params.xfade`，这三类也不叠加画面或扣减时长。需要由 `auto` 根据节奏档案补转场时，请让该切点的 `transitionIn` 留空。
+
 ### 5.3 变体风格（intentMap）
 
 `bundles/ai-video/library/style-variants/*.json#transitions.intentMap` 决定"同一意图在不同变体里的观感"：

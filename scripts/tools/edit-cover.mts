@@ -449,15 +449,18 @@ async function main(): Promise<void> {
    *   ③ 否则对干净母版做本地最佳帧扫描（清晰度×0.6 + 曝光×0.4）；
    *   ④ 扫描也不可用时回退 35% 比例，并在设计稿里如实标注。
    */
-  const timelineJsonPath = arg("--timeline") ? abs(arg("--timeline")) : null;
-  const keyframePlan = timelineJsonPath && analyses.length > 0
+  const explicitHero = arg("--hero-sec");
+  if (explicitHero && (!Number.isFinite(Number(explicitHero)) || Number(explicitHero) < 0 || Number(explicitHero) >= media.duration)) {
+    throw new Error("--hero-sec 需要非负秒数且早于片尾");
+  }
+  const keyframePlan = !explicitHero && declaredTimeline && analyses.length > 0
     ? planCoverMoment({
-      timeline: JSON.parse(readFileSync(timelineJsonPath, "utf8")) as import("../../packages/video-studio/src/edit/index.js").EditTimeline,
+      timeline: declaredTimeline,
       analyses,
       fallbackRatio: 0.35,
     })
     : null;
-  const scannedFrame = keyframePlan && keyframePlan.basis !== "fallback"
+  const scannedFrame = explicitHero || (keyframePlan && keyframePlan.basis !== "fallback")
     ? null
     : scanBestFrame({ file: master, workDir: join(versionRoot, "frame-scan"), ffmpeg: FFMPEG });
 
@@ -470,12 +473,31 @@ async function main(): Promise<void> {
     : scannedFrame
       ? scannedFrame.ratio
       : 0.35;
-  const variantMoments = arg("--hero-sec")
+  const variantMoments = explicitHero
     ? null
     : planCoverMoments({ timeline, analyses, count: variants.length, fallbackRatio: baseRatio });
 
   const covers: Array<Record<string, unknown>> = [];
   const checksAll: Array<Record<string, unknown>> = [];
+  // Both renderers use the same transparent PNG. A single ramp replaces the
+  // overlapping solid bands that left horizontal seams across bright scenes.
+  const scrims = new Map<boolean, string>();
+  function titleScrim(split: boolean): string {
+    const existing = scrims.get(split);
+    if (existing) return existing;
+    const output = join(workRoot, split ? "title-scrim-split.png" : "title-scrim.png");
+    // Evaluate just two columns at the final height, then repeat horizontally.
+    // Split covers need a stronger shade to keep both halves legible.
+    const alpha = `255*${split ? 0.56 : 0.24}*clip((Y/H-0.42)/0.54,0,1)`;
+    run(FFMPEG, [
+      "-hide_banner", "-loglevel", "error", "-nostdin", "-n", "-f", "lavfi", "-i",
+      `color=black:s=2x${canvas.height},format=rgba,geq=r=0:g=0:b=0:a='${alpha}',`
+        + `scale=${canvas.width}:${canvas.height}:flags=neighbor,format=rgba,setsar=1`,
+      "-frames:v", "1", "-update", "1", output,
+    ]);
+    scrims.set(split, output);
+    return output;
+  }
   /**
    * 字号随画幅缩放（2026-10-11 修复）：STYLES 里的 124/112/128px 与副题 52px 是 **1080p 参考值**；
    * 4K 成片封面若不缩放，字会相对变小 4 倍——封面排版必须按 `canvas.height / 1080` 等比放大。
@@ -508,8 +530,6 @@ async function main(): Promise<void> {
     const subline = String(overrides.subline ?? style.subline ?? hook ?? "");
     const headlinePx = Math.round(style.headlineSize * fontScale);
     const sublinePx = Math.round(52 * fontScale);
-    const explicitHero = arg("--hero-sec");
-    if (explicitHero && (!Number.isFinite(Number(explicitHero)) || Number(explicitHero) < 0)) throw new Error("--hero-sec 需要非负秒数");
     /** 分段调色版式（左右分屏）只在没有显式 --hero-sec 时启用：显式指定时退回单帧主视觉。 */
     const split = style.split && !explicitHero ? style.split : null;
     const heroSec = explicitHero
@@ -570,27 +590,11 @@ async function main(): Promise<void> {
       run(FFMPEG, ["-hide_banner", "-loglevel", "error", "-y", "-ss", String(split.rightSec), "-i", master, "-frames:v", "1", splitRightFrame!]);
     }
 
-    const scrimLayers = Array.from({ length: 7 }, (_, i) => ({
-      type: "solid", name: `scrim-${i}`, color: "#000000",
-      x: 0, y: 0, width: canvas.width, height: Math.round(canvas.height * 0.09),
-      opacity: Number((0.06 + i * 0.02).toFixed(3)),
-    }));
-    // 逐层下移的压暗带（Compositor 的 solid 用 y 定位）
-    scrimLayers.forEach((layer, index) => { layer.y = Math.round(canvas.height * (0.42 + index * 0.085)); });
+    const scrim = titleScrim(Boolean(split));
     const titleY = Math.round(canvas.height * (landscape ? 0.63 : 0.7));
     const badgeY = Math.round(canvas.height * 0.08);
     const subtitleY = titleY + Math.round(headlinePx * 1.25);
     const splitX = Math.round(canvas.width * 0.5);
-    /**
-     * 分段版式的底部渐变压暗带：标题压在下三分之一，逐层加深（0.10→0.46），
-     * 保证"亮果园"和"暗城楼"两侧的文字都有对比（旧版只有固定的 7 条带，亮部那半读不清）。
-     */
-    const bottomBands = Array.from({ length: 6 }, (_, i) => ({
-      type: "solid", name: `bottom-shade-${i}`, color: "#000000",
-      x: 0, y: Math.round(canvas.height * (0.60 + i * 0.065)), width: canvas.width,
-      height: Math.round(canvas.height * 0.065),
-      opacity: Number((0.10 + i * 0.072).toFixed(3)),
-    }));
     const recipeBody = {
       recipe_version: 1,
       name: `cover-${variantId}`,
@@ -601,10 +605,9 @@ async function main(): Promise<void> {
             { type: "image", name: "hero-left", source: splitLeftFrame!, x: 0, y: 0, width: splitX, height: canvas.height, opacity: 1 },
             { type: "image", name: "hero-right", source: splitRightFrame!, x: splitX, y: 0, width: canvas.width - splitX, height: canvas.height, opacity: 1 },
             { type: "solid", name: "split-divider", color: "#FFFFFF", x: splitX - Math.round(canvas.width * 0.002), y: 0, width: Math.round(canvas.width * 0.004), height: canvas.height, opacity: 0.92 },
-            ...bottomBands,
           ]
           : [{ type: "image", name: "hero", source: frame, x: 0, y: 0, width: canvas.width, height: canvas.height, opacity: 1 }]),
-        ...scrimLayers,
+        { type: "image", name: "title-scrim", source: scrim, x: 0, y: 0, width: canvas.width, height: canvas.height, opacity: 1 },
         ...(style.accentBar ? [{ type: "solid", name: "accent-bar", color: style.colors.accent, x: Math.round(canvas.width * 0.08), y: titleY - Math.round(canvas.height * 0.08), width: Math.round(canvas.width * 0.1), height: Math.round(canvas.height * 0.012), opacity: 1 }] : []),
         ...(String(plan.badge ?? "")
           ? [{ type: "text", name: "badge", text: String(plan.badge ?? ""), font: style.fontFamily, size: Math.round(canvas.height * 0.038), weight: "bold", color: style.colors.badge, align: "right", x: Math.round(canvas.width * 0.62), y: badgeY, width: Math.round(canvas.width * 0.3) }]
@@ -657,11 +660,11 @@ async function main(): Promise<void> {
       const baseFilters = [
         `scale=${canvas.width}:${canvas.height}:force_original_aspect_ratio=increase`, `crop=${canvas.width}:${canvas.height}`,
         "eq=contrast=1.04:saturation=1.06:brightness=0.01", "vignette=PI/5",
-        ...scrimLayers.map((layer) => `drawbox=x=0:y=${layer.y}:w=${canvas.width}:h=${layer.height}:color=black@${layer.opacity}:t=fill`),
-        ...(split ? bottomBands.map((layer) => `drawbox=x=0:y=${layer.y}:w=${canvas.width}:h=${layer.height}:color=black@${layer.opacity}:t=fill`) : []),
+        "overlay=format=rgb",
         ...(split ? [`drawbox=x=${splitX - Math.round(canvas.width * 0.002)}:y=0:w=${Math.round(canvas.width * 0.004)}:h=${canvas.height}:color=white@0.92:t=fill`] : []),
       ];
-      run(FFMPEG, ["-hide_banner", "-loglevel", "error", "-y", "-i", fallbackSource, "-vf", baseFilters.join(","), "-frames:v", "1", "-update", "1", baseImage]);
+      run(FFMPEG, ["-hide_banner", "-loglevel", "error", "-y", "-i", fallbackSource, "-i", scrim,
+        "-filter_complex", `[0:v]${baseFilters.join(",")}[base]`, "-map", "[base]", "-frames:v", "1", "-update", "1", baseImage]);
       const textFilters = [
         ...(style.accentBar ? [`drawbox=x=${Math.round(canvas.width * 0.08)}:y=${titleY - Math.round(canvas.height * 0.08)}:w=${Math.round(canvas.width * 0.1)}:h=${Math.round(canvas.height * 0.012)}:color=${style.colors.accent}@1:t=fill`] : []),
         ...(String(plan.badge ?? "")
@@ -864,11 +867,13 @@ async function main(): Promise<void> {
     renderer: { mode: rendererMode, used: covers[0]?.renderer ?? null, bridgeUrl, bridgeAvailable: bridge.available, note: bridge.reason ?? null },
     account: accountProfile ? { account_id: accountProfile.account_id, visual_hammer: accountProfile.visual_hammer } : null,
     theme: { value: theme, basis: themePlan.basis, keywords: themePlan.keywords, explicit: Boolean(arg("--theme")) },
-    frameSource: keyframePlan && keyframePlan.basis !== "fallback"
-      ? { kind: "keyframe", plan: keyframePlan }
-      : scannedFrame
-        ? { kind: "scan-best-frame", scan: scannedFrame }
-        : { kind: "fallback-ratio", ratio: 0.35 },
+    frameSource: explicitHero
+      ? { kind: "explicit", seconds: Number(explicitHero) }
+      : keyframePlan && keyframePlan.basis !== "fallback"
+        ? { kind: "keyframe", plan: keyframePlan }
+        : scannedFrame
+          ? { kind: "scan-best-frame", scan: scannedFrame }
+          : { kind: "fallback-ratio", ratio: 0.35 },
     kb: { dir: KB_DIR, recipe: recipeDoc, hints },
     copyCheck,
     copyDeck,
