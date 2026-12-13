@@ -1,3 +1,5 @@
+import { noCastNarrative } from "./no-cast-projection.js";
+
 type RecordValue = Record<string, unknown>;
 
 export interface CreativeThemeNormalization {
@@ -10,6 +12,54 @@ const isRecord = (value: unknown): value is RecordValue =>
   Boolean(value && typeof value === "object" && !Array.isArray(value));
 const text = (value: unknown): string => typeof value === "string" ? value.trim() : "";
 const list = (value: unknown): unknown[] => Array.isArray(value) ? value : [];
+
+/** The native parser sees the same unabridged story. Only keyword classification
+ * and generated defaults receive invocation-local views of the cast and Brief. */
+export function creativeThemeInputView<T extends RecordValue>(generator: T, metadata: RecordValue): T {
+  if (!noCastNarrative(metadata)) return generator;
+  const parser = generator.inputParser, fields = generator.fieldCompleter;
+  const extract = generator._extractFields;
+  if (!isRecord(parser) || !isRecord(fields) || typeof extract !== "function") return generator;
+  const random = parser._isRandomRequest, infer = fields._inferTypeWeighted, notes = fields._generateSpecialNotes;
+  if (typeof random !== "function" || typeof infer !== "function" || typeof notes !== "function") return generator;
+
+  const view = Object.create(generator);
+  view.inputParser = Object.create(parser);
+  view.inputParser._isRandomRequest = (input: string) =>
+    Reflect.apply(random, parser, [input.replace(/创意主题(?=的?(?:视觉风格|画面风格|风格要求))/gu, "主题")]);
+  view.fieldCompleter = Object.create(fields);
+  view.fieldCompleter._inferTypeWeighted = (input: string) => Reflect.apply(infer, fields, [
+    input.replace(/(摄影机|摄像机|镜头|机位|画面)运动(?!员|会|竞技)|运动(?=方向|轨迹|轴线)/gu,
+      (_match, object) => (object ?? "") + "移动"),
+  ]);
+  view.fieldCompleter._generateSpecialNotes = (...args: unknown[]) =>
+    Reflect.apply(notes, fields, args).replace("③角色动作需流畅自然，避免机械感", "③物体位置与光线变化应前后连贯");
+
+  const brief = metadata.brief as RecordValue;
+  view._extractFields = (parsed: RecordValue) => {
+    const result = Reflect.apply(extract, generator, [parsed]);
+    const title = text(brief.title) || /(?:片名|标题|(?:制作|拍摄|拍)(?:一部)?(?:叙事)?短片)\s*[：:]?\s*《([^》]+)》/u.exec(text(parsed.input))?.[1];
+    if (title) result.theme = title;
+    if (text(brief.description)) result.description = text(brief.description);
+    return result;
+  };
+  const engine = generator.llmEngine;
+  if (isRecord(engine) && typeof engine.generate === "function") {
+    const generate = engine.generate;
+    view.llmEngine = Object.create(engine);
+    view.llmEngine.generate = (prompt: string, ...args: unknown[]) => {
+      // Do not rewrite the appended story even if it contains a rule verbatim.
+      const boundary = prompt.indexOf("\n用户输入：\n");
+      const rules = boundary < 0 ? prompt : prompt.slice(0, boundary)
+        .replace(/^2\. description（≤80字）必须包含：主角（一个具体的人）.*$/mu,
+          "2. 画面无人。description 以物体、环境、困境和可见动作叙事，不虚构人物。摄影中的运动方向只用于描述画面衔接。")
+        .replace(/^5\. visual_style 必须点名可参考的影片.*$/mu,
+          "5. visual_style 写明机位、光线、色彩和材质，未指名的导演或作品不得添加。");
+      return Reflect.apply(generate, engine, [boundary < 0 ? prompt : rules + prompt.slice(boundary), ...args]);
+    };
+  }
+  return view;
+}
 
 export function builtinWardrobeBoundary(metadata: RecordValue): string {
   if (!list(metadata.characters).some(character => isRecord(character)
@@ -198,9 +248,15 @@ export function normalizeCreativeThemeContract(
     }
 
     const style = text(task.visual_style);
-    const normalizedStyle = stripUnrequestedTitles(style, intent);
-    if (normalizedStyle !== style) {
-      task.visual_style = normalizedStyle;
+    const approvedNames = [intent, text(result._originalStoryText), text(brief.requirements), text(brief.description)];
+    const namedStyle = noCastNarrative(metadata) ? style.replace(
+      /(^|[，,。；;、\s])参考\s*((?:[\p{Script=Han}]{1,8}·){1,3}[\p{Script=Han}]{1,10}?)式的?/gu,
+      (match, before: string, name: string) => approvedNames.some(source => source.includes(name)) ? match : before,
+    ) : style;
+    if (namedStyle !== style) changes.push("unrequested-cinematographer-reference-removed");
+    const normalizedStyle = stripUnrequestedTitles(namedStyle, intent);
+    if (normalizedStyle !== style) task.visual_style = normalizedStyle;
+    if (normalizedStyle !== namedStyle) {
       changes.push("unrequested-external-title-removed");
     }
 

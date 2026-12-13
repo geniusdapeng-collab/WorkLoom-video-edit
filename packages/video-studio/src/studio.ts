@@ -36,7 +36,7 @@ import { assertFrozenProductionTiming } from "./frozen-production-duration.js";
 import { assertNoSpokenPromptPackage } from "./frozen-speech-policy.js";
 import { NarrativeTiming } from "./narrative-timing.js";
 import { normalizeNarrativePrdContract } from "./narrative-prd-contract.js";
-import { normalizeCreativeThemeContract } from "./creative-theme-contract.js";
+import { creativeThemeInputView, normalizeCreativeThemeContract } from "./creative-theme-contract.js";
 import {
   buildMarketingPreproductionReport,
   isAbstractMarketingIntent,
@@ -727,7 +727,8 @@ export class VideoStudio {
           this: Record<string, unknown>,
           themeInput: string,
         ): Promise<Record<string, unknown>> {
-          const generated = await Reflect.apply(originalThemeGenerate, this, [themeInput]);
+          const receiver = prdAuthority ? this : creativeThemeInputView(this, metadata);
+          const generated = await Reflect.apply(originalThemeGenerate, receiver, [themeInput]);
           validateRequirementAuthority?.();
           const normalized = normalizeCreativeThemeContract(generated, metadata, prdAuthority ? requirementThemeUsageBoundary(prdAuthority) : "");
           if (normalized.changes.length > 0) {
