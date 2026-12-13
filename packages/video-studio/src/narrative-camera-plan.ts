@@ -50,7 +50,7 @@ function visualIntent(shot: Shot, index: number, count: number) {
   const subject = sceneFunction + " " + action;
   const detail = /微距|大特写|特写|细节|纹理|局部|纤维|细微|特征|close[-_ ]?up|macro/iu.test(subject);
   const motion = /跟拍|追逐|追赶|超越|转弯|转向|冲刺|加速|穿过|滑行|穿行|追近|越过|tracking/iu.test(subject);
-  const peak = /climax|高潮|峰值|转折|关键时刻/iu.test(sceneType + " " + sceneFunction);
+  const peak = sceneType !== "resolution" && /climax|高潮(?!后)|峰值(?!后)|转折|关键时刻/iu.test(sceneType + " " + sceneFunction);
   // Camera position is a preference. Explicit detail beats take priority over
   // genre defaults. Long moving subjects need room around the trajectory.
   const target = detail ? (/微距|大特写/iu.test(subject) ? "ECU" : "CU")

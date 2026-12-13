@@ -25,7 +25,7 @@ function shots(prefix = "S") {
     ["conflict", "局部特写", "链节落入齿槽"],
     ["conflict", "揭示通路", "光束扫过水面，蓝艇贴着礁石滑行"],
     ["emotional_climax", "高潮动作", "跟拍蓝艇转弯"],
-    ["resolution", "结果", "涟漪逐渐变缓"],
+    ["resolution", "高潮后的喘息", "涟漪逐渐变缓"],
     ["resolution", "结尾", "水面平静"],
   ];
   return beats.map(([sceneType, sceneFunction, action], i) => ({
@@ -57,6 +57,8 @@ describe("silent narrative camera planning", () => {
     expect(plan.map(item => item.shotId)).toEqual(input.map(item => item.shotId));
     expect(plan.map(item => item.duration)).toEqual([4, 4, 4, 4, 6, 4, 4]);
     expect(plan[0]?.suggested).toBe("LS");
+    expect(plan[5]?.preferred).toBe("MCU");
+    expect(plan.at(-1)?.suggested).toBe("FS");
     expect(scaleLevel(plan[2]?.suggested)).toBeGreaterThan(scaleLevel(plan[1]?.suggested));
     expect(scaleLevel(plan.at(-1)?.suggested)).toBeLessThan(scaleLevel(plan[4]?.suggested));
   });
