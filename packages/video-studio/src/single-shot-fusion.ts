@@ -27,20 +27,54 @@ export function singleShotRequest(prompt: unknown, schema: Row) {
   const end = "\n输出:" + example;
   const a = prompt.indexOf(system), b = prompt.lastIndexOf(end);
   if (a < 0 || a >= prompt.indexOf("【25个字段】") || b <= a + system.length) throw new Error("FUSION_SINGLE_TEMPLATE_CHANGED");
+  const template: Record<string, string> = { shotId, ...Object.fromEntries(keys.map(k => [k, ""])) };
+  const header = prompt.slice(0, prompt.indexOf("【最低字符数要求】"));
+  if (header.includes('14. portraits: 固定为"无角色出场，不适用"')
+    && header.includes('15. dialogue: 固定输出"无台词"。')) {
+    // Give the model concrete examples only for literal run instructions.
+    // None of these examples is copied into a response by the host.
+    Object.assign(template, { costume: "无角色出场，不适用", makeup: "无角色出场，不适用",
+      portraits: "无角色出场，不适用", dialogue: "无台词" });
+  }
+  const text = prompt.slice(0, a) + flat + prompt.slice(a + system.length, b)
+    + "\n" + flat + prompt.slice(b + end.length) + "\n本次唯一镜号为 " + JSON.stringify(shotId)
+    + "。按末尾模板原键逐项输出非空字符串。没有后镜也要写清落幅、环境音如何结束及与上镜的衔接。仅输出 JSON。";
+  function verify(result: unknown, allowed: readonly string[]) {
+    if (!row(result) || result.success !== true || typeof result.content !== "string") throw new Error("FUSION_SINGLE_UNAVAILABLE");
+    const parsed = parseStrictSceneJsonObject(result.content);
+    if (!parsed || !isDeepStrictEqual(parsed, result.data)) throw new Error("FUSION_SINGLE_RAW_MISMATCH");
+    if (parsed.shotId !== shotId) throw new Error("FUSION_SINGLE_ID_MISMATCH");
+    for (const [key, value] of Object.entries(parsed)) {
+      if (key !== "shotId" && !allowed.includes(key)) throw new Error("FUSION_SINGLE_EXTRA_KEY");
+      if (typeof value !== "string") throw new Error("FUSION_SINGLE_FIELD_TYPE");
+    }
+    const missing = allowed.filter(key => !Object.hasOwn(parsed, key) || !(parsed[key] as string).trim());
+    return { result, parsed, missing };
+  }
+  function assemble(primary: ReturnType<typeof verify>, completion?: ReturnType<typeof verify>) {
+    const values = { ...primary.parsed, ...completion?.parsed };
+    if (keys.some(key => typeof values[key] !== "string" || !values[key].trim())) throw new Error("FUSION_SINGLE_INCOMPLETE");
+    const fields = Object.fromEntries(keys.map(key => [key, values[key]]));
+    return { ...primary.result, content: primary.result.content,
+      ...(completion ? { completion: completion.result } : {}), data: { shots: [{ shotId, fields }] } };
+  }
   return {
-    prompt: prompt.slice(0, a) + flat + prompt.slice(a + system.length, b)
-      + "\n" + flat + prompt.slice(b + end.length) + "\n按末尾的单层模板逐项输出，所有值用双引号包裹，镜号原样返回。仅输出 JSON。",
-    schema: { shotId, ...fields },
-    shotId,
-    unpack(result: unknown) {
-      if (!row(result) || result.success !== true || typeof result.content !== "string") throw new Error("FUSION_SINGLE_UNAVAILABLE");
-      const parsed = parseStrictSceneJsonObject(result.content);
-      if (!parsed || !isDeepStrictEqual(parsed, result.data) || parsed.shotId !== shotId
-        || Object.keys(parsed).length !== keys.length + 1
-        || !keys.every(k => Object.hasOwn(parsed, k) && typeof parsed[k] === "string" && parsed[k].trim())) {
-        throw new Error("FUSION_SINGLE_RESPONSE_INVALID");
-      }
-      return { ...result, content: result.content, data: { shots: [{ shotId, fields: Object.fromEntries(keys.map(k => [k, parsed[k]])) }] } };
+    prompt: text, schema: template, shotId,
+    unpack(result: unknown) { return assemble(verify(result, keys)); },
+    async complete(result: unknown, fill: (text: string, shape: Row) => Promise<unknown>) {
+      const primary = verify(result, keys);
+      const { missing } = primary;
+      if (!missing.length) return assemble(primary);
+      if (missing.length > 3) throw new Error("FUSION_SINGLE_INCOMPLETE");
+      // A separate content request, scoped to absent text. Never resend the
+      // original, override a value, or use a parser exception as authorization.
+      const shape = { shotId, ...Object.fromEntries(missing.map(k => [k, template[k]])) };
+      const message = text + "\n【本镜已生成的原文，仅供参照】\n" + primary.result.content
+        + "\n【本次只输出缺少的字段】保持相同 shotId。仅生成 " + JSON.stringify(missing)
+        + " 的新内容。上文的完整字段清单仅作要求参考。仅返回末尾小模板内的键，禁止重复已有正文。";
+      const completion = verify(await fill(message, shape), missing);
+      if (completion.missing.length) throw new Error("FUSION_SINGLE_FILL_INCOMPLETE");
+      return assemble(primary, completion);
     },
   };
 }
@@ -78,7 +112,8 @@ export function bindSingleShotFusion(scoped: Row) {
         if (sent.has(request.shotId)) throw new Error("FUSION_SINGLE_DUPLICATE");
         sent.add(request.shotId);
         const result = await Reflect.apply(send, engine, [request.prompt, request.schema, options]);
-        return request.unpack(result);
+        return await request.complete(result, async (text, shape) =>
+          Reflect.apply(send, engine, [text, shape, { ...(row(options) ? options : {}), maxRetries: 1 }]));
       } catch (error) {
         const code = error instanceof Error && /^FUSION_SINGLE_[A-Z_]+$/u.test(error.message)
           ? error.message : "FUSION_SINGLE_UNAVAILABLE";

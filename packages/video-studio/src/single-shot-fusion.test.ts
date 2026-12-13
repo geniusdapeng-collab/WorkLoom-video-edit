@@ -113,3 +113,66 @@ describe("private serial fusion envelope", () => {
     expect(send).toHaveBeenCalledTimes(3);
   });
 });
+
+describe("partial single-shot completion", () => {
+  it("asks only for missing text, preserves the primary bytes and leaves a separate receipt", async () => {
+    const { prompt, schema, values, view } = await fixture();
+    const partial = { ...values, audio: "", transition: " " };
+    const prior = { success: true, content: JSON.stringify(partial), data: partial };
+    const more = { shotId: "SC-05", audio: "海水退去。", transition: "延续远处船灯的光线。" };
+    const send = vi.fn().mockResolvedValueOnce(prior).mockResolvedValueOnce({ success: true, content: JSON.stringify(more), data: more });
+    view._getLLMEngine = () => ({ reasonStructured: send });
+    view.process = async () => view._getLLMEngine().reasonStructured(prompt, schema, { timeoutMs: 9000 });
+    bindSingleShotFusion(view);
+    const reply = await view.process();
+    expect(reply.data.shots[0].fields).toMatchObject({ audio: more.audio, transition: more.transition, scene: values.scene });
+    expect(reply.content).toBe(prior.content);
+    expect(reply.completion.content).toBe(JSON.stringify(more));
+    expect(send).toHaveBeenCalledTimes(2);
+    const [text, shape, options] = send.mock.calls[1]!;
+    expect(shape).toEqual({ shotId: "SC-05", audio: "", transition: "" });
+    expect(text).toContain(source);
+    expect(text).toContain(values.scene);
+    expect(text).toContain("只输出缺少的字段");
+    expect(options).toMatchObject({ timeoutMs: 9000, maxRetries: 1 });
+  });
+  it("requires exact scope and strict raw JSON on a single extra response", async () => {
+    const { prompt, schema, values } = await fixture();
+    const partial = { ...values };
+    delete partial.audio;
+    const data = { shotId: "SC-05", audio: "风吹过。" };
+    for (const more of [
+      { ...data, shotId: "wrong" }, { ...data, lighting: "改写" }, { ...data, audio: "" },
+      { ...data, audio: [] }, { ...data, audio: null }, null, "duplicate", "unknown",
+    ]) {
+      const fill = more === "duplicate"
+        ? { success: true, data, content: '{"shotId":"SC-05","audio":"旧","audio":"风吹过。"}' }
+        : more === "unknown" ? { success: false } : { success: true, data: more, content: JSON.stringify(more) };
+      const send = vi.fn().mockResolvedValueOnce({ success: true, content: JSON.stringify(partial), data: partial }).mockResolvedValueOnce(fill);
+      const view = { _getLLMEngine: () => ({ reasonStructured: send }), process: async () => {
+        await view._getLLMEngine().reasonStructured(prompt, schema, {});
+        await view._getLLMEngine().reasonStructured(prompt, schema, {});
+      } };
+      bindSingleShotFusion(view);
+      await expect(view.process()).rejects.toThrow("FUSION_SINGLE");
+      expect(send).toHaveBeenCalledTimes(2);
+    }
+  });
+  it("never uses targeted completion on wrong shot, extra key, invalid type, duplicate, empty or four missing keys", async () => {
+    const { prompt, schema, values } = await fixture();
+    for (const prior of [
+      { ...values, shotId: "other", action: "" }, { ...values, foo: "x", action: "" }, { ...values, action: [] },
+      { ...values, action: "", scene: "", audio: "", mood: "" }, {}, "duplicate",
+    ]) {
+      const send = vi.fn().mockResolvedValue(prior === "duplicate"
+        ? { success: true, data: values, content: JSON.stringify(values).replace("{", '{"audio":"",') }
+        : { success: true, data: prior, content: JSON.stringify(prior) });
+      const view = { _getLLMEngine: () => ({ reasonStructured: send }), process: async () => {
+        await view._getLLMEngine().reasonStructured(prompt, schema, {});
+      } };
+      bindSingleShotFusion(view);
+      await expect(view.process()).rejects.toThrow("FUSION_SINGLE");
+      expect(send).toHaveBeenCalledTimes(1);
+    }
+  });
+});

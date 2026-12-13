@@ -57,6 +57,30 @@ export function bindNoCastFusion(scoped: Row, metadata: unknown): void {
   const ratio = brief.aspectRatio;
   const fixed = object(specs) && specs.resolution === "480p" && specs.frameRate === 24
     && (ratio === "16:9" || ratio === "9:16");
+  if (fixed) {
+    // The native formatter owns a second, independent default. Bind the
+    // private formatter as well so the review text matches the actual fields.
+    if (!object(scoped._contentRefiner) || scoped._contentRefiner.constraintTemplate !== "16:9画幅，8K分辨率，24fps，MP4格式") {
+      throw new Error("NARRATIVE_NO_CAST_TEMPLATE_CHANGED: 规格模板不可用");
+    }
+    const refiner = Object.create(scoped._contentRefiner) as Row;
+    refiner.constraintTemplate = ratio + "画幅，480p分辨率，24fps，MP4格式";
+    scoped._contentRefiner = refiner;
+  }
+  if (!object(scoped.consistencyChecker) || typeof scoped.consistencyChecker._checkCharacterCostume !== "function") {
+    throw new Error("NARRATIVE_NO_CAST_TEMPLATE_CHANGED: 服装校验器不可用");
+  }
+  const compare = scoped.consistencyChecker._checkCharacterCostume;
+  const checker = Object.create(scoped.consistencyChecker) as Row;
+  checker._checkCharacterCostume = (fields: unknown, ...args: unknown[]) => {
+    // With two explicit negatives there is no garment to repeat inside the
+    // object description. The unmodified fields still go to every other check.
+    const absent = object(fields) && fields.costume === "无角色出场，不适用"
+      && fields.portraits === fields.costume && typeof fields.character === "string"
+      && fields.character.startsWith("无人物出场，");
+    return Reflect.apply(compare, checker, [absent ? { ...fields, costume: "" } : fields, ...args]);
+  };
+  scoped.consistencyChecker = checker;
   const bind = (key: string, boundary: string, adapt: (value: string, args: unknown[]) => string) => {
     const native = scoped[key];
     if (typeof native !== "function") throw new Error("NARRATIVE_NO_CAST_TEMPLATE_CHANGED: 缺少原生融合方法 " + key);
@@ -69,6 +93,8 @@ export function bindNoCastFusion(scoped: Row, metadata: unknown): void {
   };
   bind("_getSystemPrompt", "【25个字段】", text => {
     let out = replaceOnce(text, "9. character: 角色身份/姿态/表情", "9. character: " + objectRole);
+    if (fixed) out = replaceOnce(out, "2. baseline: 画质基础(8K/cinematic/photorealistic)",
+      "2. baseline: 写实电影摄影质感、纹理和细节。不要复述或另设分辨率");
     out = replaceOnce(out, "10. costume: 服装(颜色/款式/质地/配饰)", "10. costume: " + noPortrait);
     out = replaceOnce(out, "11. makeup: 妆容发型", "11. makeup: " + noPortrait);
     out = replaceOnce(out, "12. action: 具体动作(手势/步伐/视线)", "12. action: " + objectAction);
@@ -87,6 +113,7 @@ export function bindNoCastFusion(scoped: Row, metadata: unknown): void {
     out = replaceOnce(out, "咬绳→穿引→回绕→收紧→手腕一翻", "松弛→绷直→带动负载→回落");
     out = replaceOnce(out, "手背老年斑与旧茧", "物件独特的磨损和材质");
     out = replaceOnce(out, "主体面部明亮,阴影不死黑", "主体轮廓明亮，阴影细节清晰可见，无人物面部入画");
+    if (fixed) out = replaceOnce(out, "技术参数如8K/MP4/24fps/5600K等除外", "技术参数如480p/MP4/24fps/5600K等除外");
     if (fixed) out = replaceOnce(out, 'constraint 固定为"16:9画幅，4K分辨率，24fps，MP4格式"(竖屏项目为9:16)',
       'constraint 固定为"' + ratio + '画幅，480p分辨率，24fps，MP4格式"');
     return out + "\n仅依据原分镜描写动作。用光线、速度与空间变化表现情绪。不得增加人物、姿势或参考图。";

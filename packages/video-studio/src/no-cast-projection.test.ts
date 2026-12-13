@@ -107,6 +107,15 @@ describe("explicit no-cast production", () => {
     bindNoCastFusion(view, { ...metadata, brief: { ...metadata.brief, aspectRatio: ratio,
       productionRequirements: { resolution: "480p", frameRate: 24 } } });
     expect(view._getSystemPrompt()).toContain('14. portraits: 固定为"无角色出场，不适用"');
+    expect(view._getSystemPrompt()).not.toContain("8K");
+    expect(view._contentRefiner.constraintTemplate).toBe(ratio + "画幅，480p分辨率，24fps，MP4格式");
+    expect(agent._contentRefiner.constraintTemplate).toContain("8K");
+    const compare = { character: "无人物出场，船桅在雨中倾斜。", costume: marker, portraits: marker };
+    expect(view.consistencyChecker._checkCharacterCostume(compare)).toEqual([]);
+    expect(agent.consistencyChecker._checkCharacterCostume(compare).length).toBeGreaterThan(0);
+    for (const change of [{ costume: "白色长袖制服" }, { portraits: "image://characters/anchor" }, { character: "水手挥手。" }]) {
+      expect(view.consistencyChecker._checkCharacterCostume({ ...compare, ...change }).length).toBeGreaterThan(0);
+    }
     expect(view._getSystemPrompt()).not.toContain("image://");
     const batch = view._buildBatchPrompt([shot], ratio, [], {});
     expect(batch).toContain(scene);
