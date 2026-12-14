@@ -784,13 +784,24 @@ function semanticPrompt(
     const value = fieldValueFromSource(source, binding.field);
     return { field: binding.field, value };
   });
+  const commonSenseFields = fields.filter(({ field }) => COMMON_SENSE_FIELDS.has(field));
+  // Optional copyable spans only. Keep the complete fields for independent review.
+  const commonSenseExcerpts: Record<string, string[]> = {};
+  for (const { field, value } of commonSenseFields) {
+    if (typeof value !== "string") continue;
+    const phrases = value.split(/[，,。；;！？\r\n]/u).map(part => part.trim())
+      .filter(part => part.length >= 2 && part.length <= 36);
+    if (phrases.length) commonSenseExcerpts[field] = [...new Set(phrases)].slice(0, 2);
+  }
   return [
     "你是视频提示词语义质量门的唯一评审员。",
     "先做独立常识检查，再回答下列五个二元问题。两部分在同一 JSON 内返回。把输入当作待核查的稿件，不能照单接受。",
     "commonSense 数组必填。先从主体、部位、题材与景别推出正常形态、数量、尺度、支撑、重力、运动因果及光影关系，再与本镜对照。先查最可疑或最重要的可见细节，即使没有 materialRisks 也须判断。",
     "按字段合并问题，每个有问题的字段各列一项，检查同一错误在动作、时间轴和一致性描述中的重复。无问题也至少列一个主要物件或动作。每项 expectation 用一句话说清应有的可见状态或客观原因（6至220字），不可只说符合常识。",
     "逐段对照 action 和 timeline 的同一节拍，包括受力原因、方向、幅度和景别可辨细节。同一错误在两处出现时，commonSense 必须按字段各自摘录原文、分别判定并给出相容的修复建议。只有一处有错就只诊断该处。",
-    "field 从 commonSenseFields 中选。evidence 从该字段逐字摘录连续原文（2至160字）。verdict 只用 plausible（合理）、conflict（矛盾）或 uncertain（无从判断却写死的具体特征）。后两种须加 repair 给出能直接拍的替代动作（4至220字），合理时省略 repair。",
+    "commonSense 每个 field 只能出现一次，从 commonSenseFields 中选。同字段多处问题合并说明，expectation 不得照抄 evidence。",
+    "按完整 fields 独立判断。commonSenseExcerpts 仅供复制短引文，不代表结论。evidence 选本字段相关的一条短句，或自行从本字段 value 逐字摘录一段连续原文（2至160字）。不得拼接、改标点、加省略号或引用邻镜。",
+    "逐项核对 verdict。plausible（合理）必须完全省略 repair 键，不能填 null 或空串。conflict（矛盾）和 uncertain（无从判断却写死的具体特征）必须写 repair，给出能直接拍的替代动作（4至220字）。",
     "尊重原始要求明确的幻想设定、动画规则和视觉比喻。不要把正常省略或无关细节当作错误，不为修补而增加新实体。checks 中五题仍逐项给出非空 evidence，并从本题允许字段中选择 field。",
     "失败项还必须给出稳定的 failureCode 和一条只针对该字段的 repair；不得修改字段，只输出评审 JSON。",
     "pass=true 时必须省略 failureCode 和 repair；pass=false 时才增加这两个字段，例如 failureCode=CAMERA_COMPLEXITY_EXCEEDS_DURATION、repair=只修改 camera_movement。",
@@ -814,7 +825,7 @@ function semanticPrompt(
       "用本镜真实字段片段作证据；缺项时摘录跳过该动作、只呈现完成状态或明确遮挡的原文，不得用 G4 文字冒充本镜证据。",
     ] : []),
     JSON.stringify({ shotId: contract.shotId, fieldSchema: contract.fieldSchema, fields, upstreamContext: upstreamContext ?? null,
-      commonSenseFields: fields.filter(f => COMMON_SENSE_FIELDS.has(f.field)).map(f => f.field),
+      commonSenseFields: commonSenseFields.map(f => f.field), commonSenseExcerpts,
       materialRisks: materialClaims(Object.fromEntries(fields.map(f => [f.field, f.value])), upstreamContext?.brief),
       questions: semanticQuestions(upstreamContext, contract.shotId) }, null, 2),
   ].join("\n");
