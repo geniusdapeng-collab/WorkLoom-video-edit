@@ -1,3 +1,4 @@
+import { readCinematicDirectives } from "./cinematic-skill-policy.js";
 import { negativePortrait } from "./no-cast-projection.js";
 import {
   PROMPT_CONTRACT_SCHEMA_VERSION,
@@ -323,6 +324,14 @@ export function compilePromptShot(
     }
     fieldValues.set(definition.key, value);
     fieldText.set(definition.key, text);
+  }
+  // Labels and draft text have no standing here. The selected action must
+  // survive in its bound field through every compile, including a repair.
+  for (const directive of readCinematicDirectives(shot)) {
+    if (!fieldText.get(directive.field)?.includes(directive.instruction)) {
+      add("HARD_CINEMATIC_DIRECTIVE_LOST", directive.field,
+        "审核稿遗漏已选摄影动作 " + directive.skill_id + "，请在融合阶段调整并重审");
+    }
   }
   const assets = (options.assets ?? []).filter((asset) => asset.field === "portraits");
   for (const asset of options.assets ?? []) {

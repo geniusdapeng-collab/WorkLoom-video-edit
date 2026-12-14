@@ -197,6 +197,8 @@ export interface CoverDesignInput {
    * 不传 = 不注入知识（提示词与历史逐字一致）。
    */
   kbHints?: string[];
+  /** Only affects the local, unpinned layout. Explicit design/account pins win. */
+  theme?: string;
   /** 账号定位档案（视觉锤）；不传 = 账号无档案，行为与历史一致 */
   accountProfile?: CoverAccountProfile | null;
   /** 自修复轮：上一版设计稿（原样回给设计师，让它针对错误改） */
@@ -640,13 +642,14 @@ export function requestedCoverPlan(
   const atSec = options.atSec ?? 0.3;
   if (!Number.isFinite(atSec) || atSec < 0) throw new CoverDesignError("封面取帧时间非法", "cover_request_invalid");
   const hammer = input.accountProfile?.visual_hammer;
-  const fontId = hammer?.fontId ?? "source-han-heavy";
+  const poetry = input.theme === "文化诗词" && input.archetype !== "person-led";
+  const fontId = hammer?.fontId ?? (poetry ? "noto-serif" : "source-han-heavy");
   if (!Object.hasOwn(COVER_FONTS, fontId)) throw new CoverDesignError("账号请求的封面字体不存在", "cover_request_invalid");
-  const palette = hammer?.palette ?? ["#FFFFFF", "#FFD166"];
+  const palette = hammer?.palette ?? (poetry ? ["#FFF8E7", "#B03A2E"] : ["#FFFFFF", "#FFD166"]);
   if (palette.some((color) => !HEX.test(color))) throw new CoverDesignError("账号请求的封面色板非法", "cover_request_invalid");
   return {
     headline, layout: "person-right",
-    background: { shotId: options.heroShotId, atSec, treatment: "grade" },
+    background: { shotId: options.heroShotId, atSec, treatment: poetry ? "scrim" : "grade" },
     person: { enabled: Boolean(options.personShotId), shotId: options.personShotId, atSec, widthRatio: 0.42 },
     typography: { fontId: fontId as CoverFontId, headlineSizeRatio: 0.075, sublineSizeRatio: 0.034,
       color: palette[0] ?? "#FFFFFF", accentColor: palette[1] ?? "#FFD166", align: "left" },

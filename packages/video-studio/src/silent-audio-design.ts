@@ -8,6 +8,11 @@ const row = (value: unknown): value is Row => !!value && typeof value === "objec
 const nativeSchema = { required: ["shots"], requiredArrays: ["shots"], rejectEmptyArray: true };
 const nativeTail = '\n输出JSON: {"shots": [{"shotId":"SC01","backgroundSound":{"environment":"...","description":"...","intensity":"...","spatialLayer":"...","frequencySignature":"..."}}]}';
 const sound = { environment: "", description: "", intensity: "", spatialLayer: "", frequencySignature: "" };
+const vocabulary = {
+  intensity: ["low", "medium", "high"],
+  spatialLayer: ["foreground", "midground", "background"],
+  frequencySignature: ["low", "mid", "high", "full-spectrum"],
+};
 const shape = (shotId: string) => ({ shotId, backgroundSound: { ...sound }, backgroundSoundString: "" });
 
 function exactKeys(value: unknown, model: Row): value is Row {
@@ -29,10 +34,12 @@ function audioProblem(result: unknown, ids: string[]): string | undefined {
       return "AUDIO_DESIGN_FIELDS_INVALID";
     }
     const fields = item.backgroundSound;
-    if ([item.backgroundSoundString, ...Object.values(fields)].some(value => typeof value !== "string" || !value.trim())
-      || !["low", "medium", "high"].includes(String(fields.intensity))
-      || !["foreground", "midground", "background"].includes(String(fields.spatialLayer))
-      || !["low", "mid", "high", "full-spectrum"].includes(String(fields.frequencySignature))) return "AUDIO_DESIGN_VALUE_INVALID";
+    if ([item.backgroundSoundString, ...Object.values(fields)].some(value => typeof value !== "string" || !value.trim())) {
+      return "AUDIO_DESIGN_VALUE_INVALID:" + ids[i] + ":empty";
+    }
+    for (const [key, allowed] of Object.entries(vocabulary)) {
+      if (!allowed.includes(String(fields[key]))) return "AUDIO_DESIGN_VALUE_INVALID:" + ids[i] + ":" + key;
+    }
   }
 }
 
@@ -86,6 +93,8 @@ export async function runSilentAudioPhase(phase: Row, execute: (state: Row) => P
       // the original validation schema, while the adapter receives actual IDs.
       const request = system.slice(0, at) + prompt.slice(system.length, -nativeTail.length) + longScenes
         + "\n" + FROZEN_NO_SPEECH_AUDIO_DISCIPLINE
+        + "\n按字段各取一个原样英文值，不翻译，不并列，不将 intensity 的 medium 写入 frequencySignature。允许值 "
+        + JSON.stringify(vocabulary)
         + "\n仅按【目标JSON结构示例】中给定镜号和顺序逐项填写，每镜一次，每个键只出现一次，不增删字段。"
         + "每个空字符串都替换为本镜的非空内容，各枚举仅选一个值。backgroundSoundString 用一句话写出完整声音设计。"
         + "字符串中的英文双引号、反斜杠和换行必须转义。相邻键值及数组元素用英文逗号隔开，末项无逗号，逐层闭合括号。";

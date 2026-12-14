@@ -162,7 +162,14 @@ test('真实全链CLI接收黑屏、无音轨、17FPS、旧品质失败与30秒�
   const pointer = JSON.parse(readFileSync(join(f.out, 'current.json')));
   const manifest = JSON.parse(readFileSync(pointer.manifest));
   const design = rows(f).findLast(row => row.stage === 'cover').evidence;
-  assert.equal(design.designVia, 'cover-designer');
+  assert.equal(design.designVia, 'provided-plan');
+  const execution = manifest.generationQuality.processingLedger.find(row => row.id === 'cover');
+  assert.equal(execution.role, 'cover-designer');
+  assert.equal(execution.designSource, 'provided-plan');
+  assert.equal(execution.designSha256, fileHash(plan));
+  assert.equal(execution.employeeIdentity, 'unverified');
+  assert.equal(execution.designerIdentity, 'unverified');
+  assert.equal(execution.rendered, true);
   assert.equal(design.designFile, plan);
   assert.equal(design.coverKb.applied, true);
   assert.ok(design.coverKb.trace.length > 0);

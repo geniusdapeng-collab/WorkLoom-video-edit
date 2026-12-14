@@ -45,6 +45,8 @@ interface GatewayOptions {
   now?: () => number;
   /** Tests can inject a provider transport. The CLI never exposes it. */
   fetchImpl?: typeof fetch;
+  /** Exercise the live balance protocol also with a fixture transport. */
+  balancePreflight?: true;
 }
 
 interface Upstream {
@@ -295,12 +297,13 @@ export async function startProviderBudgetGateway(options: GatewayOptions) {
     (options.serializeText === true && textOnly && approvedMicroCny !== null), "BUDGET_TEXT_QUEUE_INVALID", 503);
   const serial = options.serializeText ? new SerialTextQueue(now) : undefined;
   const fetcher = options.fetchImpl ?? directProviderFetch;
+  const checkBalance = !options.fetchImpl || options.balancePreflight === true;
   const inFlightPolls = new Map<string, Promise<Upstream>>();
   let journal: BudgetJournal | undefined;
 
   async function forward(method: "GET" | "POST", path: string, timeoutMs: number, payload?: Buffer): Promise<Upstream> {
     check(timeoutMs > 0, "BUDGET_DEADLINE_EXCEEDED", 423);
-    const deepSeek = TEXT_POST_PATHS.has(path) || path === "/models";
+    const deepSeek = TEXT_POST_PATHS.has(path) || path === "/models" || path === "/user/balance";
     check(deepSeek || !textOnly, "BUDGET_MEDIA_DISABLED", 403);
     const response = await fetcher(`${deepSeek ? DEEPSEEK_ORIGIN : ARK_ORIGIN}${path}`, {
       method,
@@ -324,6 +327,7 @@ export async function startProviderBudgetGateway(options: GatewayOptions) {
         contentType: response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() ?? null,
         providerErrorCode,
       }));
+      if (deepSeek && response.status === 402) throw new BudgetError("BUDGET_TEXT_INSUFFICIENT_BALANCE", 402);
       if (providerErrorCode === "AccountOverdueError" || providerErrorCode === "OperationDenied.ServiceOverdue") {
         throw new BudgetError("BUDGET_ACCOUNT_OVERDUE", 403);
       }
@@ -338,10 +342,34 @@ export async function startProviderBudgetGateway(options: GatewayOptions) {
     return { status: response.status, body, value: decode(body, false), receiptHeaders };
   }
 
+  // Read-only account availability is distinct from the task's worst-case
+  // journal reservation. A positive balance is not a promise of settlement.
+  async function accountReadiness() {
+    try {
+      const { value } = await forward("GET", "/user/balance", 10_000);
+      const rows = value.balance_infos;
+      check(typeof value.is_available === "boolean" && Array.isArray(rows) && rows.length > 0 && rows.length <= 2,
+        "BUDGET_TEXT_BALANCE_UNVERIFIED", 503);
+      const seen = new Set<string>();
+      const balances = rows.map(row => {
+        check(record(row) && (row.currency === "CNY" || row.currency === "USD") && !seen.has(row.currency)
+          && typeof row.total_balance === "string" && /^-?\d{1,16}(?:\.\d{1,12})?$/u.test(row.total_balance),
+          "BUDGET_TEXT_BALANCE_UNVERIFIED", 503);
+        seen.add(row.currency);
+        return { currency: row.currency, total: row.total_balance };
+      });
+      const available = value.is_available && balances.some(({ total }) => Number(total) > 0);
+      return { available, balances, code: available ? null : "BUDGET_TEXT_INSUFFICIENT_BALANCE" };
+    } catch (error) {
+      return { available: false, balances: [], code: error instanceof BudgetError && error.httpStatus === 402
+        ? "BUDGET_TEXT_INSUFFICIENT_BALANCE" : "BUDGET_TEXT_BALANCE_UNVERIFIED" };
+    }
+  }
+
   function freezeOutcome(store: BudgetJournal, hash: string, error: unknown): never {
     const reason = error instanceof BudgetError ? error.code : "BUDGET_UPSTREAM_TRANSPORT_UNKNOWN";
     store.freeze(hash, reason);
-    if (error instanceof BudgetError && error.code === "BUDGET_ACCOUNT_OVERDUE") throw error;
+    if (error instanceof BudgetError && ["BUDGET_ACCOUNT_OVERDUE", "BUDGET_TEXT_INSUFFICIENT_BALANCE"].includes(error.code)) throw error;
     throw new BudgetError("BUDGET_OUTCOME_UNKNOWN", 502);
   }
 
@@ -381,6 +409,16 @@ export async function startProviderBudgetGateway(options: GatewayOptions) {
     check(!existing, "BUDGET_DUPLICATE_REQUEST", 409);
 
     const dispatch = async () => {
+      if (checkBalance && claim.kind === "llm") {
+        const state = store.status();
+        check(!state.frozen, "BUDGET_FROZEN", 423);
+        check(!state.expired, "BUDGET_DEADLINE_EXCEEDED", 423);
+        const account = await accountReadiness();
+        if (account.code) throw new BudgetError(account.code, account.code === "BUDGET_TEXT_INSUFFICIENT_BALANCE" ? 402 : 503);
+        check(!response.destroyed && !response.writableEnded && response.socket?.writable && !response.socket.readableEnded,
+          "BUDGET_TEXT_DISCONNECTED", 408);
+        check(!store.find(hash), "BUDGET_DUPLICATE_REQUEST", 409);
+      }
       // Synchronous validation + append + fsync. No dispatch can enter the
       // event loop between this admission decision and the durable reservation.
       store.reserve(hash, wireSha256, claim, body);
@@ -416,6 +454,14 @@ export async function startProviderBudgetGateway(options: GatewayOptions) {
       throw new BudgetError("BUDGET_MEDIA_DISABLED", 403);
     }
     if (request.method === "GET") {
+      if (path === "/budget/preflight") {
+        const textAccount = await accountReadiness();
+        const state = store.status();
+        const { live, frozen, expired, remainingMicroCny, consumed, reserved } = state;
+        sendJson(response, 200, { ready: live && remainingMicroCny !== 0 && textAccount.available,
+          textAccount, budget: { live, frozen, expired, remainingMicroCny, consumed, reserved } });
+        return;
+      }
       if (path === "/budget/status") {
         const status = store.status();
         sendJson(response, 200, { ...status, ...(serial ? { textQueue: serial.status() } : {}), phaseRelays: {

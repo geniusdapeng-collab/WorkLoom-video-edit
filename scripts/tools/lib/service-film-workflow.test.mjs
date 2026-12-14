@@ -1,0 +1,371 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { test } from "node:test";
+import { renderSigningReadiness, signCinematography, signServiceSources } from "../../../apps/server/src/video/render-signing.ts";
+import { noMusic } from "../../../packages/video-studio/src/narrative-prd-contract.ts";
+import { invokeEditWorkflow } from "./edit-agent-workflow.mjs";
+import { latestProjectRun, preproductionMetrics, readServiceProgress, requireRenderSigning, serviceFilmContinuation } from "./service-film-workflow.mjs";
+import { copyServiceSources, verifyServiceSources } from "./service-film-receipt.mts";
+import { continueNativeFilm } from "./codex-video-film.mjs";
+
+const hash = value => createHash("sha256").update(value).digest("hex");
+const root = resolve(import.meta.dirname, "../../..");
+const projectId = "VID-film", runId = "RUN-good", attempt = 3, stageRunId = "SR-good";
+const scope = { tenantId: "test-tenant", workspaceId: "test-workspace" };
+const profile = { duration: 5, requirements: "全片无配乐", aspectRatio: "16:9", videoModelId: "happywan", character: "none", platform: "通用",
+  productionRequirements: { resolution: "480p", frameRate: 24, subtitleMode: "none", nativeAudio: true,
+    speechPolicy: "none", openWithCover: false, coverIntroSeconds: 0, coverDelivery: "none", titleCard: false, durationToleranceFrames: 1 } };
+const digest = value => Buffer.from(JSON.stringify(value) + "\n");
+function fixture(t, real = false) {
+  const folder = realpathSync(mkdtempSync(join(tmpdir(), "service-film-")));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  const env = { PATH: process.env.PATH, HOME: folder, WORKLOOM_EDIT_STUDIO_ROOT: join(folder, "studio"),
+    WORKLOOM_MEDIA_DIR: join(folder, "media"), WORKLOOM_ACCESS_TOKEN: randomBytes(20).toString("hex") };
+  const signEnv = { WORKLOOM_RENDER_SIGNING_SECRET: randomBytes(32).toString("hex") };
+  const signing = renderSigningReadiness(signEnv), publicKey = signing.publicKey;
+  const sourceCommit = "c".repeat(40);
+  const service = { sourceCommit, videoStudio: { serviceFilm: 1, renderSigning: signing, deferRender: true, workDirSha256: hash(env.WORKLOOM_EDIT_STUDIO_ROOT) } };
+  const archiveRoot = join(env.WORKLOOM_EDIT_STUDIO_ROOT, "archive", scope.workspaceId, projectId);
+  const path = join(folder, "service-sources.json"), clipDir = join(folder, "clips");
+  mkdirSync(join(archiveRoot, "stages/preproduction"), { recursive: true, mode: 0o700 });
+  const shot = { shotId: "S-1", duration: 5, prompt: "逆光勾勒帆船，次镜同向追踪。", dialogue: [], scene: "日出海面", action: "向远处航行" };
+  const source = { ...scope, projectId, runId, attempt, kind: "system-preproduction", issuer: "workloom.studio-worker" };
+  const shotlist = { schemaVersion: "workloom.preproduction-cli-handoff/v1", projectId, source, aspect: "16:9", resolution: "480p",
+    durationSeconds: 5, characters: [], metadata: { platform: "通用", brief: profile, builtinCharacterSelection: {
+      schemaVersion: "workloom.video-character-selection/v1", mode: "none", characters: [] } }, shots: [shot] };
+  const shotlistSha256 = hash(digest(shotlist)), promptsSha256 = hash(shot.prompt);
+  const stem = "stages/preproduction/attempt-" + attempt;
+  const output = { success: true, promptsSha256, cliShotlistRef: stem + ".shotlist.json", cliShotlistSha256: shotlistSha256,
+    productionEvidence: { ...source, schemaVersion: "workloom.preproduction-authority/v1", pipelineKind: "narrative" } };
+  const outputSha256 = hash(digest(output));
+  const stage = { stageId: "preproduction", runId, attempt, outputSha256, outputRef: stem + ".output.json", status: "done" };
+  writeFileSync(join(archiveRoot, stage.outputRef), digest(output));
+  writeFileSync(join(archiveRoot, output.cliShotlistRef), digest(shotlist));
+  const archive = { archiveExists: true, archiveRoot, projectId, stages: [
+    { stageId: "preproduction", runId: "RUN-first", attempt: 1, status: "failed" },
+    { stageId: "preproduction", runId: "RUN-retry", attempt: 2, status: "failed" }, stage] };
+  const production = { projectId, sourceStageRunId: stageRunId, sourceAttempt: attempt, promptsSha256,
+    shots: [{ ...shot, promptSha256: promptsSha256, durationSec: shot.duration }] };
+  const original = join(folder, "original.mp4");
+  if (real) execFileSync(process.env.WL_FFMPEG || "ffmpeg", ["-hide_banner", "-loglevel", "error", "-f", "lavfi",
+    "-i", "testsrc2=s=854x480:r=24:d=5", "-f", "lavfi", "-i", "sine=frequency=330:duration=5:sample_rate=48000",
+    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-ac", "2", original]);
+  const media = real ? readFileSync(original) : Buffer.from("original media");
+  const file = join(env.WORKLOOM_MEDIA_DIR, "video", scope.workspaceId, hash(media) + ".mp4");
+  mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, media);
+  const fields = { projectId, runId, attempt, stageRunId, outputSha256, promptsSha256 };
+  const payload = { schemaVersion: "workloom.service-film-sources/v1", ...scope, ...fields, shotlistSha256, shots: [{
+    shotId: shot.shotId, durationSec: shot.duration, promptSha256: promptsSha256, sha256: hash(media), bytes: media.length,
+    taskId: "Wan-1", jobId: "RJ-1", scriptId: "RS-1", assetId: "VA-1", qualificationId: "PQ-1", requestHash: hash("request"),
+    payloadHash: hash("payload"), modelId: "happywan", provider: "happywan" }] };
+  const proof = signServiceSources(signEnv, payload);
+  writeFileSync(path, digest(proof));
+  const projected = { ...fields, postAllowed: true, progress: [{ shotId: shot.shotId, state: "ingested" }], receipt: proof,
+    mediaRootSha256: hash(env.WORKLOOM_MEDIA_DIR) };
+  const serviceProof = { bytes: digest(proof), publicKey, mediaRootSha256: projected.mediaRootSha256 };
+  const receipt = { runId, projectId, pipeline: "narrative", videoModelId: "happywan", durationSeconds: 5, requestSha256: hash("job") };
+  const input = { root, receipt, env, service, serviceProof, archive, archiveReceipt: stage, production, sourceCommit,
+    receiptPath: join(folder, "studio-start.json"), refreshSource: async () => ({ archive, production, serviceProof, postAllowed: true }) };
+  return { folder, input, stage, shotlist, signEnv, publicKey, media, file, projected, proof,
+    check: { path, clipDir, publicKey, projectId, shotlist, shotlistSha256, postOnly: true } };
+}
+
+test("readiness reports invalid key material without echoing credentials, and creates no new paid authority", t => {
+  const f = fixture(t);
+  for (const bad of [{}, { WORKLOOM_RENDER_SIGNING_SECRET: "   ".repeat(64) },
+    { ...f.signEnv, WORKLOOM_RENDER_SIGNING_KEY_ID: "bad/key" }]) {
+    const renderSigning = renderSigningReadiness(bad);
+    assert.deepEqual(renderSigning, { ready: false, code: "QUALIFICATION_SIGNING_UNAVAILABLE" });
+    assert.throws(() => requireRenderSigning({ videoStudio: { serviceFilm: 1, renderSigning } }), /SIGNING_UNAVAILABLE/u);
+  }
+  requireRenderSigning(f.input.service);
+  assert.ok(!JSON.stringify(f.input.service).includes(f.signEnv.WORKLOOM_RENDER_SIGNING_SECRET));
+  assert.throws(() => signServiceSources(f.signEnv, { schemaVersion: "workloom.render-qualification/v1" }), /SOURCE_INVALID/u);
+});
+
+test("original job follows only a newer scoped archive attempt with a real current status", async t => {
+  const { input } = fixture(t);
+  const receipt = { ...input.receipt, runId: "RUN-first" };
+  const read = (archive, status = { projectId, runId, status: "finished" }) =>
+    latestProjectRun(receipt, { status: "failed" }, async name => name.endsWith(".archive") ? archive : status);
+  const hit = await read(input.archive);
+  assert.deepEqual(hit.link, { originalRunId: "RUN-first", originalStudioStatus: "failed", originalAttempt: 1, runId, currentAttempt: 3 });
+  for (const changes of [{ projectId: "foreign" }, { stages: input.archive.stages.slice(1) },
+    { stages: [...input.archive.stages, input.archive.stages[2]] }, { archiveExists: false }]) {
+    await assert.rejects(read({ ...input.archive, ...changes }), /STUDIO_(ARCHIVE_MISMATCH|RETRY_UNVERIFIED)/u);
+  }
+  await assert.rejects(read(input.archive, { projectId: "foreign", runId }), /RETRY_UNVERIFIED/u);
+});
+
+test("attempts separate failed runs, interruptions, revisions and absent records", t => {
+  const { archive } = fixture(t).input;
+  const view = (a, first = "RUN-first") => preproductionMetrics(a, first, runId);
+  assert.deepEqual(view(archive), { attempts: 3, failed: 2, interrupted: 0, retriesAfterFailure: 2,
+    revisionsAfterSuccess: 0, gateRejections: "unknown", firstPass: false });
+  assert.equal(view({ ...archive, stages: [archive.stages[0], archive.stages[2]] }), "unknown");
+  assert.equal(view({ ...archive, stages: [...archive.stages, archive.stages[1]] }), "unknown");
+  assert.equal(view(archive, "absent"), "unknown");
+  archive.stages[0].errorClass = "GATE_REJECTED"; archive.stages[1].status = "interrupted";
+  assert.deepEqual(view(archive), { attempts: 3, failed: 1, interrupted: 1, retriesAfterFailure: 2,
+    revisionsAfterSuccess: 0, gateRejections: 1, firstPass: false });
+  archive.stages[1].status = "done";
+  assert.deepEqual(view(archive, "RUN-retry"), { attempts: 2, failed: 0, interrupted: 0, retriesAfterFailure: 0,
+    revisionsAfterSuccess: 1, gateRejections: 0, firstPass: true });
+});
+
+test("producer retries sharing a run count as distinct attempts only after a contiguous failed predecessor", async t => {
+  const { archive, receipt } = fixture(t).input;
+  const original = { ...receipt, runId: "RUN-first" };
+  const call = async name => name.endsWith(".archive") ? archive : { projectId, runId, status: "finished" };
+  const link = () => latestProjectRun(original, { status: "failed" }, call);
+  const count = () => preproductionMetrics(archive, original.runId, runId);
+  const [first, middle, last] = archive.stages;
+  middle.runId = runId;
+  assert.equal((await link()).link.currentAttempt, last.attempt);
+  assert.equal(count().retriesAfterFailure, 2);
+  middle.runId = original.runId;
+  assert.equal((await link()).link.originalAttempt, first.attempt);
+  assert.equal(count().attempts, 3);
+  last.runId = original.runId;
+  assert.deepEqual((await latestProjectRun(original, { status: "finished" }, call)).link,
+    { originalAttempt: 1, currentAttempt: 3 });
+  last.runId = runId;
+  first.status = "done";
+  await assert.rejects(link(), /STUDIO_RETRY_UNVERIFIED/u);
+  assert.equal(count(), "unknown");
+  first.status = "failed"; middle.runId = "RUN-other"; last.runId = original.runId;
+  await assert.rejects(link(), /STUDIO_RETRY_UNVERIFIED/u);
+  last.runId = runId; middle.attempt = 1;
+  await assert.rejects(link(), /STUDIO_RETRY_UNVERIFIED/u);
+  assert.equal(count(), "unknown");
+});
+
+test("unverified, pending and partial batches have distinct read-only states", async t => {
+  const f = fixture(t);
+  for (const [state, expected] of Object.entries({ unsubmitted: "preproduction_archived", qualified: "render_partial",
+    approval_pending: "awaiting_approval", approval_expired: "render_failed", reserved: "render_unverified", rendering: "rendering", failed: "render_failed",
+    ingested: "render_partial", ingesting: "rendering", reconciliation_required: "render_unverified" })) {
+    const result = await readServiceProgress({ ...f.input, source: f.stage,
+      call: async () => ({ ...f.projected, receipt: null, progress: [{ shotId: "S-1", state }] }) });
+    assert.equal(result.state, expected); assert.equal(result.serviceProof, undefined); assert.equal(result.metrics, "unknown");
+  }
+});
+
+function cameraTrace(f) {
+  return [{ shotId: "S-1", status: "retained", visualReview: "unverified", payloadHash: f.proof.payload.shots[0].payloadHash,
+    skills: [{ skillId: "test_move", instructionHash: hash("move"), techniqueHash: hash("source") }] }];
+}
+
+test("camera status only exposes reviewed fields with a signed shot and matching payload and never infers pixel quality", async t => {
+  const f = fixture(t);
+  const [item] = cameraTrace(f);
+  const read = async (cinematography, receipt = f.proof) => readServiceProgress({ ...f.input, source: f.stage,
+    call: async () => ({ ...f.projected, cinematography, receipt, cinematographySignature:
+      cinematography && receipt ? signCinematography(f.signEnv, receipt, cinematography) : undefined }) });
+  assert.equal(Object.hasOwn(await read(undefined), "cinematography"), false);
+  assert.equal(Object.hasOwn(await read([item], null), "cinematography"), false);
+  const forged = structuredClone(f.proof);
+  forged.payload.shots[0].taskId = "other";
+  await assert.rejects(read([item], forged), /SERVICE_SOURCE_SIGNATURE_INVALID/u);
+  const extra = [{ ...item, prompt: "private", skills: [{ ...item.skills[0], field: "private" }] }];
+  assert.deepEqual((await read(extra)).cinematography, [item]);
+  const none = { ...item, status: "not_applicable", skills: [] };
+  assert.deepEqual((await read([none])).cinematography, [none]);
+  for (const changes of [{ status: "not_applicable" }, { shotId: "other" }, { payloadHash: hash("other") },
+    { visualReview: "passed" }, { skills: [] }, { skills: [item.skills[0], item.skills[0]] },
+    { skills: [{ ...item.skills[0], techniqueHash: "missing" }] }]) {
+    assert.deepEqual((await read([{ ...item, ...changes }])).cinematography, [{ ...none, status: "unverified" }]);
+  }
+});
+
+test("a detached trace cannot change without detection or be transplanted to another signed job", async t => {
+  const f = fixture(t);
+  const [item] = cameraTrace(f);
+  const sign = proof => signCinematography(f.signEnv, proof, [item]);
+  const signature = sign(f.proof);
+  const view = (cinematographySignature, row = item) => readServiceProgress({ ...f.input, source: f.stage,
+    call: async () => ({ ...f.projected, cinematography: [row], cinematographySignature }) });
+  const other = signServiceSources(f.signEnv, { ...f.proof.payload, runId: "RUN-else" });
+  const unchanged = await view(signature);
+  assert.deepEqual(unchanged.cinematography, [item]);
+  const skill = item.skills[0];
+  for (const [signed, row] of [[undefined], ["broken"], [f.proof.signature], [sign(other)],
+    [signature, { ...item, skills: [{ ...skill, skillId: "other" }] }],
+    [signature, { ...item, skills: [{ ...skill, instructionHash: hash("other") }] }],
+    [signature, { ...item, skills: [{ ...skill, techniqueHash: hash("other") }] }],
+    [signature, { ...item, status: "not_applicable", skills: [] }]]) {
+    const result = await view(signed, row);
+    assert.deepEqual(result.cinematography, [{ ...item, status: "unverified", skills: [] }]);
+    assert.deepEqual(result.serviceProof, unchanged.serviceProof);
+    assert.equal(result.state, "service_post_ready");
+  }
+  assert.deepEqual(unchanged.serviceProof.bytes, digest(f.proof));
+});
+
+test("read-only scope can inspect but cannot create a post directory, and changes are rechecked before Film", async t => {
+  const f = fixture(t);
+  const call = async name => name.endsWith("serviceFilm") ? f.projected : f.input.production;
+  const shared = join(f.input.env.WORKLOOM_EDIT_STUDIO_ROOT, "workspaces");
+  for (const postAllowed of [false, undefined]) {
+    f.projected.postAllowed = postAllowed;
+    const progress = await readServiceProgress({ ...f.input, call, source: f.stage });
+    const opts = { ...f.input, call, progress, source: f.stage, recheck: f.input.refreshSource };
+    assert.equal(await serviceFilmContinuation({ ...opts, execute: false }), null);
+    await assert.rejects(serviceFilmContinuation({ ...opts, execute: true }), /SERVICE_POST_WRITE_DENIED/u);
+  }
+  assert.equal(existsSync(shared), false);
+  f.projected.postAllowed = true;
+  const progress = await readServiceProgress({ ...f.input, call, source: f.stage });
+  const recheck = async () => ({ ...await f.input.refreshSource(), postAllowed: false });
+  await assert.rejects(serviceFilmContinuation({ ...f.input, call, progress, source: f.stage, recheck, execute: true }),
+    /SERVICE_POST_WRITE_DENIED/u);
+  const job = join(shared, scope.workspaceId, "service-film", projectId, "attempt-3");
+  assert.equal(existsSync(join(job, "film-continuation.json")), false);
+  assert.equal(existsSync(join(job, "film-work")), false);
+});
+
+test("tampering, reordering, a different project or attempt, missing key and substituted clips cannot confer provenance", t => {
+  const f = fixture(t);
+  copyServiceSources({ ...f.check, bytes: digest(f.proof), mediaRoot: f.input.env.WORKLOOM_MEDIA_DIR });
+  assert.equal(verifyServiceSources(f.check).shots.get("S-1").taskId, "Wan-1");
+  for (const changes of [{ postOnly: false }, { publicKey: "" }, { projectId: "VID-other" },
+    { shotlist: { ...f.shotlist, source: { ...f.shotlist.source, attempt: 9 } } }, { shotlistSha256: hash("wrong") },
+    { shotlist: { ...f.shotlist, shots: [] } }, { shotlist: { ...f.shotlist, shots: [{ ...f.shotlist.shots[0], prompt: "changed" }] } }]) {
+    assert.throws(() => verifyServiceSources({ ...f.check, ...changes }));
+  }
+  const forged = structuredClone(f.proof); forged.payload.shots[0].taskId = "foreign";
+  for (const bytes of [digest(forged), Buffer.concat([digest(f.proof), Buffer.from(" ")])]) {
+    writeFileSync(f.check.path, bytes); assert.throws(() => verifyServiceSources(f.check), /SIGNATURE_INVALID/u);
+  }
+  writeFileSync(f.check.path, digest(f.proof));
+  const clip = join(f.check.clipDir, "S-1.mp4");
+  writeFileSync(clip, "x" + f.media.toString().slice(1));
+  assert.throws(() => verifyServiceSources(f.check), /DIGEST_MISMATCH/u);
+  rmSync(clip); symlinkSync(f.file, clip);
+  assert.throws(() => verifyServiceSources(f.check), /UNSAFE_PATH/u);
+});
+
+test("music opt-out is scoped to the whole film, not to scene or raw sound only", () => {
+  for (const brief of ["全片无配乐", "无对白、无音乐", "全程不添加旁白或背景音乐"]) assert.equal(noMusic(brief), true);
+  for (const brief of ["镜头1无配乐", "原声无配乐、后期有配乐", "原片无配乐，后期加音乐", "全片无配乐限制", undefined]) {
+    assert.equal(noMusic(brief), false);
+  }
+});
+
+test("local-only continuation rechecks original evidence and passes no credential or generation stage to Film", async t => {
+  const f = fixture(t);
+  const input = { ...f.input, admission: () => assert.fail("must not perform budget admission"),
+    film: async ({ args, env }) => {
+      assert.equal(env.WORKLOOM_ACCESS_TOKEN, undefined);
+      assert.equal(env.WORKLOOM_RENDER_SIGNING_SECRET, undefined);
+      assert.equal(env.WORKLOOM_RENDER_RECEIPT_PUBLIC_KEY, f.publicKey);
+      assert.equal(args[args.indexOf("--assembly-mode") + 1], "post-only");
+      assert.ok(args.includes("--no-bgm"));
+      assert.doesNotMatch(args[args.indexOf("--stages") + 1], /videos|material-gen|plates|bgm/u);
+      return { code: 1 };
+    } };
+  const stale = { ...input, refreshSource: async () => ({ ...await input.refreshSource(), serviceProof: undefined }) };
+  await assert.rejects(continueNativeFilm(stale), /SERVICE_SOURCE_CHANGED_BEFORE_FILM/u);
+  assert.equal(existsSync(join(f.folder, "film-continuation.json")), false);
+  const result = await continueNativeFilm(input);
+  assert.equal(result.state, "film_interrupted"); assert.equal(result.delivered, false);
+  assert.equal(result.serviceReceiptSha256, hash(digest(f.proof)));
+});
+
+test("the real Agent job follows run 3 and missing signing stops a new paid Studio request", async t => {
+  const f = fixture(t, true), calls = [];
+  const { env, archive, service } = f.input;
+  f.projected.cinematography = cameraTrace(f);
+  f.projected.cinematographySignature = signCinematography(f.signEnv, f.proof, f.projected.cinematography);
+  f.projected.renderMetrics = { approvalPending: 0, approvalConsumed: 1, approvalExpired: 1, dispatchStarts: 1,
+    additionalDispatches: 0, uncertainSubmissions: 0, acceptedTasks: 1, ingestedShots: 1, firstPass: true };
+  const jobs = join(f.folder, "jobs"); mkdirSync(jobs, { mode: 0o700 });
+  let ready = false;
+  const server = createServer(async (req, res) => {
+    const url = new URL(req.url, "http://127.0.0.1");
+    if (url.pathname === "/health/product") return res.end(JSON.stringify({ ...service,
+      schemaVersion: "workloom.service-product/v1", productId: "workloom-ai-video-edit", repository: "workloom-ai/WorkLoom-video-edit",
+      videoStudio: { ...service.videoStudio, renderSigning: ready ? service.videoStudio.renderSigning : { ready: false } } }));
+    if (req.headers.authorization !== "Bearer " + env.WORKLOOM_ACCESS_TOKEN) { res.writeHead(401).end(); return; }
+    const query = JSON.parse(url.searchParams.get("input") ?? "{}");
+    let body;
+    switch (url.pathname) {
+      case "/trpc/video.gen.catalog": body = { models: [] }; break;
+      case "/trpc/video.studio.start": for await (const _ of req) { calls.push("start"); }
+        body = { kind: "routed", projectId, runId: "RUN-first", pipeline: "narrative" }; break;
+      case "/trpc/video.studio.status": body = { ...query, projectId, status: query.runId === runId ? "finished" : "failed" }; break;
+      case "/trpc/video.studio.archive": body = archive; break;
+      case "/trpc/video.production.serviceFilm": body = f.projected; break;
+      case "/trpc/video.production.shots": body = f.input.production; break;
+      default: res.writeHead(404).end(); return;
+    }
+    res.end(JSON.stringify({ result: { data: body } }));
+  });
+  await new Promise(done => server.listen(0, "127.0.0.1", done));
+  t.after(async () => { server.closeAllConnections(); await new Promise(done => server.close(done)); });
+  Object.assign(env, { WORKLOOM_BASE_URL: "http://127.0.0.1:" + server.address().port, WORKLOOM_EDIT_JOBS_ROOT: jobs });
+  const run = (id, input) => invokeEditWorkflow(id, input, { root, env });
+  const submit = () => run("edit.video.workflow.start", { idempotencyKey: "fixture-rerun", authorization: { textGeneration: true },
+    intent: "制作5秒海景短片", brief: profile });
+  const doctor = await run("edit.agent.doctor", {});
+  assert.equal(doctor.production.renderSigning.ready, false);
+  await assert.rejects(submit(), /QUALIFICATION_SIGNING_UNAVAILABLE/u); assert.equal(calls.length, 0);
+  ready = true;
+  const { jobId } = await submit();
+  let current;
+  for (let n = 0; n < 100; n++) {
+    current = await run("edit.video.workflow.status", { jobId });
+    if (current.state !== "pending" && current.state !== "dispatch_unknown") break;
+    await new Promise(done => setTimeout(done, 50));
+  }
+  assert.equal(current.state, "service_post_ready");
+  assert.deepEqual(current.cinematography, f.projected.cinematography);
+  assert.equal(current.delivered, false); assert.equal(current.originalRunId, "RUN-first");
+  assert.equal(current.runId, runId); assert.equal(current.currentAttempt, 3);
+  assert.equal(current.originalStudioStatus, "failed"); assert.equal(calls.length, 1);
+  f.projected.postAllowed = false;
+  await assert.rejects(run("edit.video.workflow.continue", { jobId, authorization: { mediaGeneration: true } }),
+    /SERVICE_POST_WRITE_DENIED/u);
+  assert.equal(existsSync(join(jobs, jobId, "continue-dispatch.json")), false);
+  f.projected.postAllowed = true;
+  const call = async name => name.endsWith("serviceFilm") ? f.projected : f.input.production;
+  const progress = await readServiceProgress({ ...f.input, call, source: f.stage });
+  const post = await serviceFilmContinuation({ ...f.input, call, progress, source: f.stage,
+    recheck: f.input.refreshSource, execute: true });
+  f.projected.postAllowed = false;
+  const done = await run("edit.video.workflow.status", { jobId });
+  assert.equal(done.postAllowed, false);
+  assert.equal(done.state, "finished");
+  assert.equal(done.originalRunId, "RUN-first"); assert.equal(done.originalStudioStatus, "failed");
+  assert.equal(done.delivered, true); assert.equal(done.currentAttempt, 3);
+  assert.equal(done.delivery.manifestSha256, post.delivery.manifestSha256);
+  assert.equal(done.preproductionMetrics.attempts, 3);
+  assert.equal(done.preproductionMetrics.firstPass, false);
+  assert.deepEqual(done.renderMetrics, f.projected.renderMetrics);
+  assert.deepEqual(done.cinematography, f.projected.cinematography);
+  assert.equal(calls.length, 1);
+});
+
+test("real local Film produces a current signed master, links a second job, and refuses changed originals", { timeout: 120_000 }, async t => {
+  const f = fixture(t, true);
+  const call = async name => name.endsWith("serviceFilm") ? f.projected : f.input.production;
+  const progress = await readServiceProgress({ ...f.input, call, source: f.stage });
+  const options = { ...f.input, call, progress, source: f.stage, recheck: f.input.refreshSource, execute: true };
+  const job = join(f.input.env.WORKLOOM_EDIT_STUDIO_ROOT, "workspaces", scope.workspaceId, "service-film", projectId, "attempt-3");
+  const first = await serviceFilmContinuation(options);
+  assert.equal(first.state, "finished", first.errorCode + " " + readFileSync(join(job, "film.log"), "utf8").slice(-1600));
+  assert.equal(first.delivered, true); assert.equal(first.delivery.durationSeconds, 5);
+  const again = await serviceFilmContinuation({ ...options, execute: false, receiptPath: join(f.folder, "another.json"),
+    receipt: { ...f.input.receipt, requestSha256: hash("second job") } });
+  assert.deepEqual(again, first);
+  await assert.rejects(serviceFilmContinuation({ ...options, execute: false,
+    recheck: async () => ({ ...await f.input.refreshSource(), serviceProof: null }) }), /SERVICE_SOURCE_CHANGED/u);
+  const clip = join(job, "film-work", "clips", projectId, "S-1.mp4");
+  writeFileSync(clip, Buffer.alloc(f.media.length));
+  assert.equal((await serviceFilmContinuation({ ...options, execute: false })).delivered, false);
+});

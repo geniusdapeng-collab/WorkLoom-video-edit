@@ -18,13 +18,14 @@
  *     [--width 1080 --height 1920 --fps 30] [--fade 0.5] \
  *     [--title "苏州南园宾馆"] [--subtitle "唯一可以入住的苏州园林"] \
  *     [--recipe real-estate] [--graded-out outputs/nanyuan-graded-30s.mp4] \
- *     [--keep-temp] [--json]
+ *     [--shot-seconds 5,7,10,5,3] [--native-audio] [--lock-trim 2,3] [--keep-temp] [--json]
  */
+import { filmClock, readFilmClock, checkSourceClock, assertFilmClock } from "../../bundles/ai-video/connectors/post-bridge/film-clock.mjs";
 import { probeMedia as probeColorMedia } from "../../bundles/ai-video/connectors/color-bridge/core.mjs";
 import { resolveColorManagement } from "../../bundles/ai-video/connectors/color-bridge/processing-quality.mjs";
 import { probeMedia as probeVideoFacts } from "../../bundles/ai-video/connectors/subtitle-bridge/measure.mjs";
 import { execFileSync } from "node:child_process";
-import { createReadStream, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createReadStream, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
@@ -102,7 +103,7 @@ const fade = Number(arg("--fade", "0.5"));
  * 不传则维持纯硬切（默认行为不变）。
  */
 const transition = arg("--transition");
-const transitionDuration = Number(arg("--transition-duration", "0"));
+const requestedOverlap = Number(arg("--transition-duration", "0"));
 /**
  * 只在指定刀口做转场（`--transition-at 2,3,4,5` = 第 2/3/4/5 个入点做转场，其余硬切）。
  * 为什么要能挑刀口：xfade 每做一刀就吃掉 transitionDuration 的总时长。
@@ -119,6 +120,16 @@ const transitionAt = arg("--transition-at")
  * 把总长对齐到目标（2% 量级的微调肉眼不可辨），而不是靠截断/冻结帧——后者会在片尾留静帧。
  */
 const retimeTo = Number(arg("--retime-to", "0"));
+const shotDurations = flag("--shot-seconds") ? arg("--shot-seconds").split(",").map(Number) : null;
+if (shotDurations && shotDurations.length !== clips.length) throw new Error("FILM_SHOT_COUNT_MISMATCH");
+if (shotDurations && flag("--retime-to")) throw new Error("FILM_RETIME_FORBIDDEN");
+const frameContract = shotDurations ? filmClock(shotDurations, fps, {
+  overlapSeconds: transition ? requestedOverlap : 0, enteringShots: transitionAt,
+}) : null;
+const transitionDuration = frameContract ? Math.round(requestedOverlap * fps) / fps : requestedOverlap;
+const lockTrim = flag("--lock-trim") ? arg("--lock-trim").split(",").map(Number) : [];
+if (lockTrim.some(i => !Number.isInteger(i) || i < 1 || i > clips.length)) throw new Error("FILM_LOCK_TRIM_INVALID");
+if (!frameContract && (lockTrim.length || flag("--native-audio"))) throw new Error("FILM_CLOCK_REQUIRED");
 const title = arg("--title");
 const subtitle = arg("--subtitle");
 /**
@@ -136,8 +147,19 @@ const gradeLut = arg("--grade-lut");
 const gradeIntensity = arg("--grade-intensity", "0.55");
 const gradedOut = arg("--graded-out");
 
+const reportBase = join(dirname(out), basename(out).replace(/\.mp4$/i, ""));
+const avReportPath = reportBase + ".av-sync.json";
+const gradeTarget = abs(gradedOut || out.replace(/\.mp4$/i, "-graded.mp4"));
+for (const candidate of [out, avReportPath, ...(colorMode === "none" ? [] : [gradeTarget, reportBase + "-color-report.json"])]) {
+  if (!existsSync(candidate)) continue;
+  const target = statSync(candidate);
+  for (const source of clips.map(clip => statSync(clip))) {
+    if (target.dev === source.dev && target.ino === source.ino) throw new Error("COMPOSE_OVERWRITE_SOURCE_FORBIDDEN");
+  }
+}
 mkdirSync(dirname(out), { recursive: true });
 const temp = mkdtempSync(join(tmpdir(), "wl-compose-"));
+try {
 console.log(`拼接 ${clips.length} 个镜头 → ${width}x${height} @${fps}fps（临时目录 ${temp}）`);
 
 /* ---------- ① 归一化 ---------- */
@@ -145,6 +167,8 @@ const normalized: string[] = [];
 const inputBindings = await Promise.all(clips.map(async path => ({ path, sha256: await sha256File(path) })));
 const colorNormalizations: Array<Record<string, unknown>> = [];
 const frameCadencePlans: Array<Record<string, unknown>> = [];
+const measuredShots: Array<Record<string, unknown>> = [];
+const exactAudio = (samples: number) => `aresample=48000,atrim=end_sample=${samples},apad=whole_len=${samples},asetpts=N/SR/TB`;
 for (const [index, clip] of clips.entries()) {
   const sourceColor = resolveColorManagement({ probe: await probeColorMedia(clip, { bins: { ffmpeg: FFMPEG, ffprobe: FFPROBE } }) });
 
@@ -159,14 +183,23 @@ for (const [index, clip] of clips.entries()) {
   const sourceClock = await probeVideoFacts(clip, { bins: { ffmpeg: FFMPEG, ffprobe: FFPROBE } });
   if (!(sourceClock.videoDuration > 0)) throw new Error(`COMPOSE_SOURCE_VIDEO_CLOCK_MISSING: ${clip}`);
   const cadence = planFrameCadence({ sourceFps: sourceClock.fps, targetFps: fps, mode: frameInterp });
-  const inFrames = Math.max(1, Math.round(sourceClock.videoDuration * fps));
+  const shot = frameContract?.shots[index];
+  if (shot && cadence.conversion === "duplicate-or-drop") cadence.filter += ":eof_action=pass";
+  const measured = shot ? readFilmClock(clip, FFPROBE) : null;
+  const trimming = shot && measured ? checkSourceClock(measured, shot, fps, basename(clip),
+    { requireAudio: flag("--native-audio"), lockTrim: lockTrim.includes(index + 1) }) : null;
+  // Interpolators buffer future source frames and otherwise discard the final
+  // interval. Supply two look-ahead samples only after verifying coverage.
+  // The exact frame cut below excludes both samples from the programme.
+  if (shot && cadence.applied) cadence.filter = `tpad=stop_mode=clone:stop=2,${cadence.filter}`;
+  const inFrames = shot?.frames ?? Math.max(1, Math.round(sourceClock.videoDuration * fps));
   const targetDuration = inFrames / fps;
   const hasSourceAudio = run(FFPROBE, ["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=index", "-of", "csv=p=0", clip]).trim().length > 0;
   run(FFMPEG, [
     "-y", "-i", clip,
     ...(!hasSourceAudio ? ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000", "-map", "0:v:0", "-map", "1:a:0"] : []),
-    "-vf", `${sourceColor.chain},scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,${cadence.filter}`,
-    "-af", "apad",
+    "-vf", `${sourceColor.chain},scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,${cadence.filter}${shot ? `,trim=end_frame=${inFrames},setpts=PTS-STARTPTS` : ""}`,
+    "-af", shot ? exactAudio(shot.samples) : "apad",
     "-t", targetDuration.toFixed(6),
     "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p",
     "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
@@ -179,6 +212,10 @@ for (const [index, clip] of clips.entries()) {
   const targetVideo = Number(streamDurations.find((row) => row[0] === "video")?.[1] ?? 0);
   const targetAudio = Number(streamDurations.find((row) => row[0] === "audio")?.[1] ?? 0);
   const avDelta = Math.abs(targetVideo - targetAudio);
+  if (shot) measuredShots.push({
+    ...inputBindings[index], source: measured, ...trimming,
+    normalized: assertFilmClock(readFilmClock(target, FFPROBE), shot.frames, fps),
+  });
   normalized.push(target);
   colorNormalizations.push({ sourcePath: clip, ...sourceColor });
   frameCadencePlans.push({ sourcePath: clip, outputPath: target, ...cadence });
@@ -196,7 +233,7 @@ const raw = join(temp, "raw.mp4");
  * 于是每段音轨比画面**长** 0–21ms；不透支这个差，逐段累计就是 33ms/6 镜的漂移。
  * 不变量：每段音轨时长 === 该段画面时长（D = 帧数 / fps）。
  */
-const shotFrames = normalized.map((file) => {
+const shotFrames = frameContract?.shots.map(shot => shot.frames) ?? normalized.map((file) => {
   const out = run(FFPROBE, ["-v", "error", "-select_streams", "v:0",
     "-show_entries", "stream=nb_frames", "-of", "csv=p=0", file]).trim();
   const frames = Number(out);
@@ -212,7 +249,8 @@ const listFile = join(temp, "concat.txt");
 writeFileSync(listFile, normalized.map((file, index) =>
   `file '${file}'\nduration ${shotSeconds[index]!.toFixed(6)}`).join("\n"), "utf8");
 const executedCuts: Array<{ type: string; at: number; duration: number; enteringShot: number }> = [];
-const audioExact = normalized.map((_, index) =>
+const audioExact = normalized.map((_, index) => frameContract
+  ? `[${index}:a]${exactAudio(frameContract.shots[index]!.samples)}[aex${index}]` :
   `[${index}:a]atrim=end=${shotSeconds[index]!.toFixed(6)},asetpts=N/SR/TB,`
   + `apad=whole_dur=${shotSeconds[index]!.toFixed(6)}[aex${index}]`);
 if (transition && transitionDuration > 0) {
@@ -240,7 +278,7 @@ if (transition && transitionDuration > 0) {
     const vOut = `[v${index}]`;
     const aOut = `[a${index}]`;
     steps.push(useTransition
-      ? `${videoLabel}[vex${index}]xfade=transition=${transition}:duration=${overlap}:offset=${Math.max(0, offset).toFixed(3)}${vOut}`
+      ? `${videoLabel}[vex${index}]xfade=transition=${transition}:duration=${overlap}:offset=${Math.max(0, offset).toFixed(6)}${vOut}`
       : `${videoLabel}[vex${index}]concat=n=2:v=1:a=0${vOut}`);
     /**
      * 硬切口**不能**用 `acrossfade=d=0.01` 凑数（2026-09-27 真机事故）：
@@ -304,6 +342,14 @@ console.log(`  ② 拼接完成 → ${rawDuration.toFixed(2)}s`);
 
 /* ---------- ③ 收口（淡入淡出 + 标题/字幕烧字） ---------- */
 const filters: string[] = [];
+if (frameContract) {
+  filters.push(`fps=${fps}`, `trim=end_frame=${frameContract.programmeFrames}`, "setpts=PTS-STARTPTS");
+  const rawClock = readFilmClock(raw, FFPROBE);
+  if (rawClock.frames < frameContract.programmeFrames) throw new Error("FILM_CONCAT_SHORT");
+  if (rawClock.audioSeconds === null || rawClock.audioSeconds + 0.001 < frameContract.programmeSeconds) {
+    throw new Error("FILM_CONCAT_AUDIO_SHORT");
+  }
+}
 if (fade > 0) {
   filters.push(`fade=t=in:st=0:d=${fade}`, `fade=t=out:st=${Math.max(0, rawDuration - fade).toFixed(2)}:d=${fade}`);
 }
@@ -349,7 +395,7 @@ if (Math.abs(retimeFactor - 1) > 0.0005) {
     "-y", "-i", raw,
     ...(filters.length > 0 ? ["-vf", filters.join(",")] : []),
     // xfade may retain one final video frame; pad/trim the muxed audio to that real video clock.
-    "-af", `apad,atrim=end=${rawVideoDuration.toFixed(6)}`,
+    "-af", frameContract ? exactAudio(Math.round(frameContract.programmeSeconds * 48000)) : `apad,atrim=end=${rawVideoDuration.toFixed(6)}`,
     "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p",
     "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", out,
   ]);
@@ -362,12 +408,13 @@ console.log(`  ③ 母版 → ${out}（${outDuration.toFixed(2)}s）`);
 /* ---------- ③-1 实际合成时间轴回执 ---------- */
 // The composer already uses one video-duration timeline and pads/trims audio to it.
 // Source silence, differing speech, or low signal correlation is not a source-quality veto.
-const avReportPath = join(dirname(out), `${basename(out).replace(/\.mp4$/i, "")}.av-sync.json`);
+const outputClock = frameContract ? assertFilmClock(readFilmClock(out, FFPROBE), frameContract.programmeFrames, fps) : null;
 for (const binding of inputBindings) if (await sha256File(binding.path) !== binding.sha256) throw new Error(`COMPOSE_SOURCE_CHANGED: ${binding.path}`);
 writeFileSync(avReportPath, `${JSON.stringify({
   schemaVersion: "workloom.compose-timeline/v1", generatedAt: new Date().toISOString(),
   output: out, outputSha256: await sha256File(out), clipCount: normalized.length, inputBindings,
   shotCount: normalized.length, cuts: executedCuts.map(cut => ({ ...cut, at: cut.at * retimeFactor })), colorNormalizations, frameCadence: frameCadencePlans,
+  ...(frameContract ? { frameContract, measuredShots, outputClock } : {}),
   timelineSeconds: shotSeconds, retimeFactor, outputDurationSec: outDuration,
   outputVideoDurationSec: outVideoDuration, outputAudioDurationSec: outAudioDuration,
   processing: "video-timeline-with-audio-pad-trim", acousticComparison: "not_performed",
@@ -380,7 +427,7 @@ let colorReport: Record<string, unknown> | null = null;
 if (colorMode !== "none") {
   const cli = resolve(REPO_ROOT, "bundles/ai-video/connectors/color-bridge/cli.mjs");
   const coreUrl = pathToFileURL(resolve(REPO_ROOT, "bundles/ai-video/connectors/color-bridge/core.mjs")).href;
-  const target = abs(gradedOut || out.replace(/\.mp4$/i, "-graded.mp4"));
+  const target = gradeTarget;
   /**
    * 调色工位有"路径监狱"（core.mjs assertPathAllowed）：只放行 WORKLOOM_COLOR_ALLOWED_ROOTS
    * 内的路径（缺省进程工作目录 + 系统临时目录）。成片若落在别处必须显式放行，
@@ -445,7 +492,7 @@ if (colorMode !== "none") {
   console.log(`     调色报告：${reportPath}`);
 }
 
-if (!flag("--keep-temp")) rmSync(temp, { recursive: true, force: true });
+if (gradedPath && frameContract) assertFilmClock(readFilmClock(gradedPath, FFPROBE), frameContract.programmeFrames, fps);
 
 const summary = {
   clips: clips.length,
@@ -462,3 +509,6 @@ const summary = {
 };
 if (flag("--json")) console.log(`COMPOSE ${JSON.stringify(summary)}`);
 else console.log(`成片：${out}（${outDuration.toFixed(2)}s${gradedPath ? `；调色版 ${gradedPath}` : ""}）`);
+} finally {
+  if (!flag("--keep-temp")) rmSync(temp, { recursive: true, force: true });
+}

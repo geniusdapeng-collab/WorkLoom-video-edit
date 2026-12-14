@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -211,7 +211,12 @@ test("explicit bearer, literal loopback, private directory and no receipt symlin
     const args = f.start.map(arg => arg === f.api ? api : arg);
     assert.equal((await cli(args)).body.code, "API_NOT_LOOPBACK");
   }
-  const shared = join(f.root, "shared"); mkdirSync(shared, { mode: 0o755 });
+  const shared = join(f.root, "shared");
+  // The host may set umask 077. Only the empty child of our private test
+  // root needs group read permission to exercise the rejection path.
+  mkdirSync(shared, { mode: 0o700 });
+  chmodSync(shared, 0o740);
+  assert.equal(statSync(shared).mode & 0o077, 0o040);
   assert.equal((await cli(f.start.map(arg => arg === f.receipt ? join(shared, "studio.json") : arg))).body.code, "RECEIPT_DIRECTORY_NOT_PRIVATE");
   const unrelated = join(f.root, "untouched"); writeFileSync(unrelated, "unrelated", { mode: 0o600 });
   symlinkSync(unrelated, f.receipt);

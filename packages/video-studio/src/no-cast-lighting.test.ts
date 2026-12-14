@@ -126,7 +126,7 @@ describe("HappyWan 明确无人叙事的明亮约束", () => {
         expect(lighting(repaired)).toEqual([]);
       }
       for (const value of ["明亮可见", light.repeat(3)]) {
-        expect(lighting(card({ bright_constraint: value }))).toContainEqual(expect.objectContaining({ issueType: "over_length" }));
+        expect(lighting(card({ bright_constraint: value }))).toContainEqual(expect.objectContaining({ issueType: value.length < 15 ? "under_length" : "over_length" }));
       }
     } finally { undo(); }
   });

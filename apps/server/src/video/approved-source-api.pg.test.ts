@@ -72,7 +72,7 @@ describe.runIf(runDb)("approved-source public API real-PG/native HTTP integratio
           else if (section.startsWith("你是视频提示词语义质量门的唯一评审员。")) {
             const evidence = JSON.parse(section.slice(section.indexOf("\n{\n") + 1));
             const fields = Object.fromEntries(evidence.fields.map((field: Json) => [field.field, field.value]));
-            payload = { shotId: evidence.shotId, checks: SEMANTIC_QUALITY_CHECK_IDS.map(id => {
+            payload = { shotId: evidence.shotId, commonSense: [{ field: "scene", evidence: fields.scene, expectation: "现场物体应与自然光方向和透视一致", verdict: "plausible" }], checks: SEMANTIC_QUALITY_CHECK_IDS.map(id => {
               const field = id === "SQ1_SUBJECT_ACTION" ? "action" : id === "SQ2_SCENE_PROPS" ? "scene"
                 : id === "SQ3_CAMERA_FEASIBLE" ? "camera_movement" : id === "SQ4_LIGHT_COLOR" ? "lighting" : "director_instruction";
               return { id, field, pass: true, evidence: fields[field] };

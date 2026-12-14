@@ -11,8 +11,8 @@ PROMPT_CONTRACT_V2=enforce
 ```
 
 - `off`：保持历史路径。内容镜与片头镜仍按旧 25/25 口径解释；不读取新合同，不改变请求。
-- `shadow`：G6/G7 生成字段合同、五问评审、修复尝试和差异报告，但不改写 vendor prompt，也不阻断旧提交路径。
-- `enforce`：G6 使用 `workloom.video-shot-card/v2`，内容镜必须 25 字段，片头必须 30 字段；G7 重新编译并校验哈希；G8 真实付费提交必须同时具备预算、当前资格和一次性人工授权单。
+- `shadow`：G6/G7 生成字段合同、五问与常识评审和差异报告，但不改写 vendor prompt，也不阻断旧提交路径。
+- `enforce`：G6 使用 `workloom.video-shot-card/v2`，内容镜必须 25 字段，片头必须 30 字段；G7 重新编译并校验哈希；G8 真实付费提交必须同时具备预算、当前资格和一次性付费授权记录。
 
 `shadow` 只用于校准。未达到稳定门槛前不要直接全量 enforce；切换回 `off` 时保留所有合同、报告、修复计划和历史门事件。
 
@@ -40,9 +40,9 @@ PROMPT_CONTRACT_V2=enforce
 
 合同记录 `fieldsSha256`、`promptSha256`、`requestSha256`、字段到提示词片段的 span、请求键、资产字节摘要与下游契约。
 
-## 3. G6 五问
+## 3. G6 五问和常识检查
 
-语义评审只接受以下固定二元结果，任何一项不是 `pass=true` 都不能形成 G6 passed：
+语义评审在同一次请求中收集以下五项二元结果与独立的常识判断。任何一项未通过时，镜头都需要修补或退回。
 
 | ID | 问题 |
 |---|---|
@@ -52,7 +52,9 @@ PROMPT_CONTRACT_V2=enforce
 | `SQ4_LIGHT_COLOR` | 光影、构图和色调是否统一？ |
 | `SQ5_PURPOSE` | 这一镜是否有明确叙事作用或传播价值？ |
 
-失败项必须带字段、稳定 `failureCode`、字段证据和 repair 建议。无效 JSON/缺证据只允许一次技术性重问；重问仍无效只隔离该镜并记录 `technicalRetry=1`，不消耗内容修复次数。其它结构合法镜头仍可独立收敛，但整包不会在存在未解决镜头时通过。
+每镜还要返回非空的顶层 `commonSense` 数组。按[常识检查协议](visual-grounding.md#常识检查和当场修补)给出可定位的字段、证据、现实或设定中的预期及判断。即使五问通过，`conflict` 或 `uncertain` 也需要修补和复验。程序独立核对物性依据、跨镜约束和摄影指令。仅当检查通过并且没有其他阻断问题，镜头才可通过 G6。
+
+五问失败项必须带字段、稳定 `failureCode`、字段证据和 repair 建议。无效 JSON/缺证据只允许一次技术性重问；重问仍无效只隔离该镜并记录 `technicalRetry=1`，不消耗内容修复次数。其它结构合法镜头仍可独立收敛，但整包不会在存在未解决镜头时通过。
 
 ## 4. 逐镜定点修复
 
@@ -62,8 +64,8 @@ PROMPT_CONTRACT_V2=enforce
 - `maxAttempts=1`
 - 每个镜头的 allowlist 只来自该镜失败问题引用的字段
 - 禁止修改事实、授权、时长、画幅、模型能力、门槛和其它字段
-- 已通过镜头冻结并复用当前语义证明，不重新调用模型
-- 只重新编译并复验实际发生修改的镜头；最终包仍执行合同清单、数量、哈希和五问汇总
+- 本轮已通过镜头只有在请求、上下文、合同和审核依据一致时才复用证明。邻镜依赖改变可能需要再次评审
+- 修补后重新编译，检查合同清单、数量、哈希、五问及常识判断。报告保留初始诊断和复验结果
 - 修复 schema 从当前镜头的实际 `allowedFields` 生成，不再固定给 `camera_movement` 示例
 
 单镜出现允许字段外修改、字段/提示词哈希未变化、复验仍有失败或合同编译失败时标记为 `quarantined`；结构硬错误标记为 `needs_upstream`；未知外部回执标记为 `unknown_receipt`。其它镜头继续收敛，但最终包只有全部必需镜头均为 `accepted` 或 `repaired` 才可形成 G6 passed。任何未解决镜头都不触发真实供应商 POST。
@@ -87,6 +89,8 @@ gates/<projectId>/attempt-<n>/
 
 `video.studio.status` 的 `promptQuality` 返回同一状态的轻量投影，包含总体 `status/g6Eligible`、每镜 `status/findingCodes/nextAction`、技术重试次数、内容修复次数和失败原因；它不复制完整合同正文。
 
+[叙事档案回读](../apps/server/src/video/narrative-draft-source.ts)允许旧五问记录在原有核验通过后作为修订素材。只要 G6 回执或任何一镜有常识记录，整批都须核对最终原文字段和通过结论。修前记录不能替代复验，历史批准不授予新稿资格。新稿仍须通过本轮审核。
+
 ## 6. G7/G8 边界
 
 G7 不重新评审审美，只验证 G6 决策、字段/提示词/请求哈希和当前镜头包一致。任何漂移都拒绝，并使资格不可用。
@@ -94,11 +98,11 @@ G7 不重新评审审美，只验证 G6 决策、字段/提示词/请求哈希�
 `render_eligible` 只允许进入 G8，不等于付费提交。`enforce` 下 G8 还必须：
 
 1. 通过预算、成本上限、权限、围栏、供应商/模型与当前资格检查；
-2. 有一张未过期的 `l4_chairman` 人工授权单；
+2. 有一张未过期的 `l4_chairman` 记录，由服务核销受信任务授权或逐镜人工批准；
 3. 授权单绑定 `qualificationId + requestHash + payloadHash + modelId + shotId + durationSec + estimatedCny + allowOverage`；
 4. 授权单只能消费一次，替换 payload 或重放必须重新审批。
 
-没有 `g8ApprovalId` 时，`video.render.submit` 会创建待审批单并返回 `G8_HUMAN_APPROVAL_REQUIRED:<approvalId>`，不会调用供应商；审批完成后用同一资格与审批 ID 重试。
+已获任务授权的服务会自动核验逐镜请求并留存系统决定，详见[任务级付费授权](video-task-authorization.md)。未配置或未命中任务范围且没有 `g8ApprovalId` 时，`video.render.submit` 会创建待审批单并返回 `G8_HUMAN_APPROVAL_REQUIRED:<approvalId>`，不会调用供应商；审批完成后用同一资格与审批 ID 重试。
 
 ## 7. 回滚
 

@@ -67,6 +67,7 @@ function parseArgs(args: string[]) {
 async function main() {
   if (process.argv.length === 3 && process.argv[2] === "--help") {
     console.log("Usage: node --import tsx scripts/tools/provider-budget-gateway.mts --port PORT --journal PATH [--task ID] [--scope FILE] [--profile case|workflow|workflow-v2]");
+    console.log("Authenticated GET /budget/preflight checks provider availability separately from local reservations. No automatic retry.");
     console.log("With separate approval only: --retain-unknown-cost PRIVATE_DECISION_JSON (existing capped text-only workflow-v2 journal).");
     console.log("With new approval only: --increase-text-budget PRIVATE_DECISION --increase-approval PRIVATE_EVIDENCE");
     console.log("Pin WORKLOOM_BUDGET_INCREASE_SHA256 on increase and recovery. Keep the original 11000000 micro-CNY limit.");
@@ -89,6 +90,7 @@ async function main() {
     "BUDGET_GATEWAY_REQUIRES_DIRECT_VERIFIED_TLS", 503);
   const gateway = await startProviderBudgetGateway({
     ...parseArgs(process.argv.slice(2)),
+    balancePreflight: true,
     clientToken: process.env.WORKLOOM_BUDGET_GATEWAY_TOKEN ?? "",
     deepSeekApiKey: process.env.WORKLOOM_BUDGET_DEEPSEEK_API_KEY ?? "",
     arkApiKey: process.env.WORKLOOM_BUDGET_ARK_API_KEY,

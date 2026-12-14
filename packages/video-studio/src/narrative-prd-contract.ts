@@ -1,3 +1,4 @@
+import { visualDirection } from "./visual-grounding.js";
 import { normalizePrdProductionProfile } from "./prd-authority.js";
 
 type RecordValue = Record<string, unknown>;
@@ -82,7 +83,7 @@ function contractScenes(metadata: RecordValue): RecordValue[] {
   return list(contract?.scenes).filter(isRecord);
 }
 
-function noMusic(requirements: unknown): boolean {
+export function noMusic(requirements: unknown): boolean {
   return text(requirements).split(/[。；，,;\n]/u).some(part => {
     const clause = part.trim();
     // A modifier on the first item can scope the entire list to one scene.
@@ -133,6 +134,8 @@ export function narrativeProductionView(generator: RecordValue, metadata: unknow
     throw new Error("DURATION_TARGET_UNREACHABLE: 总时长无法按本次单镜上下限拆分");
   }
   const directions = [
+    visualDirection,
+    "原生录音与成片混音分列。字幕、片头标题层、配乐仅在后期执行，禁止将交付要求当作实景道具、现场音乐或对白。",
     "严格输出一个合法 JSON 对象。字符串内使用中文引号，属性名用英文双引号，不要尾逗号。音效与景别提示写具体短句。",
     "按各场情绪节点设计，保留高潮所在场次和之后的舒缓段。镜头建议数量与景别提示条数相符，光线写明色温和方向。",
     "场景详情已含首尾。按方括号内的编号写 sceneId，场景和 shotMapping 各一项对应一个编号。不要增删场景。",
@@ -342,10 +345,22 @@ export function normalizeNarrativePrdContract(
     if (profile.subtitleMode === "none" && !deliverables.some(item => /subtitle/i.test(text(item.item)))) {
       deliverables.push({ item: "subtitle_policy", priority: "required", spec: "无字幕，不烧录、不旁挂" });
     }
+    if (profile.subtitleMode && profile.subtitleMode !== "none" && !deliverables.some(item => /subtitle/i.test(text(item.item)))) {
+      deliverables.push({item:"subtitle_policy", priority:"required", spec: "后期按 " + profile.subtitleMode + " 验收，逐句核对原文、起止和安全区，不在原片生成可读字"});
+    }
+    const post = text(brief.requirements).split(/[。；\n]/u).filter(line => /后期|混音|烧录|旁挂/u.test(line));
+    if (post.length) {
+      delivery.postProduction = post;
+      changes.push("raw-and-post-separated");
+    }
     delivery.deliverables = deliverables;
     prd.deliveryStandard = delivery;
     const audio = isRecord(prd.audioSpecification) ? prd.audioSpecification : {};
     if (profile.speechPolicy === "none") audio.voicePolicy = "无对白、无旁白、无可辨识人声";
+    if (profile.speechPolicy === "none" && post.length) {
+      audio.recording = "原片只保留现场环境和同步动作声，镜外音乐由后期交付约定控制";
+      audio.musicStyle = "原片无配乐，成片见后期交付约定";
+    }
     if (noMusic(brief.requirements)) {
       audio.musicStyle = "无配乐";
     }

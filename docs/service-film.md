@@ -1,0 +1,58 @@
+# 从原工作单回读到成片
+
+同一项目的前期重试、供应商渲染、原片入库和本机后期有各自的回执。查进度沿用原工作单。看到前期 `finished`、项目 `production`、供应商成功或某个 MP4 文件时，都还不能认定成片交付。
+
+## 使用方式
+
+1. 使用同一版本的本机 Edit 服务和干净检出。服务的 `HR_WORK_DIR` 与客户端的 `WORKLOOM_EDIT_STUDIO_ROOT` 指向同一私有绝对目录，属主为操作者、权限为 0700，目录在检出之外。双方的 `WORKLOOM_MEDIA_DIR` 指向同一媒资库。保持 Studio 延迟渲染。
+2. 先看 `edit.agent.doctor` 的 `production.renderSigning`。服务在 `/health/product` 公布 `videoStudio.serviceFilm=1` 与签发就绪状态。独立的 `WORKLOOM_RENDER_SIGNING_SECRET` 去除两端空白后至少 32 字节，`WORKLOOM_RENDER_SIGNING_KEY_ID` 最长 64 个字母、数字、点、下划线或短横线，缺省使用 `render-v1`。密钥只在服务内配置，沿用原任务签发配置。缺配置的新版服务在新 HappyWan 作业启动前返回 `QUALIFICATION_SIGNING_UNAVAILABLE`。旧服务没有这项能力，无法据此认定已就绪。就绪仅说明具备签发能力，审批和预算仍由各自入口核验。
+3. 用 `edit.video.workflow.status` 和原 `jobId` 查询，或用下方第一条命令回读。等到 `service_post_ready` 且 `postAllowed=true`，才在相同任务下执行第二条。Agent 的 `edit.video.workflow.continue` 沿用现有授权字段，由适配器选择仅后期路径。不要删除幂等记录、改写首次启动回执或补造旧版逐镜日志。
+4. 必需封面尚未完成时保留草稿，在私有原单目录内准备符合原订单的封面设计稿。使用同一后期命令附加 `--cover-plan` 和适用时的 `--cover-title-layer`，均为原单目录下的绝对路径。已完成的原片不会重发。
+
+以下示例中，`RECEIPT` 是原单 `studio-start.json` 的绝对路径。
+
+```sh
+node --import tsx scripts/tools/codex-video-workflow.mjs --status --receipt "$RECEIPT"
+node --import tsx scripts/tools/codex-video-workflow.mjs --continue --service-post --receipt "$RECEIPT"
+```
+
+`--service-post` 仅允许与 `--continue` 同用。即使服务缺少原片凭据，也不会回退到生成模式。该路径只开放本机后期阶段，不向 Film 传供应商凭证、签发私钥或预算网关令牌。全片无配乐时停用 BGM，原声无配乐但后期需加音乐时保留配乐阶段。
+
+## 如何看状态
+
+| 读数 | 含义和处理 |
+| --- | --- |
+| `preproduction_running`、`awaiting_approval`、`preproduction_failed` | 当前前期仍在运行、等待审批或已失败。若 `renderProgress` 中出现 `approval_pending`，等待的是渲染审批。 |
+| `preproduction_source_unverified` | 项目、运行与档案不一致。核对同一工作区的原项目和归档。 |
+| `preproduction_archived`、`project_retry_archived` | 前期已归档。重试不会自动继承原工作单的生成授权。 |
+| `render_partial`、`rendering` | 已有资格或部分原件，或者供应商仍在渲染、服务仍在入库。按镜号读 `renderProgress`。 |
+| `render_unverified`、`render_failed` | 已预留、结果未知、凭据异常或已有失败。逐镜的 `approval_expired` 表示审批或对应资格已到期，`reconciliation_required` 包括已核销且没有明确发单回执的情形。先核对原请求，不能凭此重投。 |
+| `service_post_ready` | 已核对本次原片清单签名。仍须逐件核验本地原片并完成后期。 |
+| `film_dispatch_unknown`、`film_interrupted`、`delivery_unverified` | 后期缺退出回执、非正常退出、母版或封面尚未通过核查。保留原目录对账。 |
+| `finished` 且 `delivered=true` | 本次回读通过了当前档案、签发原件、Film 退出记录、当前发布指针、清单、技术质量、时长和封面核验。对外发布和观感评价另行处理。 |
+
+原单只有在旧运行已终结、工作区与项目吻合、旧运行和最新运行都能在前期档案中定位、尝试号连续向前推进且新运行状态可查时，才跟随新运行。保留 `originalRunId`、`originalAttempt`、`originalStudioStatus`。当前运行见 `runId`、`currentAttempt`。后期日志按工作区、项目和尝试号存放在 Studio 私有目录的 `workspaces/<workspace>/service-film/<project>/attempt-<n>/` 下。同一尝试的另一张合法工作单能读到同一母版。后期前后均复核来源，新尝试不会继承旧母版。
+
+## 三个互相独立的读数
+
+- `preproductionMetrics` 从原单尝试数到当前尝试。分别统计尝试、失败、中断、失败或中断后的重试、成功后的修订、可识别的门禁驳回。同一运行中监制打回后自动重试，计作新的尝试。独立计算时如缺行、尝试号重复、运行编号不连续地复用或顺序不可靠，返回 `unknown`。回读遇到含糊的重试关系会停在 `preproduction_source_unverified`。首次成功后再修订，前期 `firstPass` 仍为真。
+- `renderMetrics` 只统计当前前期来源。分开统计待批、过期、核销的 G8 单，账本中的发单启动次数，以及有非模拟回执的不同供应商任务数、结果未明数和入库镜头数。`additionalDispatches` 对每镜只计首次之后的发单启动。审批过期、重新审批或重复查单本身不增加发单次数。每镜仅一次启动，已入库，获接受任务数吻合且无未明提交时，渲染 `firstPass` 才为真。有额外启动则为假，其余为 `unknown`。
+- `delivered` 仅说明当前技术交付结果。这三个读数都不能替代供应商账单。一次制作也不能估计长期成功率。
+
+## 项目级只读接口与凭据
+
+受保护的 `video.production.serviceFilm` 查询接收 `projectId`、`runId`、正整数 `attempt` 和可选布尔值 `includeDelivery`。租户与工作区取自登录身份。每次查询按当前成员、角色、游客状态和权限覆盖计算 `postAllowed`。只读成员可查询同工作区已完成的共享母版。创建共享后期目录、继续封面或派发后期任务都需要 `workspace.write`，Film 启动前会再次核对。权限缺失或旧服务未提供授权读数时，执行返回 `SERVICE_POST_WRITE_DENIED`。查询只认最新已完成前期，同一事务中正式非模拟任务获接受时项目从 `preproduction` 转到 `production`，本地合成不会将项目标成已对外发布。
+
+- 返回逐镜进度和指标。原件未齐时 `receipt=null`。完成后复核最新前期档案、原片单、资格签名、请求和正文摘要、提交回执、供应商任务、入库事件、已登记素材及文件的字节数和摘要。HappyWan 另查原 G8 审批核销和对应的已提交任务。结果引用任务号与摘要，不返回下载地址或提交令牌。
+- 原片齐备且本次前期有摄影记录时，项目接口与原工作单还会返回 `cinematography`。每镜的 `retained` 表示编入已接受请求的导演动作与前期记录、选卡、技法摘要相符。用 `shotId` 与 `payloadHash` 对到本次签名清单，用 `skills` 查看技能标识、动作和技法摘要。明确空选显示 `not_applicable`，证据不全或冲突显示 `unverified`，历史原件没有记录则不加这个字段。画面是否真的完成动作，仍须看原片。此处 `visualReview` 始终为 `unverified`。
+- 项目接口另发 `cinematographySignature`，以同一公钥验证 Ed25519 分离签名。签名正文为紧凑 UTF-8 JSON，字段顺序为 `schemaVersion`（固定为 `workloom.service-film-cinematography/v1`）、`serviceReceiptSha256`、`cinematography`。其中摘要按原片回执的紧凑 JSON 加一个换行计算。这样原片回执和历史母版摘要保持不变。工作单只展示验签过且与本次签名清单对应的技能。缺少摄影签名、挪用另一张回执或改动技能摘要，整批摄影归因降为 `unverified`，原件有效性和后期派单次数不受影响。
+- 服务按独立用途派生 Ed25519 签名，记录格式为 `workloom.service-film-sources/v1`。公钥来自同一校验过身份的本机服务。验签覆盖租户、工作区、项目、运行、尝试号、档案、逐镜次序与来源。仅从工作区内按摘要命名的原片复制至私有后期目录，后续重新校验原片和交付清单中的摘要。服务签收原片不能授权再次发单。密钥轮换后若无法复核原资格，须恢复可信核对能力，不会自动重签旧资格。
+- `includeDelivery=true` 在凭据完整时额外读取当前后期记录并执行技术核查。通过才返回 `delivery.delivered=true`、清单摘要、凭据摘要、实测时长及封面模式。损坏的本地日志不会使有效原片变成可重新生成的请求。
+
+实现入口见 [项目查询](../apps/server/src/video/service-film.ts)、[签发](../apps/server/src/video/render-signing.ts)、[CLI 状态](../scripts/tools/codex-video-workflow.mjs)、[原片核验](../scripts/tools/lib/service-film-receipt.mts)、[后期与回读](../scripts/tools/lib/codex-video-film.mjs)。密钥封装依据 [RFC 8410 第 10.3 节](https://www.rfc-editor.org/rfc/rfc8410#section-10.3) 和 [Node.js Crypto](https://nodejs.org/api/crypto.html)。
+
+## 离线回归
+
+- [原工作单和服务回执测试](../scripts/tools/lib/service-film-workflow.test.mjs) 使用本机测试服务、一次性密钥、合成视频和真实 Film。覆盖缺签阻断、失败后重试、原件被改、摄影证据移植、权限变更、共享回读以及无配乐指令。运行 `node --import tsx --test scripts/tools/lib/service-film-workflow.test.mjs`。
+- [数据库测试](../apps/server/src/video/production-authority.pg.test.ts) 需要单独建好的测试 PostgreSQL 与测试账号。只在隔离库启用 `RUN_DB_TESTS=1`。附加 `RUN_FILM_DB_TESTS=1` 后，使用本机 FFmpeg 生成多一帧的合成输入，并覆盖真实选卡与导演字段、正式资格、G8、替代供应商网络的回包、轮询、入库、请求摘要、合成和服务端回读。不会证明线上供应商效果或真实扣款。
+- [转场电平](../apps/web/src/extensions/ai-video/tests/film-review-levels.test.ts) 校验显示精度、短窗、无声和无数据。用 `node apps/web/src/extensions/ai-video/tests/review-navigation.chrome.mjs` 在本机 Chrome 中离线运行[页面回归](../apps/web/src/extensions/ai-video/tests/review-navigation.chrome.mjs)。脚本采用真实导航、交付页与测试数据，隔离登录、远端服务和其他业务页面。输出草稿提示和按钮的字符遮挡、滚动与抽屉焦点、逐镜验片点击结果和截图。入口采用独立行，避免滚动页面的正文经过悬浮按钮下方。

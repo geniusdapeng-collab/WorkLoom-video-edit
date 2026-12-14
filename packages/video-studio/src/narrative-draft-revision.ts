@@ -7,6 +7,9 @@ import { assertNarrativeTitleFree } from "./narrative-opening.js";
 import { noCastNarrative } from "./no-cast-projection.js";
 import { parseStrictSceneJsonObject } from "./scene-json-comma-recovery.js";
 import { normalizeDiscoveryTiming } from "./requirement-contract.js";
+import { bindCinematicPlan, planCinematicSkills, readCinematicDirectives, revisionCameraDirection } from "./cinematic-skill-policy.js";
+import { verifiedCinematicRegistry } from "./vendor-compat.js";
+import { writingView } from "./visual-grounding.js";
 import type { PreproductionResult } from "./studio.js";
 
 type Row = Record<string, unknown>;
@@ -97,6 +100,39 @@ export function revisionAudience(stages: Row, originals: NarrativeDraft["reports
   return { reports, changed };
 }
 
+/** Reuse a valid plan as a unit, including deliberate opt-outs. Reopen
+ * selection only when the whole source predates per-shot instruction binding.
+ * Do not feed archived camera settings, aliases or discarded designs back
+ * into a new photography pass. No extra model calls are made on this route. */
+async function revisionPhotography(shots: Row[], metadata: Row, direction?: CutDirection) {
+  const bound = shots.map(shot => Object.hasOwn(shot, "_cinematicDirectives")
+    || (row(shot._workloomSkillPlan) && Object.hasOwn(shot._workloomSkillPlan, "directiveHash"))
+    || (row(shot._workloomFusion) && (Object.hasOwn(shot._workloomFusion, "directiveHash")
+      || shot._workloomFusion.schemaVersion !== "workloom.phase3-fusion/v1")));
+  if (bound.some(Boolean)) {
+    requireDraft(bound.every(Boolean), "PARTIAL_SKILL_PLAN");
+    for (const shot of shots) {
+      requireDraft(row(shot._workloomSkillPlan) && Array.isArray(shot._cinematicDirectives), "INVALID_SKILL_PLAN");
+      requireDraft(readCinematicDirectives(shot).every(d => d.domain === "cinematography"), "INVALID_SKILL_PLAN");
+    }
+    return { prompts: structuredClone(shots), origin: "preserved" };
+  }
+  const brief = row(metadata.brief) ? metadata.brief : {};
+  const sources = shots.map(({ shotId, duration, fields }, index) => {
+    const draft = writingView(fields as Row, brief);
+    const { mood, action, scene, character, props } = draft;
+    const note = direction?.cuts[index]?.note;
+    const camera_movement = revisionCameraDirection(note ?? draft.camera_movement);
+    return { shotId, duration, fields: note
+      ? { mood, action: note, camera_movement }
+      : { mood, action, scene, character, props, camera_movement } };
+  });
+  const { router, registryHash } = verifiedCinematicRegistry();
+  const plan = await planCinematicSkills(sources, brief, router, { noCast: true, registryHash });
+  const prompts = shots.map(shot => bindCinematicPlan(structuredClone(shot), plan.get(String(shot.shotId))!));
+  return { prompts, origin: "legacy-reselection", registryHash };
+}
+
 /** An archive is creative input only. Run today's reviews over the actual
  * reports. Use the normal Studio writer, compiler and final guard. */
 export async function reviseNarrativeDraft(input: {
@@ -119,6 +155,8 @@ export async function reviseNarrativeDraft(input: {
   const confirmPrompts = system._confirmPrompts, confirmFinal = system._confirmPreproductionResult;
   requireDraft(row(guard) && guard.enabled === true && guard.strictMode === true && typeof guard.check === "function"
     && typeof confirmPrompts === "function" && typeof confirmFinal === "function", "NATIVE_UNAVAILABLE");
+  const reportDirection = system._reportDirection;
+  requireDraft(typeof reportDirection === "function", "DIRECTION_UNAVAILABLE");
   const check = guard.check;
   requireDraft(shots.length && new Set(shots.map(s => s.shotId)).size === shots.length
     && shots.every(s => typeof s.shotId === "string" && s.shotId.trim() && row(s.fields)
@@ -156,8 +194,20 @@ export async function reviseNarrativeDraft(input: {
     if (verdict.approved !== true || verdict.fatal) return rejected();
   }
   await current();
-  const prompts = structuredClone(shots);
-  const g6 = await Reflect.apply(confirmPrompts, system, [prompts, direction, current]);
+  const { prompts, ...photography } = await revisionPhotography(shots, metadata, direction);
+  stages.revisionPhotography = photography;
+  const expected = structuredClone(prompts.map(s => s._workloomSkillPlan));
+  const g6: unknown = await Reflect.apply(confirmPrompts, system, [prompts, direction, current]);
+  // This route bypasses vendor.create(). Verify exactly what reached G6
+  // against the earlier, independent binding. Never patch approved text.
+  const observed: Row = { productionEngine: {} };
+  await Reflect.apply(reportDirection, system, [
+    { prompts, stages: { skillPrematch: expected } },
+    { stages: observed }, row(g6) && g6.approved === true && !g6.fatal,
+  ]);
+  for (const key of ["directorSkills", "directorOptimization", "skillPrematch"]) {
+    if (observed[key] !== undefined) stages[key] = observed[key];
+  }
   requireDraft(row(g6), "PROMPT_VERDICT");
   confirmations.prompts = g6;
   if (g6.approved !== true || g6.fatal) return rejected();

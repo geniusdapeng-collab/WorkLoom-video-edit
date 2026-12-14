@@ -2222,8 +2222,14 @@ async function prepareDanmakuOverlay({
   const platformKey = platform ?? brief.平台 ?? "默认";
   const { key: layoutKey, layout } = layoutFor(platformKey, catalog);
   const resolution = [probe.displayWidth ?? probe.width, probe.displayHeight ?? probe.height];
-  const selection = selectFonts({ brief, scene: "弹幕", top: 1, catalog, fontsDir, resolution });
-  const pick = selection.top.find((item) => item.installed !== false) ?? selection.top[0];
+  const fixed = trimming.kept.some(item => item.mode === "bottom" || item.mode === "top");
+  const selection = selectFonts({ brief, scene: "弹幕", top: fixed ? catalog.fonts.length : 1, catalog, fontsDir, resolution });
+  const available = selection.top.filter(item => item.installed !== false);
+  // 某些可变字体的默认实例为 Thin。固定排字优先选择同语言、已安装的常规字重，账号锁定优先。
+  const legible = fixed && !selection.pinned
+    ? available.find(item => !/\b(?:thin|extra[ -]?light|hairline)\b/i.test(item.fontFullname))
+    : null;
+  const pick = legible ?? available[0] ?? selection.top[0];
   if (!pick) throw new SubtitleError("弹幕场景没有可用字体", "font_not_found", false);
   const size = pick.size.sizePx;
   const targets = loadRecipes().targets;

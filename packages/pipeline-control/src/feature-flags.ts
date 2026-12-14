@@ -48,7 +48,10 @@ export interface EffectiveVideoPolicy {
     promptQuality: VideoPipelineKind[];
     approvedSourcePromptRepair: VideoPipelineKind[];
   };
+  /** Human consent can cover a bounded task or one individual submission. */
   paidRenderRequiresHuman: true;
+  /** Configuration only. G8 validates the grant against the actual submission. */
+  paidRenderAuthorization?: "task_scoped_or_individual";
 }
 
 const DEFAULTS: PipelineFeatureFlags = Object.freeze({
@@ -161,5 +164,8 @@ export function effectiveVideoPolicy(
       approvedSourcePromptRepair: ["marketing"],
     },
     paidRenderRequiresHuman: true,
+    ...(env.WORKLOOM_RENDER_TASK_AUTHORIZATION?.trim()
+      ? { paidRenderAuthorization: "task_scoped_or_individual" as const }
+      : {}),
   };
 }

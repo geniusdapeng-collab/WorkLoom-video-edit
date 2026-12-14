@@ -314,7 +314,9 @@ test('full-chain cover consumes the designer plan and draws from the clean maste
   assert.equal(result.status, 0, result.stdout + result.stderr);
   const rows = readFileSync(f.history, 'utf8').trim().split('\n').map(JSON.parse);
   const cover = rows.filter(row => row.stage === 'cover').at(-1);
-  assert.equal(cover.evidence.designVia, 'cover-designer');
+  assert.equal(cover.evidence.designVia, 'provided-plan');
+  assert.equal(cover.evidence.plan.source, 'provided-plan');
+  assert.equal(cover.evidence.designSha256, sha(coverPlan));
   assert.equal(cover.evidence.plan.background.shotId, 'S1');
   assert.equal(cover.evidence.background.shotId, 'S1');
   assert.equal(cover.evidence.background.source, master);

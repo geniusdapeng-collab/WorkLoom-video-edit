@@ -27,6 +27,9 @@ const compile: PromptCompileOptions = {
     bytes: 100, mediaType: "image/png", sourceRef: `characters/project/lead-${angle}.png` })),
 };
 
+const podiumCheck = (scene: string) => [{ field: "scene", evidence: scene,
+  expectation: "领奖台应由地面支撑，各级台面的高度和透视在镜头内保持一致。", verdict: "plausible" }];
+
 function scenario({ action = oldAction, timeline = oldTimeline, cameraMovement = "侧前中景机位跟随实际动作。", brief = ownerBrief, shotId = "ending",
   wrongDuration = false, foreign = false, approved = ["维修区停稳双脚落地后双手抬起全盔。", "完全下车，转身登上最高一级，自己拿起预置奖杯举杯。"],
 }: { action?: string; timeline?: string; cameraMovement?: string; brief?: string; shotId?: string; wrongDuration?: boolean; foreign?: boolean; approved?: readonly string[] } = {}) {
@@ -42,6 +45,7 @@ function scenario({ action = oldAction, timeline = oldTimeline, cameraMovement =
     transition: "零秒硬切进场。",
   };
   const review = vi.fn<SemanticQualityReviewer["review"]>(async ({ contract }) => ({ shotId: contract.shotId,
+    commonSense: podiumCheck(fields.scene),
     checks: SEMANTIC_QUALITY_CHECK_IDS.map((id) => ({ id, pass: true,
       field: id === "SQ3_CAMERA_FEASIBLE" ? "camera_movement" : id === "SQ4_LIGHT_COLOR" ? "lighting" : "scene",
       evidence: id === "SQ3_CAMERA_FEASIBLE" ? fields.camera_movement : id === "SQ4_LIGHT_COLOR" ? fields.lighting : fields.scene,
@@ -97,7 +101,7 @@ function nativeScenario(timeline: string, { helmet = true, foreign = false, acti
         else Object.assign(checks[1]!, { id: "SQ2_SCENE_PROPS", field: "action", pass: false, failureCode: helmet ? "PROP_HANDOFF_UNCLEAR" : "TROPHY_PROP_POSITION",
           evidence: helmet ? "把盔收在左臂弯" : "屈膝取起预置奖杯", repair: helmet ? "明确头盔放置及双手腾出" : "明确奖杯位置" });
       }
-      payload = { shotId, checks };
+      payload = { shotId, checks, commonSense: podiumCheck(rows.get("scene")!) };
     }
     return Response.json({ id: `g6-motion-${calls.length}`, model, object: "chat.completion",
       choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: JSON.stringify(payload) } }],
@@ -182,6 +186,7 @@ describe("G6 approved physical motion", () => {
       ...override });
     fixture.review.mockImplementation(async ({ contract }) => ({
       shotId: contract.shotId,
+      commonSense: podiumCheck(fixture.input.shots[0]!.source.fields.scene),
       checks: SEMANTIC_QUALITY_CHECK_IDS.map(id => ({ id, pass: true,
         field: id === "SQ3_CAMERA_FEASIBLE" ? "constraint" : id === "SQ4_LIGHT_COLOR" ? "lighting" : "scene",
         evidence: id === "SQ3_CAMERA_FEASIBLE" ? "1080x1920" : id === "SQ4_LIGHT_COLOR" ? "维修区柔和侧前光" : "封闭赛道维修区的三级领奖台",

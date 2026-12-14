@@ -2,10 +2,11 @@ import { afterEach, describe, expect, it } from "vitest";
 import { appendFileSync, linkSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { compilePromptShot, promptContractManifestHash, promptFieldPolicy, sha256Json, sha256Text, SHOT_FIELD_SCHEMA_V2 } from "@hyperreality/video-studio";
+import { applyCinematicFusion, planCinematicSkills, readCinematicDirectives, verifiedCinematicRegistry, compilePromptShot, promptContractManifestHash, promptFieldPolicy, sha256Json, sha256Text, SHOT_FIELD_SCHEMA_V2 } from "@hyperreality/video-studio";
 import { evaluateVideoSystemAutoApproval } from "@hyperreality/video-pipeline";
 import { createPreproductionResumeSnapshot } from "./archive-resume.js";
 import { readNarrativeDraftSource } from "./narrative-draft-source.js";
+import { evaluatePromptPackage, type EvaluatePromptQualityInput } from "./prompt-quality-gate.js";
 import type { AppPool } from "./gen/db.js";
 
 type Row = Record<string, unknown>;
@@ -14,7 +15,16 @@ afterEach(() => {
   for (const dir of roots.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-function fixture() {
+const windmillCheck = { field: "scene", evidence: "青色风车转动", expectation: "风车叶片应绕同一个固定轮轴连续转动。", verdict: "plausible" };
+function reviewChecks(fields: Row) {
+  return ["SQ1_SUBJECT_ACTION", "SQ2_SCENE_PROPS", "SQ3_CAMERA_FEASIBLE", "SQ4_LIGHT_COLOR", "SQ5_PURPOSE"]
+    .map((id, i) => {
+      const field = ["action", "props", "camera_movement", "lighting", "scene"][i]!;
+      return { id, pass: true, field, evidence: fields[field] };
+    });
+}
+
+function fixture(photography?: Row, current?: { report: Row; omitMarker?: boolean }) {
   const workDir = realpathSync(mkdtempSync(join(tmpdir(), "narrative-history-")));
   roots.push(workDir);
   const scope = { tenantId: "org-a", workspaceId: "ws-a" }, projectId = "VID-9", runId = "RUN-3", attempt = 3;
@@ -47,6 +57,7 @@ function fixture() {
   const fields: Row = { ...Object.fromEntries(fieldNames.map(f => [f.key, "青色风车转动"])),
     character: "无人物出场，只有一架风车", portraits: "NONE", dialogue: "无台词。",
     constraint: "16:9画幅，480p分辨率，24fps，MP4格式", costume: "无角色出场，本字段不适用", makeup: "无角色出场，不适用" };
+  if (photography) Object.assign(fields, photography.fields);
   const basic = { shotId: "S1-opening", duration: 4, sceneType: "opening" };
   const compiled = compilePromptShot({ ...basic, fields }, {
     titleCard: false, createdAt: projectCreatedAt, delivery: {
@@ -85,6 +96,11 @@ function fixture() {
     portraitStudio: { status: "completed", products: 0, characters: 1, completedPortraits: 0, totalPortraits: 8, pendingPortraits: 8, errors: [] },
     portraitResolver: { studioCount: 0, uploadedCount: 0, textCount: 1, bindings: [{ character: "风车", mode: "text",
       source: "文字定妆：青色", description: { core_features: ["青色"] } }] } };
+  if (photography) {
+    Object.assign(native, { _workloomSkillPlan: photography._workloomSkillPlan,
+      _cinematicDirectives: photography._cinematicDirectives, prompt });
+    Object.assign(stages, { skillPrematch: [structuredClone(photography._workloomSkillPlan)] });
+  }
   const requirementList = { characters: [], _workloomRequirementContract: { cast: { mode: "none", characters: [], selection } } };
   const list = { schemaVersion: "workloom.preproduction-cli-handoff/v1", projectId, title: "风车",
     draft: true, aspect: "16:9", resolution: "480p", durationSeconds: 4, metadata: { ...resolvedMetadata, source },
@@ -103,7 +119,9 @@ function fixture() {
     const fileRef = write(join(root, file), body), sha = fileRef.sha256;
     const passed = { status: "passed" as const, detail: "test", evidenceRef: file };
     const autoApproval = evaluateVideoSystemAutoApproval(true, { gateKey: gate, action, artifactSha256: sha, factHash: sha,
-      expectedFactHash: sha, deterministicChecks: [{ ...passed, category: "deterministic", id: "fixture" }],
+      expectedFactHash: sha, deterministicChecks: [{ ...passed, category: "deterministic", id: "fixture" },
+        ...(gate === "G6_PROMPT" && current && !current.omitMarker ? [{ ...passed, category: "semantic" as const,
+          id: "prompt-common-sense", evidenceRef: "prompt-quality/semantic-quality-report" }] : [])],
       budget: passed, qualification: passed, permission: passed, fence: passed,
       evidenceRefs: [{ id: "gate:" + gate, kind: "file", ref: relative + "/" + file, sha256: sha }] }).receipt;
     const common = { gate, autoApproval, approved: true, status: "passed", hardFailures: [], rerun: false, degraded: false };
@@ -111,10 +129,9 @@ function fixture() {
       gates.push({ gate: "G5_PORTRAIT", approved: true, status: "not_applicable", via: "deterministic", degraded: false,
         model: null, evidence: [], basis: "no-characters-or-products" });
       const c = write(join(directory, "prompt-contract-" + shotId + ".json"), contract);
-      const checks = ["SQ1_SUBJECT_ACTION", "SQ2_SCENE_PROPS", "SQ3_CAMERA_FEASIBLE", "SQ4_LIGHT_COLOR", "SQ5_PURPOSE"]
-        .map(id => ({ id, pass: true }));
+      const checks = current ? reviewChecks(fields) : reviewChecks(fields).map(({ id, pass }) => ({ id, pass }));
       const s = write(join(directory, "semantic-quality-report.json"), { schemaVersion, repairAttempt: null,
-        reports: [{ shotId, checks, valid: true, errors: [] }], findings: [] });
+        reports: [{ shotId, checks, valid: true, errors: [], ...current?.report }], findings: [] });
       const d = write(join(directory, "prompt-quality-decision.json"), { id: quality.decisionId, runId, gateId: gate,
         status: "passed", findings: [], authority: "llm_review", artifactManifestHash: promptContractManifestHash([contract]) });
       gates.push({ ...common, via: "llm", model: "mock", decisionId: quality.decisionId, promptContract: summaries,
@@ -164,6 +181,48 @@ function fixture() {
 type Fixture = ReturnType<typeof fixture>;
 
 describe("unapproved creative input from explicitly selected local narrative history", () => {
+  it("reads a legacy five-check draft but requires fresh common-sense evidence at the next G6", async () => {
+    const f = fixture();
+    const draft = await readNarrativeDraftSource(f.input);
+    const shot = draft.shots[0]!;
+    const evaluation: EvaluatePromptQualityInput = { projectId: f.input.projectId, runId: "RUN-7", stageRunId: "SR-7", revision: 7, mode: "enforce",
+      shots: [{ source: shot, compile: { titleCard: false, assets: [], model: f.contract.modelCapabilities,
+        delivery: { aspectRatio: "16:9", resolution: "480p", fps: 24, format: "mp4", generateAudio: true } } }] };
+    const review = { shotId: shot.shotId, checks: reviewChecks(shot.fields as Row) };
+    const missing = await evaluatePromptPackage({ ...evaluation, reviewer: { review: async () => review } });
+    expect(missing.g6Eligible).toBe(false);
+    expect(missing.semanticReports[0]?.errors.join()).toContain("SEMANTIC_REVIEW_COMMON_SENSE_MISSING");
+    const current = await evaluatePromptPackage({ ...evaluation, reviewer: {
+      review: async () => ({ ...review, commonSense: [windmillCheck] }),
+    } });
+    expect(current).toMatchObject({ g6Eligible: true, renderEligible: false });
+  });
+  it("reads verified common-sense evidence without transferring the archived approval", async () => {
+    const f = fixture(undefined, { report: { commonSense: [windmillCheck] } });
+    const draft = await readNarrativeDraftSource(f.input);
+    expect(draft.shots).toHaveLength(1);
+    expect(draft.shots[0]).not.toHaveProperty("commonSense");
+    expect(draft).not.toHaveProperty("g6Eligible");
+  });
+  it.each([
+    ["missing despite receipt", {}],
+    ["null", { commonSense: null }],
+    ["empty", { commonSense: [] }],
+    ["duplicate", { commonSense: [windmillCheck, windmillCheck] }],
+    ["fabricated excerpt", { commonSense: [{ ...windmillCheck, evidence: "红色风车" }] }],
+    ["prohibited field", { commonSense: [{ ...windmillCheck, field: "negative" }] }],
+    ["generic claim", { commonSense: [{ ...windmillCheck, expectation: "无需修改" }] }],
+    ["conflict", { commonSense: [{ ...windmillCheck, verdict: "conflict", repair: "让叶片围绕轮轴旋转" }] }],
+    ["uncertain", { commonSense: [{ ...windmillCheck, verdict: "uncertain", repair: "去掉无依据的叶片数量" }] }],
+  ] as const)("rejects a rehashed current review with %s", async (_label, report) => {
+    const f = fixture(undefined, { report });
+    await expect(readNarrativeDraftSource(f.input)).rejects.toThrow("NARRATIVE_DRAFT_SOURCE_COMMON_SENSE");
+  });
+  it.each([{ commonSense: [] }, { initialCommonSense: [windmillCheck] }])(
+    "does not treat partial common-sense records as legacy even without a marker", async report => {
+      const f = fixture(undefined, { report, omitMarker: true });
+      await expect(readNarrativeDraftSource(f.input)).rejects.toThrow("NARRATIVE_DRAFT_SOURCE_COMMON_SENSE");
+    });
   it("uses the scoped lease claim, returns only original text and a five-key shot, and never grants approval", async () => {
     const f = fixture();
     const result = await readNarrativeDraftSource(f.input);
@@ -178,6 +237,45 @@ describe("unapproved creative input from explicitly selected local narrative his
     expect(f.sql.map(x => x.q.split(" ")[0])).toEqual(["BEGIN", "SELECT", "SELECT", "SELECT", "COMMIT"]);
     expect(f.released()).toBe(1);
   });
+  async function withPhotography(empty = false) {
+    const { router } = verifiedCinematicRegistry();
+    const original = { shotId:"S1-opening", duration:4,
+      fields:{ action:"阵风从左向右吹过，风车叶片先后掠过视线。", mood:"诗意", director_instruction:"在画框左侧保留风车。" } };
+    const plan = await planCinematicSkills([original], {genre:"documentary"}, router, {
+      noCast:true, ...(empty ? { llmCaller:async () => ({ picks:[] }) } : {}),
+    });
+    const bound = applyCinematicFusion(original,plan.get(original.shotId)!);
+    return fixture(bound);
+  }
+
+  it.each([true,false])("reopens identical bound direction, including deliberate opt-out %s", async empty => {
+    const f = await withPhotography(empty);
+    const result = await readNarrativeDraftSource(f.input);
+    const shot = result.shots[0]!;
+    const directives = readCinematicDirectives(shot);
+    expect(directives).toEqual((f.native as Row)._cinematicDirectives);
+    expect(directives.length === 0).toBe(empty);
+    expect(shot).not.toHaveProperty("_workloomFusion");
+    if (!empty) expect(directives[0]?.techniqueTitle).toBeTruthy();
+  });
+
+  it.each(["missing", "moved", "digest", "stripped", "title", "archive"])(
+    "refuses to silently re-route or reinterpret a changed direction %s", async issue => {
+      const f = await withPhotography();
+      const native = f.native as Row;
+      const [directive] = native._cinematicDirectives as Row[];
+      if (issue === "missing") delete native._cinematicDirectives;
+      if (issue === "moved") (native.fields as Row).director_instruction = "移除正文";
+      if (issue === "digest") directive!.instruction = "新指令";
+      if (issue === "stripped") {
+        delete native._workloomSkillPlan;
+        delete native._cinematicDirectives;
+      }
+      if (issue === "title") directive!.title = "私自添加片头标题";
+      if (issue === "archive") delete (f.stages as Row).skillPrematch;
+      f.save();
+      await expect(readNarrativeDraftSource(f.input)).rejects.toThrow(/^NARRATIVE_DRAFT_SOURCE_/);
+    });
   it("allows a genuine empty shot with no pending text-only prop", async () => {
     const f = fixture();
     f.card.characters.length = 0;

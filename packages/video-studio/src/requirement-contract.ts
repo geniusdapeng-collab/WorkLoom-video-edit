@@ -1,3 +1,4 @@
+import { materialClaims, visualDirection } from "./visual-grounding.js";
 import { createHash } from "node:crypto";
 import {
   SCENE_SUM_ARITHMETIC_TOLERANCE_SECONDS,
@@ -47,6 +48,8 @@ export function structuredSceneFeedback(error: unknown, segments?: FrozenSegment
   const facts = error instanceof RequirementContractError ? validationFacts.get(error) : undefined;
   if (!facts) return "";
   const feedback = `\n\n## 上一次原生场景校验反馈\n${JSON.stringify(facts)}\n仅依据这些校验事实重新生成完整合法响应；不复用或补填上次场景，不改变原有 schema、人物与时长约束。`;
+  if (facts.keyword === "unsupportedVisualTrait") return feedback
+    + "\n列出的部位或属性缺少原始依据。检查这些位置及同一物件的所有提及，删掉推测的附着物、结构或尺度，保留原动作，用轮廓、受力与光照变化表现质感。";
   if (segments) {
     const slots = segments.intervals.map(({ startSec, endSec }, index) => ({
       path: index === 0 ? "opening" : index === segments.count - 1 ? "ending" : `scenes[${index - 1}]`,
@@ -574,7 +577,7 @@ export function normalizeDiscoveryTiming(
 }
 
 /** Every physical item and action must be present in the same SceneArchitect response. */
-export function requirementScenes(structureValue: unknown, cast: RequirementCast, targetDuration?: unknown): RequirementScene[] {
+export function requirementScenes(structureValue: unknown, cast: RequirementCast, targetDuration?: unknown, sourceBrief?: unknown): RequirementScene[] {
   const structure = requirementRecord(structureValue, "SceneArchitect 场景结构");
   const middle = array(structure.scenes, "主体场景");
   const nodes: Array<[string, string, unknown]> = [
@@ -584,6 +587,9 @@ export function requirementScenes(structureValue: unknown, cast: RequirementCast
   ];
   const allowed = new Set([...cast.characters.map(character => String(character.id)), "$product", "$scene"]);
   const performed = new Set<string>();
+  // A single bounded correction should cover repeated mistakes across the
+  // scene plan. Keep the originating draft out of the correction message.
+  const unsupported = new Map<string, Readonly<{ path: string; kind: string }>>();
   const scenes = nodes.map(([id, source, value]): RequirementScene => {
     const node = requirementRecord(value, source);
     const duration = node.duration;
@@ -607,8 +613,27 @@ export function requirementScenes(structureValue: unknown, cast: RequirementCast
     const noPropsReason = props.length ? null : text(physical.noPropsReason, "无可见道具的明确理由", 8);
     const keyElements = array(node.keyElements, `${source}/keyElements`).map(item => text(item, "场景关键元素"));
     if (!keyElements.length) throw new RequirementContractError("REQUIREMENT_SCENE_UNVERIFIED", `${source} 缺少可见关键元素`);
+    if (sourceBrief !== undefined) {
+      // Only validator-generated paths and classes may enter a correction.
+      // Never return the private response, story or prior creative details.
+      const claims = [
+        ...props.map(p => [p.source, p.name + "的" + p.description] as const),
+        ...actions.map(a => [a.source, a.description] as const),
+        ...keyElements.map((value, i) => [source + "/keyElements/" + i, value] as const),
+        [source + "/purpose", node.purpose] as const,
+      ].flatMap(([path, description]) => materialClaims({ description }, sourceBrief).map(({kind}) => ({path, kind})));
+      for (const { path, kind } of claims) {
+        unsupported.set(path + "#" + kind, Object.freeze({ path, kind }));
+      }
+    }
     return { id, source, duration, purpose: text(node.purpose, "完整场景目的"), keyElements, props, actions, noPropsReason };
   });
+  if (unsupported.size) {
+    const claims = Object.freeze([...unsupported.values()].slice(0, 12));
+    throw withValidationFacts(
+      new RequirementContractError("REQUIREMENT_VISUAL_FACT_UNVERIFIED", claims[0]!.path + " 有缺乏依据的形态或可见尺度"),
+      { keyword: "unsupportedVisualTrait", claims, affectedCount: unsupported.size });
+  }
   for (const character of cast.characters) {
     if (!performed.has(String(character.id))) throw new RequirementContractError("REQUIREMENT_CAST_UNVERIFIED", "选中的出镜人物没有任何结构化动作");
   }
@@ -666,7 +691,7 @@ export function bindRequirementContract(
     originalDiscovery.sceneStructure = structuredClone(discovery.sceneStructure);
     originalDiscovery.audienceProfile = structuredClone(discovery.audienceProfile);
   }
-  const scenes = requirementScenes(discovery.sceneStructure, cast, upstream.duration_sec);
+  const scenes = requirementScenes(discovery.sceneStructure, cast, upstream.duration_sec, metadata.brief ?? {});
   const brief = metadata.brief === undefined ? {} : requirementRecord(metadata.brief, "客户 Brief");
   const ownerAudience = expectedOwnerAudience;
   if (ownerAudience !== null && brief.audience !== ownerAudience) {
@@ -763,6 +788,7 @@ export function structuredSceneInstructions(cast: RequirementCast, audience: unk
     + (segments
       ? "按冻结分段合同的区间顺序映射 opening、scenes、ending，分段和时长必须精确；段内画面和动作由本次模型完整创作。\n"
       : `自行决定开场、零个或多个主体节点和结尾；sceneCount 必须等于 opening + scenes.length + ending 的真实节点总数；节点时长之和必须等于 totalDuration，并位于目标时长 ±${TARGET_DURATION_TOLERANCE_SECONDS} 秒内。\n`)
+    + visualDirection + "\n"
     + `每个 opening、scenes[i]、ending 必须在原有 duration/purpose/keyElements 字段之外，直接输出 productionContract：\n`
     + `有可见道具时：{"props":[{"name":"镜头中实际可见的物体","description":"这个物体的可见形态或本场用途"}],"actions":[{"actorId":"所选人物ID或$product/$scene","description":"完整可拍的动作过程、对象和结果，至少6字"}]}\n`
     + `确实无可见道具时：{"props":[],"actions":[{"actorId":"$scene","description":"云影缓慢移过封闭场地的地面"}],"noPropsReason":"本场只展示环境光影变化，没有独立可见道具"}。有 props 时必须完全省略 noPropsReason，不能填空串或 null；两个示例互斥。\n`

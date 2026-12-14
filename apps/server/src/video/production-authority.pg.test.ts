@@ -1,19 +1,23 @@
 /** 真实 PG、RLS、发行/消费/供应商适配器与事件；只替换模型网络回包，不花真实额度。 */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import pg from "pg";
+import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { createRequire } from "node:module";
 import { mkdtemp, mkdir, writeFile, realpath, rm, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { gatewayAppend } from "@workloom/base/workdata";
 import { requireOrConsumeG8Approval } from "./g8-approval.js";
-import { productionG8Status, recoverG8Qualification, authorizeRenderSubmission, loadQualifiedRenderInput, qualifyProductionShot } from "./production-authority.js";
+import { serviceFilmSources } from "./service-film.js";
+import { renderSigningReadiness } from "./render-signing.js";
+import { listProductionShots, productionG8Status, recoverG8Qualification, authorizeRenderSubmission, loadQualifiedRenderInput, qualifyProductionShot } from "./production-authority.js";
 import { prepareMarketingFacts, finalizeMarketingFacts } from "./marketing-authority.js";
 import { renderSha256 } from "./gen/compiled-request.js";
 import { submitGenJob } from "./gen/submit.js";
 import { projectRunLockKey } from "./archive-host.js";
 import { pollRenderJobs } from "./render-poller.js";
-import { compilePromptShot, promptFieldPolicy, DEEPSEEK_FLASH_MODEL } from "@hyperreality/video-studio";
+import { applyCinematicFusion, planCinematicSkills, readCinematicDirectives, compilePromptShot, promptFieldPolicy, DEEPSEEK_FLASH_MODEL } from "@hyperreality/video-studio";
 
 const RUN_DB = process.env.RUN_DB_TESTS === "1" && Boolean(process.env.DATABASE_APP_URL);
 describe.runIf(RUN_DB)("正式生成资格活库契约", () => {
@@ -135,13 +139,14 @@ describe.runIf(RUN_DB)("正式生成资格活库契约", () => {
     app, scope, actor: "MEM-ORIGINAL", projectId, shotId: "S1", modelId: "happywan",
     params: { aspectRatio: "16:9", resolution: "480p" }, mode: "auto" as const, env,
   });
-  async function installWanSource(fps = 24, movement = "镜头沿水面缓慢侧移") {
+  async function installWanSource(fps = 24, movement = "镜头沿水面缓慢侧移", direction?: Record<string, string>) {
     env.DASHSCOPE_API_KEY = "pg-test-dashscope";
     env.HAPPYWAN_WORKSPACE_ID = "ws-pg";
     env.PROMPT_CONTRACT_V2 = "enforce";
     const fields = Object.fromEntries(promptFieldPolicy("workloom.video-shot-card/v2", false).fields.map(field => [field.key, field.label + "具体内容"]));
     Object.assign(fields, { portraits: "NONE", character: "本镜无人类角色出场，仅有红色浮标。", constraint: `16:9画幅，480p分辨率，${fps}fps，MP4格式`,
       timeline: "T00:00至T00:05", camera_movement: movement, dialogue: "无台词", negative: "no watermark" });
+    if (direction) Object.assign(fields, direction);
     const compiled = compilePromptShot({ shotId: "S1", duration: 5, fields }, {
       delivery: { aspectRatio: "16:9", resolution: "480p", fps, format: "mp4", generateAudio: true },
       model: { modelId: "happywan", provider: "happywan", providerModel: "happywan", version: "test",
@@ -172,14 +177,35 @@ describe.runIf(RUN_DB)("正式生成资格活库契约", () => {
     return { contractFile, outputFile, output };
   }
 
-  async function attachWanSheet(movement: string, description: string | undefined, defect = "") {
-    const { output, outputFile, contractFile } = await installWanSource(24, movement);
+  async function attachWanSheet(movement: string, description: string | undefined, defect = "", camera = false) {
+    // Run the native selector and evidence reader on a local fixture. Both
+    // authoring and request compilation precede qualification and submission.
+    const router = createRequire(import.meta.url)(
+      "../../../../vendor/supermickey/hyperreality-system/skills/hollywood-cinematography/cinematography-skill-router.js");
+    const scene = { shotId: "S1", duration: 5, fields: { scene: "湖面，远处朦胧，浮标倒影清晰。",
+      action: "浮标随水波轻轻摇晃，水面涟漪由近到远扩散。", camera_movement: movement,
+      lighting: "低角度阳光透过清晨薄雾。" } };
+    const plan = camera && (await planCinematicSkills([scene], {}, router, { noCast: true })).get("S1");
+    const draft = plan ? applyCinematicFusion(scene, plan) : null;
+    const { output, outputFile, contractFile } = await installWanSource(24, movement, draft?.fields as Record<string, string> | undefined);
     const { prompt } = JSON.parse(await readFile(contractFile, "utf8"));
+    const card = draft ? { ...draft, prompt } : null;
+    const expectedSkills = card ? readCinematicDirectives(card).map(d => ({ skillId: d.skill_id,
+      techniqueHash: d.techniqueHash, instructionHash: renderSha256(d.instruction) })) : [];
+    if (camera) expect(expectedSkills.length).toBeGreaterThan(0);
+    const preproduction = card ? { stages: { productionEngine: { prompts: [card] },
+      directorSkills: { details: [router.inspectSkillEvidence(card)] } } } : undefined;
     const shot = { shotId: defect === "shot" ? "S2" : "S1", duration: 5, prompt };
-    const sheet = JSON.stringify({ schemaVersion: "workloom.preproduction-cli-handoff/v1", projectId,
+    const sheet = JSON.stringify({ schemaVersion: "workloom.preproduction-cli-handoff/v1", projectId, preproduction,
       source: { ...scope, projectId: defect === "project" ? "other" : projectId, kind: "system-preproduction",
         issuer: "workloom.studio-worker", runId: `RUN-${seq}`, attempt: 1 },
-      metadata: { brief: { description, privateNote: "仅本地保存" } },
+      aspect: "16:9", resolution: "480p", characters: [], durationSeconds: 5,
+      metadata: { platform: "通用", builtinCharacterSelection: {
+        schemaVersion: "workloom.video-character-selection/v1", mode: "none", characters: [] },
+        brief: { description, privateNote: "仅本地保存", requirements: "全片无配乐", videoModelId: "happywan", duration: 5,
+          platform: "通用", aspectRatio: "16:9", productionRequirements: { resolution: "480p", frameRate: 24, nativeAudio: true,
+            subtitleMode: "none", speechPolicy: "none", openWithCover: false, coverIntroSeconds: 0,
+            coverDelivery: "none", titleCard: false, durationToleranceFrames: 1 } } },
       shots: defect === "duplicate" ? [shot, shot] : [shot] });
     output.cliShotlistRef = "stages/preproduction/attempt-1.shotlist.json";
     output.cliShotlistSha256 = renderSha256(sheet);
@@ -187,7 +213,7 @@ describe.runIf(RUN_DB)("正式生成资格活库契约", () => {
     const bytes = JSON.stringify(output);
     await writeFile(outputFile, bytes);
     await owner.query("UPDATE production_stage_runs SET output_sha256=$2 WHERE id=$1", [sourceId, renderSha256(bytes)]);
-    return { prompt, sha256: output.cliShotlistSha256 };
+    return { prompt, sha256: output.cliShotlistSha256, expectedSkills };
   }
 
   it.each(["固定机位拍摄船头", "镜头缓慢推向船头"])("HappyWan 监制机位与叙事证据不改变供应商字节，%s", async movement => {
@@ -373,6 +399,143 @@ describe.runIf(RUN_DB)("正式生成资格活库契约", () => {
       [approvalId, scope.workspaceId, scope.tenantId]);
     expect(approved.rowCount).toBe(1);
   }
+
+  it("过期、被驳回和已核销未发单的 G8 不能显示为待审或已派单", async () => {
+    await attachWanSheet("推近清晨海面", "灯塔浮标。");
+    const inspect = () => serviceFilmSources({ app, scope, projectId, runId: `RUN-${seq}`, attempt: 1, env });
+    const ticket = async () => {
+      const q = await qualifyProductionShot(wanRequest());
+      const native = { ...await input(q.qualificationToken), estimatedCny: 1.5, allowOverage: false };
+      const { approvalId } = await requireOrConsumeG8Approval(native);
+      return { ...native, approvalId };
+    };
+    const first = await ticket();
+    await owner.query(`UPDATE approvals SET snapshot=jsonb_set(snapshot,'{expires_at}',to_jsonb(now()-interval '1 second'))
+       WHERE approval_id=$1`, [first.approvalId]);
+    expect((await productionG8Status(wanRequest())).ticket?.status).toBe("expired");
+    expect(await inspect()).toMatchObject({ receipt: null, progress: [{ state: "approval_expired" }],
+      renderMetrics: { approvalPending: 0, approvalExpired: 1, dispatchStarts: 0, firstPass: "unknown" } });
+    const second = await ticket();
+    expect(await inspect()).toMatchObject({ progress: [{ state: "approval_pending" }],
+      renderMetrics: { approvalPending: 1, approvalExpired: 1, dispatchStarts: 0 } });
+    await owner.query("UPDATE approvals SET status='rejected' WHERE approval_id=$1", [second.approvalId]);
+    expect(await inspect()).toMatchObject({ receipt: null, progress: [{ state: "review_blocked" }] });
+    const third = await ticket();
+    await approveFixture(third.approvalId);
+    expect(await inspect()).toMatchObject({ progress: [{ state: "qualified" }] });
+    await requireOrConsumeG8Approval(third);
+    expect(await inspect()).toMatchObject({ receipt: null, progress: [{ state: "reconciliation_required" }],
+      renderMetrics: { approvalPending: 0, approvalExpired: 1, approvalConsumed: 1, dispatchStarts: 0,
+        additionalDispatches: 0, acceptedTasks: 0, firstPass: "unknown" } });
+    expect(providerCalls).toBe(0);
+  });
+
+  it("按项目读取正式逐镜任务，核验原始入库摘要，跨域、换片与换源均不得签发", async () => {
+    const { sha256: sheetHash, expectedSkills } = await attachWanSheet("镜头沿水面缓慢侧移", "灯塔浮标。", "", true);
+    env.WORKLOOM_MEDIA_DIR = path.join(dir, "media");
+    vi.stubEnv("WORKLOOM_MEDIA_DIR", env.WORKLOOM_MEDIA_DIR);
+    const params = { app, scope, projectId, runId: `RUN-${seq}`, attempt: 1, env };
+    const inspect = () => serviceFilmSources(params);
+    expect((await inspect()).progress).toEqual([{ shotId: "S1", state: "unsubmitted" }]);
+    const q = await qualifyProductionShot(wanRequest());
+    const native = { ...await input(q.qualificationToken), estimatedCny: 1.5, allowOverage: false };
+    const { approvalId } = await requireOrConsumeG8Approval(native);
+    expect(await inspect()).toMatchObject({ progress: [{ state: "approval_pending" }],
+      renderMetrics: { approvalPending: 1, approvalConsumed: 0, dispatchStarts: 0, acceptedTasks: 0, firstPass: "unknown" } });
+    await approveFixture(approvalId);
+    await requireOrConsumeG8Approval({ ...native, approvalId });
+    const task = "wan-film-" + suffix;
+    const sent = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => init?.method === "POST"
+      ? Response.json({ output: { task_id: task, task_status: "PENDING" } })
+      : Response.json({ output: { task_id: task, task_status: "SUCCEEDED",
+        video_url: "https://dashscope-result-bj.oss-cn-beijing.aliyuncs.com/test.mp4" },
+        usage: { model: "happywan", video_count: 1, SR: 480, fps: 24, duration: 5, output_video_duration: 5, input_video_duration: 0, ratio: "16:9" } }));
+    vi.stubGlobal("fetch", sent);
+    const posted = await submitGenJob(native);
+    expect((await owner.query("SELECT status FROM video_projects WHERE id=$1", [projectId])).rows[0].status).toBe("production");
+    expect(await inspect()).toMatchObject({ receipt: null, progress: [{ state: "rendering" }],
+      renderMetrics: { approvalPending: 0, approvalConsumed: 1, dispatchStarts: 1, acceptedTasks: 1, firstPass: "unknown" } });
+    vi.stubEnv("DASHSCOPE_API_KEY", env.DASHSCOPE_API_KEY);
+    vi.stubEnv("HAPPYWAN_WORKSPACE_ID", env.HAPPYWAN_WORKSPACE_ID);
+    await pollRenderJobs(app, gateway, scope, { archive: null, ingest: false });
+    expect(await inspect()).toMatchObject({ receipt: null, progress: [{ state: "ingesting" }] });
+    // The isolated database suite normally needs no codecs. Its opt-in Film
+    // pass runs the exact same job with a decodable 121-frame result.
+    const full = process.env.RUN_FILM_DB_TESTS === "1";
+    const original = path.join(dir, "provider.mp4");
+    if (full) execFileSync(process.env.WL_FFMPEG || "ffmpeg", ["-hide_banner", "-loglevel", "error", "-f", "lavfi",
+      "-i", "testsrc2=s=854x480:r=24:d=5.04", "-f", "lavfi", "-i", "sine=frequency=330:duration=5.04:sample_rate=48000",
+      "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-ac", "2", original]);
+    const bytes = full ? await readFile(original) : Buffer.from("opaque-provider-media-" + suffix);
+    const sha256 = renderSha256(bytes);
+    const report = await pollRenderJobs(app, gateway, scope, { archive: null,
+      fetchImpl: async () => new Response(new Uint8Array(bytes), { headers: { "Content-Type": "video/mp4" } }) });
+    expect(report.details.find(row => row.jobId === posted.jobId)?.assetId).toBeTruthy();
+    const proof = await inspect();
+    expect(proof.renderMetrics).toEqual({ approvalPending: 0, approvalConsumed: 1, approvalExpired: 0,
+      dispatchStarts: 1, additionalDispatches: 0, acceptedTasks: 1, uncertainSubmissions: 0, ingestedShots: 1, firstPass: true });
+    expect(proof).toMatchObject({ cinematography: [{ shotId: "S1", status: "retained", payloadHash: q.payloadHash,
+      skills: expectedSkills, visualReview: "unverified" }] });
+    expect(proof).toMatchObject({ cinematographySignature: expect.stringMatching(/^[\w-]{86}$/u) });
+    expect(JSON.stringify(proof)).not.toContain("浮标随水波轻轻摇晃");
+    expect(proof.receipt?.payload).toMatchObject({ ...scope, projectId, runId: params.runId,
+      stageRunId: sourceId, shotlistSha256: sheetHash, shots: [{ taskId: task, jobId: posted.jobId, sha256,
+        requestHash: q.requestHash, payloadHash: q.payloadHash, bytes: Buffer.byteLength(bytes) }] });
+    expect(JSON.stringify(proof)).not.toContain(q.qualificationToken);
+    expect(JSON.stringify(proof)).not.toContain("https://");
+    expect(await inspect()).toEqual(proof);
+    const readback = () => serviceFilmSources({ ...params, includeDelivery: true });
+    expect(await readback()).toMatchObject({ delivery: { state: "service_post_ready", delivered: false } });
+    const post = path.join(dir, "workspaces", scope.workspaceId, "service-film", projectId, "attempt-1");
+    if (full) {
+      const { readServiceProgress, serviceFilmContinuation } = await import(
+        new URL("../../../../scripts/tools/lib/service-film-workflow.mjs", import.meta.url).href);
+      const root = path.resolve(import.meta.dirname, "../../../..");
+      const { runId } = params;
+      const receipt = { projectId, runId, pipeline: "narrative", durationSeconds: 5, videoModelId: "happywan" };
+      const source = { stageId: "preproduction", attempt: 1, runId, status: "done",
+        outputRef: "stages/preproduction/attempt-1.output.json", outputSha256: proof.outputSha256 };
+      const archive = { projectId, archiveExists: true, archiveRoot: path.join(dir, "archive", scope.workspaceId, projectId),
+        stages: [source] };
+      const sourceCommit = "c".repeat(40);
+      const service = { sourceCommit, videoStudio: { serviceFilm: 1, renderSigning: renderSigningReadiness(env),
+        deferRender: true, workDirSha256: renderSha256(dir) } };
+      // The tRPC tests exercise role changes. This isolated project invokes
+      // the same proof reader with an authorized local test member.
+      const call = async (name: string) => name === "video.production.serviceFilm"
+        ? { ...await inspect(), postAllowed: true } : listProductionShots(params);
+      const progress = await readServiceProgress({ call, receipt, source, service });
+      expect(progress.cinematography).toMatchObject([{ shotId: "S1", status: "retained",
+        skills: expectedSkills, visualReview: "unverified" }]);
+      const recheck = async () => ({ archive, production: await listProductionShots(params),
+        ...await readServiceProgress({ call, receipt, source, service }) });
+      Object.assign(env, { PATH: process.env.PATH, HOME: dir, WORKLOOM_EDIT_STUDIO_ROOT: dir });
+      const result = await serviceFilmContinuation({ receipt, root, env, receiptPath: path.join(dir, "job.json"),
+        sourceCommit, source, service, archive, progress, call, recheck, execute: true });
+      expect(result).toMatchObject({ state: "finished", delivered: true, delivery: { durationSeconds: 5 } });
+      expect(await readback()).toMatchObject({ delivery: { state: "finished", delivered: true, durationSeconds: 5,
+        manifestSha256: result.delivery.manifestSha256, serviceReceiptSha256: result.serviceReceiptSha256 } });
+    } else await mkdir(post, { recursive: true, mode: 0o700 });
+    await writeFile(path.join(post, "film-continuation.json"), JSON.stringify({ delivered: true, state: "finished" }));
+    expect(await readback()).toMatchObject({ delivery: { state: "delivery_unverified", delivered: false } });
+    expect(await inspect()).toEqual(proof);
+    for (const change of [{ scope: other }, { runId: "other" }, { attempt: 2 },
+      { env: { ...env, WORKLOOM_RENDER_SIGNING_SECRET: "test-other-key-rotated-without-rebinding" } }]) {
+      await expect(serviceFilmSources({ ...params, ...change })).rejects.toThrow();
+    }
+    const file = path.join(env.WORKLOOM_MEDIA_DIR, "video", scope.workspaceId, sha256 + ".mp4");
+    const altered = Buffer.from(bytes); altered[0] = altered[0]! ^ 1;
+    await writeFile(file, altered);
+    await expect(inspect()).rejects.toThrow("SERVICE_SOURCE_UNVERIFIED");
+    await writeFile(file, bytes);
+    await owner.query("UPDATE render_jobs SET mock=true WHERE id=$1", [posted.jobId]);
+    expect((await inspect()).receipt).toBeNull();
+    await owner.query("UPDATE render_jobs SET mock=false WHERE id=$1", [posted.jobId]);
+    await owner.query("INSERT INTO production_stage_runs (id,workspace_id,project_id,stage_id,attempt,status) VALUES ($1,$2,$3,'preproduction',2,'running')",
+      ["SR-new-film-" + suffix, scope.workspaceId, projectId]);
+    await expect(inspect()).rejects.toThrow("PREPRODUCTION_REQUIRED");
+    expect(sent.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+  });
 
   it("HappyWan 北京资格与请求一致，断线和服务重连只查询原任务，按人民币结转", async () => {
     await installWanSource();

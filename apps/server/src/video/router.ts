@@ -1005,7 +1005,7 @@ export function plannedDurationOf(script: { fields?: unknown; md?: string }): {
 const renderRouter = router({
   /**
    * 渲染提交（§6 三档模式 manual/batch/auto；G8 烧额度门）：
-   * 围栏 block → 403；review → 须脚本已过 cms.approveScript（approved）；auto → 放行
+   * 围栏 block → 403。enforce 下逐镜核销任务或人工授权，提交前仍须通过系统策略。
    * 正式资格提供完整 canonical 输入；旧字段只允许与已审值一致，不能后置覆盖或夹紧。
    */
   submit: writeProcedure
@@ -1050,7 +1050,7 @@ const renderRouter = router({
       estimatedSeconds: z.number().int().min(1).max(600).optional(),
       /** 超套餐额度时显式确认按量实扣（v3.0 渲染台账 G8 前置预算闸） */
       allowOverage: z.boolean().default(false),
-      /** enforce 模式下必须提供已批准且未消费的 G8 人工付费授权单 */
+      /** 续接逐镜人工授权时提供。任务授权仅来自服务端，不能通过本接口指定。 */
       g8ApprovalId: z.string().min(1).max(200).optional(),
     }).strict())
     .mutation(async ({ ctx, input }) => {
@@ -1114,7 +1114,7 @@ const renderRouter = router({
       const est = estimateCost(chosen, { seconds: durationSec });
       if (!qualified.reconciliationOnly && loadPipelineFeatureFlags(process.env).promptContract === "enforce"
         && (typeof est.cny !== "number" || !Number.isFinite(est.cny) || est.cny < 0)) {
-        throw new TRPCError({ code: "PRECONDITION_FAILED", message: "G8 成本无法核实，禁止进入人工付费授权或供应商提交" });
+        throw new TRPCError({ code: "PRECONDITION_FAILED", message: "G8 成本无法核实，禁止进入付费授权或供应商提交" });
       }
       const estimatedCny = est.cny ?? 0;
       const spend = await renderSpendCny(app, scope);
@@ -1123,49 +1123,6 @@ const renderRouter = router({
       });
       if (!qualified.reconciliationOnly && !capCheck.allowed) {
         throw new TRPCError({ code: "PRECONDITION_FAILED", message: capCheck.reason ?? "渲染成本超出上限" });
-      }
-
-      let g8ApprovalCheck: AutoApprovalCheck | null = null;
-      if (!qualified.reconciliationOnly && loadPipelineFeatureFlags(process.env).promptContract === "enforce") {
-        try {
-          const approval = await requireOrConsumeG8Approval({
-            app,
-            scope,
-            actor: ctx.identity.memberNo,
-            script,
-            modelId,
-            params: canonicalParams,
-            compiled: qualified.compiled,
-            qualificationId: qualified.qualificationId,
-            requestHash: qualified.requestHash,
-            estimatedCny,
-            allowOverage: input.allowOverage,
-            approvalId: input.g8ApprovalId,
-          });
-          if (approval.status === "awaiting_approval") {
-            throw new TRPCError({
-              code: "PRECONDITION_FAILED",
-              message: `G8_HUMAN_APPROVAL_REQUIRED:${approval.approvalId}`,
-            });
-          }
-          g8ApprovalCheck = {
-            id: "g8-human-paid-authorization",
-            category: "deterministic",
-            status: "passed",
-            detail: `人工付费授权 ${approval.approvalId} 已绑定当前证书并一次性消费`,
-            evidenceRef: `approval:${approval.approvalId}:${approval.bindingSha256}`,
-          };
-        } catch (error) {
-          if (error instanceof TRPCError) throw error;
-          if (error instanceof G8ApprovalError) {
-            throw new TRPCError({
-              code: "FORBIDDEN",
-              message: error.message,
-              cause: error,
-            });
-          }
-          throw error;
-        }
       }
 
       // G8/G11: every review is converted by the versioned policy only after
@@ -1184,6 +1141,61 @@ const renderRouter = router({
         },
       }, rules, defaultLevel);
       const requestHash = qualified.requestHash;
+      const flags = loadPipelineFeatureFlags(process.env);
+      const needsG8 = !qualified.reconciliationOnly && flags.promptContract === "enforce";
+      const computeLimitReached = verdict.impacts.some((impact) => impact.rule_id === "G11");
+      // Preserve one-use grants on an already blocked request. The policy still records the refusal.
+      const blocked = flags.systemAutoApproval !== "enforce" || verdict.level === "block" || computeLimitReached;
+      if (needsG8 && input.idempotencyKey?.trim() && input.idempotencyKey.trim() !== `render:${requestHash}`) {
+        throw new TRPCError({ code: "PRECONDITION_FAILED", message: "QUALIFICATION_IDEMPOTENCY_MISMATCH: 正式资格只能使用绑定的幂等键" });
+      }
+      let g8ApprovalCheck: AutoApprovalCheck | null = null;
+      if (needsG8 && !blocked) {
+        try {
+          const approval = await requireOrConsumeG8Approval({
+            app,
+            scope,
+            actor: ctx.identity.memberNo,
+            actorRole: ctx.identity.role,
+            script,
+            modelId,
+            params: canonicalParams,
+            compiled: qualified.compiled,
+            qualificationId: qualified.qualificationId,
+            requestHash: qualified.requestHash,
+            estimatedCny,
+            allowOverage: input.allowOverage,
+            approvalId: input.g8ApprovalId,
+          });
+          if (approval.status === "awaiting_approval") {
+            throw new TRPCError({
+              code: "PRECONDITION_FAILED",
+              message: `G8_HUMAN_APPROVAL_REQUIRED:${approval.approvalId}`,
+            });
+          }
+          const taskAuthorized = approval.via === "task-authorization";
+          g8ApprovalCheck = {
+            id: taskAuthorized ? "g8-task-paid-authorization" : "g8-human-paid-authorization",
+            category: "deterministic",
+            status: "passed",
+            detail: taskAuthorized
+              ? `系统已核对任务授权 ${approval.approvalId} 与当前证书并一次性消费`
+              : `人工付费授权 ${approval.approvalId} 已绑定当前证书并一次性消费`,
+            evidenceRef: `approval:${approval.approvalId}:${approval.bindingSha256}`,
+          };
+        } catch (error) {
+          if (error instanceof TRPCError) throw error;
+          if (error instanceof G8ApprovalError) {
+            throw new TRPCError({
+              code: "FORBIDDEN",
+              message: error.message,
+              cause: error,
+            });
+          }
+          throw error;
+        }
+      }
+
       const policyArtifactHash = sha256Json({
         qualificationId: qualified.qualificationId,
         requestHash,
@@ -1228,9 +1240,9 @@ const renderRouter = router({
             },
           ],
           budget: {
-            status: budget.allowed && capCheck.allowed && !verdict.impacts.some((impact) => impact.rule_id === "G11")
+            status: budget.allowed && capCheck.allowed && !computeLimitReached
               ? "passed" : "failed",
-            detail: verdict.impacts.some((impact) => impact.rule_id === "G11")
+            detail: computeLimitReached
               ? "G11 project compute cap was reached"
               : `used=${usedSeconds}s request=${durationSec}s estimate=CNY ${est.cny}`,
             evidenceRef: `budget:${qualified.qualificationId}`,
@@ -1266,6 +1278,10 @@ const renderRouter = router({
           code: auto.outcome === "blocked" ? "FORBIDDEN" : "PRECONDITION_FAILED",
           message: `G8 系统自动裁决 ${refusal}`,
         });
+      }
+
+      if (needsG8 && !g8ApprovalCheck) {
+        throw new TRPCError({ code: "FORBIDDEN", message: "G8_APPROVAL_REQUIRED: 缺少已核销的逐镜付费授权" });
       }
 
       // ── 提交（唯一写入口 submitGenJob）：幂等键去重 + 供应商降级链 + 参数 + 报价 + D16 同事务 ──

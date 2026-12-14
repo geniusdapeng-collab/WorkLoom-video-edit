@@ -216,21 +216,21 @@ export const PIPELINE_STAGES: PipelineStage[] = [
   },
   {
     id: "directorSkills",
-    name: "导演技能注入（好莱坞技能库）",
+    name: "逐镜摄影技法与送审文本核验",
     layer: "quality",
     modules: ["skills/hollywood-cinematography/cinematography-skill-router.js"],
-    entry: ["routeAndEnhanceV3"],
-    outputs: ["_skillMatched", "_skillQC"],
-    auditFocus: ["技能命中 0 时是否静默", "技能质检禁止词是否真拦截"]
+    entry: ["matchSkillsV2", "routeAndEnhance"],
+    outputs: ["_workloomSkillPlan", "_cinematicDirectives", "_skillQC", "details"],
+    auditFocus: ["空选与未调用能否区分", "技法是否同时保留在字段和送审文本中"]
   },
   {
     id: "directorOptimization",
-    name: "导演优化（评分/迭代）",
+    name: "导演文本完整度检查",
     layer: "quality",
     modules: ["engines/enhancers/director-optimization-agent.js"],
     entry: ["DirectorOptimizationAgent.optimize"],
-    outputs: ["score", "iterations", "improved"],
-    auditFocus: ["评分阈值与实际改动是否一致（improved=false 时的处理）"]
+    outputs: ["score", "iterations", "improved", "status", "scope", "details", "visualReview"],
+    auditFocus: ["无实际改稿不得计迭代，文本分与画面验收分开"]
   },
   {
     id: "microMotion",

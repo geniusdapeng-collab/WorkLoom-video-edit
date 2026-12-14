@@ -7,6 +7,8 @@ import { OpenAiCompatibleProvider, resetCircuit, type EventSink } from "@workloo
 import { WorkloomLLMEngine } from "./llm-adapter.js";
 import { promptFieldPolicy, SHOT_FIELD_SCHEMA_V2, type PromptModelCapabilities } from "./prompt-contract.js";
 import { compilePromptShot } from "./prompt-compiler.js";
+import { bindCinematicPlan, planCinematicSkills, readCinematicDirectives } from "./cinematic-skill-policy.js";
+import { verifiedCinematicRegistry } from "./vendor-compat.js";
 import { writeTimedPrompts } from "./happywan-timed-writing.js";
 import { VideoStudio, type StudioConfig } from "./studio.js";
 
@@ -274,6 +276,66 @@ describe("historical draft inside the native Studio gate loop", () => {
     expect(JSON.stringify(fetchImpl.mock.calls[1]?.[1]?.body)).toContain("previousRevisedShot");
     expect(source.shots).toEqual(old);
   });
+  const usage = () => JSON.parse(readFileSync(join(root, "logs", "skill-usage", "skill-usage.jsonl"), "utf8"));
+  it("reselects unbound historical shots once before rewriting and logs the actual G6 array under this run", async () => {
+    const { run, source, cfg, fetchImpl } = revision();
+    for (const shot of source.shots) {
+      Object.assign(shot, { _workloomSkillPlan: { shotId: shot.shotId, status:"not_applicable", matched:[] },
+        _workloomFusion: { schemaVersion: "workloom.phase3-fusion/v1" } });
+      Object.assign(shot.fields, { action:"铜罩抬起，暖光向外透出并扫亮石壁。", mood:"温暖", camera_movement:"旧镜头高空航拍" });
+    }
+    const original = structuredClone(source.shots);
+    cfg.skillUsageRunId = "current-attempt";
+    const result = await run();
+    expect(result.success).toBe(true);
+    const receipt = usage();
+    expect(receipt).toMatchObject({ schema:"camera-usage/v2", run_id:"current-attempt", promptApproved:true });
+    expect(receipt.shots).toHaveLength(2);
+    expect(result.stages?.directorSkills).toMatchObject({ status:"passed", details:receipt.shots, telemetry:"written" });
+    expect(result.stages?.revisionPhotography).toMatchObject({origin:"legacy-reselection"});
+    expect(result.stages?.phase3Fusion).toBeUndefined();
+    expect(result.shots).toHaveLength(2);
+    for (const [i, shot] of (result.shots as Row[]).entries()) {
+      const body = String(fetchImpl.mock.calls[i]?.[1]?.body);
+      expect(body).not.toContain("旧镜头高空航拍");
+      const directives = readCinematicDirectives(shot);
+      expect(directives.length).toBeGreaterThan(0);
+      expect(receipt.shots[i]).toMatchObject({router:"host-deterministic",selectorCalled:false,visualReview:"unverified"});
+      for (const item of directives) {
+        expect(body).toContain(item.instruction);
+        expect(shot.prompt).toContain(item.instruction);
+        expect(receipt.shots[i].skills).toContainEqual(expect.objectContaining({techniqueHash:item.techniqueHash,retained:true}));
+      }
+    }
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(source.shots).toEqual(original);
+  });
+  it.each(["preserve", "mixed", "tamper", "loss"])("never silently re-routes a current plan or loses it at G6 %s", async mode => {
+    const { run, source, cfg, fetchImpl } = revision();
+    const {router} = verifiedCinematicRegistry();
+    for (const s of source.shots) Object.assign(s.fields, { action:"铜罩抬起，暖光透过玻璃。" });
+    const plan = await planCinematicSkills(source.shots, {}, router, { noCast:true, llmCaller: async () => ({picks:[]}) });
+    for (const s of source.shots) {
+      if (mode === "mixed" && s.shotId === "S2") continue;
+      Object.assign(s, bindCinematicPlan(s, plan.get(s.shotId)!));
+    }
+    if (mode === "tamper") Object.assign(source.shots[0]!, { _cinematicDirectives: [{ instruction:"篡改" }] });
+    if (mode === "loss") cfg.onApproval = async req => {
+      if (req.gate === "G6_PROMPT") delete (req.structuredArtifact as Row[])[0]!._cinematicDirectives;
+      return { approved:true };
+    };
+    if (mode === "preserve") {
+      const result = await run();
+      expect(result.stages?.revisionPhotography).toMatchObject({ origin:"preserved" });
+      expect(result.stages?.directorSkills).toMatchObject({ status:"not_applicable", enhancedShots:0 });
+      expect(usage().shots[0]).toMatchObject({selectorCalled:true,skills:[]});
+    } else {
+      await expect(run()).rejects.toThrow(mode === "mixed" ? "PARTIAL_SKILL_PLAN"
+        : mode === "tamper" ? "SKILL_DIRECTIVE_INVALID" : "DIRECTOR_HANDOFF_INVALID");
+      if (mode === "loss") expect(usage().promptApproved).toBe(false);
+      else expect(fetchImpl).not.toHaveBeenCalled();
+    }
+  });
   it.each(["G2_THEME", "G3_INSIGHT", "G4_PRD", "G6_PROMPT", "G7_FINAL"])("stops at an actual rejection from %s", async gate => {
     const { run, cfg, fetchImpl, log } = revision();
     cfg.onApproval = async req => {
@@ -284,6 +346,7 @@ describe("historical draft inside the native Studio gate loop", () => {
     expect(result.success).toBe(false);
     expect(result.shots).toBeUndefined();
     expect(log.at(-1)).toBe(gate);
+    if (gate === "G6_PROMPT" || gate === "G7_FINAL") expect(usage().promptApproved).toBe(gate === "G7_FINAL");
     expect(fetchImpl).toHaveBeenCalledTimes(["G6_PROMPT", "G7_FINAL"].includes(gate) ? 2 : 0);
   });
   it.each(["project", "reports", "duplicate", "duration", "authorization", "changed", "title", "role", "scope"])(

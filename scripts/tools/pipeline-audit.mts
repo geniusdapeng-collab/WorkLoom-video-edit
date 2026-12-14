@@ -19,6 +19,7 @@
  * 产物：`<runDir>/audit.md` + `<runDir>/audit.json`
  */
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
 import {
   OPENING_EXCLUSIVE_FIELDS_LEGACY,
@@ -28,6 +29,8 @@ import {
   type ShotSpecReport
 } from "../../packages/video-studio/src/index.js";
 
+type DirectionAudit = { valid: boolean; issues: string[]; rows: unknown[]; applied: number; visualReview: "unverified" };
+const { auditDirection } = createRequire(import.meta.url)("../../vendor/supermickey/scripts/skill-lifecycle-report.js") as { auditDirection(stages: unknown): DirectionAudit };
 const REPO_ROOT = resolve(import.meta.dirname ?? process.cwd(), "../..");
 
 function arg(name: string, fallback = ""): string {
@@ -51,6 +54,7 @@ interface AuditResult {
   generatedAt: string;
   stages: Array<{ name: string; present: boolean; status: string; keys: string[]; timingMs: number | null }>;
   pipelineSteps: StepCheck[];
+  direction: DirectionAudit;
   shots: ShotSpecReport[];
   log: { path: string | null; lines: number; warnings: number; errors: number; stageMarkers: string[] };
   render: unknown | null;
@@ -95,6 +99,7 @@ const result = JSON.parse(readFileSync(resultPath, "utf8")) as {
   success?: boolean;
   stages?: Record<string, unknown>;
   errors?: unknown[];
+  preproduction?: { stages?: Record<string, unknown> };
 };
 const meta = existsSync(join(runDir, "meta.json"))
   ? (JSON.parse(readFileSync(join(runDir, "meta.json"), "utf8")) as Record<string, unknown>)
@@ -105,7 +110,8 @@ const projectId = arg("--project")
     return m ? m[0] : null;
   })();
 
-const stagesRaw = result.stages ?? {};
+const stagesRaw = result.stages ?? result.preproduction?.stages ?? {};
+const direction = auditDirection(stagesRaw);
 const stages: AuditResult["stages"] = Object.entries(stagesRaw).map(([name, value]) => {
   const record = (value && typeof value === "object" ? value : {}) as Record<string, unknown>;
   const timing = record.timing;
@@ -192,12 +198,8 @@ const steps: StepCheck[] = [
   },
   {
     step: "continuity", name: "连贯性导演评审",
-    evidence: [
-      stageHas("directorSkills") ? "directorSkills" : null,
-      stageHas("directorOptimization") ? "directorOptimization" : null,
-      stageHas("shotQuality") ? "shotQuality" : null
-    ].filter(Boolean).join(" / ") || "缺失",
-    ok: stageHas("directorSkills") || stageHas("shotQuality")
+    evidence: direction.valid ? `送审文本保留导演动作 ${direction.applied}/${direction.rows.length} 镜，画面表现待验` : direction.issues.join("、"),
+    ok: direction.valid ? direction.applied > 0 || null : false
   },
   {
     step: "prompt-fuse", name: "逐镜提示词融合",
@@ -326,6 +328,7 @@ const audit: AuditResult = {
   generatedAt: new Date().toISOString(),
   stages,
   pipelineSteps: steps,
+  direction,
   shots: reports,
   log,
   render: renderJobs,

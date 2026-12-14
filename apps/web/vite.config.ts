@@ -1,6 +1,7 @@
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
+import { live2dAssets } from "../../scripts/live2d-runtime.mjs";
 import { workloomProductVite } from "../../scripts/vite-product.mjs";
 
 const product = workloomProductVite("B 端工作台");
@@ -16,7 +17,7 @@ const trpcProxy = {
 const mediaProxy = { ...trpcProxy };
 export default defineConfig({
   define: product.define,
-  plugins: [product.plugin, react(), tailwindcss()],
+  plugins: [product.plugin, live2dAssets(), react(), tailwindcss()],
   server: {
     port: Number(process.env.WEB_PORT ?? 5173),
     // /health 同代理：前端「环境守门员」（BackendGate）经此探测后端就绪态，

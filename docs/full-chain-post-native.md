@@ -42,3 +42,30 @@ WORKLOOM_FILM_BUDGET_RELAY=1 node --import tsx scripts/tools/full-chain-film.mts
 ## 验收状态
 
 检查同一发布指针的 `coverProof`、`publish.completeVideo`、`publish.recommended` 和 `growth.video.post.quality`。技术检查通过仍可能是封面草稿。不要把 `compose,master` 导出的干净文件当作已入片的成片。未通过封面核验时，保留原片和回执，仅补本地后期。独立组装的来源声明保留在 `assembly` 中，不会因此取得自动生成的来源认证。
+
+## 逐镜时长与原声
+
+[服务原单接续](service-film.md)会传入 `--service-receipt`。服务验签涵盖当前片单、镜头顺序、原始任务和原片字节。旧片缺这类凭据时仍按外部组装记录来源缺口，不能补签。
+
+合成先按片单逐镜累计时长，再把累计切点取到最近的整数帧。相邻切点相减得到每镜帧数。若指定并通过节奏方案核验，使用方案中的分段时长。实际转场每次按整帧重叠扣减。封面叠字不增加片长，独立片头按实插帧计入总长。
+
+例如 24 fps 的 5、7、10、5、3 秒五镜，硬切目标依次为 120、168、240、120、72 帧。假如原片每镜多一帧，只在工作副本截去对应的帧与音频尾段，成片为 720 帧，切点在 5、12、22、27 秒。原文件及其摘要保留。少帧、原声缺失或过短、禁止裁切、保护区被切断或片单总时长冲突时中止。历史本地回执若没有冻结需求、交接版本、指定原声或节奏方案，恢复时可能按原片实测时长工作，日志的 `clockSource` 会标明 `historical-source`，不能据此声称旧稿标称时长已兑现。
+
+检查工作目录中的 `post/<project>/master-raw.av-sync.json`。其中 `measuredShots` 逐镜列出来源摘要、实测时间、裁切帧数、处理后读数。`frameContract` 给出目标切点和总帧数。母版及变体还须重新解码核验。颜色处理失败时查阶段日志中的 `failure`、`subprocess`、`inputSha256` 和 `selected`，区分工具返回码、信号终止与选回原片。工位失败会阻止交付。
+
+## 无对白诗文和试混
+
+项目平台依次取显式指定、冻结需求、片单平台和外部需求文件，均未指定时使用“通用”。封面可另选画布规格。没有明确发布平台时，横版沿用横版画布、竖版沿用竖版安全区。无对白诗词、风光等项目若首尾镜确有可追溯的视觉构图与收束动作，可自动登记视觉开场，不默认增加口播或钩子音效。无可用依据仍保留缺卡提示。诗词封面可显式使用 `--theme 文化诗词`，账号已锁定的字体与色板优先。
+
+在上方示例的 `--stages` 中加入 `subtitle`，再传 `--poem-track "$CUES"` 和 `--subtitle-mode both` 可同时得到烧录及旁挂字幕。文件为 UTF-8 JSON 数组，按正片时间填写秒数，精度到 0.01 秒。例子如下。
+
+```json
+[
+  { "start": 0.75, "end": 4.83, "text": "兰舟才过石桥东，" },
+  { "start": 23, "end": 30, "text": "一弯新月泊芦丛。" }
+]
+```
+
+每条为 1 到 18 字的单行纯文本，按时间排序，不能重叠或越过正片。该模式与对白、持续字幕、片头标题及弹幕互斥。没有账号锁定字体时使用霞鹜文楷。明确选择 `--bgm-track` 时，在开始处理前核验路径、可读音频与摘要。试混曲目使用当前作业文件或已授权曲库，不借用其他作业的相邻目录。
+
+离线回归可用 `node --import tsx --test scripts/tools/film-clock.test.mjs`。实现见[逐镜时钟](../bundles/ai-video/connectors/post-bridge/film-clock.mjs)、[合成](../scripts/tools/compose-film.mts)和[回读](../scripts/tools/generation-quality.mjs)。底层裁切采用 FFmpeg 的 [trim](https://ffmpeg.org/ffmpeg-filters.html#trim) 和 [atrim](https://ffmpeg.org/ffmpeg-filters.html#atrim)，实测帧数来自 [ffprobe](https://ffmpeg.org/ffprobe.html)。

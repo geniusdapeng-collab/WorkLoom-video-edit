@@ -73,6 +73,7 @@ import { loadDurationRules } from "./duration-rules.js";
 
 /** vendor 引擎暴露的最小结构（HyperrealitySystem 实例方法） */
 interface HyperrealitySystemLike {
+  stabilityShield?: { healthMonitor?: { stop: () => void } };
   create(
     intent: string,
     metadata: Record<string, unknown>,
@@ -175,6 +176,8 @@ export interface StudioConfig {
   llm: WorkloomLLMEngine;
   /** Server-verified historical input. Never populated from HTTP metadata. */
   narrativeDraft?: NarrativeDraft;
+  /** Host invocation, never inherited from a customer draft or prior attempt. */
+  skillUsageRunId?: string;
   /** 项目工作目录（checkpoints / characters / confirmations 等运行产物根） */
   workDir: string;
   onApproval: ApprovalCallback;
@@ -590,6 +593,8 @@ export class VideoStudio {
 
         const system = new HyperrealitySystem({
           llmEngine: cfg.llm,
+          skillUsageDir: path.join(cfg.workDir, "logs", "skill-usage"),
+          skillUsageRunId: cfg.skillUsageRunId ?? (cfg.narrativeDraft ? randomUUID() : undefined),
           ...(happyWanNarrative ? castEnhancementOptions(metadata) : {}),
           productionEngine: {
             charactersDir,
@@ -612,6 +617,10 @@ export class VideoStudio {
           charactersDir,
           durationConstraint: { maxSingleShot, minSingleShot }
         });
+        // The shield belongs to this system instance, not the process-wide
+        // entry lease. Dispose it on refusal, exception, cancellation and success.
+        const monitor = system.stabilityShield?.healthMonitor;
+        if (monitor) keep(() => monitor.stop());
         const checkOpening = titleFree ? bindNarrativeOpening(system, metadata) : undefined;
         if (input.isMarketing && noPeople && isAbstractMarketingIntent(input.intent)) {
           const guard = (system as unknown as { pipelineGuard?: { check?: unknown } }).pipelineGuard;

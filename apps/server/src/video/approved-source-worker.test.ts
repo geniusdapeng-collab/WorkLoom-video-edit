@@ -108,7 +108,7 @@ beforeEach(async () => {
     else if (section.startsWith("你是视频提示词语义质量门的唯一评审员。")) {
       callKind = "g6";
       const context = JSON.parse(section.slice(section.indexOf("\n{\n") + 1)), fields = Object.fromEntries(context.fields.map((field: Json) => [field.field, field.value]));
-      payload = { shotId: context.shotId, checks: SEMANTIC_QUALITY_CHECK_IDS.map(id => {
+      payload = { shotId: context.shotId, commonSense: [{ field: "scene", evidence: fields.scene, expectation: "现场物体应与自然光方向和透视一致", verdict: "plausible" }], checks: SEMANTIC_QUALITY_CHECK_IDS.map(id => {
         const field = id === "SQ1_SUBJECT_ACTION" ? "action" : id === "SQ2_SCENE_PROPS" ? "scene" : id === "SQ3_CAMERA_FEASIBLE" ? "camera_movement" : id === "SQ4_LIGHT_COLOR" ? "lighting" : "director_instruction";
         return { id, field, pass: !(failG6 && context.shotId === "opening" && id === "SQ3_CAMERA_FEASIBLE"), evidence: fields[field],
           ...(failG6 && context.shotId === "opening" && id === "SQ3_CAMERA_FEASIBLE" ? { failureCode: "OFFLINE_CURRENT_CAMERA_CONFLICT", repair: "当前镜头必须修正" } : {}) };

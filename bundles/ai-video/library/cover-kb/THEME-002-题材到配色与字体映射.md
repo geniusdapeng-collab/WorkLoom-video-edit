@@ -22,7 +22,7 @@
 
 **英文平台规则**：英文标题同样使用白名单字体的拉丁字形，且一律全大写（如 source-han-heavy 的拉丁大写用于 YouTube 封面）。禁止引入白名单外任何字体。
 
-## 三、分场景实战（八题材 × 字体 × 双配色方案）
+## 三、分场景实战（九题材 × 字体 × 双配色方案）
 
 ### 1. 知识科普
 - 字体：source-han-heavy（首选）/ noto-serif（人文向）
@@ -64,6 +64,10 @@
 - 方案 A 奶油粉：title #FFFFFF，accent #FFB6C1，底图 #FFF8F0 基调
 - 方案 B 暖阳橘：title #FFFFFF，accent #FFA552
 
+### 9. 文化诗词
+- 使用 noto-serif，在暗底选暖白 #FFF8E7，朱砂 #B03A2E 作小幅强调。
+- 浅色留白可用墨色 #1A1A1A。按底图的真实明度校验标题对比。
+
 ## 四、参数速查（核心调用区）
 
 | 参数 | 口径 | 取值 |
@@ -102,6 +106,7 @@
 | 意图/调性 | 设计动作（字体+色板+强调色） | 判据 |
 |---|---|---|
 | 知识科普·理性权威 | source-han-heavy；title #FFFFFF；accent #4CC9FF；深蓝 scrim | 对比 ≥4.5:1 |
+| 文化诗词·写景 | noto-serif，暗底用暖白 #FFF8E7，浅底用墨色 #1A1A1A，朱砂点缀 | 主标题压留白，对比 ≥4.5:1 |
 | 人文历史·书卷 | noto-serif；title #1A1A1A；accent #B03A2E；米白底 #F5F0E6 | 纸感底+深色字对比 ≥4.5:1 |
 | 美食·暖食欲 | zcool-qingke；title #FFFFFF；accent #FF6B35；暖 scrim | 底图暖调；对比 ≥4.5:1 |
 | 美食·夜宵档 | smiley-sans；title #FFE8B3；accent #E63946；深棕 scrim 0.35–0.45 | 深夜氛围但标题高亮 |

@@ -50,6 +50,22 @@ describe("effective video policy", () => {
       paidRenderRequiresHuman: true,
     });
     expect(JSON.stringify(policy)).not.toContain("must-not-appear");
+    expect(policy).not.toHaveProperty("paidRenderAuthorization");
+  });
+
+  it("reports scoped or individual authorization without projecting a task grant", () => {
+    const policy = effectiveVideoPolicy({
+      WORKLOOM_RENDER_TASK_AUTHORIZATION: JSON.stringify({ projectId: "private-project", memberNo: "private-member" }),
+    });
+    expect(policy).toEqual({
+      ...effectiveVideoPolicy({}),
+      paidRenderRequiresHuman: true,
+      paidRenderAuthorization: "task_scoped_or_individual",
+    });
+  });
+
+  it("keeps individual approval for blank task authorization", () => {
+    expect(effectiveVideoPolicy({ WORKLOOM_RENDER_TASK_AUTHORIZATION: "  " })).toEqual(effectiveVideoPolicy({}));
   });
 
   it.each([

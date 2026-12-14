@@ -578,7 +578,7 @@ function currentSubmissionFixture(kind: "material" | "normal" | "asset", verdict
     Buffer, Date, Promise, Error, Set, Map, Number, String, Object, Array, JSON, Math, createHash, randomUUID: () => `fixture-${Math.random().toString(36).slice(2)}`,
     readFileSync, writeFileSync, existsSync, statSync, mkdirSync, openSync, closeSync, fsyncSync, linkSync, copyFileSync, rmSync, fsConstants,
     basename: (path: string) => path.split("/").at(-1), dirname, join, resolve, fingerprintArtifact,
-    WORK_DIR: dir, PROJECT: "ISOLATED-CURRENT", PROMPT_DIR: promptDir, PLATE_DIR: plateDir, CLIP_DIR: clips,
+    WORK_DIR: dir, PROJECT: "ISOLATED-CURRENT", PLATFORM: "通用", PROMPT_DIR: promptDir, PLATE_DIR: plateDir, CLIP_DIR: clips,
     SOURCE_SIZE: { width: 64, height: 96 }, ASPECT: "9:16", SOURCE_RESOLUTION: "720p", OUTPUT_RESOLUTION: "720p", FPS: 24,
     VIDEO_MODEL: "doubao-seedance-2-5-260628", ENV: env, ARK_KEY: "isolated-fixture-secret", ARK_BASE: "https://invalid.test/api/v3", WORKER_RUNTIME: null,
     BULLET_TIME_CAPABILITIES: { ...CONSERVATIVE_BULLET_TIME_CAPABILITIES, maxReferenceImages: 30 },
@@ -675,6 +675,7 @@ describe("Seedance2.5当前真实CLI请求调用点（隔离假评审与假供�
     const gate = f.gates.find((entry) => entry.stepKey === "material-generate")!; const evidence = gate.evidence as Card;
     expect(evidence.videoInputMode).toBe("reference-image"); expect(evidence.wireRequestSha256).toBe(fixtureSha(JSON.stringify(body)));
     expect(evidence.promptSha256).toBe(fixtureSha(String(content[0]!.text)));
+    expect(f.reviews[0]!.platform).toBe("通用");
     expect((f.reviews[0]!.images as Array<Card>)[0]!.path).toBe(join(f.dir, "plates/S1-material.jpg"));
     expect(((f.reviews[0]!.shots as Array<Card>)[0]!).props).toBe("结构化事实：参考图既有标识按原位原比例保留");
     expect(f.accepted.length).toBe(2); expect(JSON.stringify(f.accepted)).toContain("ack.json");

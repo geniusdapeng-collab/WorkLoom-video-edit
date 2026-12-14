@@ -8,11 +8,12 @@ import { isDeepStrictEqual as equal } from "node:util";
 import { assertSystemAutoApprovalReceipt } from "@workloom/pipeline-control";
 import { VIDEO_SYSTEM_AUTO_APPROVAL_POLICY as policy } from "@hyperreality/video-pipeline";
 import {
-  compilePromptShot, isNoSpeechDeclaration, promptContractManifestHash, sha256Json,
+  compilePromptShot, isNoSpeechDeclaration, promptContractManifestHash, readCinematicDirectives, sha256Json,
   SHOT_FIELD_SCHEMA_V2, type PromptContract,
 } from "@hyperreality/video-studio";
 import { verifiedResumeRequest } from "./archive-resume.js";
 import { scopedQuery, type AppPool, type Scope } from "./gen/db.js";
+import { parseSemanticQualityReview, SEMANTIC_QUALITY_CHECK_IDS } from "./prompt-quality-gate.js";
 
 type Row = Record<string, unknown>;
 type Input = {
@@ -211,6 +212,26 @@ function verifyCast(stages: Row, confirmations: Row, selection: unknown) {
   return binding.character;
 }
 
+// Legacy archives retain the five creative keys. Current direction is part
+// of the creative source, including explicit zero-selection. Bind it to the
+// reviewed text and the separate pre-selection digest. Never forward vendor
+// approval receipts or accept a missing binding as an invitation to re-route.
+function archivedDirection(native: Row, fields: Row, prompt: string, expected?: Row): Row {
+  const binding = native._workloomSkillPlan ? row(native._workloomSkillPlan) : undefined;
+  const receipt = native._workloomFusion ? row(native._workloomFusion) : undefined;
+  if (!expected && native._cinematicDirectives === undefined && binding?.directiveHash === undefined
+      && receipt?.directiveHash === undefined && (!receipt || receipt.schemaVersion === "workloom.phase3-fusion/v1")) return {};
+  check(expected && binding && hash(binding.directiveHash) && Array.isArray(native._cinematicDirectives)
+    && expected.shotId === native.shotId && expected.directiveHash === binding.directiveHash
+    && expected.contextHash === binding.contextHash && expected.sourceHash === binding.sourceHash
+    && equal(expected.matched, binding.matched) && native.prompt === prompt
+    && row(native.fields).director_instruction === fields.director_instruction, "DIRECTION_BINDING");
+  const directives = readCinematicDirectives(native);
+  check(directives.every(d => d.domain === "cinematography" && text(fields.director_instruction)
+    && fields.director_instruction.includes(d.instruction)), "DIRECTION_CONTENT");
+  return { _workloomSkillPlan: binding, _cinematicDirectives: directives };
+}
+
 function creativeShots(list: Row, pack: Row, output: Row, metadata: Row) {
   const original = row(list.preproduction), stages = row(original.stages);
   const prop = verifyCast(stages, row(original.confirmations), metadata.builtinCharacterSelection);
@@ -220,6 +241,8 @@ function creativeShots(list: Row, pack: Row, output: Row, metadata: Row) {
     && equal(Object.keys(stages), output.stages), "COUNT");
   const cards = rows(list.shots, n), scenes = rows(stages.sceneNumberMap, n);
   const prompts = rows(native.prompts, n), summaries = rows(native.shots, n);
+  const prematch = Array.isArray(stages.skillPrematch) && stages.skillPrematch.some(p => row(p).directiveHash !== undefined)
+    ? rows(stages.skillPrematch, n) : undefined;
   const seen = new Set<string>();
   let durationTotal = 0, chars = 0;
   const shots = sourceShots.map((q, index) => {
@@ -257,7 +280,8 @@ function creativeShots(list: Row, pack: Row, output: Row, metadata: Row) {
     seen.add(shotId);
     durationTotal += duration;
     chars += prompt.length;
-    return { shotId, duration, sceneType, prompt, fields };
+    return { shotId, duration, sceneType, prompt, fields,
+      ...archivedDirection(p, fields, prompt, prematch?.[index]) };
   });
   check(durationTotal === list.durationSeconds && chars === pack.totalPromptChars, "TOTAL");
   return { stages, shots };
@@ -267,7 +291,6 @@ const actions = {
   G2_THEME: "theme.confirm", G3_INSIGHT: "insight.confirm", G4_PRD: "prd.confirm",
   G6_PROMPT: "prompt.confirm", G7_FINAL: "preproduction.finalize",
 };
-const semanticIds = ["SQ1_SUBJECT_ACTION", "SQ2_SCENE_PROPS", "SQ3_CAMERA_FEASIBLE", "SQ4_LIGHT_COLOR", "SQ5_PURPOSE"];
 type GateKey = keyof typeof actions;
 async function review(root: string, relative: string, key: GateKey, gate: Row) {
   check(gate.gate === key && gate.approved === true && gate.status === "passed" && gate.degraded === false
@@ -330,12 +353,25 @@ async function quality(root: string, runId: string, projectId: string, pack: Row
     && hashes.contracts === sha256Json(originals.map(({ shotId, sha256 }) => ({ shotId, sha256 }))), "MANIFEST");
   const semantic = await artifact("semantic-quality-report.json", e.semanticReportPath, hashes.semanticReport);
   const decision = await artifact("prompt-quality-decision.json", e.decisionPath, hashes.decision);
+  const reports = rows(semantic.reports, shots.length);
   check(decision.id === q.decisionId && decision.runId === runId && decision.gateId === "G6_PROMPT"
     && decision.status === "passed" && decision.authority === "llm_review" && empty(decision.findings)
     && decision.artifactManifestHash === promptContractManifestHash(contracts)
     && semantic.schemaVersion === q.schemaVersion && empty(semantic.findings)
-    && rows(semantic.reports, shots.length).every((r, i) => r.shotId === shots[i]!.shotId && r.valid === true
-      && empty(r.errors) && semanticIds.every(k => rows(r.checks, 5).some(c => c.id === k && c.pass === true))), "SEMANTIC");
+    && reports.every((r, i) => r.shotId === shots[i]!.shotId && r.valid === true
+      && empty(r.errors) && SEMANTIC_QUALITY_CHECK_IDS.every(k =>
+        rows(r.checks, SEMANTIC_QUALITY_CHECK_IDS.length).some(c => c.id === k && c.pass === true))), "SEMANTIC");
+  // Both formats use v2. Once the verified G6 receipt or any shot records a
+  // common-sense review, no shot may fall back to the legacy five checks.
+  // Only the final observations refer to the final fields after a repair.
+  const markers = rows(row(g6.autoApproval).checks).filter(c => c.id === "prompt-common-sense");
+  if (markers.length || reports.some(r => Object.hasOwn(r, "commonSense") || Object.hasOwn(r, "initialCommonSense"))) {
+    check(markers.length <= 1 && markers.every(c => c.category === "semantic" && c.status === "passed")
+      && reports.every((r, i) => {
+        const parsed = parseSemanticQualityReview(r, contracts[i]!, shots[i]!);
+        return parsed.valid && parsed.review?.commonSense.every(c => c.verdict === "plausible");
+      }), "COMMON_SENSE");
+  }
   if (semantic.repairAttempt !== null || e.repairPlanPath || e.repairAttemptPath) {
     const plan = await artifact("prompt-semantic-repair-plan.json", e.repairPlanPath, hashes.repairPlan);
     const attempt = await artifact("prompt-semantic-repair-attempt.json", e.repairAttemptPath, hashes.repairAttempt);

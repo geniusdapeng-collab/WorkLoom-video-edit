@@ -32,7 +32,7 @@
     },
     {
       "path": "package.json",
-      "sha256": "c5c66f9430ee944b45d03a038cfcf540aaf9deed292ab046a26db412751e5809"
+      "sha256": "5d103de159b007180b603be21c6823242968ea9927cb5227bef90a45ea42f0aa"
     },
     {
       "path": "packages/audit-engine/package.json",

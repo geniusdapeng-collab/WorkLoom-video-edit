@@ -1,7 +1,7 @@
 /** 实际 tRPC caller：schema/身份/参数传递与门禁使用真实路由，权限事实和业务边界显式替身。 */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { TrpcContext } from "../trpc/context.js";
-const d = vi.hoisted(() => ({ query: vi.fn(), qualify: vi.fn(), shots: vi.fn(), load: vi.fn(), submit: vi.fn(),
+const d = vi.hoisted(() => ({ query: vi.fn(), serviceFilm: vi.fn(), qualify: vi.fn(), shots: vi.fn(), load: vi.fn(), submit: vi.fn(),
   status: vi.fn(), recover: vi.fn(), judge: vi.fn(), budget: vi.fn(), cap: vi.fn(), writable: true }));
 vi.mock("@workloom/db", () => ({ getAppPool: () => ({ connect: async () => ({ query: d.query, release: vi.fn() }) }), getGatewayPool: () => ({}) }));
 vi.mock("../service/access-authority.js", async original => ({ ...await original<Record<string, unknown>>(),
@@ -9,6 +9,7 @@ vi.mock("../service/access-authority.js", async original => ({ ...await original
   memberAccessGrants: () => ({ actionPermissions: d.writable ? ["workspace.write"] : [] }),
 }));
 vi.mock("./production-authority.js", () => ({ qualifyProductionShot: d.qualify, listProductionShots: d.shots, loadQualifiedRenderInput: d.load, productionG8Status: d.status, recoverG8Qualification: d.recover }));
+vi.mock("./service-film.js", () => ({ serviceFilmSources: d.serviceFilm }));
 vi.mock("./gen/submit.js", () => ({ submitGenJob: d.submit }));
 vi.mock("./archive-host.js", async original => ({ ...await original<Record<string, unknown>>(), makeStageArchive: () => null }));
 vi.mock("@workloom/base/fence-engine", async original => ({ ...await original<Record<string, unknown>>(), judge: d.judge }));
@@ -23,6 +24,8 @@ vi.mock("@workloom/base/workdata", async original => ({
   gatewayAppendOnClient: vi.fn(async () => ({ eventId: "EV-inert-native-g8" })),
 }));
 import { videoRouter } from "./router.js";
+import { gatewayAppend } from "@workloom/base/workdata";
+import { renderSha256 } from "./gen/compiled-request.js";
 import { SubmissionError } from "./gen/submission-ledger.js";
 import { estimateCost } from "./gen/cost.js";
 import { getModel } from "./gen/catalog.js";
@@ -34,6 +37,7 @@ const canonical = () => ({ script: { id: "RS-CANONICAL", project_id: "P1", shot_
   requestHash: "a".repeat(64), qualificationId: "PQ-1", compiled: {}, reconciliationOnly: false });
 beforeEach(() => {
   vi.clearAllMocks(); d.writable = true; vi.stubEnv("ARCHIVE_AUTO_RESUME", "0");
+  vi.stubEnv("WORKLOOM_RENDER_TASK_AUTHORIZATION", undefined);
   d.query.mockResolvedValue({ rows: [], rowCount: 0 });
   d.qualify.mockResolvedValue({ qualificationId: "PQ-1", qualificationToken: "test-token", scriptId: "RS-CANONICAL", promptSha256: "a".repeat(64) });
   d.shots.mockResolvedValue({ projectId: "P1", shots: [{ shotId: "S1", durationSec: 5, prompt: "服务端完整镜头正文" }] });
@@ -53,6 +57,27 @@ describe("生产入口正常可达且不能覆盖已审核请求", () => {
     expect(result).toMatchObject({ mock: false, durationSec: 5, clamped: false });
     expect(d.submit).toHaveBeenCalledWith(expect.objectContaining({ script: canonical().script, params: canonical().params,
       qualificationToken: "test-token", modelId: "doubao-seedance-2-5", mode: "manual", durationProvenance: { source: "script-fields", planSeconds: 5, requestedSeconds: 5, mismatchSeconds: 0, strict: true } }));
+  });
+  it("服务原片只取当前登录范围，禁用自报路径、归属或交付结论，允许只读查询", async () => {
+    const input = { projectId: "P1", runId: "RUN-1", attempt: 1, includeDelivery: true };
+    d.writable = false;
+    d.serviceFilm.mockResolvedValue({ receipt: null, progress: [{ shotId: "S1", state: "rendering" }] });
+    expect(await caller().production.serviceFilm(input)).toMatchObject({ receipt: null, postAllowed: false });
+    expect(d.serviceFilm).toHaveBeenCalledWith(expect.objectContaining({ ...input,
+      scope: { tenantId: identity.tenantId, workspaceId: identity.workspaceId } }));
+    for (const patch of [{ postAllowed: true }, { workspaceId: "foreign" }, { mediaRoot: "/tmp" }, { delivered: true }, { attempt: 0 },
+      { includeDelivery: "true" }, { runId: "" }, { projectId: "x".repeat(201) }]) {
+      await expect(caller().production.serviceFilm({ ...input, ...patch } as never)).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    }
+    await expect(videoRouter.createCaller({ ...context, identity: null, session: null }).production.serviceFilm(input))
+      .rejects.toMatchObject({ code: "UNAUTHORIZED" });
+    expect(d.serviceFilm).toHaveBeenCalledTimes(1);
+    d.writable = true;
+    expect(await caller().production.serviceFilm(input)).toMatchObject({ postAllowed: true });
+    d.writable = false;
+    expect(await caller().production.serviceFilm(input)).toMatchObject({ postAllowed: false });
+    expect(d.submit).not.toHaveBeenCalled();
+    expect(d.qualify).not.toHaveBeenCalled();
   });
   it("精简资格走同一正式签发和权限范围，只返回签名回执", async () => {
     const input = { projectId: "P1", shotId: "S1", modelId: "doubao-seedance-2-5", params: { durationSec: 10 } };
@@ -190,8 +215,90 @@ it("native G8 continuation uses the recovered original qualification and consume
   expect(d.recover).toHaveBeenCalledWith(expect.objectContaining({ approvalId: firstId,
     scope: { tenantId: identity.tenantId, workspaceId: identity.workspaceId } }));
   expect(d.submit).toHaveBeenCalledWith(expect.objectContaining({ qualificationToken: "inert-q1", script: q1.script }));
+  expect(vi.mocked(gatewayAppend).mock.calls[0]?.[2].decision.after).toMatchObject({
+    checks: expect.arrayContaining([expect.objectContaining({ id: "g8-human-paid-authorization", status: "passed" })]),
+  });
   expect(d.submit).toHaveBeenCalledTimes(1);
   await expect(caller().render.submit({ qualificationToken: "inert-q1", g8ApprovalId: firstId }))
     .rejects.toMatchObject({ code: "FORBIDDEN", message: expect.stringContaining("G8_APPROVAL_CONSUMED") });
   expect(d.submit).toHaveBeenCalledTimes(1);
+});
+
+describe("G8 task authorization at render.submit", () => {
+  const request = { qualificationToken: "inert-task" };
+  const inserted = () => d.query.mock.calls.filter(([sql]) => sql.includes("INSERT INTO approvals"));
+  beforeEach(() => {
+    vi.stubEnv("PROMPT_CONTRACT_V2", "enforce");
+    vi.stubEnv("PIPELINE_SYSTEM_AUTO_APPROVAL", "enforce");
+    const q = canonical();
+    const source = { sourceStageRunId: "SR-1", promptsSha256: "b".repeat(64) };
+    const payloadHash = "c".repeat(64);
+    d.load.mockResolvedValue({ ...q, modelId: "happywan", compiled: { payloadHash },
+      script: { ...q.script, fields: { production: { ...source, qualificationId: q.qualificationId } } } });
+    const expiresAt = new Date(Date.now() + 600_000).toISOString();
+    vi.stubEnv("WORKLOOM_RENDER_TASK_AUTHORIZATION", JSON.stringify({
+      schemaVersion: "workloom.video-render-grant/v1", tenantId: identity.tenantId, workspaceId: identity.workspaceId,
+      memberNo: identity.memberNo, projectId: "P1", modelId: "happywan", ...source, decisionSha256: "d".repeat(64),
+      expiresAt, capFen: 150, shots: [{ shotId: "S1", seconds: 5, fen: 150, promptSha256: renderSha256(q.script.md), payloadHash }],
+    }));
+    d.judge.mockReturnValue({ level: "review", impacts: [], triggeredBy: ["G8"] });
+    d.query.mockImplementation(async (sql: string) => {
+      if (sql.includes("SELECT q.expires_at")) return { rows: [{ expires_at: expiresAt }], rowCount: 1 };
+      if (sql.includes("FROM fence_rules")) return { rows: [{
+        rule_id: "G8", version: "fixture", name: "G8", level: "review", is_baseline: true,
+        match_spec: { object_types: ["render_script"], actions: ["render.submit"], when: "context.render_auto != true" },
+      }], rowCount: 1 };
+      return { rows: [], rowCount: sql.includes("INSERT INTO approvals") ? 1 : 0 };
+    });
+  });
+
+  it("uses the authenticated owner and records a task check without a separate human decision", async () => {
+    const fence = await vi.importActual<typeof import("@workloom/base/fence-engine")>("@workloom/base/fence-engine");
+    const modelRouter = await vi.importActual<typeof import("@workloom/base/model-router")>("@workloom/base/model-router");
+    const cost = await vi.importActual<typeof import("./gen/cost.js")>("./gen/cost.js");
+    d.judge.mockImplementationOnce(fence.judge);
+    d.budget.mockImplementationOnce(modelRouter.checkRenderBudget);
+    d.cap.mockImplementationOnce(cost.checkCostCaps);
+    const policy = await caller().studio.policy();
+    expect(policy.paidRenderAuthorization).toBe("task_scoped_or_individual");
+    expect(JSON.stringify(policy)).not.toContain(identity.memberNo);
+    await expect(caller().render.submit(request)).resolves.toMatchObject({ jobId: "RJ-1" });
+    expect(d.judge.mock.results[0]?.value).toMatchObject({ level: "review", impacts: [{ rule_id: "G8" }] });
+    expect(inserted()).toHaveLength(1);
+    const [sql, params] = inserted()[0]!;
+    expect(sql).toContain("'approved'");
+    const snapshot = JSON.parse(params[4]);
+    expect(snapshot).toMatchObject({ via: "task-authorization", params: { shotId: "S1", estimatedCny: 1.5 } });
+    const after = vi.mocked(gatewayAppend).mock.calls[0]?.[2].decision.after;
+    expect(after).toMatchObject({ outcome: "passed", checks: expect.arrayContaining([expect.objectContaining({
+      id: "g8-task-paid-authorization", status: "passed", evidenceRef: `approval:${params[0]}:${snapshot.binding_sha256}`,
+    })]) });
+    expect(JSON.stringify(after)).not.toContain("g8-human-paid-authorization");
+    expect(d.submit).toHaveBeenCalledOnce();
+  });
+
+  it("rejects an untrusted role, grant or overage before consuming the task", async () => {
+    const staff = { ...identity, role: "staff" as const };
+    await expect(videoRouter.createCaller({ ...context, identity: staff, session: staff }).render.submit(request))
+      .rejects.toThrow("G8_TASK_INVALID");
+    await expect(caller().render.submit({ ...request, actorRole: "owner" } as never)).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    await expect(caller().render.submit({ ...request, taskAuthorization: {} } as never)).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    await expect(caller().render.submit({ ...request, allowOverage: true })).rejects.toThrow("G8_TASK_INVALID");
+    expect(inserted()).toHaveLength(0);
+    expect(d.submit).not.toHaveBeenCalled();
+  });
+
+  it.each(["block", "G11", "off", "key"])("rejects %s before consuming a one-use grant", async kind => {
+    if (kind === "block") d.judge.mockReturnValue({ level: "block", impacts: [], triggeredBy: ["G8"] });
+    if (kind === "G11") d.judge.mockReturnValue({ level: "review", impacts: [{ rule_id: "G11" }], triggeredBy: ["G11"] });
+    if (kind === "off") vi.stubEnv("PIPELINE_SYSTEM_AUTO_APPROVAL", "off");
+    if (kind === "key") {
+      await expect(caller().render.submit({ ...request, idempotencyKey: "other" })).rejects.toThrow("QUALIFICATION_IDEMPOTENCY_MISMATCH");
+    } else {
+      await expect(caller().render.submit(request)).rejects.toMatchObject({ code: "FORBIDDEN" });
+      expect(vi.mocked(gatewayAppend).mock.calls[0]?.[2].decision.after).toMatchObject({ outcome: "blocked" });
+    }
+    expect(inserted()).toHaveLength(0);
+    expect(d.submit).not.toHaveBeenCalled();
+  });
 });
