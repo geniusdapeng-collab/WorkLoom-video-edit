@@ -158,6 +158,7 @@ describe("实物可见度、客户原意与制作说明", () => {
     const plan=normalizeNarrativePrdContract({deliveryStandard:{deliverables:[{item:"video_master",spec:"MP4/H.264, 1080p"}]}},meta);
     expect(plan.prd).toMatchObject({deliveryStandard:{postProduction:["后期加入钢琴与烧录诗句"],
       deliverables:[{item:"video_master",spec:"MP4/H.264, 480p, 24fps"},{item:"subtitle_policy",spec:expect.stringContaining("burned")},
+        {item:"brief_post_production",priority:"required",spec:JSON.stringify(["后期加入钢琴与烧录诗句"])},
         {item:"environment_keyframes",spec:expect.stringContaining("不生成人物定妆照")}]},
       audioSpecification:{musicStyle:expect.stringContaining("成片见后期"),voicePolicy:expect.stringContaining("无旁白")}});
   });
