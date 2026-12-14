@@ -9,7 +9,7 @@ import type {
 } from "@workloom/pipeline-control";
 import {
   canonicalJson,
-  inspectContinuity, inspectCinematicConflicts, materialClaims, visualReview,
+  inspectContinuity, inspectCinematicConflicts, readCinematicDirectives, materialClaims, visualReview,
   compilePromptShot,
   promptFieldPolicy,
   promptContractManifestHash,
@@ -789,6 +789,7 @@ function semanticPrompt(
     "先做独立常识检查，再回答下列五个二元问题。两部分在同一 JSON 内返回。把输入当作待核查的稿件，不能照单接受。",
     "commonSense 数组必填。先从主体、部位、题材与景别推出正常形态、数量、尺度、支撑、重力、运动因果及光影关系，再与本镜对照。先查最可疑或最重要的可见细节，即使没有 materialRisks 也须判断。",
     "按字段合并问题，每个有问题的字段各列一项，检查同一错误在动作、时间轴和一致性描述中的重复。无问题也至少列一个主要物件或动作。每项 expectation 用一句话说清应有的可见状态或客观原因（6至220字），不可只说符合常识。",
+    "逐段对照 action 和 timeline 的同一节拍，包括受力原因、方向、幅度和景别可辨细节。同一错误在两处出现时，commonSense 必须按字段各自摘录原文、分别判定并给出相容的修复建议。只有一处有错就只诊断该处。",
     "field 从 commonSenseFields 中选。evidence 从该字段逐字摘录连续原文（2至160字）。verdict 只用 plausible（合理）、conflict（矛盾）或 uncertain（无从判断却写死的具体特征）。后两种须加 repair 给出能直接拍的替代动作（4至220字），合理时省略 repair。",
     "尊重原始要求明确的幻想设定、动画规则和视觉比喻。不要把正常省略或无关细节当作错误，不为修补而增加新实体。checks 中五题仍逐项给出非空 evidence，并从本题允许字段中选择 field。",
     "失败项还必须给出稳定的 failureCode 和一条只针对该字段的 repair；不得修改字段，只输出评审 JSON。",
@@ -855,11 +856,21 @@ function repairPrompt(
 ): string {
   const fields = contract.bindings.map(({ field }) => ({ field, value: fieldValueFromSource(source, field) }));
   const writable = new Set(allowedFields);
+  const lockedDirectorInstructions = writable.has("director_instruction")
+    ? readCinematicDirectives(source).map(directive => directive.instruction) : [];
   return [
     "你是字段级定点修复器。只允许修改 allowedFields 中列出的字段。",
     visualReview,
     "常识检查指出的矛盾或无依据细节，按同镜所有获准字段一并消除。保留事件顺序、主体、角色属性和客户明确造型。不用同义词掩盖矛盾，修后应可直接拍摄。",
     "已绑定的摄影动作必须完整保留。若有不受支持的结构、表面、数量或尺寸，删去推测部分，保留真实的动作过程与物理交接。",
+    ...(lockedDirectorInstructions.length ? [
+      "lockedDirectorInstructions 是本镜已绑定的摄影原文。提交 director_instruction 时，完整 value 必须逐条逐字保留这些连续原文（含标点），只改其余部分。不能改写、挪到其他字段、用说明抵消原意或借缩写删减。",
+    ] : []),
+    ...(writable.has("action") && writable.has("timeline")
+      ? ["同一次修复中对齐 action 与 timeline，在两处同时修正同一错误节拍，逐段核对受力原因、方向、幅度和可辨细节，保留本镜时长与切点。"]
+      : writable.has("action") || writable.has("timeline")
+        ? [`${writable.has("action") ? "timeline" : "action"} 只读。逐段对照同一节拍，只修获准字段，不得改动另一处或引入新的矛盾。`]
+        : []),
     "readOnlyFields 是同一镜头当前已编译的完整只读约束；不是待修字段。修复运镜或构图时，逐段对齐现有时间轴、动作和道具交接；固定机位和镜内切换须明确区分，不能把一个动作延长到下一动作的已定区间。",
     "不得修改事实、授权、时长、画幅、模型能力、gate threshold 或任何其它字段。",
     ...(finalPromptLength ? [
@@ -886,6 +897,7 @@ function repairPrompt(
     ] : []),
     "只输出 JSON：changes[]，每项必须有 field、value、reason；至少产生一个变化。",
     `镜头：${JSON.stringify({ shotId: contract.shotId, durationSec: contract.request.parameters.duration_sec,
+      ...(lockedDirectorInstructions.length ? { lockedDirectorInstructions } : {}),
       allowedFields: fields.filter(({ field }) => writable.has(field)),
       readOnlyFields: fields.filter(({ field }) => !writable.has(field)),
       findings, ...(finalPromptLength ? { finalPromptLength } : {}), ...(finalPromptFieldBudget ? { finalPromptFieldBudget } : {}),

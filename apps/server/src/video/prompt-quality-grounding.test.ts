@@ -2,7 +2,7 @@ import { createRequire } from "node:module";
 import { describe, expect, it, vi } from "vitest";
 import type { PromptCompileOptions } from "@hyperreality/video-studio";
 import { applyCinematicFusion, planCinematicSkills, readCinematicDirectives } from "@hyperreality/video-studio";
-import { evaluatePromptPackage, SEMANTIC_QUALITY_CHECK_IDS, type SemanticQualityReviewer } from "./prompt-quality-gate.js";
+import { createLlmSemanticQualityReviewer, evaluatePromptPackage, SEMANTIC_QUALITY_CHECK_IDS, type SemanticQualityReviewer } from "./prompt-quality-gate.js";
 import { compileProviderRequest, verifiedProviderPrompt } from "./gen/compiled-request.js";
 import { cinematicDelivery } from "./gen/cinematography-evidence.js";
 
@@ -65,7 +65,7 @@ const source = {
 
 const router = createRequire(import.meta.url)("../../../../vendor/supermickey/hyperreality-system/skills/hollywood-cinematography/cinematography-skill-router.js");
 type Row = Record<string, unknown>;
-const pass: SemanticQualityReviewer["review"] = async ({ shot }) => ({
+const passedReview = (shot: Row) => ({
   shotId: shot.shotId,
   commonSense: [{field:"scene", evidence:String((shot.fields as Row).scene).slice(0,30), expectation:"现场地面与周围环境处于同一重力场，物体保持支撑。", verdict:"plausible"}],
   checks: SEMANTIC_QUALITY_CHECK_IDS.map((id, i) => {
@@ -73,6 +73,7 @@ const pass: SemanticQualityReviewer["review"] = async ({ shot }) => ({
     return { id, pass: true, field, evidence: (shot.fields as Row)[field] };
   }),
 });
+const pass: SemanticQualityReviewer["review"] = async ({ shot }) => passedReview(shot);
 const shot = (patch: Row, shotId = "S01") => ({ ...source, shotId, fields: { ...fields, ...patch } });
 const evaluate = (shots: Row[], brief = {}, repair?: SemanticQualityReviewer["repair"]) =>
   evaluatePromptPackage({ mode: "enforce", projectId: "local", runId: "fixture", stageRunId: "fixture", revision: 1,
@@ -125,6 +126,46 @@ describe("G6 实物、连戏与摄影动作独立复核", () => {
       .toContainEqual(expect.objectContaining({ code:"HARD_CINEMATIC_DIRECTIVE_LOST" }));
     expect((await run({ action:"四周无风，前后景树叶完全静止。" })).findings)
       .toContainEqual(expect.objectContaining({ code:"PHYSICAL_CINEMATIC_CONFLICT", field:"action" }));
+  });
+  it("修复只传本镜绑定的摄影原文，动作与时间轴按各自诊断联修，复验不替模型补写", async () => {
+    const beat = "阵风吹动叶背，树梢同时起伏。";
+    const raw = { ...shot({ scene: "无人山谷的清晨空镜。", character: "无人，树木。", mood: "静谧",
+      camera_movement: "固定机位，焦点锁定近处。", action: beat, timeline: "T00:00-00:05 " + beat,
+      director_instruction: "树梢同时起伏。" }), genre: "documentary" };
+    const [plan] = (await planCinematicSkills([raw], {}, router, { noCast: true })).values();
+    const bound = applyCinematicFusion(raw, plan!);
+    const locked = readCinematicDirectives(bound).map(d => d.instruction);
+    expect(locked.length).toBeGreaterThan(0);
+    const corrected = "阵风吹动叶背，树梢依次起伏。";
+    const patched = { director_instruction: "树梢依次起伏。 " + locked.join(" "),
+      action: corrected, timeline: "T00:00-00:05 " + corrected };
+    const run = async (diagnosed: string[], updates: Row) => {
+      const reasonStructured = vi.fn<(prompt: string) => Promise<unknown>>()
+        .mockResolvedValueOnce({ success: true, data: { ...passedReview(bound),
+          commonSense: diagnosed.map(field => ({ field, evidence: "树梢同时起伏", verdict: "conflict",
+            expectation: "阵风经过前后景有先后顺序。", repair: "按风向依次起伏。" })) } })
+        .mockResolvedValueOnce({ success: true, data: { changes: Object.entries(updates)
+          .map(([field, value]) => ({ field, value, reason: "按风向依次起伏。" })) } })
+        .mockResolvedValueOnce({ success: true, data: passedReview({ ...bound, fields: { ...bound.fields as Row, ...updates } }) });
+      const result = await evaluatePromptPackage({ mode: "enforce", projectId: "local", runId: "fixture", stageRunId: "fixture",
+        revision: 1, shots: [{ source: bound, compile }], reviewer: createLlmSemanticQualityReviewer({ model: "fixture", reasonStructured } as never) });
+      return { result, prompts: reasonStructured.mock.calls.map(([prompt]) => prompt) };
+    };
+    const both = await run(Object.keys(patched), patched);
+    expect(both.result.g6Eligible).toBe(true);
+    expect(both.prompts).toHaveLength(3);
+    expect(both.prompts[0]).toContain("各自摘录");
+    expect(both.prompts[1]).toContain("同一次修复");
+    expect(JSON.parse(both.prompts[1]!.split("镜头：").at(-1)!).lockedDirectorInstructions).toEqual(locked);
+    expect(both.prompts[2]).toContain(patched.director_instruction);
+    expect(both.result.shotContracts[0]!.contract.request.technical.timeline).toBe(patched.timeline);
+    const missing = await run(["director_instruction"], { director_instruction: "树梢依次起伏。" });
+    expect(missing.result.findings).toContainEqual(expect.objectContaining({ code: "HARD_CINEMATIC_DIRECTIVE_LOST" }));
+    expect(missing.result.g6Eligible).toBe(false);
+    const outside = await run(["action"], { action: corrected, timeline: patched.timeline });
+    expect(outside.prompts[1]).toContain("timeline 只读");
+    expect(outside.result.repairAttempt?.reason).toBe("REPAIR_CHANGE_INVALID:1");
+    expect(outside.result.g6Eligible).toBe(false);
   });
 });
 
