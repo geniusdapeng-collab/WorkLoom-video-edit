@@ -15,6 +15,7 @@ import {
   DEEPSEEK_FLASH_MODEL_ID,
   DEEPSEEK_FLASH_CONTEXT_TOKENS,
   DEEPSEEK_FLASH_MAX_OUTPUT_TOKENS,
+  TEXT_PRIMARY_REGISTRY,
   maxDeepSeekOutputForInput,
 } from "./deepseek-limits.js";
 
@@ -25,7 +26,8 @@ export const DEEPSEEK_REQUEST_BODY_LIMIT_BYTES = 48 * 1024 * 1024;
 export const DEEPSEEK_IMAGE_LIMIT_BYTES = 32 * 1024 * 1024;
 export const DEEPSEEK_TOKENIZER_SHA256 =
   "89085f12ef79460ac5f66d1119325ddfc694b4ab209d80bbd81d35f081dc9614" as const;
-export const TEXT_PRIMARY_REGISTRY_VERSION = "2026-10-30.1" as const;
+export { TEXT_PRIMARY_REGISTRY };
+export const TEXT_PRIMARY_REGISTRY_VERSION = TEXT_PRIMARY_REGISTRY.version;
 export const TEXT_PRIMARY_POLICY_VERSION = "2026-10-30.1" as const;
 
 /** @deprecated Legacy compatibility only. New dispatches use the maximum legal window. */

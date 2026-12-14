@@ -1,6 +1,7 @@
 import {
   DEEPSEEK_FLASH_MODEL_ID,
   TEXT_PRIMARY_POLICY_VERSION,
+  TEXT_PRIMARY_REGISTRY,
 } from "./token-budget.js";
 
 export type TextTaskType =
@@ -213,6 +214,8 @@ export function textScenePolicyReceipt(policy: ReturnType<typeof resolveTextScen
   return {
     schemaVersion: "workloom.model-policy/v1",
     policyVersion: TEXT_PRIMARY_POLICY_VERSION,
+    registryVersion: TEXT_PRIMARY_REGISTRY.version,
+    documentedRelease: TEXT_PRIMARY_REGISTRY.documentedRelease,
     scene: policy.scene,
     type: policy.type,
     thinking: { ...policy.thinking },
