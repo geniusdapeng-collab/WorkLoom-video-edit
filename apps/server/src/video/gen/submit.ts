@@ -148,6 +148,14 @@ async function submitWithLedger(input: SubmitGenJobInput, authorization: Awaited
           [scope.workspaceId, locked.script_id, locked.project_id, locked.script_version],
         );
         if (updated.rowCount !== 1) throw new SubmissionError("SCRIPT_SCOPE_MISMATCH", "接受后脚本版本不可见，记账中止并保留回执");
+        // This transition shares the accepted-job transaction, including replay
+        // after a lost acknowledgment. Publication remains a separate action.
+        if (authorization && !receipt.mock) await client.query(
+          `UPDATE video_projects SET status='production'
+            WHERE workspace_id=$1 AND id=$2 AND status='preproduction'
+              AND EXISTS (SELECT 1 FROM workspaces WHERE id=$1 AND tenant_id=$3)`,
+          [scope.workspaceId, locked.project_id, scope.tenantId],
+        );
         for (const event of receipt.events) {
           await gatewayAppendOnClient(client, { ...scope, actor: { id: event.who.id, type: event.who.type } }, event);
         }

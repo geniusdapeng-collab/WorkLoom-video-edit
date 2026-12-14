@@ -10,7 +10,7 @@ const compile: PromptCompileOptions = { delivery: { aspectRatio: "9:16", resolut
   model: { modelId: "fixture-video", provider: "fixture", providerModel: "fixture", version: "fixture/v1", modes: ["t2v"],
     durationSec: { min: 1, max: 20 }, aspectRatios: ["9:16"], resolutions: ["1080p"], maxReferenceImages: 4, maxPromptChars: 10_000 } };
 function review(fail = false, repaired = false) {
-  return { shotId: "opening", checks: SEMANTIC_QUALITY_CHECK_IDS.map(id => {
+  return { shotId: "opening", commonSense: [{ field: "scene", evidence: fields.scene, expectation: "现场物体应与自然光方向和透视一致", verdict: "plausible" }], checks: SEMANTIC_QUALITY_CHECK_IDS.map(id => {
     const field = id === "SQ1_SUBJECT_ACTION" ? "action" : id === "SQ2_SCENE_PROPS" ? "scene" : id === "SQ3_CAMERA_FEASIBLE" ? "camera_movement" : id === "SQ4_LIGHT_COLOR" ? "lighting" : "director_instruction";
     return { id, field, pass: !(fail && id === "SQ3_CAMERA_FEASIBLE"),
       evidence: repaired && id === "SQ3_CAMERA_FEASIBLE" ? "固定机位完整看清合成人物观察商品。" : fields[field],

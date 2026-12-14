@@ -1,3 +1,5 @@
+import { visualDirection } from "./visual-grounding.js";
+
 /** A negative declaration is not a malformed image path. Keep the native
  *  asset check for every actual reference and for ambiguous field aliases. */
 type Row = Record<string, unknown>;
@@ -121,6 +123,11 @@ export function objectLightingIssues(metadata: unknown, shot: unknown, issues: u
   if (!objectLightingContext(metadata)) return issues;
   if (!object(shot) || !object(shot.fields) || !objectShot(shot.fields, shot) || !Array.isArray(issues)) return issues;
   return issues.flatMap(issue => {
+    // Only waive the shape/length rules for an explicit N/A in a verified
+    // empty-cast shot. Missing data and real garments remain reviewable.
+    if ((issue?.fieldEn === "costume" || issue?.fieldEn === "makeup" || issue?.fieldEn === "portraits")
+      && ["over_length", "under_length", "incomplete"].includes(issue.issueType)
+      && /(?:字段不足|字段超长|字数|长度|要素|层次|服装.*覆盖)/u.test(String(issue.description))) return [];
     if (issue?.fieldEn !== "bright_constraint" || issue.fieldCn !== "明亮约束" || issue.issueType !== "incomplete" || issue.severity !== "major"
       || typeof issue.description !== "string") return [issue];
     const missing = /^明亮约束缺少要素：((?:亮度要求、)?(?:可见性、)?)面部明亮$/u.exec(issue.description);
@@ -224,7 +231,7 @@ export function bindNoCastFusion(scoped: Row, metadata: unknown): void {
     if (fixed) out = replaceOnce(out, "技术参数如8K/MP4/24fps/5600K等除外", "技术参数如480p/MP4/24fps/5600K等除外");
     if (fixed) out = replaceOnce(out, 'constraint 固定为"16:9画幅，4K分辨率，24fps，MP4格式"(竖屏项目为9:16)',
       'constraint 固定为"' + ratio + '画幅，480p分辨率，24fps，MP4格式"');
-    return out + "\n仅依据原分镜描写动作。用光线、速度与空间变化表现情绪。不得增加人物、姿势或参考图。";
+    return out + "\n" + visualDirection + "\n仅依据原分镜描写动作。用光线、速度与空间变化表现情绪。不得增加人物、姿势或参考图。";
   });
   bind("_buildFillPrompt", "\n## 本次只补齐以下字段", (text, args) => {
     const missing = args[1];
@@ -237,7 +244,7 @@ export function bindNoCastFusion(scoped: Row, metadata: unknown): void {
       const prefix = "- " + field + ":string,";
       if (missing.includes(field)) text = replaceOnce(text, prefix + before, prefix + after);
     }
-    return text;
+    return text + "\n" + visualDirection;
   });
   // The optional actor rewrite requires visible human micro-expressions
   // and spoken timecodes. It cannot serve an explicitly silent object film.

@@ -33,13 +33,15 @@ const text = (value: unknown): string => String(value ?? "");
 /** 兼容三种既有形态：字符串、字符串数组、`{ text }` 对象数组。 */
 export function dialogueLines(shot: DialogueShotLike): string[] {
   const value = shot.dialogue;
-  if (typeof value === "string") return value.trim() ? [value.trim()] : [];
-  if (!Array.isArray(value)) return [];
-  return value
-    .map((row) => (typeof row === "string" ? row : row && typeof row === "object" && !Array.isArray(row)
-      ? text((row as Record<string, unknown>).text) : ""))
-    .map((line) => line.trim())
-    .filter(Boolean);
+  const rows = Array.isArray(value) ? value : [value];
+  return rows.flatMap(row => {
+    const entry = row && typeof row === "object" && !Array.isArray(row) ? row as Record<string, unknown> : undefined;
+    const line = (typeof row === "string" ? row : text(entry?.text)).trim();
+    // A named speaker may literally say “无台词”. Only an unvoiced,
+    // complete production declaration is silence, never a prefix match.
+    if (!line || (!text(entry?.speaker).trim() && isNoSpeechDeclaration(line) && !/^(?:无|NONE)[。.]?$/iu.test(line))) return [];
+    return [line];
+  });
 }
 
 /** A negative production note is not a script line. Match the whole field. */

@@ -713,7 +713,7 @@ export function installRequirementContractBridge(
                 if (repaired) {
                   try {
                     validateRequirementSchema(repaired.data, effectiveSchema);
-                    requirementScenes(repaired.data, cast, requirementRecord(input, "SceneArchitect 上游输入").duration_sec);
+                    requirementScenes(repaired.data, cast, requirementRecord(input, "SceneArchitect 上游输入").duration_sec, scope.metadata.brief ?? {});
                     validateFrozenSceneTiming(repaired.data, segments);
                   } catch (error) {
                     if (error instanceof RequirementContractError) return result;
@@ -820,7 +820,7 @@ export function installRequirementContractBridge(
           const upstream = requirementRecord(input, "SceneArchitect 上游输入");
           try {
             validateRequirementSchema(response, responseSchema);
-            requirementScenes(response, cast, upstream.duration_sec);
+            requirementScenes(response, cast, upstream.duration_sec, scope.metadata.brief ?? {});
             if (segments) {
               validateFrozenSceneTiming(response, segments);
               if (!nativeSceneBody || sceneDraft) {
@@ -873,7 +873,7 @@ export function installRequirementContractBridge(
       const result = await awaited(scope, () => Reflect.apply(discover, engineView, [input]));
       if (currentScope() !== scope) throw new RequirementContractError("REQUIREMENT_SCOPE_CLOSED", "需求洞察结束时运行作用域已经关闭");
       const record = requirementRecord(result, "实际需求洞察结果");
-      requirementScenes(record.sceneStructure, cast, requirementRecord(input, "上游输入").duration_sec);
+      requirementScenes(record.sceneStructure, cast, requirementRecord(input, "上游输入").duration_sec, scope.metadata.brief ?? {});
       if (segments) {
         validateFrozenSceneTiming(record.sceneStructure, segments);
         if (sceneDraft?.hash !== requirementHash(record.sceneStructure)) {

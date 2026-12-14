@@ -143,7 +143,9 @@ function packageFixture(shape: typeof openingShape, { foreign = false, reviseTim
       approvedScene: { purpose, actions: [{ actorId: "lead", description: purpose }] }, verificationPlan: { visualRequirements } }] } };
   const review = vi.fn<SemanticQualityReviewer["review"]>(async ({ shot }) => {
     const current = shot.fields as typeof fields;
-    return { shotId, checks: SEMANTIC_QUALITY_CHECK_IDS.map(id => {
+    return { shotId, commonSense: [{ field: "scene", evidence: current.scene,
+      expectation: "弯道两侧边线应随路面连续转向，远处车道应随透视收窄。", verdict: "plausible" }],
+      checks: SEMANTIC_QUALITY_CHECK_IDS.map(id => {
       const field = id === "SQ3_CAMERA_FEASIBLE" ? "camera_movement" : id === "SQ4_LIGHT_COLOR" ? "lighting" : "scene";
       if (reviseTimeline && shotId === "scene-1" && id === "SQ2_SCENE_PROPS" && current.timeline === timeline) {
         return { id, pass: false, field: "timeline", evidence: timeline, failureCode: "TIMELINE_STARTS_LEVEL", repair: "从第二辆后方起幅。" };

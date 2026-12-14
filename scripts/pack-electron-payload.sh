@@ -91,6 +91,21 @@ done
 # Keep actual post processors and their local script dependencies at canonical relative paths.
 POST_RUNTIME_ASSET_PATHS=(
   scripts/tools/generation-quality.mjs
+  scripts/live2d-runtime.mjs
+  scripts/tools/lib/cover-delivery-policy.mjs
+  scripts/tools/lib/film-cover-burn.mts
+  scripts/tools/lib/film-cover-proof.mjs
+  scripts/tools/lib/film-cover-subtitles.mjs
+  scripts/tools/lib/film-evidence.mjs
+  scripts/tools/lib/film-review.mts
+  scripts/tools/lib/service-film-receipt.mts
+  scripts/tools/lib/service-film-workflow.mjs
+  scripts/tools/lib/edit-service-session.mjs
+  scripts/tools/lib/codex-video-film.mjs
+  scripts/tools/lib/codex-video-film-admission.mjs
+  scripts/tools/lib/codex-video-route.mjs
+  scripts/tools/lib/provider-budget-policy.ts
+  scripts/acceptance/lib/live/edit-canonical-budget.mjs
   scripts/tools/lib/ai-production-defaults.ts
   scripts/tools/rhythm-edit.mts
   scripts/tools/rhythm-post.mts
@@ -115,6 +130,7 @@ node scripts/pack-workspace-modules.mjs --copy-sources "$R" "${POST_RUNTIME_ASSE
 for post_runtime_asset in "${POST_RUNTIME_ASSET_PATHS[@]}"; do
   [ -f "$R/$post_runtime_asset" ] || { echo "❌ 后期处理载荷缺件：$post_runtime_asset"; exit 1; }
 done
+node scripts/pack-video-studio.mjs "$R"
 # VIDEO_POST_RUNTIME_ASSETS:END
 RUNTIME_SOURCE_DIRS=(
   apps/server apps/web/src apps/web/index.html apps/web/public apps/web/package.json
@@ -157,6 +173,7 @@ if [ ! -f apps/web/dist/index.html ]; then
 fi
 mkdir -p "$R/apps/web"
 copy apps/web/dist "$R/apps/web/dist"
+node scripts/live2d-runtime.mjs "$R"
 echo "→ 运行期依赖：npm 扁平化安装…"
 NM_STAGE="$STAGE/nm-pkg"
 NPM_REG="${NPM_REGISTRY:-https://registry.npmjs.org}"

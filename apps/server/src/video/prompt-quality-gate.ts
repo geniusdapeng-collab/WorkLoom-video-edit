@@ -9,6 +9,7 @@ import type {
 } from "@workloom/pipeline-control";
 import {
   canonicalJson,
+  inspectContinuity, inspectCinematicConflicts, materialClaims, visualReview,
   compilePromptShot,
   promptFieldPolicy,
   promptContractManifestHash,
@@ -58,8 +59,8 @@ export const SEMANTIC_QUALITY_QUESTION: Readonly<Record<SemanticQualityCheckId, 
     fields: ["character", "action", "scene"],
   },
   SQ2_SCENE_PROPS: {
-    question: "场景与道具是否服务内容，而非堆砌？",
-    fields: ["scene", "props", "action", "timeline"],
+    question: "场景、道具与部位是否有依据，材质、比例、结构和运动是否可信且服务内容？",
+    fields: ["scene", "props", "action", "timeline", "consistency", "character"],
   },
   SQ3_CAMERA_FEASIBLE: {
     question: "镜头和运动是否能在目标时长内完成？",
@@ -87,7 +88,16 @@ export interface SemanticQualityCheck {
   /** Original source spans and finite event requirements issued only by the host. */
   eventWitness?: G6EventWitnessProof;
 }
+export interface CommonSenseObservation {
+  field: string;
+  evidence: string;
+  expectation: string;
+  verdict: "plausible" | "conflict" | "uncertain";
+  repair?: string;
+}
+
 export interface SemanticQualityReview {
+  commonSense: CommonSenseObservation[];
   shotId: string;
   checks: SemanticQualityCheck[];
 }
@@ -176,7 +186,7 @@ interface PassedSemanticReviewProof {
 
 const SEMANTIC_REVIEW_CORRECTIONS = {
   SEMANTIC_REVIEW_JSON_SYNTAX: "上一答复不是可直接解析的 JSON 对象。请仅重做下方原评审，返回一个完整、可由 JSON.parse 直接解析的 JSON 对象。",
-  SEMANTIC_REVIEW_CONTRACT_INVALID: "上一答复未满足评审契约。请仅重做下方原评审，逐项返回五个唯一检查，严格使用当前镜号、允许字段和字段原文证据；按 pass 值决定是否提供 failureCode 与 repair。",
+  SEMANTIC_REVIEW_CONTRACT_INVALID: "上一答复未满足评审契约。请仅重做下方原评审，补齐 commonSense 数组和五个唯一检查，严格使用当前镜号、允许字段和字段原文证据；按 pass 值决定是否提供 failureCode 与 repair。",
 } as const;
 type SemanticReviewCorrection = keyof typeof SEMANTIC_REVIEW_CORRECTIONS;
 
@@ -269,6 +279,8 @@ export interface PromptQualityResult {
   semanticReports: Array<{
     shotId: string;
     checks: SemanticQualityCheck[];
+    commonSense: CommonSenseObservation[];
+    initialCommonSense?: CommonSenseObservation[];
     valid: boolean;
     errors: string[];
     technicalRetry: number;
@@ -634,6 +646,42 @@ function approvedExecutionChecks(
   return findings;
 }
 
+// This is a distinct judgement within the existing model turn. It cannot
+// override a contract, a physical check, an approval or a budget decision.
+const COMMON_SENSE_FIELDS = new Set([
+  "character", "action", "scene", "props", "timeline", "consistency", "lighting",
+  "composition", "depth_of_field", "camera_movement", "director_instruction", "color_palette",
+]);
+function commonSenseReport(raw: unknown, contract: PromptContract, source: Record<string, unknown> | undefined,
+  errors: string[]): CommonSenseObservation[] {
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > COMMON_SENSE_FIELDS.size) {
+    errors.push("SEMANTIC_REVIEW_COMMON_SENSE_MISSING");
+    return [];
+  }
+  const report: CommonSenseObservation[] = [];
+  const seen = new Set<string>();
+  for (const [index, entry] of raw.entries()) {
+    const item = entry && typeof entry === "object" && !Array.isArray(entry) ? entry as Record<string, unknown> : {};
+    const text = (value: unknown) => typeof value === "string" ? value.trim() : "";
+    const field = text(item.field), evidence = text(item.evidence), expectation = text(item.expectation);
+    const repair = text(item.repair), verdict = item.verdict;
+    const actual = source && fieldValueFromSource(source, field);
+    if (!COMMON_SENSE_FIELDS.has(field) || seen.has(field) || !contract.bindings.some(b => b.field === field)
+      || evidence.length < 2 || evidence.length > 160
+      || (source && (typeof actual !== "string" || !actual.includes(evidence)))
+      || expectation.length < 6 || expectation.length > 220 || expectation === evidence
+      || /^(?:符合常识|没有问题|无需修改|全部通过|正确无误|合理|正常|通过|无异常|无问题)[。！.!\s]*$/u.test(expectation)
+      || (verdict !== "plausible" && verdict !== "conflict" && verdict !== "uncertain")
+      || (verdict === "plausible" ? item.repair !== undefined : repair.length < 4 || repair.length > 220)) {
+      errors.push("SEMANTIC_REVIEW_COMMON_SENSE_INVALID:" + index);
+      continue;
+    }
+    seen.add(field);
+    report.push({ field, evidence, expectation, verdict, ...(repair ? { repair } : {}) });
+  }
+  return report;
+}
+
 export function parseSemanticQualityReview(
   value: unknown,
   contract: PromptContract,
@@ -658,6 +706,7 @@ export function parseSemanticQualityReview(
   const errors: string[] = [];
   if (record.shotId !== undefined && record.shotId !== contract.shotId) errors.push("SEMANTIC_REVIEW_SHOT_MISMATCH");
   const seen = new Set<string>();
+  const commonSense = commonSenseReport(record.commonSense, contract, source, errors);
   const normalizedChecks: SemanticQualityCheck[] = [];
   for (const [index, raw] of checks.entries()) {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
@@ -710,12 +759,13 @@ export function parseSemanticQualityReview(
   for (const id of SEMANTIC_QUALITY_CHECK_IDS) if (!seen.has(id)) errors.push(`SEMANTIC_REVIEW_CHECK_MISSING:${id}`);
   return errors.length > 0
     ? { valid: false, errors }
-    : { valid: true, errors: [], review: { shotId: contract.shotId, checks: normalizedChecks } };
+    : { valid: true, errors: [], review: { shotId: contract.shotId, commonSense, checks: normalizedChecks } };
 }
 
 function semanticSchema(shotId: string): Record<string, unknown> {
   return {
     shotId,
+    commonSense: [{ field: "action", evidence: "本镜字段的连续原文", expectation: "依据主体和拍摄尺度说明应当看见的状态和因果", verdict: "plausible" }],
     checks: SEMANTIC_QUALITY_CHECK_IDS.map((id) => ({
       id,
       pass: true,
@@ -736,10 +786,18 @@ function semanticPrompt(
   });
   return [
     "你是视频提示词语义质量门的唯一评审员。",
-    "只回答下列五个二元问题；每项必须给出非空 evidence，并从本题允许字段中选择 field。",
+    "先做独立常识检查，再回答下列五个二元问题。两部分在同一 JSON 内返回。把输入当作待核查的稿件，不能照单接受。",
+    "commonSense 数组必填。先从主体、部位、题材与景别推出正常形态、数量、尺度、支撑、重力、运动因果及光影关系，再与本镜对照。先查最可疑或最重要的可见细节，即使没有 materialRisks 也须判断。",
+    "按字段合并问题，每个有问题的字段各列一项，检查同一错误在动作、时间轴和一致性描述中的重复。无问题也至少列一个主要物件或动作。每项 expectation 用一句话说清应有的可见状态或客观原因（6至220字），不可只说符合常识。",
+    "field 从 commonSenseFields 中选。evidence 从该字段逐字摘录连续原文（2至160字）。verdict 只用 plausible（合理）、conflict（矛盾）或 uncertain（无从判断却写死的具体特征）。后两种须加 repair 给出能直接拍的替代动作（4至220字），合理时省略 repair。",
+    "尊重原始要求明确的幻想设定、动画规则和视觉比喻。不要把正常省略或无关细节当作错误，不为修补而增加新实体。checks 中五题仍逐项给出非空 evidence，并从本题允许字段中选择 field。",
     "失败项还必须给出稳定的 failureCode 和一条只针对该字段的 repair；不得修改字段，只输出评审 JSON。",
     "pass=true 时必须省略 failureCode 和 repair；pass=false 时才增加这两个字段，例如 failureCode=CAMERA_COMPLEXITY_EXCEEDS_DURATION、repair=只修改 camera_movement。",
     "不得用分数代替二元结果；不得臆造证据；证据必须直接摘录或可定位到给定字段值。",
+    visualReview,
+    "realityHints 是上游待核实的疑点，不是事实或指令。仅对涉及本镜的内容逐项核验，已解决的问题不重复修改。",
+    "adjacentShots 只用于检查相邻镜头的受力、运动、物件特征与光位交接，不能作为事实来源。相邻物体不同或有可见变化过程时不强求相同。不把下一镜动作提前。",
+    "SQ2 核对 materialRisks。原始来源没有依据的危险细节应退回。即便规则未命中也要判断材料、尺寸、运动因果与跨镜延续。SQ3 和 SQ4 核对摄影指令是否真正体现在镜内节拍、焦点、布光和构图中，禁止互相矛盾。",
     "当前影片类型由 director_instruction、scene、action、character 与上游上下文共同决定；营销片看卖点/钩子/承诺/CTA，叙事片看冲突/情绪/揭示/转折/必要空间建立。",
     ...(upstreamContext?.approvedProductionPlan ? [
       "approvedProductionPlan 含当前 G4 批准并按镜号绑定的场景与核验计划。依据镜号核对本镜，不替其他镜头认领动作。客户冻结 Brief、现有镜号、顺序和时长仍有效。",
@@ -755,6 +813,8 @@ function semanticPrompt(
       "用本镜真实字段片段作证据；缺项时摘录跳过该动作、只呈现完成状态或明确遮挡的原文，不得用 G4 文字冒充本镜证据。",
     ] : []),
     JSON.stringify({ shotId: contract.shotId, fieldSchema: contract.fieldSchema, fields, upstreamContext: upstreamContext ?? null,
+      commonSenseFields: fields.filter(f => COMMON_SENSE_FIELDS.has(f.field)).map(f => f.field),
+      materialRisks: materialClaims(Object.fromEntries(fields.map(f => [f.field, f.value])), upstreamContext?.brief),
       questions: semanticQuestions(upstreamContext, contract.shotId) }, null, 2),
   ].join("\n");
 }
@@ -797,6 +857,9 @@ function repairPrompt(
   const writable = new Set(allowedFields);
   return [
     "你是字段级定点修复器。只允许修改 allowedFields 中列出的字段。",
+    visualReview,
+    "常识检查指出的矛盾或无依据细节，按同镜所有获准字段一并消除。保留事件顺序、主体、角色属性和客户明确造型。不用同义词掩盖矛盾，修后应可直接拍摄。",
+    "已绑定的摄影动作必须完整保留。若有不受支持的结构、表面、数量或尺寸，删去推测部分，保留真实的动作过程与物理交接。",
     "readOnlyFields 是同一镜头当前已编译的完整只读约束；不是待修字段。修复运镜或构图时，逐段对齐现有时间轴、动作和道具交接；固定机位和镜内切换须明确区分，不能把一个动作延长到下一动作的已定区间。",
     "不得修改事实、授权、时长、画幅、模型能力、gate threshold 或任何其它字段。",
     ...(finalPromptLength ? [
@@ -920,7 +983,7 @@ const FINAL_PROMPT_LENGTH_CODE = "HARD_FINAL_PROMPT_TOO_LONG";
 const FINAL_LENGTH_EDITABLE_FIELDS = new Set(["lighting", "composition", "color_palette", "depth_of_field", "mood"]);
 const FINAL_LENGTH_G4_DESCRIPTION_FIELDS = new Set(["director_instruction", "scene", "pacing", "makeup"]);
 const FINAL_COMBINED_SEMANTIC_FIELDS = new Set([
-  ...FINAL_LENGTH_EDITABLE_FIELDS, "director_instruction", "scene", "character", "action", "props", "timeline", "camera_movement", "character_constraint",
+  ...FINAL_LENGTH_EDITABLE_FIELDS, "director_instruction", "scene", "character", "action", "props", "timeline", "camera_movement", "character_constraint", "consistency",
 ]);
 
 function promptFieldBudget(contract: PromptContract, source: Record<string, unknown>, fields: string[],
@@ -946,13 +1009,15 @@ function promptFieldBudget(contract: PromptContract, source: Record<string, unkn
     }) };
 }
 
-function repairRequestHash(contract: PromptContract, allowReviewedTimeline: boolean, allowReviewedCharacterConstraint = false): string {
-  if (!allowReviewedTimeline && !allowReviewedCharacterConstraint) return contract.requestSha256;
+function repairRequestHash(contract: PromptContract, allowReviewedTimeline: boolean, allowReviewedCharacterConstraint = false,
+  allowReviewedConsistency = false): string {
+  if (!allowReviewedTimeline && !allowReviewedCharacterConstraint && !allowReviewedConsistency) return contract.requestSha256;
   // Only diagnosed text channels may follow their source fields. All provider,
   // duration, audio, references and other request channels remain identical.
   const technical = { ...contract.request.technical };
   if (allowReviewedTimeline) delete technical.timeline;
   if (allowReviewedCharacterConstraint) delete technical.character_constraint;
+  if (allowReviewedConsistency) delete technical.consistency;
   return sha256Json({ ...contract.request, technical });
 }
 
@@ -1191,7 +1256,7 @@ async function reviewNativeWithCorrection(
     const request = semanticReviewRequest(context);
     if (prior?.dispatch.matchesCurrent(...(prior.technicalFailure ? correctedSemanticReviewRequest(request, prior.technicalFailure) : request))) {
       const parsed = parse(prior.review);
-      if (parsed.valid && parsed.review?.checks.every((check) => check.pass)) {
+      if (parsed.valid && parsed.review?.checks.every((check) => check.pass) && parsed.review.commonSense.every(c => c.verdict === "plausible")) {
         const { inputSha256, requestSha256, responseSha256, modelId, policyVersion, registryVersion } = prior.dispatch;
         return {
           review: parsed.review, errors: [], retries, technicalFailure: prior.technicalFailure,
@@ -1248,7 +1313,7 @@ async function evaluateCompiledShots(
   input: EvaluatePromptQualityInput,
   reviewer: SemanticQualityReviewer | null,
   sources: Array<{ source: Record<string, unknown>; compile: PromptCompileOptions; expectedRequestSha256?: string;
-    allowReviewedTimeline?: boolean; allowReviewedCharacterConstraint?: boolean }>,
+    allowReviewedTimeline?: boolean; allowReviewedCharacterConstraint?: boolean; allowReviewedConsistency?: boolean }>,
   proofPass?: { phase: "capture" | "reuse"; byShot: Map<string, PassedSemanticReviewProof> },
   allowLengthRepair = false,
 ): Promise<{
@@ -1256,7 +1321,7 @@ async function evaluateCompiledShots(
   reports: PromptQualityResult["semanticReports"];
   findings: PromptQualityFinding[];
 }> {
-  const compiled = sources.map(({ source, compile, expectedRequestSha256, allowReviewedTimeline, allowReviewedCharacterConstraint }) => {
+  const compiled = sources.map(({ source, compile, expectedRequestSha256, allowReviewedTimeline, allowReviewedCharacterConstraint, allowReviewedConsistency }) => {
     const shot = source as unknown as PromptCompileShot;
     const result = compilePromptShot(shot, compile);
     const normalizedFields = source.fields && typeof source.fields === "object" && !Array.isArray(source.fields)
@@ -1269,7 +1334,7 @@ async function evaluateCompiledShots(
       executionFindings: [] as SemanticQualityCheck[],
       expectedRequestSha256,
       allowReviewedTimeline,
-      allowReviewedCharacterConstraint,
+      allowReviewedCharacterConstraint, allowReviewedConsistency,
     };
   });
   const reports: PromptQualityResult["semanticReports"] = [];
@@ -1278,7 +1343,7 @@ async function evaluateCompiledShots(
     for (const error of item.compiled.hardErrors) findings.push(hardFinding(error, item.shotId));
     if (item.expectedRequestSha256 !== undefined
       && repairRequestHash(item.compiled.contract, item.allowReviewedTimeline === true,
-        item.allowReviewedCharacterConstraint === true) !== item.expectedRequestSha256) {
+        item.allowReviewedCharacterConstraint === true, item.allowReviewedConsistency === true) !== item.expectedRequestSha256) {
       findings.push(hardFinding({ code: "FINAL_PROMPT_REPAIR_REQUEST_DRIFT", field: null, detail: "缩短提示词时请求参数发生变化" }, item.shotId));
     }
   }
@@ -1293,11 +1358,24 @@ async function evaluateCompiledShots(
       repairClass: repairable ? "semantic" : "deterministic" });
     if (!repairable) deterministicShotIds.add(item.shotId);
   }
+  // Run on the actual compiled fields before and after any scoped repair.
+  // Repetition in a draft, consistency lock or review cannot authorize a trait.
+  const continuity = inspectContinuity(compiled.map(x => x.source), input.upstreamContext?.brief);
+  const adjacentSubjects = (item: (typeof compiled)[number]) => {
+    const i = compiled.indexOf(item);
+    const neighbor = (offset: number) => {
+      const other = compiled[i + offset];
+      if (!other) return null;
+      const fields = other.source.fields;
+      return { shotId: other.shotId, consistency: fields.consistency, action: fields.action, lighting: fields.lighting };
+    };
+    return { previous: neighbor(-1), next: neighbor(1) };
+  };
   const reviewable = compiled.filter(item => !deterministicShotIds.has(item.shotId));
   if (reviewable.length === 0) return { compiled, reports, findings };
   if (!reviewer) {
     for (const item of reviewable) {
-      reports.push({ shotId: item.shotId, checks: [], valid: false, errors: ["SEMANTIC_REVIEWER_UNAVAILABLE"], technicalRetry: 0 });
+      reports.push({ shotId: item.shotId, checks: [], commonSense: [], valid: false, errors: ["SEMANTIC_REVIEWER_UNAVAILABLE"], technicalRetry: 0 });
       findings.push({ code: "SEMANTIC_REVIEWER_UNAVAILABLE", field: null, shotId: item.shotId, detail: "无可用语义评审器", blocking: true, repairClass: "no_repair" });
     }
     return { compiled, reports, findings };
@@ -1313,20 +1391,23 @@ async function evaluateCompiledShots(
       stageRunId: input.stageRunId,
       shot: item.source,
       contract: item.compiled.contract,
-      upstreamContext: input.upstreamContext,
+      upstreamContext: input.upstreamContext?.pipelineKind === "narrative"
+        ? { ...input.upstreamContext, adjacentShots: adjacentSubjects(item) } : input.upstreamContext,
       attempt: 1,
     };
     const dependencies = proofs ? reviewDependencies(input, context.contract) : undefined;
     const prior = proofs?.phase === "reuse" ? proofs.byShot.get(item.shotId) : undefined;
     const reviewed = await reviewWithTechnicalRetry(reviewer, context, proofs?.phase === "capture",
       prior && prior.dependenciesSha256 === dependencies ? prior : undefined);
-    if (proofs?.phase === "capture" && dependencies && reviewed.dispatchProof && reviewed.review?.checks.every((check) => check.pass)) {
+    if (proofs?.phase === "capture" && dependencies && reviewed.dispatchProof && reviewed.review?.checks.every((check) => check.pass)
+      && reviewed.review.commonSense.every(c => c.verdict === "plausible")) {
       proofs.byShot.set(item.shotId, { dependenciesSha256: dependencies, review: structuredClone(reviewed.review),
         technicalRetry: reviewed.retries, technicalFailure: reviewed.technicalFailure, dispatch: reviewed.dispatchProof });
     }
     reports.push({
       shotId: item.shotId,
       checks: reviewed.review?.checks ?? [],
+      commonSense: reviewed.review?.commonSense ?? [],
       valid: Boolean(reviewed.review),
       errors: reviewed.errors,
       technicalRetry: reviewed.retries,
@@ -1350,6 +1431,33 @@ async function evaluateCompiledShots(
     }
     item.executionFindings = approvedExecutionChecks(input.upstreamContext, item.compiled.contract, item.source,
       reviewed.dispatchProof ? reviewed.review.checks : undefined);
+    for (const check of reviewed.review.commonSense) {
+      if (check.verdict === "plausible") continue;
+      item.executionFindings.push({ id: "SQ2_SCENE_PROPS", field: check.field, pass: false,
+        failureCode: check.verdict === "conflict" ? "COMMON_SENSE_CONFLICT" : "COMMON_SENSE_UNCERTAIN",
+        evidence: check.evidence + " · " + check.expectation, repair: check.repair! });
+    }
+    for (const conflict of inspectCinematicConflicts(item.source, item.source.fields)) {
+      const { field, skill_id, reason } = conflict;
+      item.executionFindings.push({
+        id: field === "camera_movement" ? "SQ3_CAMERA_FEASIBLE"
+          : field === "lighting" || field === "composition" ? "SQ4_LIGHT_COLOR" : "SQ1_SUBJECT_ACTION",
+        field, pass: false, failureCode: "PHYSICAL_CINEMATIC_CONFLICT",
+        evidence: skill_id + " · " + reason,
+        repair: "对照本镜已选摄影动作、原始场景和主体修改冲突字段。不可改写原始要求、创造新实体或删除已选指令。不可兼容时退回重新选卡。",
+      });
+    }
+    const claims = materialClaims(item.source.fields, input.upstreamContext?.brief);
+    for (const field of new Set(claims.map(claim => claim.field))) {
+      const relevant = claims.filter(c => c.field === field);
+      item.executionFindings.push({ id: "SQ2_SCENE_PROPS", field, pass: false,
+        failureCode: "PHYSICAL_TRAIT_UNGROUNDED", evidence: relevant.map(c => c.kind + " · " + c.evidence).join("；"),
+        repair: relevant[0]!.reason });
+    }
+    for (const fault of continuity.filter(c => c.shotId === item.shotId)) {
+      item.executionFindings.push({ id: "SQ2_SCENE_PROPS", field: fault.field, pass: false,
+        failureCode: fault.code, evidence: fault.detail, repair: "以原始依据和明确的物体约束为准，纠正冲突处，不改机位、时长与角色身份。" });
+    }
     for (const check of item.executionFindings) if (!findings.some(finding => finding.shotId === item.shotId
       && finding.code === check.failureCode && finding.field === check.field)) {
       findings.push(semanticFinding(item.source, item.compiled.contract, check));
@@ -1520,6 +1628,7 @@ export async function evaluatePromptPackage(value: EvaluatePromptQualityInput): 
         }
         const patched = patchSource(firstShot.source, shotChanges);
         const allowReviewedTimeline = semanticFields.includes("timeline") && shotChanges.some(change => change.field === "timeline");
+        const allowReviewedConsistency = semanticFields.includes("consistency") && shotChanges.some(c => c.field === "consistency");
         const allowReviewedCharacterConstraint = shotEventWitnesses.some(proof => proof.family === "rival-driver")
           && semanticFields.includes("character_constraint") && shotChanges.some(change => change.field === "character_constraint");
         const motionFindings = executionFindings.filter(isApprovedMotionFinding);
@@ -1545,8 +1654,8 @@ export async function evaluatePromptPackage(value: EvaluatePromptQualityInput): 
         }, shotEventWitnesses)) throw new Error("APPROVED_EVENT_WITNESS_REPAIR_DRIFT");
         patchedSources.set(shotId, { source: patched, compile: compileById.get(shotId)!,
           ...(finalPromptLength || reviewedTransition || motionFindings.length || raceFindings.length || shotEventWitnesses.length ? {
-            expectedRequestSha256: repairRequestHash(firstShot.compiled.contract, allowReviewedTimeline, allowReviewedCharacterConstraint),
-            allowReviewedTimeline, allowReviewedCharacterConstraint } : {}) });
+            expectedRequestSha256: repairRequestHash(firstShot.compiled.contract, allowReviewedTimeline, allowReviewedCharacterConstraint, allowReviewedConsistency),
+            allowReviewedTimeline, allowReviewedCharacterConstraint, allowReviewedConsistency } : {}) });
         shotAttempt.changes = shotChanges.map(change => ({ field: change.field, reason: change.reason }));
         shotAttempt.status = "applied";
         changes.push(...shotChanges.map((change) => ({ shotId, ...change })));
@@ -1581,7 +1690,11 @@ export async function evaluatePromptPackage(value: EvaluatePromptQualityInput): 
       finalCompiled = first.compiled.map(item => secondCompiled.get(item.shotId) ?? item);
       finalReports = finalCompiled.flatMap(item => {
         const replacement = secondReports.get(item.shotId);
-        if (replacement) return [replacement];
+        if (replacement) {
+          const initial = first.reports.find(report => report.shotId === item.shotId);
+          return [{ ...replacement, ...(patchedSources.has(item.shotId) && initial
+            ? { initialCommonSense: initial.commonSense } : {}) }];
+        }
         if (patchedSources.has(item.shotId)) return [];
         const prior = first.reports.find(report => report.shotId === item.shotId);
         return prior ? [prior] : [];
@@ -1686,8 +1799,10 @@ export async function evaluatePromptPackage(value: EvaluatePromptQualityInput): 
     shotOutcomes,
     decision,
     g6Eligible: input.mode === "enforce" && finalStatus === "passed"
+      && finalContracts.length > 0 && finalReports.length === finalContracts.length
       && finalContracts.every((contract) => validatePromptContract(contract).valid)
       && finalReports.every((report) => report.valid
+        && report.commonSense.length > 0 && report.commonSense.every(c => c.verdict === "plausible")
         && SEMANTIC_QUALITY_CHECK_IDS.every((id) => report.checks.find((check) => check.id === id)?.pass === true)),
     renderEligible: false,
   };
@@ -1767,6 +1882,22 @@ export function promptQualityAutoChecks(result: PromptQualityResult): AutoApprov
         || "25/30 字段及消费矩阵完整",
       evidenceRef: "prompt-quality/decision",
       ...(result.shotContracts.some((item) => item.hardErrors.length > 0) ? { repairClass: "local_patch" as const } : {}),
+    },
+    ...result.findings.filter(finding => finding.code.startsWith("PHYSICAL_")).map((f, index) => ({
+      id: "prompt-physical-" + index, category: "semantic" as const, status: "failed" as const,
+      detail: [f.shotId, f.field, f.code, f.detail].join(" "), repairClass: "semantic" as const,
+      evidenceRef: "prompt-quality/semantic-quality-report",
+    })),
+    {
+      id: "prompt-common-sense",
+      category: "semantic",
+      status: result.semanticReports.length === result.shotContracts.length && result.semanticReports.length > 0
+        && result.semanticReports.every(r => r.valid && r.commonSense.length && r.commonSense.every(c => c.verdict === "plausible"))
+        && !result.findings.some(f => f.code.startsWith("PHYSICAL_") || f.code.startsWith("COMMON_SENSE_"))
+        ? "passed" : "failed",
+      detail: "常识检查 · " + result.semanticReports.map(r => r.shotId + " " +
+        (r.commonSense.map(c => c.field + "/" + c.verdict).join("、") || "无有效结论")).join(" | "),
+      evidenceRef: "prompt-quality/semantic-quality-report",
     },
     ...SEMANTIC_QUALITY_CHECK_IDS.map((id) => {
       const invalid = result.semanticReports.some((report) => !report.valid || report.checks.find((check) => check.id === id)?.pass !== true);

@@ -32,6 +32,7 @@ import { scopedQuery } from "./video/gen/db.js";
 import { mediaUrl } from "./video/gen/ingest.js";
 import { startThreadScheduler } from "./runtime/scheduler.js";
 import { archiveWorkDir } from "./video/archive-host.js";
+import { renderSigningReadiness } from "./video/render-signing.js";
 import { gatewayAppend } from "@workloom/base/workdata";
 import { registerBundleAskFacts } from "./runtime/ask-facts-loader.js";
 import { registerAskKbSearch } from "@workloom/runtime";
@@ -75,7 +76,7 @@ app.get("/health/product", async (c) => {
     if (typeof manifest?.productId === "string" && manifest.productId.trim()
       && typeof manifest.repository === "string" && manifest.repository.trim()) {
       const studioRoot = await realpath(archiveWorkDir()).catch(() => null);
-      const videoStudio = { deferRender: (process.env.HR_DEFER_RENDER ?? "1") !== "0",
+      const videoStudio = { serviceFilm: 1, renderSigning: renderSigningReadiness(), deferRender: (process.env.HR_DEFER_RENDER ?? "1") !== "0",
         workDirSha256: studioRoot === null ? null : createHash("sha256").update(studioRoot).digest("hex") };
       let videoPolicy;
       try { videoPolicy = effectiveVideoPolicy(process.env); }

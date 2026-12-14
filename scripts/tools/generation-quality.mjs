@@ -5,6 +5,9 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+import { assignedProcessor, cutPairs, processingLedger, writeCutReview } from './lib/film-evidence.mjs';
+import { filmClock, assertFilmClock, checkSourceClock } from '../../bundles/ai-video/connectors/post-bridge/film-clock.mjs';
 import { POST_QUALITY_STAGES, inspectPostQuality, assertPostQuality, writePostQuality, writeProcessingProof, verifyProcessingProof } from '../../bundles/ai-video/connectors/post-bridge/quality-gate.mjs';
 import { probeMedia } from '../../bundles/ai-video/connectors/subtitle-bridge/measure.mjs';
 import { escapePersistentSubtitleText, parseAssEvents } from '../../bundles/ai-video/connectors/subtitle-bridge/core.mjs';
@@ -100,7 +103,7 @@ export function createGenerationQuality({ root, bins, enabled = true } = {}) {
     if (!POST_QUALITY_STAGES.includes(stage) || typeof id !== 'string' || !id || !Array.isArray(files) || files.length < 1)
       throw new GenerationQualityError('调用前加工步骤、ID或输入缺失');
     const rows = [...new Set(files.map(file => path.resolve(file)))].map(file => snapshot(file));
-    const token = { token: randomUUID(), stage, id, inputs: rows, parameters: serial(parameters), startedAt: new Date().toISOString() };
+    const token = { token: randomUUID(), stage, id, assignment: assignedProcessor(stage), inputs: rows, parameters: serial(parameters), startedAt: new Date().toISOString() };
     active.set(token.token, token);
     return token;
   };
@@ -122,7 +125,7 @@ export function createGenerationQuality({ root, bins, enabled = true } = {}) {
       return { path: row.path, sha256: row.sha256, media: mediaType(file), sourcePath: path.resolve(file) };
     });
     const merged = { ...token.parameters, ...serial(parameters) };
-    const evidence = { ...serial(execution), exitCode: 0, beginToken: token.token, startedAt: token.startedAt,
+    const evidence = { ...serial(execution), assignment: token.assignment, exitCode: 0, beginToken: token.token, startedAt: token.startedAt,
       completedAt: new Date().toISOString(), actualSourceRechecks: token.inputs.map(row => ({ sha256: row.sha256, unchanged: true })) };
     if (token.stage === 'color') evidence.outputSha256 = actual[0].sha256;
     active.delete(token.token);
@@ -228,15 +231,23 @@ export function createGenerationQuality({ root, bins, enabled = true } = {}) {
     return { ...options, id, path: path.relative(base, real), sha256: generationFileSha256(real), media,
       ...(facts ? { resolution: options.resolution ?? [facts.width, facts.height], ...(media === 'video' ? { fps: options.fps ?? facts.fps, durationSeconds: options.durationSeconds ?? facts.videoDuration, requireAudio: options.requireAudio ?? facts.hasAudio } : {}) } : {}) };
   };
-  const inspect = async ({ phase, artifacts, requirements, resolution, sourceResolution, variantIds = [], scope = 'delivery',
+  const inspect = async ({ phase, artifacts, requirements, resolution, sourceResolution, variantIds = [], scope = 'delivery', frameContract = null, reviewCuts = false,
     allowDownscale = false, allowReframe = false, reframeReason = null, audioQuality = null, requiredOutputIds = [], minimumVariantCount = 2 } = {}) => {
     for (const source of sourceBindings.values()) if (generationFileSha256(source.origin) !== source.sha256) throw new GenerationQualityError(`原片在加工后发生变化：${source.origin}`);
     if (active.size) throw new GenerationQualityError('仍有未完成的加工调用，不能验收');
     const proofs = await flush();
     const manifest = { schemaVersion: GENERATION_QUALITY_SCHEMA, phase, scope, resolution, sourceResolution, variantIds,
+      ...(frameContract ? { frameContract: serial(frameContract) } : {}),
       allowDownscale, allowReframe, reframeReason, audioQuality: audioQuality ?? { mode: 'report', targetLufs: -14, toleranceLu: 1, maxTruePeakDbtp: -1 },
       artifacts: await Promise.all(artifacts.map(row => artifact(row.id, row.path, { ...row, ...(['video', 'image'].includes(row.media ?? mediaType(row.path)) && row.role !== 'cover' ? { resolution } : {}) }))),
       requiredOutputIds, minimumVariantCount, requirements: serial(requirements), processing: proofs, sources: [...sourceBindings.values()] };
+    manifest.processingLedger = processingLedger(proofs.map(proof => ({
+      proof, document: JSON.parse(readFileSync(exactFile(base, proof.path), 'utf8')),
+    })));
+    if (frameContract && reviewCuts && ['master-release','delivery'].includes(phase)) {
+      manifest.reviewCuts = true;
+      manifest.continuity = writeCutReview(base, manifest, bins?.ffmpeg ?? 'ffmpeg');
+    }
     const report = await inspectGenerationManifest({ root: base, manifest: { generationQuality: manifest }, bins, phase });
     const qualityFile = await writePostQuality(base, report);
     assertPostQuality(report);
@@ -255,6 +266,41 @@ export function listGenerationQualityFiles(root) {
   visit(folder); return result.sort();
 }
 
+/** Compare the frozen shot clock with the original CLI request, before/after
+ * hashes, every normalised shot, every cut and the separately decoded master.
+ * The proof contains snapshots, so release checks never reopen mutable inputs.
+ */
+function verifyCompositionClock(document, required) {
+  const args = document.parameters.request.argv;
+  const receipt = document.execution.compositionReceipt;
+  const durations = cliFlag(args, '--shot-seconds').split(',').map(Number);
+  const fps = Number(cliFlag(args, '--fps') ?? 30);
+  const clock = filmClock(durations, fps, {
+    overlapSeconds: cliFlag(args, '--transition') ? Number(cliFlag(args, '--transition-duration') ?? 0) : 0,
+    enteringShots: cliFlag(args, '--transition-at')?.split(',').map(Number) ?? [],
+  });
+  if (!isDeepStrictEqual(required, clock) || !isDeepStrictEqual(receipt.frameContract, clock)
+    || document.outputs[0].sha256 !== receipt.outputSha256 || clock.shots.length !== receipt.shotCount
+    || receipt.measuredShots?.length !== clock.shots.length || receipt.inputBindings?.length !== clock.shots.length
+    || !isDeepStrictEqual(receipt.cuts, document.execution.cuts)) throw new Error('FILM_COMPOSITION_CONTRACT_MISMATCH');
+  const locks = cliFlag(args, '--lock-trim')?.split(',').map(Number) ?? [];
+  for (const [index, shot] of clock.shots.entries()) {
+    const measured = receipt.measuredShots[index];
+    const original = receipt.inputBindings[index];
+    const cut = receipt.cuts[index - 1];
+    const trim = checkSourceClock(measured.source, shot, fps, index + 1, {
+      requireAudio: args.includes('--native-audio'), lockTrim: locks.includes(index + 1),
+    });
+    if (!document.inputs.some(row => row.sha256 === original.sha256) || original.sha256 !== measured.sha256
+      || original.path !== measured.path || trim.trimmedFrames !== measured.trimmedFrames
+      || trim.availableFrames !== measured.availableFrames || receipt.timelineSeconds[index] !== shot.frames / fps
+      || (index && (cut.enteringShot !== index + 1 || Math.round(cut.at * fps) !== shot.startFrame
+        || Math.round(cut.duration * fps) !== shot.overlapFrames))) throw new Error('FILM_COMPOSITION_SHOT_MISMATCH');
+    assertFilmClock(measured.normalized, shot.frames, fps);
+  }
+  return assertFilmClock(receipt.outputClock, clock.programmeFrames, fps);
+}
+
 /** Stable external read-only interface. Recompute from current files, never reuse a passed boolean. */
 export async function inspectGenerationManifest({ root, manifest, bins, phase = 'delivery' } = {}) {
   const base = realpathSync(path.resolve(root)), contract = manifest?.generationQuality;
@@ -268,6 +314,16 @@ export async function inspectGenerationManifest({ root, manifest, bins, phase = 
     if (!POST_QUALITY_STAGES.includes(proof?.stage)) { extra.push({ kind: `proof:${index}:stage`, hard: true, ok: false }); continue; }
     const id = `proof:${index}`, file = exactFile(base, proof.path), document = JSON.parse(readFileSync(file, 'utf8'));
     documents.push({ proof, document, assetId: id });
+    const timed = proof.stage === 'transitions' && (contract.frameContract || document.execution?.compositionReceipt?.frameContract
+      || document.parameters?.request?.argv?.includes('--shot-seconds'));
+    if (timed) {
+      try {
+        const detail = verifyCompositionClock(document, contract.frameContract);
+        extra.push({ kind: `proof:${index}:frame-contract`, hard: true, ok: true, detail });
+      } catch (error) {
+        extra.push({ kind: `proof:${index}:frame-contract`, hard: true, ok: false, detail: errorMessage(error) });
+      }
+    }
     assets.push({ id, path: proof.path, sha256: proof.sha256, media: 'json' }); groups[proof.stage].push(id);
     const outputIds = [];
     for (const [outputIndex, output] of (proof.outputs ?? []).entries()) {
@@ -275,12 +331,37 @@ export async function inspectGenerationManifest({ root, manifest, bins, phase = 
       const outputFile = exactFile(base, output.path), media = output.media ?? mediaType(output.path);
       const facts = ['video', 'image'].includes(media) ? await probeMedia(outputFile, { bins }) : null;
       assets.push({ id: outputId, path: output.path, sha256: output.sha256, media,
+        ...(timed && media === 'video' ? { expectedFrames: contract.frameContract?.programmeFrames,
+          fps: contract.frameContract?.fps, requireAudio: true } : {}),
         ...(facts ? { resolution: [facts.width, facts.height], ...(media === 'video' ? { durationSeconds: facts.videoDuration } : {}) } : {}) });
       outputIds.push(outputId);
     }
     bindings[proof.stage][id] = outputIds;
     extra.push({ kind: `proof:${index}:descriptor`, hard: true, ok: document.id === proof.id && document.stage === proof.stage
       && JSON.stringify(document.outputs) === JSON.stringify((proof.outputs ?? []).map(({ media, sourcePath, ...row }) => row)) });
+  }
+  if (contract.processingLedger || documents.some(row => row.document.execution?.assignment)) {
+    try {
+      const expected = processingLedger(documents);
+      extra.push({ kind: 'processor-execution-ledger', hard: true, ok: isDeepStrictEqual(contract.processingLedger, expected) });
+    } catch (error) {
+      extra.push({ kind: 'processor-execution-ledger', hard: true, ok: false, detail: errorMessage(error) });
+    }
+  }
+  if (contract.continuity || contract.reviewCuts === true) {
+    try {
+      const review = contract.continuity, expected = cutPairs(contract);
+      const master = contract.artifacts.find(row => row.id === 'master');
+      const ok = review.videoSha256 === master.sha256 && review.role === 'continuity-reviewer'
+        && review.mode === 'paired-frames' && review.visualReview === (expected.length ? 'unverified' : 'not_applicable')
+        && review.sheets.length === Math.ceil(expected.length / 8)
+        && review.sheets.every((sheet, i) => sheet.path === 'quality/continuity/' + master.sha256 + '-' + (i + 1) + '.png'
+          && generationFileSha256(exactFile(base, sheet.path)) === sheet.sha256
+          && isDeepStrictEqual(sheet.pairs, expected.slice(i * 8, i * 8 + 8)));
+      extra.push({ kind: 'master-cut-pairs', hard: true, ok });
+    } catch (error) {
+      extra.push({ kind: 'master-cut-pairs', hard: true, ok: false, detail: errorMessage(error) });
+    }
   }
   const duplicate = new Set();
   for (const artifact of contract.artifacts) {
@@ -350,6 +431,17 @@ export async function inspectGenerationManifest({ root, manifest, bins, phase = 
     const consumed = documents.filter(({ proof }) => steps.has(proof.id));
     for (const stage of artifact.requiredStages ?? []) extra.push({ kind: `chain:${artifact.id}:${stage}`, hard: true,
       ok: consumed.some(({ proof }) => proof.stage === stage), detail: '该文件自己的实际加工链包含请求步骤' });
+    if (contract.frameContract) {
+      const intro = consumed.filter(({ proof }) => proof.id === 'cover-intro' && proof.stage === 'cover');
+      const added = intro.length && intro[0].document.execution?.mode === 'prepend'
+        ? intro[0].document.execution.coverFrames : 0;
+      const expected = contract.frameContract.programmeFrames + added;
+      extra.push({ kind: `chain:${artifact.id}:frame-contract`, hard: true,
+        ok: intro.length <= 1 && Number.isSafeInteger(added) && added >= 0 && artifact.expectedFrames === expected
+          && artifact.fps === contract.frameContract.fps && artifact.requireAudio === true
+          && consumed.some(({ proof }) => proof.stage === 'transitions'),
+        detail: { expectedFrames: expected, introFrames: added, fps: contract.frameContract.fps } });
+    }
     const colorCalls = consumed.filter(({ proof }) => proof.stage === 'color');
     if (artifact.expectedColorCount !== undefined) extra.push({ kind: `chain:${artifact.id}:color-count`, hard: true,
       ok: Number.isInteger(artifact.expectedColorCount) && artifact.expectedColorCount >= 0 && colorCalls.length === artifact.expectedColorCount });

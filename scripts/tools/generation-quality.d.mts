@@ -18,6 +18,7 @@ export interface GenerationToken { token: string; stage: string; id: string; [ke
 export interface GenerationOutput { path: string; sha256?: string; media?: string; [key: string]: unknown }
 export interface GenerationProof { path: string; sha256: string; stage: string; id: string; outputs: GenerationOutput[] }
 export interface GenerationInspection {
+  frameContract?: object | null; reviewCuts?: boolean;
   phase: string; scope?: 'master' | 'delivery'; artifacts: Array<Record<string, unknown>>;
   requirements: Array<Record<string, unknown>>; resolution: [number, number]; sourceResolution: [number, number];
   variantIds?: string[]; requiredOutputIds?: string[]; minimumVariantCount?: number;

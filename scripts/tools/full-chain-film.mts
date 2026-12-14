@@ -17,16 +17,19 @@
  *     [--subtitle-persistent-text "持续文字"] # 须 --no-title-card；可与静音封面片头共存；完整ASS保留此层 \
  *     [--subtitle-persistent-anchor bottom-center] # 竖幅无对白和弹幕时可启用底部持续层 \
  *     [--subtitle-persistent-style-json '{"outlinePx":2,"sideMarginPx":65}'] # 顶部持续层的描边和侧边距 \
+ *     [--review-cuts] # 将切点前后的成对画面附在验片资料中，不做审美评分
+ *     [--poem-track <cues.json>]  # 无对白诗文时间轨，[{start,end,text}]，以正片秒数计\
  *     [--danmaku <items.json> | --auto-danmaku | --no-danmaku] \
  *     [--aspect 9:16|16:9|1:1|4:5] [--resolution 720p|1080p|2160p] [--quality hd|uhd] \
  *     [--assembly-mode post-only --assembly-reason "<理由>" --stages compose,master --resolution 480p] # 仅限原生 480p 本地后期
+ *     [--service-receipt <签名回执>] # 核对冻结稿、视频源文件与原服务任务，仅限本地后期
  *     [--enhance-kind live-action|animation] [--enhance-engine-dir <本地引擎目录>] \
  *     [--fps 30] [--frame-interp auto|fps|blend|motion] [--max-attempts 2] \
  *     [--keys-file ~/.workloom/live.env] [--brief <brief.json>] [--no-resume] [--dry-run]
  *
  * 封面平台化与知识库（2026-09-27）：
  *   [--cover-platform douyin|kuaishou|xiaohongshu|wechat-channels|bilibili|tiktok|youtube|instagram-reels]
- *                                 # 缺省沿用 --platform（历史默认"抖音/快手"→抖音口径，回归基线）
+ *                                 # 缺省沿用项目平台，无平台时按画幅选用技术规格
  *   [--theme 知识科普|美食|旅行风光|…]   # 缺省从片名 + brief.goal 启发式匹配（匹配不到不注入）
  *   [--account chen-zhuo]           # 账号视觉锤档案（bundles/ai-video/library/account-profiles/<id>.yml）
  *   [--no-cover-kb]                 # 关闭封面知识库注入（退化为平台化之前的设计提示词）
@@ -96,7 +99,7 @@ import {
   restoreTimelineField,
   environmentDefects, expandShotWithBible, summarizeDefects, validateSceneBible, spaceSummary,
   applyScenePolicy, auditScenePolicy, loadScenePolicies, selectScenePolicy, PRODUCER_RUBRICS,
-  openingHookChecks, summarizeHookChecks, validateHookCard, defaultHookSfx, hookWindowFor, HOOK_TYPE_LABELS, HOOK_WINDOW_SEC,
+  visualOpeningHook, openingHookChecks, summarizeHookChecks, validateHookCard, defaultHookSfx, hookWindowFor, HOOK_TYPE_LABELS, HOOK_WINDOW_SEC,
   checkSpeechFit, speechRateProfile,
   deviceDefects, summarizeDeviceDefects, DEVICE_POLICY_VERSION, DEVICE_POLICY_VERIFIED_AT, allowedModelSummary,
   planMicromotion, MICROMOTION_MARKER, MICROMOTION_POLICY_VERSION,
@@ -124,6 +127,8 @@ import {
 import { REALISM_CLAUSE, REALISM_NEGATIVE_TERMS } from "../../packages/video-studio/src/shot-spec.js";
 import { resolveFilmSpeechLanguage, dialogueLines, speechLanguageClause, exactDialogueClause, noSpeechClause, speechNegativeTerms } from "../../packages/video-studio/src/dialogue-contract.js";
 import { reviewPlausibility, applyPromptPatches, PLAUSIBILITY_POLICY_VERSION } from "../../packages/video-studio/src/plausibility-review.js";
+import { verifyServiceSources } from "./lib/service-film-receipt.mts";
+import { filmClock, assertFilmClock, readFilmClock, type FilmClock } from "../../bundles/ai-video/connectors/post-bridge/film-clock.mjs";
 import { createGenerationQuality } from "./generation-quality.mjs";
 import { publishUhdDelivery, sha256UhdAsset } from "../../packages/video-studio/src/uhd-delivery.js";
 import { FullChainFilmWorker } from "../../packages/video-studio/src/film-worker-runtime.js";
@@ -345,7 +350,7 @@ const COVER_LOWER_BAND_TEXT = COVER_HERO === "person-solo";
 /**
  * 封面平台（2026-09-27 平台化）：
  *   `--cover-platform` 显式指定封面平台（`douyin|kuaishou|xiaohongshu|wechat-channels|bilibili|tiktok|youtube|instagram-reels`，
- *   也接受"抖音/小红书"这类中文别名）；缺省沿用 `--platform`（历史默认值"抖音/快手"→抖音口径）。
+ *   也接受"抖音/小红书"这类中文别名）；缺省沿用项目平台，无平台时按画幅选用技术规格。
  *   平台规格（画幅/画布/安全区/标题带/字数上限）来自 `packages/video-studio/src/cover-platforms.ts`——
  *   封面侧唯一事实源；**抖音默认路径与平台化之前逐像素一致**（有单测锁死）。
  */
@@ -648,6 +653,64 @@ const CLI_ALLOWED_ROOTS = [REPO_ROOT, WORK_DIR, OUT_DIR, tmpdir()].join(":");
 const BGM_LIBRARY_ROOTS = [join(homedir(), ".workloom-bgm"), join(homedir(), "Downloads"), join(homedir(), "Music")]
   .filter((dir) => existsSync(dir));
 const BGM_ALLOWED_ROOTS = [CLI_ALLOWED_ROOTS, ...BGM_LIBRARY_ROOTS].join(":");
+// 先验证实际参与混音的同一条路径与字节，不开放兄弟项目或把任意输入目录加入白名单。
+const chosenTrack = STAGES.has("bgm") ? arg("--bgm-track", "").trim() : "";
+let trackPath = "", trackBpm: number | null = null, trackSha256: string | null = null;
+if (STAGES.has("bgm") && flag("--bgm-track")) {
+  if (!chosenTrack || chosenTrack.startsWith("--")) throw new Error("BGM_TRACK_REQUIRED");
+  const core = await import(join(REPO_ROOT, "bundles/ai-video/connectors/bgm-bridge/core.mjs"));
+  const roots = core.allowedRoots({ WORKLOOM_BGM_ALLOWED_ROOTS: BGM_ALLOWED_ROOTS });
+  let candidate = chosenTrack;
+  if (!existsSync(candidate) && !candidate.includes("/") && !candidate.includes("\\")) {
+    const { track } = core.findTracks({ trackId: chosenTrack, commercialUse: true });
+    if (!track?.path) throw new Error(`BGM_TRACK_NOT_FOUND: ${chosenTrack}`);
+    candidate = track.path;
+    trackBpm = Number.isFinite(track.bpm) ? Number(track.bpm) : null;
+  }
+  try {
+    trackPath = core.assertPathAllowed(candidate, roots, "bgmPath");
+  } catch (error) {
+    throw new Error(`BGM_PATH_NOT_ALLOWED: ${error instanceof Error ? error.message : String(error)}。请使用当前作业内素材或已授权曲库。`);
+  }
+  if (!existsSync(trackPath) || !statSync(trackPath).isFile()) throw new Error(`BGM_TRACK_NOT_FOUND: ${candidate}`);
+  accessSync(trackPath, fsConstants.R_OK);
+  const checkedTrack = probe(trackPath);
+  if (!checkedTrack.hasAudio || !(Number(checkedTrack.duration) > 0)) throw new Error("BGM_TRACK_NO_AUDIO");
+  trackSha256 = sha256FileSync(trackPath);
+}
+
+type PoemCue = { start: number; end: number; text: string };
+function readPoemTrack(): { path: string; sha256: string; cues: PoemCue[] } | null {
+  const args = process.argv.filter(value => value === "--poem-track" || value.startsWith("--poem-track="));
+  if (!args.length) return null;
+  const request = arg("--poem-track");
+  if (args.length !== 1 || !request || request.startsWith("--")) throw new Error("POEM_TRACK_PATH_REQUIRED");
+  if (!STAGES.has("subtitle") || DANMAKU_ENABLED || PERSISTENT_SUBTITLE_TEXT || flag("--opening-title")
+    || sourceDocument.shots?.some(shot => dialogueText(shot as ShotCard).trim())) {
+    throw new Error("POEM_TRACK_CONFLICT: 诗文轨使用独立 subtitle 层，不与对白、持续文字、片头标题或弹幕并用");
+  }
+  const path = abs(request);
+  if (!existsSync(path) || !statSync(path).isFile()) throw new Error("POEM_TRACK_NOT_FOUND");
+  const bytes = readFileSync(path);
+  let entries: unknown;
+  try { entries = JSON.parse(bytes.toString("utf8")); }
+  catch (error) { throw new Error(`POEM_TRACK_INVALID_JSON: ${error instanceof Error ? error.message : String(error)}`); }
+  if (!Array.isArray(entries) || !entries.length) throw new Error("POEM_TRACK_EMPTY");
+  let endOfPrevious = 0;
+  const cues = entries.map((entry, i) => {
+    const { start, end, text } = entry ?? {};
+    const precise = (t: number) => Number.isFinite(t) && Math.abs(Math.round(t * 100) - t * 100) < 1e-7;
+    if (!precise(start) || !precise(end) || start < endOfPrevious || end <= start) {
+      throw new Error(`POEM_TRACK_TIMING: 第 ${i + 1} 条需按时间顺序、区间不重叠且精确到 0.01 秒`);
+    }
+    if (typeof text !== "string" || !/[\p{L}\p{N}]/u.test(text) || [...text.trim()].length > 18
+      || /[{}<>\\\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(text)) throw new Error(`POEM_TRACK_TEXT: 第 ${i + 1} 条须为 1–18 字单行纯文本`);
+    endOfPrevious = end;
+    return { start, end, text: text.trim() };
+  });
+  return { path, sha256: createHash("sha256").update(bytes).digest("hex"), cues };
+}
+const poemTrack = readPoemTrack();
 for (const dir of [LOG_DIR, PLATE_DIR, CLIP_DIR, POST_DIR, PROMPT_DIR, OUT_DIR]) mkdirSync(dir, { recursive: true });
 
 /** Current invocation evidence; local post work can be repeated without new provider calls. */
@@ -724,13 +787,19 @@ function generationArtifacts(scope: "master" | "delivery", masterFile: string,
   for (const [index, file] of files.filter(file => /\.(srt|ass|vtt)$/i.test(file)).entries()) artifacts.push({ id: `subtitle:${index}`, path: file, media: "subtitle", durationSeconds: expectedMasterSeconds });
   const intro = join(OUT_DIR, `${PROJECT}-with-cover.mp4`);
   if (existsSync(intro) && stageApproved("cover-intro")) artifacts.push({ id: "cover-intro", path: intro, media: "video", role: "cover-intro", requiredStages: ["transitions", "cover"] });
+  if (authoredClock) {
+    for (const asset of artifacts) if (asset.media === "video") {
+      const expectedFrames = asset.role === "variant" ? authoredClock.programmeFrames : expectedMasterFrames;
+      Object.assign(asset, { expectedFrames, fps: FPS, durationSeconds: expectedFrames / FPS, requireAudio: true });
+    }
+  }
   return artifacts;
 }
 async function inspectCurrentGeneration(phase: string, scope: "master" | "delivery", masterFile: string,
   variants: Parameters<typeof generationArtifacts>[2] = [], sidecars: string[] = []) {
   if (!generationNativeResolution) throw new Error("GENERATION_NATIVE_SOURCES_UNVERIFIED");
   const artifacts = generationArtifacts(scope, masterFile, variants, sidecars);
-  return generationQuality.inspect({ phase, scope, artifacts, requirements: generationRequirements(variants.length > 0, variants.some(variant => variant.gradeProfile !== null)),
+  return generationQuality.inspect({ phase, scope, artifacts, reviewCuts: flag("--review-cuts"), frameContract: authoredClock, requirements: generationRequirements(variants.length > 0, variants.some(variant => variant.gradeProfile !== null)),
     resolution: [OUTPUT_SIZE.width, OUTPUT_SIZE.height], sourceResolution: generationNativeResolution,
     variantIds: variants.map(row => row.id), requiredOutputIds: artifacts.map(row => row.id), minimumVariantCount: variants.length === 1 ? 1 : 2,
     allowDownscale: flag("--allow-downscale"), allowReframe: flag("--allow-reframe"), reframeReason: arg("--reframe-reason", "") || null });
@@ -846,6 +915,14 @@ const routeBrief: unknown = BRIEF_FILE && existsSync(abs(BRIEF_FILE))
     }
   })()
   : undefined;
+const sourceMetadata = sourceDocument.metadata && typeof sourceDocument.metadata === "object" && !Array.isArray(sourceDocument.metadata)
+  ? sourceDocument.metadata as Record<string, unknown>
+  : {};
+const frozenBrief = sourceMetadata.brief as { platform?: unknown; title?: unknown; goal?: unknown; productionRequirements?: Record<string, unknown> } | undefined;
+// 同一平台决策贯穿门禁、谱系、字幕、配乐和交付。封面画布的技术别名不得回写到项目。
+const PLATFORM = [arg("--platform"), frozenBrief?.platform, sourceDocument.platform,
+  (routeBrief as { platform?: unknown } | undefined)?.platform]
+  .find((value): value is string => typeof value === "string" && value.trim() !== "" && !value.startsWith("--"))?.trim() ?? "通用";
 const routeRecord: unknown = ROUTE_FILE
   ? (() => {
     if (!existsSync(abs(ROUTE_FILE))) {
@@ -965,11 +1042,11 @@ function lineageRecipe(stage: string): Record<string, unknown> {
   const prefixes = stage === "color" ? ["--color-"] : stage === "bgm" ? ["--bgm-"]
     : stage === "voice" ? ["--narration-", "--speech-"] : (stage === "cover" || stage === "cover-intro") ? ["--cover-", "--theme", "--account", "--no-cover-", "--no-open-with-cover"]
     : stage === "compose" ? ["--xfade", "--cut-transition", "--order-policy", "--compose-order", "--reuse-plan"]
-    : stage === "subtitle" || stage === "mux" ? ["--subtitle-", "--opening-title", "--no-title-card"]
+    : stage === "subtitle" || stage === "mux" ? ["--subtitle-", "--poem-track", "--opening-title", "--no-title-card"]
     : stage === "danmaku" ? ["--danmaku", "--no-danmaku"] : [];
   const args = process.argv.slice(2), options: Record<string, string | boolean> = {};
   for (let i = 0; i < args.length; i++) if (prefixes.some((prefix) => args[i]!.startsWith(prefix))) options[args[i]!] = args[i + 1] && !args[i + 1]!.startsWith("--") ? args[i + 1]! : true;
-  return { component: lineageComponentHash, colorPolicyVersion: AI_COLOR_POLICY_VERSION, colorMode: COLOR_MODE, variants: AI_VARIANTS, stage, platform: arg("--platform", "抖音/快手"), subtitleMode: SUBTITLE_MODE, options,
+  return { component: lineageComponentHash, colorPolicyVersion: AI_COLOR_POLICY_VERSION, colorMode: COLOR_MODE, variants: AI_VARIANTS, stage, platform: PLATFORM, subtitleMode: SUBTITLE_MODE, options,
     ...(uhdDeliveryStage(stage) ? { quality: QUALITY, shotlistSha256: sourceFileHash } : {}) };
 }
 function lineageRecords(rows: StageRecord[], stage: string): StageRecord[] {
@@ -1022,9 +1099,20 @@ function record(rec: Omit<StageRecord, "at">): StageRecord {
 }
 
 /** Keep old quality opinions intact and append the provider-success decision for the current bytes. */
+const serviceSources = flag("--service-receipt")
+  ? verifyServiceSources({ path: abs(arg("--service-receipt")), postOnly: POST_ONLY_ASSEMBLY && !WORKER_RUNTIME,
+      projectId: PROJECT, shotlist: sourceDocument, shotlistSha256: sourceFileHash, clipDir: CLIP_DIR })
+  : null;
 const renderedSources = new Map<string, RenderedShotAcceptance>();
 function renderedScope(shotId: string) { return { projectId: PROJECT, shotId, sourceHash: sourceHashFor(shotId, "shot") }; }
 function hasRenderedSource(shotId: string): boolean {
+  if (serviceSources) {
+    const service = serviceSources.shots.get(shotId);
+    if (!service || fingerprintArtifact(join(CLIP_DIR, shotId + ".mp4")).sha256 !== service.sha256) {
+      throw new Error("SERVICE_SOURCE_CHANGED: " + shotId);
+    }
+    return true;
+  }
   const receipt = renderedSources.get(shotId);
   if (!receipt) return false;
   const current = fingerprintArtifact(receipt.artifact.path);
@@ -1054,7 +1142,7 @@ function recordRenderedSource(shotId: string, file: string, receipt: RenderedSho
   if (!row.ok) throw new Error(`RENDERED_SOURCE_RECEIPT_FAILED: ${shotId}: ${row.lineage?.errors.join(";")}`);
   renderedSources.set(shotId, receipt);
 }
-if (!DRY_RUN) for (const shot of sourceDocument.shots!) {
+if (!DRY_RUN && !serviceSources) for (const shot of sourceDocument.shots!) {
   const shotId = String(shot.shotId);
   if (ONLY.length && !ONLY.includes(shotId)) continue;
   const canonical = join(CLIP_DIR, `${shotId}.mp4`);
@@ -1386,7 +1474,11 @@ function probe(file: string): Record<string, unknown> {
     return { error: err instanceof Error ? err.message.slice(0, 200) : String(err) };
   }
 }
-function runCli(cli: string, args: string[]): { ok: boolean; out: string; reportFile?: string } {
+type CliFailure = {
+  status: number | null; signal: string | null; error: string;
+  subprocess?: { label: string; status: number | null; signal: string | null; timedOut: boolean };
+};
+function runCli(cli: string, args: string[]): { ok: boolean; out: string; reportFile?: string; failure?: CliFailure } {
   let qualityToken: ReturnType<typeof generationQuality.beginCli> = null;
   let actualReportFile: string | null = null;
   try {
@@ -1454,8 +1546,23 @@ function runCli(cli: string, args: string[]): { ok: boolean; out: string; report
     return { ok: true, out, ...(actualReportFile ? { reportFile: actualReportFile } : {}) };
   } catch (err) {
     generationQuality.abort(qualityToken);
-    const e = err as { stdout?: string; stderr?: string; message?: string };
-    return { ok: false, out: `${e.stdout ?? ""}\n${e.stderr ?? e.message ?? ""}`.slice(-1500) };
+    const e = err as { stdout?: string; stderr?: string; message?: string; status?: number | null; signal?: string | null };
+    const detail = String(e.stderr || e.message || "CLI_FAILURE").trim();
+    const failure: CliFailure = { status: e.status ?? null, signal: e.signal ?? null, error: detail.slice(-1200) };
+    const last = detail.split("\n").at(-1);
+    if (last?.startsWith("{")) {
+      try {
+        const parsed = JSON.parse(last);
+        if (parsed.ok === false && typeof parsed.message === "string") {
+          failure.error = parsed.message.slice(-1200);
+          if (parsed.subprocess?.label) failure.subprocess = parsed.subprocess;
+        }
+      } catch (parseError) {
+        // Preserve unstructured stderr even if the tool died while writing its JSON receipt.
+        failure.error = `${parseError instanceof Error ? parseError.name : "CLI_PARSE_ERROR"} ${failure.error}`;
+      }
+    }
+    return { ok: false, out: `${e.stdout ?? ""}\n${detail}`.slice(-1500), failure };
   }
 }
 const SUBTITLE_CLI = join(REPO_ROOT, "bundles/ai-video/connectors/subtitle-bridge/cli.mjs");
@@ -1524,10 +1631,6 @@ const policyBrief: Record<string, unknown> | null = BRIEF_FILE ? (() => {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`--brief 必须是 JSON 对象：${file}`);
   return value as Record<string, unknown>;
 })() : null;
-const sourceMetadata = sourceDocument.metadata && typeof sourceDocument.metadata === "object" && !Array.isArray(sourceDocument.metadata)
-  ? sourceDocument.metadata as Record<string, unknown>
-  : {};
-const frozenBrief = sourceMetadata.brief as { productionRequirements?: Record<string, unknown> } | undefined;
 const coverRequest = frozenBrief?.productionRequirements ?? {};
 // The absence of a stage or a CLI flag is not evidence of a customer opt-out.
 const coverProfile = {
@@ -1759,8 +1862,10 @@ if (envAuditInScope && envHardTotal > 0 && !envAccepted) {
  *   ③ **钩子音效**：在 sfx 阶段把 0–0.6s 的钩子音铺上（短平台默认 impact，长视频默认 whoosh）。
  * 短平台缺钩子卡 = 硬失败（前 3 秒不许靠运气）；其余平台缺钩子卡 = 软提示。
  */
-const PLATFORM = arg("--platform", "抖音/快手");
-const hookCard: HookCard | null = shotlist.hook ?? null;
+const filmIntentText = [shotlist.title, shotlist.videoType, shotlist.logline, frozenBrief?.title, frozenBrief?.goal,
+  sourceMetadata.customerOriginalIntent, policyBrief?.title, policyBrief?.goal, COVER_THEME_ARG, poemTrack ? "诗文" : ""]
+  .filter(value => typeof value === "string").join(" ");
+const hookCard: HookCard | null = shotlist.hook ?? visualOpeningHook(shotlist.shots, filmIntentText);
 /**
  * 钩子判据必须看**整片**镜头卡，而不是 `--only` 过滤后的子集（2026-09-27 真机 v2 发现）：
  * 单镜补渲（`--stages plates --only CF-05`）时，兑现镜 CF-03 不在子集里 → 误报"兑现镜不存在"，
@@ -1772,7 +1877,7 @@ const hookSummary = summarizeHookChecks(hookChecks);
  * 钩子音效三条开关口径：显式关（`--no-hook-sfx`）> 显式开（`--hook-sfx`）> 有钩子卡即开。
  * 音色与落点：钩子卡声明优先，否则按平台给安全默认（`defaultHookSfx`）。
  */
-const hookSfxEnabled = flag("--no-hook-sfx") ? false : (flag("--hook-sfx") || Boolean(hookCard));
+const hookSfxEnabled = flag("--no-hook-sfx") ? false : (flag("--hook-sfx") || Boolean(hookCard && (hookCard.sfx || hookCard.type !== "visual-reveal")));
 const hookSfxSpec = hookCard?.sfx ?? defaultHookSfx(PLATFORM);
 log(`开场钩子：${hookCard ? `${hookCard.type}（${HOOK_TYPE_LABELS[hookCard.type] ?? "未知类型"}）· 兑现镜 ${hookCard.payoffShotId}` : "未登记钩子卡"}`);
 log(`  窗口：前 ${hookWindowFor(PLATFORM)}s｜判据：硬失败 ${hookSummary.hard} · 软提示 ${hookSummary.soft}｜钩子音：${hookSfxEnabled ? `${hookSfxSpec.kind}@${hookSfxSpec.atSec}s` : "关闭"}`);
@@ -1785,7 +1890,8 @@ record({
   attempt: 1, ms: 0, artifact: null,
   evidence: {
     platform: PLATFORM, windowSec: hookWindowFor(PLATFORM), hookSfxEnabled,
-    hook: hookCard ? { type: hookCard.type, promise: hookCard.promise, payoffShotId: hookCard.payoffShotId, sfx: hookSfxSpec } : null,
+    hook: hookCard ? { ...hookCard, source: shotlist.hook ? "authored" : "shotlist-visual",
+      sfx: hookSfxEnabled ? hookSfxSpec : null } : null,
     cardIssues: hookCard ? validateHookCard(hookCard) : [],
     checks: hookChecks, hard: hookSummary.hard, soft: hookSummary.soft,
     acceptedBy: hookAccepted ? "ACCEPT_REJECTED(hook)" : null
@@ -1861,7 +1967,13 @@ const EFFECTIVE_CUT_TRANSITION_AT = CUT_TRANSITION_AT.trim()
   : "";
 const CUT_TRANSITION_COUNT = !EFFECTIVE_CUT_TRANSITION ? 0
   : CUT_TRANSITION_AT.trim() ? EFFECTIVE_CUT_TRANSITION_AT.split(",").filter(Boolean).length : shots.length - 1;
-const transitionLoss = Number((CUT_TRANSITION_COUNT * CUT_TRANSITION_DURATION).toFixed(3));
+const transitionLoss = CUT_TRANSITION_COUNT * Math.round(CUT_TRANSITION_DURATION * FPS) / FPS;
+let authoredClock: FilmClock | null = null;
+let expectedMasterFrames = 0;
+function checkedClock(file: string) {
+  const actual = readFilmClock(file, FFPROBE);
+  return authoredClock ? assertFilmClock(actual, expectedMasterFrames, FPS) : actual;
+}
 const totalSeconds = Number(shotlist.durationSeconds ?? shots.reduce((sum, s) => sum + Number(s.duration ?? 0), 0));
 /**
  * 成片目标时长（秒）= 分镜总时长 − 逐刀转场损耗。
@@ -1869,6 +1981,12 @@ const totalSeconds = Number(shotlist.durationSeconds ?? shots.reduce((sum, s) =>
  * 保证"画面节拍网格"不被整片缩放（否则配乐卡点全乱，真机 4/15 命中）。
  */
 let expectedMasterSeconds = Number(Math.max(1, totalSeconds - transitionLoss).toFixed(3));
+function assertPoemFits(duration: number) {
+  if (poemTrack && (!(duration > 0) || poemTrack.cues.at(-1)!.end > duration + 1e-7)) {
+    throw new Error(`POEM_TRACK_OVERRUN: 诗文末条不得越过正片 ${duration}s`);
+  }
+}
+if (poemTrack && sourceDocument.rhythmPlan === undefined) assertPoemFits(Math.round((totalSeconds - transitionLoss) * FPS) / FPS);
 /** 剪辑网格（真实切点，秒）：配乐卡点与 BPM 反推的事实依据（去掉片尾那一个点） */
 let reviewCuts: ReturnType<typeof import("./lib/film-review.mts").composedReviewCuts> = [];
 let reviewMasterIntro = 0;
@@ -3020,7 +3138,7 @@ async function downloadSubmittedVideo(submitted: VideoSubmissionResult, target: 
 /* ================= 镜头文案与字幕 ================= */
 
 function dialogueText(shot: ShotCard): string {
-  return (shot.dialogue ?? []).map((d) => String(d.text ?? "")).filter(Boolean).join(" ");
+  return dialogueLines({ dialogue: shot.dialogue }).join(" ");
 }
 /**
  * 关键帧提示词（薄封装，实现移到 `packages/video-studio/src/plate-prompt.ts` + 单测）。
@@ -3074,6 +3192,11 @@ function buildSrt(): string {
       line.replace(/[，。！？；、,.!?;:："“”'‘’（）()【】《》—…·]/g, "").replace(/\s{2,}/g, " ").trim();
     return wrapped.map(stripCuePunctuation).filter(Boolean).join("\n");
   };
+  if (poemTrack) {
+    assertPoemFits(expectedMasterSeconds);
+    return poemTrack.cues.flatMap(({ start, end, text }, index) =>
+      [String(index + 1), `${srtTime(start)} --> ${srtTime(end)}`, wrapCue(text), ""]).join("\n");
+  }
   shots.forEach((shot, index) => {
     const duration = Number(shot.duration ?? 5);
     const text = dialogueText(shot);
@@ -4067,7 +4190,7 @@ function plausibilityContextFor(stage: "pre-render" | "pre-submit", reviewShots:
     : [];
   return {
     projectId: PROJECT,
-    platform: String((shotlist as Record<string, unknown>).platform ?? arg("--platform", "")),
+    platform: PLATFORM,
     locale: FILM_SPEECH_LANGUAGE,
     aspect: ASPECT,
     resolution: OUTPUT_RESOLUTION,
@@ -5574,6 +5697,20 @@ if (STAGES.has("compose") && !DRY_RUN) {
   const missing = clips.filter((c) => !existsSync(c));
   /** 合成只使用当前原任务成功文件及有效来源回执；不隐含品质或保真裁决。 */
   const blocked = shots.filter((shot) => !hasRenderedSource(String(shot.shotId))).map((shot) => shot.shotId);
+  if (serviceSources) {
+    if (blocked.length || !orderCheck.ok || requestedOrder.length !== serviceSources.shots.size
+      || requestedOrder.some((id, i) => id !== sourceIds[i] || fingerprintArtifact(clips[i]!).sha256 !== serviceSources.shots.get(id)?.sha256)) {
+      throw new Error("SERVICE_SOURCE_COMPOSITION_MISMATCH");
+    }
+    const signed = recordGate({
+      stepKey: "g-post-only-assembly", sourceStage: "compose", shotIds: requestedOrder,
+      checks: [{ id: "service-sources", pass: true, hard: true, detail: "逐镜验签并比对原片字节、冻结片单、原任务与当前合成顺序" }],
+      inputPaths: [abs(arg("--service-receipt")), ...clips], exactInputPaths: true,
+      evidence: { assemblyMode: "post-only", serviceReceiptSha256: serviceSources.sha256, blocked,
+        sources: requestedOrder.map(id => ({ shotId: id, taskId: serviceSources.shots.get(id)!.taskId, sha256: serviceSources.shots.get(id)!.sha256 })) },
+    });
+    if (!signed.approved) throw new Error("SERVICE_SOURCE_GATE_FAILED");
+  }
   if (blocked.length && POST_ONLY_ASSEMBLY) {
     postOnlyMissingReceipts = [...blocked];
     recordGate({
@@ -5599,8 +5736,22 @@ if (STAGES.has("compose") && !DRY_RUN) {
   } else {
     const sourceActualDurations = clips.map((file) => rhythmMediaFacts(file, FFPROBE).videoSeconds);
     if (sourceActualDurations.some((seconds) => !(seconds > 0))) throw new Error("COMPOSE_SOURCE_TIMELINE_UNREADABLE");
+    // A historical local acceptance with no frozen brief or handoff used nominal
+    // durations for prose only. Never use that compatibility path for new renders,
+    // external post-only input, a signed service handoff or an explicit rhythm edit.
+    const legacySourceClock = !POST_ONLY_ASSEMBLY && !needsNewRender && !sourceDocument.schemaVersion
+      && !frozenBrief && !storedIntentContract && sourceDocument.rhythmPlan === undefined
+      && !REQUESTED_NATIVE_AUDIO && shots.every(shot => renderedSources.has(shot.shotId));
+    const orderedShots = requestedOrder.map(id => shots.find(shot => shot.shotId === id)!);
+    const declaredDurations = orderedShots.map(s => Number(s.duration ?? s.durationSec ?? s.durationSeconds));
+    let timeline = declaredDurations;
     let actualDurations = [...sourceActualDurations];
     if (sourceDocument.rhythmPlan !== undefined) {
+      const verified = auditRhythmPlan(sourceDocument.rhythmPlan as RhythmPlanInput);
+      if (!verified.pass || !verified.plan || verified.plan.segments.some((s, i) => s.sourceId !== requestedOrder[i])) {
+        throw new Error("RHYTHM_STORYBOARD_COVERAGE_REQUIRED");
+      }
+      timeline = verified.plan.segments.map(s => s.durationSeconds);
       rememberInputs("rhythm-edit", clips);
       const rhythmEdit = await executeRhythmEdit({ plan: sourceDocument.rhythmPlan as RhythmPlanInput,
         sources: requestedOrder.map((sourceId, index) => {
@@ -5617,12 +5768,35 @@ if (STAGES.has("compose") && !DRY_RUN) {
         evidence: { cutTimesSeconds: rhythmEdit.cutTimesSeconds, actualDurationsSeconds: actualDurations,
           originalSpeed: 1, programmeAudioPreserved: true, artisticQuality: "unverified", outputFiles: clips }, verdict: null });
     }
-    expectedMasterSeconds = Number((actualDurations.reduce((sum, seconds) => sum + seconds, 0) - transitionLoss).toFixed(6));
-    if (!(expectedMasterSeconds > 0)) throw new Error("COMPOSE_TRANSITION_EXCEEDS_SOURCE");
-    CUT_GRID = cutTimesFromShots(actualDurations, EFFECTIVE_CUT_TRANSITION ? CUT_TRANSITION_DURATION : 0,
-      EFFECTIVE_CUT_TRANSITION_AT.split(",").map(Number).filter((value) => Number.isInteger(value) && value > 0));
-    // Subtitle/sound placement consumes the current output ranges, never provider minimum lengths.
-    requestedOrder.forEach((sourceId, index) => { const card = shots.find((shot) => shot.shotId === sourceId)!; card.duration = actualDurations[index]!; });
+    const lockTrim = orderedShots.flatMap((s,i) => s.lockTrim === true ? [i + 1] : []);
+    if (legacySourceClock) {
+      log("历史本地原片未携带冻结制作合同，保留实测时长，不能据此证明旧名义稿时长达标");
+      timeline = clips.map((file, index) => {
+        const media = readFilmClock(file, FFPROBE);
+        const seconds = Math.min(actualDurations[index]!, media.audioSeconds ?? Infinity);
+        return Math.floor(seconds * FPS + 1e-5) / FPS;
+      });
+    }
+    authoredClock = filmClock(timeline, FPS, {
+      overlapSeconds: EFFECTIVE_CUT_TRANSITION ? CUT_TRANSITION_DURATION : 0,
+      enteringShots: EFFECTIVE_CUT_TRANSITION_AT ? EFFECTIVE_CUT_TRANSITION_AT.split(",").map(Number) : [],
+      ...(!legacySourceClock && !sourceDocument.rhythmPlan && shotlist.durationSeconds !== undefined
+        ? { declaredSeconds: Number(shotlist.durationSeconds) } : {}),
+    });
+    expectedMasterFrames = authoredClock.programmeFrames;
+    expectedMasterSeconds = expectedMasterFrames / FPS;
+    CUT_GRID = authoredClock.shots.slice(1).map(shot => shot.startFrame / FPS);
+    // Reuse assembly changes the order for subtitles, SFX and cover seeks too.
+    // Do not modify the frozen source document or the providers' files.
+    shots.splice(0, shots.length, ...orderedShots.map((card, index) => {
+      const duration = authoredClock!.shots[index]!.frames / FPS;
+      if (!sourceDocument.rhythmPlan && card.protectedRanges !== undefined
+          && (!Array.isArray(card.protectedRanges) || card.protectedRanges.some(r => !r || !Number.isFinite(r.inSeconds)
+            || !Number.isFinite(r.outSeconds) || r.inSeconds < 0 || r.outSeconds <= r.inSeconds || r.outSeconds > duration + 1e-6))) {
+        throw new Error("FILM_PROTECTED_CONTENT_CUT: " + card.shotId);
+      }
+      return { ...card, duration };
+    }));
     const { width: w, height: h } = OUTPUT_SIZE;
     /**
      * UHD 先逐镜用本地增强引擎处理，再交给合成器。逐镜串行以适配 8 GiB M3，
@@ -5733,6 +5907,9 @@ if (STAGES.has("compose") && !DRY_RUN) {
     }
     const result = runCli(join(REPO_ROOT, "scripts/tools/compose-film.mts"), [
       "--clips", composeClips.join(","), "--out", master, "--width", String(w), "--height", String(h),
+      "--shot-seconds", timeline.join(","),
+      ...(REQUESTED_NATIVE_AUDIO === "1" ? ["--native-audio"] : []),
+      ...(lockTrim.length ? ["--lock-trim", lockTrim.join(",")] : []),
       "--fps", String(FPS), "--frame-interp", FRAME_INTERP_MODE, "--fade", String(XFADE), "--color", "none",
       /**
        * 逐刀转场（2026-09-25）：`--cut-transition` 指定 xfade 名（默认 `hblur` ≈ 甩镜拖影）、
@@ -5754,35 +5931,28 @@ if (STAGES.has("compose") && !DRY_RUN) {
       , ...(flag("--accept-av-sync-drift") ? ["--accept-av-sync-drift"] : [])
     ]);
     const info = existsSync(master) ? probe(master) : {};
+    const composedClock = result.ok ? checkedClock(master) : null;
     const verdict = result.ok ? await reviewStage({
       stage: "compose", projectId: PROJECT,
       artifacts: [{ path: master, kind: "video", probe: info }],
       deterministic: [
         { id: "exists", pass: existsSync(master), detail: existsSync(master) ? "母版已生成" : "母版不存在", hard: true },
         {
-          /**
-           * 目标时长 = 分镜总时长 − 转场重叠（与 compose 的 `--retime-to` 同一口径）：
-           * 逐刀转场会按刀数吃掉时长，拿分镜总时长当目标会误判"时长不符"（真机 2026-09-25）。
-           */
           id: "duration",
-          pass: Math.abs(Number(info.duration ?? 0) - expectedMasterSeconds) <= 1.0,
-          detail: `实测 ${Number(info.duration ?? 0).toFixed(2)}s（目标 ${expectedMasterSeconds}s = 分镜 ${totalSeconds}s − 转场 ${transitionLoss.toFixed(2)}s）`,
+          pass: composedClock?.frames === expectedMasterFrames,
+          detail: `实测 ${composedClock?.frames} 帧，目标 ${expectedMasterFrames} 帧，帧率 ${FPS}，转场扣除 ${transitionLoss}s`,
           hard: true
         },
         { id: "resolution", pass: Number(info.width) === w && Number(info.height) === h, detail: `${info.width}x${info.height}` , hard: true }
       ],
       context: {
         clips: clips.length,
-        /** 时长容差口径（把"判据"交给监制，而不是让它自己猜）：目标 ±1.0s，转场会吃掉少量时长 */
-        durationPolicy: `目标 ${totalSeconds}s，容差 ±1.0s（逐刀转场 ${EFFECTIVE_CUT_TRANSITION || "无"}@${CUT_TRANSITION_DURATION}s 在 ${EFFECTIVE_CUT_TRANSITION_AT || "全部"} 入点生效，会按刀数缩短总长）`,
+        durationPolicy: `按逐镜合同与转场整数帧验收，视频必须 ${expectedMasterFrames} 帧，音轨同长`,
         transitions: EFFECTIVE_CUT_TRANSITION ? { name: EFFECTIVE_CUT_TRANSITION, durationSec: CUT_TRANSITION_DURATION, at: EFFECTIVE_CUT_TRANSITION_AT } : null
       }, env: ENV, allowFallbackApprove: ALLOW_FALLBACK_APPROVE, log
     }) : null;
-    const composedTimelineSeconds = Number(info.videoDuration ?? info.duration ?? 0);
+    const composedTimelineSeconds = composedClock ? composedClock.frames / FPS : 0;
     if (result.ok && verdict?.approved && composedTimelineSeconds > 0) {
-      // Downstream quality gates must bind the composer's realized timeline. Source
-      // probes include the final frame's duration and can differ by one cadence step
-      // per shot after 24→30 fps conversion.
       try {
         const receipt = JSON.parse(readFileSync(master.replace(/\.mp4$/i, "") + ".av-sync.json", "utf8"));
         const { composedReviewCuts } = await import("./lib/film-review.mts");
@@ -5790,14 +5960,16 @@ if (STAGES.has("compose") && !DRY_RUN) {
       } catch (error) {
         log("⚠ 未取得合成切点，验片页将使用整片播放。"+(error instanceof Error ? error.message : String(error)));
       }
-      expectedMasterSeconds = Number(composedTimelineSeconds.toFixed(6));
     }
     record({
       stage: "compose", shotId: null, invoked: true, ok: Boolean(result.ok && verdict?.approved), cached: false,
       degraded: Boolean(verdict?.degraded), attempt: 1, ms: Date.now() - started, artifact: master,
       evidence: {
         ...info, outputFiles: [`${master.replace(/\.mp4$/i, "")}.av-sync.json`], tool: "scripts/tools/compose-film.mts",
-        composedTimelineSeconds, expectedMasterSeconds,
+        composedTimelineSeconds, expectedMasterSeconds, expectedMasterFrames, composedClock,
+        sourceActualDurations, declaredDurations, frameContract: authoredClock,
+        clockSource: legacySourceClock ? "historical-source" : sourceDocument.rhythmPlan ? "rhythm-plan" : "storyboard",
+        ...(result.ok ? {} : { error: result.out.slice(-1500) }),
         quality: QUALITY, sourceResolution: SOURCE_RESOLUTION, outputResolution: OUTPUT_RESOLUTION,
         intentContinuity: { contractSha256: PRODUCTION_INTENT.contractSha256, frameInterpolation: FRAME_INTERP_MODE },
         enhancedClips: ENHANCE_REQUESTED ? composeClips : [],
@@ -5805,8 +5977,8 @@ if (STAGES.has("compose") && !DRY_RUN) {
         order: { policy: ORDER_POLICY, expected: orderCheck.expected, actual: orderCheck.actual, ok: orderCheck.ok },
       }, verdict
     });
-    if (!result.ok) log(`⛔ 合成失败：${result.out.slice(-400)}`);
-    if (!result.ok || !verdict?.approved) throw new Error(`COMPOSE_PROCESSING_FAILED: ${result.ok ? verdict?.reason : result.out.slice(-400)}`);
+    if (!result.ok) log(`⛔ 合成失败：${result.failure?.error ?? result.out.slice(-1200)}`);
+    if (!result.ok || !verdict?.approved) throw new Error(`COMPOSE_PROCESSING_FAILED: ${result.ok ? verdict?.reason : result.failure?.error ?? result.out.slice(-1200)}`);
   }
 }
 
@@ -5897,15 +6069,27 @@ async function readPersistentSubtitleProof(reportFile: string | undefined, input
   }
 }
 if (STAGES.has("subtitle") && existsSync(colored)) {
-  rememberInputs("subtitle", [colored]);
+  if (poemTrack && sha256FileSync(poemTrack.path) !== poemTrack.sha256) throw new Error("POEM_TRACK_CHANGED");
+  rememberInputs("subtitle", [colored, ...(poemTrack ? [poemTrack.path] : [])]);
   const started = Date.now();
   const srt = buildSrt();
   persistentOnlySubtitles = Boolean(PERSISTENT_SUBTITLE_TEXT && !srt);
   const srtFile = persistentOnlySubtitles ? null : join(POST_DIR, "subtitle.srt");
   if (srtFile) writeFileSync(srtFile, srt, "utf8");
   const srtArgs = srtFile ? ["--srt", srtFile] : [];
-  const briefFile = BRIEF_FILE ? abs(BRIEF_FILE) : null;
-  const requestedPlatform = arg("--platform", "抖音/快手");
+  let briefFile = BRIEF_FILE ? abs(BRIEF_FILE) : null;
+  if (poemTrack) {
+    const config = (policyBrief?.账号调性配置 ?? (frozenBrief as Record<string, unknown> | undefined)?.账号调性配置 ?? {}) as { 锁定字体?: Record<string, string> };
+    const poemBrief = { 平台: PLATFORM, 作品类型: "诗文", 语言: "zh",
+      账号调性配置: { 锁定字体: { 字幕: "lxgw-wen-kai", ...config.锁定字体 } } };
+    briefFile = join(POST_DIR, `poem-brief-${RUN_ID}.json`);
+    writeFileSync(briefFile, JSON.stringify(poemBrief), { flag: "wx", mode: 0o600 });
+  }
+  const poemEvidence = poemTrack ? { poemTrack: { sha256: poemTrack.sha256, cueCount: poemTrack.cues.length } } : {};
+  // Bounded portrait overlays need a real occlusion mask. For generic portrait
+  // projects reuse the historical safety geometry only, never the project platform.
+  const requestedPlatform = PLATFORM === "通用" && SOURCE_SIZE.width < SOURCE_SIZE.height
+    && (PERSISTENT_SUBTITLE_ANCHOR === "bottom-center" || PERSISTENT_SUBTITLE_STYLE) ? "抖音/快手" : PLATFORM;
   const platform = ({
     douyin: "抖音",
     kuaishou: "快手",
@@ -5960,7 +6144,7 @@ if (STAGES.has("subtitle") && existsSync(colored)) {
       stage: "subtitle", shotId: null, invoked: true, ok: sidecarResult.ok && Boolean(subtitleSidecar), cached: false, degraded: false,
       attempt: 1, ms: Date.now() - started, artifact: existsSync(subtitleArtifact) ? subtitleArtifact : null,
       evidence: { mode: "sidecar", srt: zhSrt, ass: zhAss, manifest, outputFiles: [...(zhSrt ? [zhSrt] : []), zhAss, manifest], timelineOk, tool: "subtitle-bridge sidecar", masterBurnedIn: false,
-        ...(PERSISTENT_SUBTITLE_TEXT ? { persistentText: persistentCheck.proof ?? null, persistentCheck } : {}) }, verdict
+        ...poemEvidence, ...(PERSISTENT_SUBTITLE_TEXT ? { persistentText: persistentCheck.proof ?? null, persistentCheck } : {}) }, verdict
     });
     if (!sidecarResult.ok || !verdict.approved || !subtitleSidecar) throw new Error(`SUBTITLE_SIDECAR_FAILED: ${sidecarResult.out.slice(-400)}`);
     log(`字幕以旁挂文件产出（母版不烧字）：${subtitleArtifact}`);
@@ -5979,7 +6163,7 @@ if (STAGES.has("subtitle") && existsSync(colored)) {
      */
     const coverWillOpenTheFilm = (STAGES.has("cover") || existsSync(join(OUT_DIR, `${PROJECT}-cover.png`)))
       && !flag("--no-open-with-cover");
-    const burnOpeningTitle = !coverWillOpenTheFilm && !flag("--no-title-card");
+    const burnOpeningTitle = !poemTrack && !coverWillOpenTheFilm && !flag("--no-title-card");
     const openingTitle = arg("--opening-title", arg("--cover-hook", shotlist.title ?? ""))
       .split(/[·|｜]/)[0]!.trim().slice(0, 12);
     if (!burnOpeningTitle) {
@@ -6031,7 +6215,7 @@ if (STAGES.has("subtitle") && existsSync(colored)) {
         mode: "burn", srt: srtFile, tool: "subtitle-bridge burn", masterBurnedIn: true,
         punctuationOk: /标点体检 ok/.test(result.out),
         punctuationDetail: (result.out.match(/标点体检[^\n]*/) ?? [null])[0],
-        ...(PERSISTENT_SUBTITLE_TEXT ? { persistentText: persistentCheck.proof ?? null, persistentCheck, persistentMatchesSidecar,
+        ...poemEvidence, ...(PERSISTENT_SUBTITLE_TEXT ? { persistentText: persistentCheck.proof ?? null, persistentCheck, persistentMatchesSidecar,
           outputFiles: [persistentCheck.ass, result.reportFile].filter(Boolean) } : {})
       }, verdict
     });
@@ -6082,7 +6266,7 @@ if (DANMAKU_ENABLED && STAGES.has("danmaku") && existsSync(subtitled)) {
   const out = join(POST_DIR, "master-danmaku.mp4");
   const result = runCli(SUBTITLE_CLI, [
     "danmaku", "--in", subtitled, "--out", out, "--items", itemsFile,
-    "--platform", arg("--platform", "B站"),
+    "--platform", PLATFORM, ...(BRIEF_FILE ? ["--brief", abs(BRIEF_FILE)] : []),
     "--evidence-dir", join(POST_DIR, "danmaku-evidence")
   ]);
   /** 声明关闭配乐层时，作品的音轨事实以"未加配乐的母版"为准（不是空对象——否则 audio-track 硬闸会误红） */
@@ -6123,10 +6307,11 @@ if (STAGES.has("color") && COLOR_MODE !== "preserve" && existsSync(master)) {
   const colorMode = COLOR_MODE;
   const profile = arg("--color-profile", "natural");
   const intensity = arg("--color-intensity", "0.3");
+  const colorInputSha256 = sha256FileSync(master);
   const result = colorMode === "grade"
     ? runCli(COLOR_CLI, ["grade", "--in", master, "--out", graded, "--profile", profile, "--intensity", intensity])
     : runCli(COLOR_CLI, ["best", "--in", master, "--out", graded, "--recipe", recipe, "--min-improvement", "1.5"]);
-  const produced = existsSync(graded);
+  const produced = result.ok && existsSync(graded);
   const info = produced ? probe(graded) : probe(master);
   const verdict = await reviewStage({
     stage: "color", projectId: PROJECT,
@@ -6143,7 +6328,7 @@ if (STAGES.has("color") && COLOR_MODE !== "preserve" && existsSync(master)) {
     env: ENV, allowFallbackApprove: ALLOW_FALLBACK_APPROVE, log
   });
   let acceptedVerdict = verdict;
-  const useGraded = produced && verdict.approved && !verdict.degraded;
+  const useGraded = result.ok && produced && verdict.approved && !verdict.degraded;
   if (useGraded) colored = graded;
   else if (result.ok && produced) {
     acceptedVerdict = await reviewStage({
@@ -6156,12 +6341,13 @@ if (STAGES.has("color") && COLOR_MODE !== "preserve" && existsSync(master)) {
   const accepted = result.ok && acceptedVerdict.approved && !acceptedVerdict.degraded;
   record({
     stage: "color", shotId: null, invoked: true, ok: accepted, cached: false, degraded: acceptedVerdict.degraded, attempt: 1,
-    ms: Date.now() - started, artifact: accepted ? colored : produced ? graded : master,
-    evidence: { mode: colorMode, ...(colorMode === "grade" ? { profile, intensity } : { recipe }),
-      tool: `color-bridge ${colorMode}`, selected: useGraded ? "graded" : "original",
-      candidateVerdict: verdict, ...(useGraded ? {} : { originalVerdict: acceptedVerdict }) }, verdict: acceptedVerdict
+    ms: Date.now() - started, artifact: accepted ? colored : null,
+    evidence: { mode: colorMode, inputSha256: colorInputSha256,
+      ...(result.failure ? { failure: result.failure } : {}), ...(colorMode === "grade" ? { profile, intensity } : { recipe }),
+      tool: `color-bridge ${colorMode}`, selected: !accepted ? null : useGraded ? "graded" : "original",
+      candidateVerdict: verdict, ...(acceptedVerdict !== verdict ? { originalVerdict: acceptedVerdict } : {}) }, verdict: acceptedVerdict
   });
-  if (!accepted) throw new Error("COLOR_UNVERIFIED: 调色候选和实际选用的原片均未获得有效裁决");
+  if (!accepted) throw new Error(`COLOR_UNVERIFIED: ${result.failure?.error ?? acceptedVerdict.reason}（输入 ${colorInputSha256}）`);
 }
 
   if (COLOR_MODE === "preserve" && STAGES.has("color") && existsSync(master)) {
@@ -6174,23 +6360,14 @@ if (STAGES.has("color") && COLOR_MODE !== "preserve" && existsSync(master)) {
 }
 let scored = musicDisabled || STAGES.has("bgm") ? danmakuOut : preferDownstream(join(POST_DIR, "master-scored.mp4"), danmakuOut, "bgm");
 if (STAGES.has("bgm") && existsSync(danmakuOut)) {
-  rememberInputs("bgm", [danmakuOut]);
+  if (trackPath && sha256FileSync(trackPath) !== trackSha256) throw new Error("BGM_TRACK_CHANGED");
+  rememberInputs("bgm", [danmakuOut, ...(trackPath ? [trackPath] : [])]);
   const started = Date.now();
   const out = join(POST_DIR, "master-scored.mp4");
   const pending = join(POST_DIR, `master-scored-${RUN_ID}.pending.mp4`);
   const genre = arg("--bgm-genre", "旅行");
   const mood = arg("--bgm-mood", "温润治愈");
   const policy = arg("--bgm-policy", "keep-dialogue");
-  const chosenTrack = arg("--bgm-track", "");
-  let trackPath = chosenTrack;
-  let trackBpm: number | null = null;
-  if (chosenTrack && !existsSync(trackPath)) {
-    const core = await import(join(REPO_ROOT, "bundles/ai-video/connectors/bgm-bridge/core.mjs"));
-    const found = core.findTracks({ trackId: chosenTrack, commercialUse: true });
-    if (!found.track?.path || !existsSync(found.track.path)) throw new Error(`BGM_TRACK_NOT_FOUND: ${chosenTrack}`);
-    trackPath = found.track.path;
-    trackBpm = Number.isFinite(Number(found.track.bpm)) ? Number(found.track.bpm) : null;
-  }
   const command = chosenTrack
     ? ["mix", "--in", danmakuOut, "--out", pending, "--bgm", trackPath, "--policy", policy,
       "--music-level", arg("--bgm-level", "-26"), "--ducking", arg("--bgm-ducking", "14"), "--lufs", "-14",
@@ -6218,7 +6395,7 @@ if (STAGES.has("bgm") && existsSync(danmakuOut)) {
   record({ stage: "bgm", shotId: null, invoked: true, ok: true, cached: false, degraded: false,
     attempt: 1, ms: Date.now() - started, artifact: out,
     evidence: { genre, mood, policy, tool: "bgm-bridge single-pass", sourceAuthority: bgmManifestInfo.sourceAuthority,
-      stemsVerified: false, qualityReviewed: false, qualityScore: null, outputSha256: sha256,
+      stemsVerified: false, qualityReviewed: false, qualityScore: null, outputSha256: sha256, trackSha256,
       checks: { toolExited: result.ok, outputHasAudio: Boolean(info.hasAudio), outputReadable: Number(info.duration) > 0 },
       toolOutput: result.out.slice(-800) }, verdict: null });
 }
@@ -6381,13 +6558,14 @@ if (STAGES.has("cover") && existsSync(colored)) {
   rememberInputs("cover", [coverSource, ...(COVER_PLAN_FILE ? [abs(COVER_PLAN_FILE)] : []),
     ...(COVER_TITLE_FILE ? [abs(COVER_TITLE_FILE)] : [])]);
   const started = Date.now();
-  const platform = arg("--platform", "抖音/快手");
+  const platform = PLATFORM;
   /**
    * 平台规格（唯一事实源：`packages/video-studio/src/cover-platforms.ts`）：
    * 画幅/画布/安全区/标题带/字数上限/英文词数全从这里取；
-   * `--cover-platform` 缺省沿用 `--platform`（"抖音/快手"→抖音），因此**默认路径与平台化之前一致**。
+   * 未指定封面平台且项目平台无专属规格时，按横竖画幅选择技术规格。
    */
-  const coverSpec: CoverPlatformSpec = getCoverSpec(COVER_PLATFORM_ARG || platform);
+  const coverSpec: CoverPlatformSpec = getCoverSpec(COVER_PLATFORM_ARG ||
+    (isKnownCoverPlatform(platform) ? platform : SOURCE_SIZE.width >= SOURCE_SIZE.height ? "bilibili" : "douyin"));
   const coverPng = join(OUT_DIR, `${PROJECT}-cover.png`);
   const coverDir = join(POST_DIR, "cover");
   mkdirSync(coverDir, { recursive: true });
@@ -6403,7 +6581,7 @@ if (STAGES.has("cover") && existsSync(colored)) {
   const coverSafeAreaForLayout = COVER_LOWER_BAND_TEXT
     ? { ...COVER_LOWER_BAND_SAFE_AREA, bottomReservedRatio: coverSpec.safeArea.bottomReservedRatio }
     : coverSafeArea;
-  log(`封面平台：${coverSpec.name}（${coverSpec.id}｜${coverSpec.ratio} ${CW}×${CH}｜标题带 `
+  log(`项目平台：${PLATFORM}｜封面规格：${coverSpec.name}（${coverSpec.id}｜${coverSpec.ratio} ${CW}×${CH}｜标题带 `
     + `${(coverSafeAreaForLayout.topMinRatio * 100).toFixed(0)}%–${(coverSafeAreaForLayout.titleBottomMaxRatio * 100).toFixed(0)}%｜`
     + `底部遮挡 ${(coverSafeArea.bottomReservedRatio * 100).toFixed(0)}%）`);
   const shotAt = (shotId: string): number => {
@@ -6479,10 +6657,11 @@ if (STAGES.has("cover") && existsSync(colored)) {
         coverKb.notes.push(`KB 不完整：缺篇 ${status.missingTopics.map((t) => t.id).join("/") || "无"}｜未登记 ${status.untrackedTopics.join("/") || "无"}`);
         log(`  ⚠ 封面知识库自检未过：${coverKb.notes[coverKb.notes.length - 1]}（仍继续，但已留痕）`);
       }
-      const inferred = COVER_THEME_ARG ? null : coverBridge.inferTheme(kb, `${shotlist.title ?? ""} ${coverBrief?.goal ?? ""}`);
+      const inferred = COVER_THEME_ARG ? null : coverBridge.inferTheme(kb, filmIntentText);
       const theme = COVER_THEME_ARG || inferred?.theme || "";
       const payload = coverBridge.enrichCoverHints(kb, {
         platformId: coverSpec.id,
+        platformOnlyOnMiss: true,
         spec: coverSpec,
         theme,
         accountType: accountProfile?.account_type ?? null,
@@ -6517,8 +6696,8 @@ if (STAGES.has("cover") && existsSync(colored)) {
     canvas: { width: CW, height: CH },
     /** 版式交办给设计师（2026-09-26）：物体为主 / 人物为主二选一，渲染与监制都按它判 */
     archetype: COVER_ARCHETYPE,
-    /** 平台标签用调用方原文（缺省"抖音/快手"→抖音口径），规格由 cover-platforms.ts 解析 */
-    platform: COVER_PLATFORM_ARG || platform,
+    platform: coverSpec.id,
+    ...(coverKb.theme ? { theme: coverKb.theme } : {}),
     brief: coverBrief,
     character: lead ? { id: lead.id, name: lead.name } : null,
     /** 知识库注入载荷（≤3 条）与账号视觉锤（可空）——两者为空时提示词与历史逐字一致 */
@@ -6549,7 +6728,8 @@ if (STAGES.has("cover") && existsSync(colored)) {
   const bgShot = COVER_HERO === "person" || COVER_HERO === "person-solo"
     ? personShot ?? plannedHeroShot
     : plannedHeroShot;
-  const designVia = COVER_PLAN_FILE ? "cover-designer" : "deterministic-request";
+  // The plan is a supplied input. Its existence alone does not authenticate its author.
+  const designVia = COVER_PLAN_FILE ? "provided-plan" : "deterministic-request";
   const designNote = plan.rationale;
   if (COVER_PLAN_FILE && designSha256 !== sha256FileSync(abs(COVER_PLAN_FILE))) throw new Error("COVER_PLAN_CHANGED");
   if (!COVER_TITLE_FILE && Object.hasOwn(plan, "titleLayerSha256")) throw new Error("COVER_TITLE_LAYER_MISSING");
@@ -6823,7 +7003,7 @@ if (STAGES.has("cover") && existsSync(colored)) {
   const coverApproved = checks.every((check) => check.pass) && verdict.approved;
   record({ stage: "cover", shotId: null, invoked: true, ok: coverApproved, cached: false,
     degraded: false, attempt: 1, ms: Date.now() - started, artifact: coverApproved ? coverPng : null,
-    evidence: { designVia, designSha256, plan, designRaw: designNote, designFile: COVER_PLAN_FILE ? abs(COVER_PLAN_FILE) : null,
+    evidence: { designVia, designSha256, plan: COVER_PLAN_FILE ? { ...plan, source: "provided-plan" } : plan, designRaw: designNote, designFile: COVER_PLAN_FILE ? abs(COVER_PLAN_FILE) : null,
       copyCandidates: (plan as unknown as Record<string, unknown>).copyCandidates ?? null,
       copySelfCheck: (plan as unknown as Record<string, unknown>).copySelfCheck ?? null,
       qualityReviewed: false, qualityScore: null,
@@ -6832,7 +7012,7 @@ if (STAGES.has("cover") && existsSync(colored)) {
       headline: { text: plan.headline, fontId: plan.typography.fontId, sizePx: headSize, subSizePx: subSizeDraw },
       coverPlatform: { id: coverSpec.id, label: COVER_PLATFORM_ARG || platform, ratio: coverSpec.ratio,
         canvas: { width: CW, height: CH }, safeArea: coverSafeAreaForLayout },
-      coverKb: { enabled: COVER_KB_ENABLED, applied: coverKb.applied, hints: coverKb.hints, trace: coverKb.trace, notes: coverKb.notes },
+      coverKb: { enabled: COVER_KB_ENABLED, applied: coverKb.applied, theme: coverKb.theme, hints: coverKb.hints, trace: coverKb.trace, notes: coverKb.notes },
       accountProfile: accountProfile ? { accountId: accountProfile.account_id, fontId: accountProfile.visual_hammer?.fontId ?? null } : null,
       person: { shotId: insetEnabled ? insetShot?.shotId ?? null : null, card: { x: cardX, y: cardY, w: cardW, h: cardH } }, checks },
     verdict });
@@ -6853,7 +7033,8 @@ if (STAGES.has("cover") && existsSync(colored)) {
       });
       reviewMasterIntro = applied.introSeconds;
       scored = withCover;
-      expectedMasterSeconds += applied.introSeconds;
+      if (applied.mode === "prepend") expectedMasterFrames += applied.coverFrames;
+      expectedMasterSeconds = expectedMasterFrames / FPS;
       const note = applied.mode === "overlay"
         ? `原片前 ${applied.coverFrames} 帧叠加封面标题，末 ${applied.fadeFrames} 帧淡出，保留原声与片长`
         : `静音封面片头 ${applied.coverFrames} 帧（${applied.introSeconds.toFixed(3)}s）后接正片`;
@@ -6953,6 +7134,7 @@ if (STAGES.has("master") && !DRY_RUN) {
   if (!existsSync(scored)) throw new Error("MASTER_POST_OUTPUT_MISSING");
   rememberInputs("master", [scored]);
   const info = probe(scored);
+  const masterClock = checkedClock(scored);
   const namingAudit = auditDeliverableNaming({ path: DELIVERABLE, durationSec: Number(info.duration ?? 0) });
   const finalPath = namingAudit.suggestedName ? join(OUT_DIR, namingAudit.suggestedName) : DELIVERABLE;
   const finalNamingAudit = auditDeliverableNaming({ path: finalPath, durationSec: Number(info.duration ?? 0) });
@@ -6972,8 +7154,8 @@ if (STAGES.has("master") && !DRY_RUN) {
       ...(subtitleSidecar ? [{ path: subtitleSidecar.srt ?? subtitleSidecar.ass, kind: "text" as const }] : [])],
     deterministic: [
       { id: "exists", pass: Number(info.duration ?? 0) > 0, hard: true, detail: "正式后期母版可由媒体探针读取" },
-      { id: "duration", pass: Math.abs(Number(info.duration ?? 0) - expectedMasterSeconds) <= 1,
-        hard: true, detail: `实际交付 ${Number(info.duration ?? 0).toFixed(3)}s，正式后期目标 ${expectedMasterSeconds}s` },
+      { id: "duration", pass: masterClock.frames === expectedMasterFrames,
+        hard: true, detail: `视频 ${masterClock.frames}/${expectedMasterFrames} 帧，音轨 ${masterClock.audioSeconds}s，目标 ${expectedMasterSeconds}s` },
       { id: "resolution", pass: Number(info.width) === OUTPUT_SIZE.width && Number(info.height) === OUTPUT_SIZE.height,
         hard: true, detail: `实际输出 ${info.width}x${info.height}，目标 ${OUTPUT_SIZE.width}x${OUTPUT_SIZE.height}` },
       { id: "source-receipts", pass: missingSources.length === 0 || POST_ONLY_ASSEMBLY, hard: true,
@@ -7011,7 +7193,7 @@ if (STAGES.has("master") && !DRY_RUN) {
   masterApprovedForUhd = QUALITY === "uhd";
   record({ stage: "master", shotId: null, invoked: true, ok: true, cached: false, degraded: false,
     attempt: 1, ms: 0, artifact: finalPath, evidence: { ...info, quality: QUALITY, sourceResolution: SOURCE_RESOLUTION,
-      outputResolution: OUTPUT_RESOLUTION, stageSummary, qualityReviewed: false }, verdict });
+      outputResolution: OUTPUT_RESOLUTION, stageSummary, expectedMasterFrames, masterClock, qualityReviewed: false }, verdict });
   writeFileSync(join(LOG_DIR, "stage-summary.json"), `${JSON.stringify({ project: PROJECT, at: stamp(), summary: stageSummary,
     deliverable: finalPath, records }, null, 2)}\n`, "utf8");
   log(`✅ 候选母版通过当前字节与实际加工回执检查：${finalPath}`);
@@ -7080,8 +7262,9 @@ if (STAGES.has("master") && !STAGES.has("deliver") && !DRY_RUN) {
       durationSec: Number(probe(deliverablePath).duration), coverSha256: "coverSha256" in coverProof ? coverProof.coverSha256 : null,
     }] : [] },
     review,
-    masterOnly: true, deliveryPolicy: "single-master", bgm: bgmManifestInfo, variants: [], sourceShotlistSha256: sourceFileHash,
-    ...(NATIVE_480P_ASSEMBLY ? { assembly: { mode: "post-only", reason: POST_ONLY_REASON, shotReceiptsMissing: postOnlyMissingReceipts } } : {}),
+    masterOnly: true, platform: PLATFORM, deliveryPolicy: "single-master", bgm: bgmManifestInfo, variants: [], sourceShotlistSha256: sourceFileHash,
+    ...(NATIVE_480P_ASSEMBLY || serviceSources ? { assembly: { mode: "post-only", reason: POST_ONLY_REASON, shotReceiptsMissing: postOnlyMissingReceipts,
+      ...(serviceSources ? { serviceReceiptSha256: serviceSources.sha256 } : {}) } } : {}),
     productionIntent: {
       schemaVersion: PRODUCTION_INTENT.schemaVersion,
       contractSha256: PRODUCTION_INTENT.contractSha256,
@@ -7181,6 +7364,7 @@ if (STAGES.has("deliver") && !DRY_RUN && (QUALITY !== "uhd" || masterApprovedFor
     return { path: target, sha256: sha256FileSync(target) };
   };
   for (const plan of variantPlans) {
+    let gradeFailure: CliFailure | undefined;
     try {
       if (plan.passthrough) {
         copyFileSync(variantSource, plan.output);
@@ -7189,6 +7373,7 @@ if (STAGES.has("deliver") && !DRY_RUN && (QUALITY !== "uhd" || masterApprovedFor
       } else {
         /** 调色变体走同一个调色工位（与母版一致的口径，避免"变体用了另一套引擎"） */
         const grade = runCli(COLOR_CLI, [...plan.gradeArgs, "--out", plan.output]);
+        gradeFailure = grade.failure;
         if (!grade.ok) throw new Error(`VARIANT_COLOR_FAILED: ${plan.variant.id}: ${grade.out.slice(-300)}`);
       }
       if (!existsSync(plan.output)) throw new Error(`VARIANT_OUTPUT_MISSING: ${plan.variant.id}`);
@@ -7248,7 +7433,8 @@ if (STAGES.has("deliver") && !DRY_RUN && (QUALITY !== "uhd" || masterApprovedFor
     } catch (err) {
       record({
         stage: "deliver", shotId: null, invoked: true, ok: false, cached: false, degraded: false, attempt: 1, ms: 0,
-        artifact: null, evidence: { variant: plan.variant.id, error: err instanceof Error ? err.message.slice(0, 300) : String(err) },
+        artifact: null, evidence: { variant: plan.variant.id,
+          ...(gradeFailure ? { failure: gradeFailure, inputSha256: variantColorSourceSha256 } : {}), error: err instanceof Error ? err.message.slice(0, 300) : String(err) },
         verdict: null, note: "变体派生失败"
       });
       throw err;
@@ -7289,6 +7475,9 @@ if (STAGES.has("deliver") && !DRY_RUN && (QUALITY !== "uhd" || masterApprovedFor
       if (sha256FileSync(source) !== sourceSha || sha256FileSync(cover) !== coverSha) {
         throw new Error(`COMPLETE_VIDEO_INPUT_CHANGED: ${variant.id}`);
       }
+      if (!authoredClock) throw new Error("FILM_CLOCK_REQUIRED");
+      assertFilmClock(readFilmClock(complete, FFPROBE),
+        authoredClock.programmeFrames + (applied.mode === "prepend" ? applied.coverFrames : 0), FPS);
       variant.complete = {
         path: complete, sha256: sha256FileSync(complete), ...applied,
         introAudio: applied.mode === "overlay" ? "original" : "silent",
@@ -7412,7 +7601,7 @@ if (STAGES.has("deliver") && !DRY_RUN && (QUALITY !== "uhd" || masterApprovedFor
   const ready = coverProof.mode !== "draft" && completeRecommendations.length === variantManifest.length && completeRecommendations.length > 0;
   writeFileSync(manifestFile, `${JSON.stringify({ ...buildDeliveryManifest({
     projectId: PROJECT,
-    platform: arg("--platform", "抖音/快手"),
+    platform: PLATFORM,
     /**
      * 键名必须是模块入参的小写 `deliverable`：批量改名（deliverable→DELIVERABLE）时别把**键**也改掉，
      * 否则这支主件会被 JSON.stringify 静默丢掉（真机 2026-09-25 踩过：清单里没有母版指纹）。
@@ -7483,6 +7672,7 @@ if (STAGES.has("deliver") && !DRY_RUN && (QUALITY !== "uhd" || masterApprovedFor
   assembly: {
     mode: POST_ONLY_ASSEMBLY ? "post-only" : "generated",
     reason: POST_ONLY_REASON || null,
+    ...(serviceSources ? { serviceReceiptSha256: serviceSources.sha256 } : {}),
     shotReceiptsMissing: POST_ONLY_ASSEMBLY ? postOnlyMissingReceipts : [],
   },
   /**

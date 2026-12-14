@@ -587,6 +587,7 @@ log(`创作意图（下行）：${PIPELINE_INTENT.replace(/\n/g, " ")}`);
 installVendorEngineBridge(llm);
 const studio = new VideoStudio({
   llm,
+  skillUsageRunId: RUN_ID,
   workDir: WORK_DIR,
   onApproval,
   onEvent,

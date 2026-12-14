@@ -10,7 +10,9 @@ const valid = value => typeof value === "string" && /^[a-f0-9]{64}$/u.test(value
 const check = (ok, code) => { if (!ok) throw new Error("FILM_COVER_" + code); };
 
 export function verifyDesign({ plan, coverKb, designVia, designSha256 }) {
-  check(designVia === "cover-designer" && valid(designSha256), "PLAN_REQUIRED");
+  // Historical proofs used the preset name for all files. They attest to a
+  // design deliverable, never to the identity of the person who supplied it.
+  check((designVia === "cover-designer" || (designVia === "provided-plan" && plan?.source === "provided-plan")) && valid(designSha256), "PLAN_REQUIRED");
   check(coverKb?.applied === true && coverKb.trace?.length > 0 && coverKb.trace.length <= 3
     && coverKb.trace.length === coverKb.hints?.length && coverKb.trace.every(row => row.kbId && row.section)
     && coverKb.trace.some(row => /^PLAT-/u.test(row.kbId)), "KB_REQUIRED");

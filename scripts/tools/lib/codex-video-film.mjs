@@ -6,9 +6,11 @@ import { closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, mkdi
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { AI_PRODUCTION_DEFAULT_STAGES } from "./ai-production-defaults.ts";
+import { noMusic } from "../../../packages/video-studio/src/narrative-prd-contract.ts";
 import { normalizePrdProductionProfile } from "../../../packages/video-studio/src/prd-authority.ts";
 import { admitFilmBudget, FilmContinuationError, filmRuntimeEnv } from "./codex-video-film-admission.mjs";
 import { HAPPY_WAN_REQUIRED, requiresHappyWanService } from "./codex-video-route.mjs";
+import { copyServiceSources, verifyServiceSources } from "./service-film-receipt.mts";
 import { assertFilmCoverProof } from "./film-cover-proof.mjs";
 import { validateCoverCopyDeck } from "./cover-delivery-policy.mjs";
 export { FilmContinuationError };
@@ -104,7 +106,7 @@ function verifyApprovedSourceHandoff({ root, production, authority, output, shot
   return { approvedSourceRepair: { ...repair } };
 }
 
-export function verifyStudioHandoff({ archive, production, studio, studioRoot, requestedDuration, archiveReceipt }) {
+export function verifyStudioHandoff({ archive, production, studio, studioRoot, requestedDuration, archiveReceipt, serviceOnly = false }) {
   requireMatch(archive?.archiveExists === true && archive.projectId === studio.projectId
     && !archive.pendingApprovalId && production?.projectId === studio.projectId && safeId(production.sourceStageRunId)
     && Array.isArray(archive.stages), "CURRENT_PREPRODUCTION_NOT_VERIFIED");
@@ -150,7 +152,13 @@ export function verifyStudioHandoff({ archive, production, studio, studioRoot, r
   const metadata = shotlist.metadata;
   requireMatch(object(metadata) && typeof metadata.platform === "string" && metadata.platform.trim(), "SYSTEM_PLATFORM_MISSING");
   // Old start/repair receipts may lack a model. Inspect the digest-bound Studio handoff on both reads.
-  requireMatch(!requiresHappyWanService(studio) && !requiresHappyWanService(shotlist), HAPPY_WAN_REQUIRED);
+  if (!serviceOnly) requireMatch(!requiresHappyWanService(studio) && !requiresHappyWanService(shotlist), HAPPY_WAN_REQUIRED);
+  else {
+    const contract = normalizePrdProductionProfile({ brief: metadata.brief });
+    const tolerance = (contract.durationToleranceFrames ?? 0) / (contract.frameRate ?? 30);
+    requireMatch(Number.isFinite(requestedDuration) && Math.abs(total - requestedDuration) <= tolerance + 1e-9,
+      "SYSTEM_DURATION_MISMATCH");
+  }
   const casting = metadata.builtinCharacterSelection;
   requireMatch(casting?.schemaVersion === "workloom.video-character-selection/v1"
     && ["none", "builtin", "custom", "mixed"].includes(casting.mode) && Array.isArray(casting.characters)
@@ -164,21 +172,23 @@ export function verifyStudioHandoff({ archive, production, studio, studioRoot, r
       outputSha256: stage.outputSha256, promptsSha256: production.promptsSha256, shotlistSha256: output.cliShotlistSha256, durationSeconds: total, ...adoptedSource } };
 }
 
-// Existing generated clips retain their original receipt checks. Do not use
-// --assembly-mode post-only here, which would permit external unreceipted clips.
+// Only a signed service receipt may select post-only mode. Unreceipted
+// imports cannot enter this workflow. Cover recovery uses the same sources.
 const LOCAL_STAGES = new Set(["voice", "compose", "color", "subtitle", "bgm", "cover", "mux", "master"]);
 function filmOptions(handoff, local = false) {
   const profile = normalizePrdProductionProfile({ brief: handoff.brief });
   const aspect = profile.aspectRatio ?? handoff.aspect;
-  requireMatch(["16:9", "9:16", "1:1", "4:3"].includes(aspect) && safeId(handoff.platform), "SYSTEM_DELIVERY_PROFILE_INVALID");
+  requireMatch(["16:9", "9:16", "1:1", "4:3"].includes(aspect) && (safeId(handoff.platform) || ["通用", "抖音", "视频号", "B站", "小红书"].includes(handoff.platform)), "SYSTEM_DELIVERY_PROFILE_INVALID");
   const resolution = profile.resolution === "4K" ? "2160p" : profile.resolution ?? "1080p";
   const subtitleMode = profile.subtitleMode === "burned" ? "burn" : profile.subtitleMode ?? "burn";
   requireMatch(!(profile.titleCard === true && (subtitleMode === "none" || subtitleMode === "sidecar" || profile.openWithCover === true))
     && !(profile.coverDelivery === "none" && profile.openWithCover !== false)
     && !(profile.coverIntroSeconds === 0 && profile.openWithCover === true)
     && !(profile.coverIntroSeconds > 0 && profile.openWithCover === false), "SYSTEM_DELIVERY_PROFILE_UNSUPPORTED");
+  const musicDisabled = noMusic(handoff.brief.requirements);
   const stages = AI_PRODUCTION_DEFAULT_STAGES.filter((stage) =>
     (!local || LOCAL_STAGES.has(stage))
+    && (stage !== "bgm" || !musicDisabled)
     && (stage !== "subtitle" || subtitleMode !== "none")
     // The complete ASS can consist only of the persistent title. In that
     // case there is no dialogue SRT to attach as a separate soft track.
@@ -193,6 +203,7 @@ function filmOptions(handoff, local = false) {
       ...(profile.frameRate ? ["--fps", String(profile.frameRate)] : []),
       ...(subtitleMode !== "none" ? ["--subtitle-mode", subtitleMode] : []),
       ...(persistent ? ["--subtitle-persistent-text", persistent] : []),
+      ...(musicDisabled ? ["--no-bgm"] : []),
       ...(profile.titleCard === false ? ["--no-title-card"] : []),
       ...(profile.openWithCover === false ? ["--no-open-with-cover"] : []),
       ...(profile.coverIntroSeconds === undefined ? [] : ["--cover-intro-seconds", String(profile.coverIntroSeconds)]),
@@ -312,7 +323,7 @@ function frozenProfile(job, journal) {
   return profile;
 }
 
-async function inspect(journal, { root, env, logFile, job, delivery, quality }) {
+async function inspect(journal, { root, env, logFile, job, delivery, quality, serviceProof }) {
   const report = await quality({ root, env, logFile, projectId: journal.projectId, outDir: journal.outDir });
   requireMatch(report?.inspectionKind === "generation" && report.technicalQuality === "passed" && report.projectId === journal.projectId
     && HASH.test(report.manifestSha256 ?? "") && typeof report.manifestPath === "string", "DELIVERY_EVIDENCE_UNVERIFIED");
@@ -324,6 +335,22 @@ async function inspect(journal, { root, env, logFile, job, delivery, quality }) 
   requireMatch(hash(bytes) === report.manifestSha256 && manifest?.projectId === journal.projectId
     && manifest.sourceShotlistSha256 === journal.shotlistSha256, "DELIVERY_SOURCE_CHANGED");
   requireMatch(manifest.schemaVersion === "workloom.generation-delivery/v1", "DELIVERY_EVIDENCE_UNVERIFIED");
+  if (serviceProof || journal.serviceReceiptSha256 || manifest.assembly?.serviceReceiptSha256) {
+    const bytes = readRegular(join(job, "system-shotlist.json"));
+    const file = join(job, "service-sources.json");
+    requireMatch(serviceProof?.publicKey && readRegular(file).equals(serviceProof.bytes)
+      && journal.serviceReceiptSha256 === hash(serviceProof.bytes)
+      && manifest.assembly?.serviceReceiptSha256 === journal.serviceReceiptSha256
+      && manifest.assembly.mode === "post-only" && manifest.assembly.shotReceiptsMissing?.length === 0,
+    "DELIVERY_SERVICE_RECEIPT_CHANGED");
+    const { shots } = verifyServiceSources({ path: file, postOnly: true, publicKey: serviceProof.publicKey,
+      projectId: journal.projectId, shotlist: JSON.parse(bytes), shotlistSha256: hash(bytes),
+      clipDir: join(job, "film-work", "clips", journal.projectId) });
+    const pinned = manifest.generationQuality?.sources;
+    requireMatch(Array.isArray(pinned) && pinned.length === shots.size
+      && [...shots].every(([id, clip], index) => pinned[index]?.id === id && pinned[index].sha256 === clip.sha256),
+    "DELIVERY_SERVICE_SOURCES_CHANGED");
+  }
   const profile = frozenProfile(job, journal);
   const duration = report.report?.assets?.find((asset) => asset.id === "master")?.probe?.videoDuration;
   const tolerance = journal.durationToleranceFrames === null ? 1 : (journal.durationToleranceFrames + 0.01) / journal.frameRate;
@@ -345,7 +372,7 @@ async function inspect(journal, { root, env, logFile, job, delivery, quality }) 
     durationSeconds: duration, coverMode: mode, coverVerified: true };
 }
 
-export async function readFilmContinuation({ receipt, receiptPath, root, env = process.env, quality = nativeQuality }) {
+export async function readFilmContinuation({ receipt, receiptPath, root, env = process.env, quality = nativeQuality, serviceProof }) {
   const run = paths(receiptPath);
   if (!existsSync(run.journal)) return null;
   const journal = JSON.parse(readRegular(run.journal, 65_536));
@@ -358,7 +385,7 @@ export async function readFilmContinuation({ receipt, receiptPath, root, env = p
   try {
     const stopped = join(run.job, "film-process-result.json");
     requireMatch(existsSync(stopped) && JSON.parse(readRegular(stopped, 4096)).exitCode === 0, "FILM_PROCESS_UNVERIFIED");
-    const delivery = await inspect(journal, { ...run, root, env: childEnv(env, run.job), quality });
+    const delivery = await inspect(journal, { ...run, root, env: childEnv(env, run.job), quality, serviceProof });
     return { ...journal, state: "finished", delivered: true, delivery };
   } catch (error) {
     const stopped = join(run.job, "film-process-result.json");
@@ -372,9 +399,9 @@ export async function readFilmContinuation({ receipt, receiptPath, root, env = p
 }
 
 export async function continueNativeFilm({ receipt, receiptPath, archiveReceipt, archive, production, service,
-  sourceCommit, root, refreshSource, coverPlan, coverTitleLayer, resumeCover = false,
+  sourceCommit, root, refreshSource, coverPlan, coverTitleLayer, resumeCover = false, serviceProof, designDirectory,
   env = process.env, admission = admitFilmBudget, film = nativeFilm, quality = nativeQuality }) {
-  const prior = await readFilmContinuation({ receipt, receiptPath, root, env, quality });
+  const prior = await readFilmContinuation({ receipt, receiptPath, root, env, quality, serviceProof });
   if (prior && !(prior.state === "delivery_unverified" && prior.errorCode === "DELIVERY_COVER_DRAFT" && coverPlan)) return prior;
   requireMatch(!resumeCover || prior, "FILM_COVER_DRAFT_REQUIRED");
   const job = realpathSync(dirname(receiptPath));
@@ -398,10 +425,10 @@ export async function continueNativeFilm({ receipt, receiptPath, archiveReceipt,
     && service.videoStudio?.deferRender === true && service.videoStudio.workDirSha256 === hash(studioRoot)
     && realpathSync(studioRoot) === studioRoot && lstatSync(studioRoot).isDirectory(), "EDIT_STUDIO_HANDOFF_CONFIGURATION_MISMATCH");
   const handoff = verifyStudioHandoff({ archive, production, studio: receipt, studioRoot,
-    requestedDuration: receipt.durationSeconds, archiveReceipt });
+    requestedDuration: receipt.durationSeconds, archiveReceipt, serviceOnly: Boolean(serviceProof) });
   requireMatch(Number.isFinite(receipt.durationSeconds) && receipt.durationSeconds >= 5 && receipt.durationSeconds <= 180
     && Number(handoff.brief.duration) === receipt.durationSeconds, "STUDIO_DURATION_CONTRACT_MISMATCH");
-  const { options, profile, resolution, aspect, frameRate, durationToleranceFrames } = filmOptions(handoff, Boolean(prior));
+  const { options, profile, resolution, aspect, frameRate, durationToleranceFrames } = filmOptions(handoff, Boolean(prior || serviceProof));
   const run = paths(receiptPath, resolution);
   const lock = join(run.job, ".film-continuation.lock");
   try { mkdirSync(lock, { mode: 0o700 }); }
@@ -411,16 +438,39 @@ export async function continueNativeFilm({ receipt, receiptPath, archiveReceipt,
       requireMatch(prior.sourceCommit === sourceCommit && prior.outDir === run.outDir
         && Object.entries(handoff.source).every(([key, value]) => isDeepStrictEqual(prior[key], value))
         && realpathSync(run.work) === run.work && realpathSync(run.delivery) === run.delivery, "FILM_COVER_SOURCE_CHANGED");
-      const current = await readFilmContinuation({ receipt, receiptPath, root, env, quality });
+      const current = await readFilmContinuation({ receipt, receiptPath, root, env, quality, serviceProof });
       requireMatch(isDeepStrictEqual(current, prior), "FILM_COVER_DRAFT_CHANGED");
     } else requireMatch(!existsSync(run.journal) && !existsSync(run.work) && !existsSync(run.delivery), "FILM_JOB_ALREADY_USED");
-    const design = prepareCover(job, profile, coverPlan, coverTitleLayer);
-    const budget = prior ? null : await admission({ env, shotDurations: handoff.shotDurations, aspect, resolution });
+    const design = prepareCover(serviceProof && designDirectory ? designDirectory : job, profile, coverPlan, coverTitleLayer);
+    const budget = prior || serviceProof ? null : await admission({ env, shotDurations: handoff.shotDurations, aspect, resolution });
     if (refreshSource) {
       const current = await refreshSource();
       const fresh = verifyStudioHandoff({ ...current, studio: receipt, studioRoot,
-        requestedDuration: receipt.durationSeconds, archiveReceipt });
+        requestedDuration: receipt.durationSeconds, archiveReceipt, serviceOnly: Boolean(serviceProof) });
       requireMatch(JSON.stringify(fresh.source) === JSON.stringify(handoff.source), "STUDIO_SOURCE_CHANGED_BEFORE_FILM");
+      if (serviceProof) requireMatch(current.serviceProof?.bytes.equals(serviceProof.bytes)
+        && current.serviceProof.publicKey === serviceProof.publicKey, "SERVICE_SOURCE_CHANGED_BEFORE_FILM");
+    }
+    const signed = join(run.job, "service-sources.json");
+    if (serviceProof) {
+      const payload = JSON.parse(serviceProof.bytes)?.payload;
+      requireMatch(typeof serviceProof.publicKey === "string" && serviceProof.publicKey === service.videoStudio.renderSigning?.publicKey
+        && payload?.stageRunId === handoff.source.stageRunId && payload?.outputSha256 === handoff.source.outputSha256
+        && payload?.promptsSha256 === handoff.source.promptsSha256, "SERVICE_SOURCE_MISMATCH");
+      if (!prior) {
+        const media = realpathSync(env.WORKLOOM_MEDIA_DIR || join(root, "var/media"));
+        requireMatch(hash(media) === serviceProof.mediaRootSha256, "SERVICE_MEDIA_ROOT_MISMATCH");
+        // Exclusive workspace. Failure before the journal is durable can be
+        // retried without adopting a partial copy or touching any source.
+        mkdirSync(run.work, { mode: 0o700 });
+        try {
+          copyServiceSources({ bytes: serviceProof.bytes, mediaRoot: media, publicKey: serviceProof.publicKey,
+            projectId: receipt.projectId, shotlist: JSON.parse(handoff.bytes), shotlistSha256: handoff.source.shotlistSha256,
+            clipDir: join(run.work, "clips", receipt.projectId) });
+          prepareFile(signed, serviceProof.bytes);
+        } catch (error) { rmSync(run.work, { recursive: true }); throw error; }
+      }
+      requireMatch(readRegular(signed).equals(serviceProof.bytes), "SERVICE_SOURCE_MISMATCH");
     }
     const shotlist = join(run.job, "system-shotlist.json");
     const brief = join(run.job, "film-brief.json");
@@ -432,19 +482,24 @@ export async function continueNativeFilm({ receipt, receiptPath, archiveReceipt,
       prepareFile(brief, bytesOf(handoff.brief));
       const journal = { schemaVersion: SCHEMA, projectId: receipt.projectId, runId: receipt.runId,
         requestSha256: receipt.requestSha256, outDir: run.outDir, sourceCommit,
-        targetDuration: receipt.durationSeconds, frameRate, durationToleranceFrames, budget: budget.evidence,
+        targetDuration: receipt.durationSeconds, frameRate, durationToleranceFrames,
+        ...(serviceProof ? { serviceReceiptSha256: hash(serviceProof.bytes), budget: { localPostOnly: true, paidCalls: 0 } }
+          : { budget: budget.evidence }),
         ...handoff.source, startedAt: new Date().toISOString() };
       freezeFile(run.journal, bytesOf(journal));
     }
     const args = ["--shots", shotlist, "--brief", brief, "--project", receipt.projectId, "--route-kind", receipt.pipeline,
       "--platform", handoff.platform, "--work-dir", run.work, "--out", run.delivery, "--strict-source-cast",
-      ...(handoff.usePortraitRefs ? ["--use-portrait-refs"] : []), ...options, ...design];
+      ...(handoff.usePortraitRefs && !serviceProof ? ["--use-portrait-refs"] : []), ...options, ...design,
+      ...(serviceProof ? ["--assembly-mode", "post-only", "--assembly-reason", "服务逐镜完成凭据已核验，只执行本机后期",
+        "--service-receipt", signed] : [])];
     // The relay flag prevents Film loading ambient .env files. A cover-only
     // continuation receives neither provider credentials nor a budget relay.
-    const environment = prior ? { WORKLOOM_FILM_BUDGET_RELAY: "1" } : budget.environment;
+    const environment = serviceProof ? { WORKLOOM_FILM_BUDGET_RELAY: "1", WORKLOOM_RENDER_RECEIPT_PUBLIC_KEY: serviceProof.publicKey }
+      : prior ? { WORKLOOM_FILM_BUDGET_RELAY: "1" } : budget.environment;
     const result = await film({ args, root, env: { ...childEnv(env, run.job), ...environment }, logFile: run.logFile });
     if (!prior) freezeFile(join(run.job, "film-process-result.json"), bytesOf({ exitCode: result.code, signal: result.signal ?? null }));
     else requireMatch(result.code === 0 && !result.signal, "FILM_COVER_POST_FAILED");
-    return readFilmContinuation({ receipt, receiptPath, root, env, quality });
+    return readFilmContinuation({ receipt, receiptPath, root, env, quality, serviceProof });
   } finally { rmSync(lock, { recursive: true }); }
 }

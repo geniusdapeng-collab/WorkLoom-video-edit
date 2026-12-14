@@ -1,3 +1,4 @@
+import { dialogueLines } from "./dialogue-contract.js";
 import { platformIdOf, speechRateProfile } from "./platform-intent.js";
 
 /**
@@ -29,6 +30,7 @@ export const HOOK_TYPES = [
   "suspense",
   "number",
   "scene-shock",
+  "visual-reveal",
 ] as const;
 export type HookType = (typeof HOOK_TYPES)[number];
 
@@ -40,6 +42,7 @@ export const HOOK_TYPE_LABELS: Record<HookType, string> = {
   "result-first": "结果前置（先给结果画面，再回述过程）",
   suspense: "悬念开场（给出未完成的信息缺口）",
   number: "数字开场（用一个可验证的数字立信）",
+  "visual-reveal": "视觉揭示（以首镜构图建立期待，在后镜兑现）",
   "scene-shock": "画面冲击开场（先给最有辨识度的画面事实）",
 };
 
@@ -101,7 +104,7 @@ export function validateHookCard(card: HookCard): string[] {
   if (!card.promise?.trim()) issues.push("缺 promise（钩子承诺：一句话说清第 1 秒许了什么）");
   if (!card.payoffShotId?.trim()) issues.push("缺 payoffShotId（兑现承诺的镜头）——没有兑现镜头的钩子即标题党");
   if (!card.firstShotTemplate?.visual?.trim()) issues.push("缺 firstShotTemplate.visual（首镜 0–3s 的画面语言）");
-  if (!card.firstShotTemplate?.line?.trim()) issues.push("缺 firstShotTemplate.line（首句台词/字幕）");
+  if (card.type !== "visual-reveal" && !card.firstShotTemplate?.line?.trim()) issues.push("缺 firstShotTemplate.line（首句台词/字幕）");
   const line = card.firstShotTemplate?.line ?? "";
   if (line && line.length > 18) issues.push(`首句台词 ${line.length} 字（短平台口径 ≤18 字，否则念不完）`);
   if (card.sfx && !(card.sfx.atSec >= 0 && card.sfx.atSec <= HOOK_SFX_WINDOW_SEC)) {
@@ -116,6 +119,7 @@ export interface HookShotLike {
   action?: string;
   scene?: string;
   sceneDescription?: string;
+  composition?: string;
   dialogue?: Array<{ text?: string }> | string;
 }
 
@@ -128,10 +132,27 @@ export interface HookCheck {
 
 /** 取镜头卡里可读的文本（台词 + 动作 + 场景），用于"承诺是否真的落在首镜/兑现镜" */
 function shotTextOf(shot: HookShotLike): string {
-  const dialogue = typeof shot.dialogue === "string"
-    ? shot.dialogue
-    : (shot.dialogue ?? []).map((entry) => String(entry?.text ?? "")).join(" ");
-  return [dialogue, shot.action, shot.scene, shot.sceneDescription].map((value) => String(value ?? "")).join(" ");
+  const dialogue = dialogueLines({ dialogue: shot.dialogue }).join(" ");
+  return [dialogue, shot.action, shot.scene, shot.sceneDescription, shot.composition].map((value) => String(value ?? "")).join(" ");
+}
+
+/** 只登记片单中能逐字追溯的开场构图及收束动作。没有可复核的画面就保留缺卡提示。 */
+export function visualOpeningHook(shots: readonly HookShotLike[], intent: string): HookCard | null {
+  if (!/古诗|诗词|诗文|诗画|诗意|唐诗|宋词|绝句|律诗|风光片|自然纪录|风景片|纯景|空镜短片/.test(intent)
+    || /带货|广告|营销|口播|卖点/.test(intent) || shots.length < 2
+    || shots.some(shot => dialogueLines({ dialogue: shot.dialogue }).length > 0)) return null;
+  const first = shots[0]!, last = shots[shots.length - 1]!;
+  const phrase = (...fields: unknown[]) => fields.flatMap(value =>
+    typeof value === "string" ? value.split(/[。！？；\n]/).map(part => part.trim()) : []
+  ).find(part => part.length >= 4 && part.length <= 120 && !/^(无|未提供|待定|暂无|不适用|N\/A)/i.test(part));
+  const visual = phrase(first.composition, first.action, first.sceneDescription, first.scene);
+  const reveal = phrase(last.action, last.composition, last.sceneDescription, last.scene);
+  if (!visual || !reveal || first.shotId === last.shotId || visual === reveal) return null;
+  return {
+    type: "visual-reveal", promise: reveal, payoffShotId: last.shotId,
+    firstShotTemplate: { visual, line: "" },
+    rationale: `片单 ${first.shotId} 的开场构图与 ${last.shotId} 的收束画面，无口播或追加音效。登记仅表明文字可追溯，实际画面待看片。`,
+  };
 }
 
 /** 中文取 2-gram 关键词（去标点与空白），用于"承诺是否在文本里出现"的松判据 */
@@ -167,7 +188,7 @@ export interface HookCheckInput {
  */
 export function openingHookChecks(input: HookCheckInput): HookCheck[] {
   const window = hookWindowFor(input.platform);
-  const shortForm = input.shortForm ?? /抖音|快手|视频号|小红书|TikTok|Reels|Shorts/i.test(input.platform);
+  const shortForm = input.shortForm ?? (window <= HOOK_WINDOW_SEC);
   const checks: HookCheck[] = [];
   const hook = input.hook ?? null;
   const first = input.shots[0];
@@ -211,12 +232,15 @@ export function openingHookChecks(input: HookCheckInput): HookCheck[] {
       detail: `首镜 ${first.shotId} 时长 ${firstSeconds}s（钩子窗口 ${window}s，首镜太短会把钩子切在半句里）`
     });
     const line = hook.firstShotTemplate?.line ?? "";
-    const overlap = promiseOverlap(hook.promise, shotTextOf(first));
+    const isVisual = hook.type === "visual-reveal";
+    const stated = isVisual ? hook.firstShotTemplate?.visual ?? "" : hook.promise;
+    const overlap = promiseOverlap(stated, shotTextOf(first));
     checks.push({
       id: "hook-promise-stated",
-      pass: overlap >= 0.2 || (line.length > 0 && promiseOverlap(line, shotTextOf(first)) >= 0.2),
-      hard: false,
-      detail: `钩子承诺与首镜文本重叠度 ${overlap}（建议 ≥0.2：首镜要真的把承诺说出口/演出来）`
+      pass: isVisual ? stated.trim().length >= 2 && shotTextOf(first).includes(stated)
+        : overlap >= 0.2 || (line.length > 0 && promiseOverlap(line, shotTextOf(first)) >= 0.2),
+      hard: isVisual,
+      detail: isVisual ? `开场构图与首镜 ${first.shotId} 文本核对（重叠度 ${overlap}）` : `钩子承诺与首镜文本重叠度 ${overlap}（建议 ≥0.2：首镜要真的把承诺说出口/演出来）`
     });
   }
 
@@ -229,13 +253,13 @@ export function openingHookChecks(input: HookCheckInput): HookCheck[] {
      * 字面重叠只作为其余类型（利益点/结果前置/数字）的判据。
      */
     const questionLike = hook.type === "question" || hook.type === "suspense";
-    const answers = typeof payoff.dialogue === "string"
-      ? payoff.dialogue.trim().length > 0
-      : (payoff.dialogue ?? []).some((entry) => String(entry?.text ?? "").trim().length > 0);
+    const answers = dialogueLines({ dialogue: payoff.dialogue }).length > 0;
     checks.push({
       id: "hook-promise-paid",
-      pass: overlap >= 0.2 || (questionLike && answers && payoff.shotId !== first?.shotId),
-      hard: false,
+      pass: hook.type === "visual-reveal"
+        ? payoff.shotId !== first?.shotId && hook.promise.trim().length >= 2 && shotTextOf(payoff).includes(hook.promise)
+        : overlap >= 0.2 || (questionLike && answers && payoff.shotId !== first?.shotId),
+      hard: hook.type === "visual-reveal",
       detail: questionLike
         ? `兑现镜 ${payoff.shotId} 以台词回应钩子（疑问/悬念型以「回应」为兑现判据；字面重叠度 ${overlap} 仅作参考）`
         : `兑现镜 ${payoff.shotId} 与承诺重叠度 ${overlap}（建议 ≥0.2；钩子承诺必须在正片落地）`
@@ -265,7 +289,7 @@ export function summarizeHookChecks(checks: readonly HookCheck[]): { hard: numbe
 
 /** 钩子音效默认摆放（钩子卡未声明 sfx 时由管线按平台给一个安全默认） */
 export function defaultHookSfx(platform: string): HookSfxSpec {
-  const shortForm = /抖音|快手|视频号|小红书|TikTok|Reels|Shorts/i.test(platform);
+  const shortForm = hookWindowFor(platform) <= HOOK_WINDOW_SEC;
   return shortForm
     ? { kind: "impact", atSec: 0.08, gainDb: -11 }
     : { kind: "whoosh", atSec: 0.12, gainDb: -13 };

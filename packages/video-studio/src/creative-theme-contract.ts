@@ -1,3 +1,4 @@
+import { visualDirection } from "./visual-grounding.js";
 import { noCastNarrative } from "./no-cast-projection.js";
 
 type RecordValue = Record<string, unknown>;
@@ -55,7 +56,7 @@ export function creativeThemeInputView<T extends RecordValue>(generator: T, meta
           "2. 画面无人。description 以物体、环境、困境和可见动作叙事，不虚构人物。摄影中的运动方向只用于描述画面衔接。")
         .replace(/^5\. visual_style 必须点名可参考的影片.*$/mu,
           "5. visual_style 写明机位、光线、色彩和材质，未指名的导演或作品不得添加。");
-      return Reflect.apply(generate, engine, [boundary < 0 ? prompt : rules + prompt.slice(boundary), ...args]);
+      return Reflect.apply(generate, engine, [boundary < 0 ? prompt : rules + "\n" + visualDirection + prompt.slice(boundary), ...args]);
     };
   }
   return view;
@@ -69,7 +70,7 @@ export function builtinWardrobeBoundary(metadata: RecordValue): string {
 
 function explicitAudience(intent: string, brief: RecordValue): string {
   const fromBrief = text(brief.audience);
-  if (fromBrief) return fromBrief;
+  if (fromBrief && intent.includes(fromBrief)) return fromBrief;
   const match = /面向\s*([^，。；\n]{1,24}?)(?:的|做|拍|，|。|；|\n|$)/u.exec(intent);
   return match?.[1]?.trim() ?? "";
 }
@@ -162,6 +163,12 @@ export function normalizeCreativeThemeContract(
     || metadata.noCharacters === true;
   const intent = text(metadata.customerOriginalIntent) || text(result._originalStoryText);
   const audience = explicitAudience(intent, brief);
+  const proposedAudience = text(brief.audience);
+  const narrative = route === "narrative";
+  const requirements = isRecord(brief.productionRequirements) ? brief.productionRequirements : {};
+  const spoken = requirements.speechPolicy;
+  const story = (s: string) => s.split(/(?<=[。！？；\n])/u)
+    .filter(sentence => !/^(?:原话中|测试备注|制作备注|工作要求|复盘要求|验收备注|技术备注)/u.test(sentence.trim())).join("").trim();
   const claims = officialClaims(metadata);
   const changes: string[] = [];
 
@@ -203,11 +210,11 @@ export function normalizeCreativeThemeContract(
     }
 
     if (noPerson) {
-      if (task.protagonist !== null || task.protagonist !== undefined) {
+      if (task.protagonist !== null) {
         task.protagonist = null;
         changes.push("no-person-protagonist-removed");
       }
-      if (task.character_consistency !== null || task.character_consistency !== undefined) {
+      if (task.character_consistency !== null) {
         task.character_consistency = null;
         changes.push("no-person-consistency-removed");
       }
@@ -216,14 +223,19 @@ export function normalizeCreativeThemeContract(
         changes.push("no-person-draft-shots-cleared");
       }
       const description = text(task.description);
-      if (!description || /你|他|她|开发者|用户|人物|角色|主角|屏幕前|身影|手指|手部|转身|走向|敲下|抬头|蹲/u.test(description)) {
-        task.description = safeDescription(text(task.theme) || text(brief.product) || "本次主题", intent, true);
+      const positive = description.replace(/(?:无|不出现|避免|不含)(?:人物|角色)(?:出场|出镜)?/gu, "");
+      if (!description || /你|他(?!人|处|日)|她|开发者|用户|人物|角色|主角|屏幕前|身影|手指|手部|转身|走向|敲下|抬头|蹲/u.test(positive)
+        || narrative && story(description) !== description) {
+        task.description = narrative ? story(text(brief.description)) || ("全片无人，以环境变化和物体动作呈现「" + (text(brief.title) || text(task.theme)) + "」。")
+          : safeDescription(text(task.theme) || text(brief.product) || "本次主题", intent, true);
         changes.push("no-person-description-normalized");
       }
       // A visual cast decision cannot revoke requested off-screen audio. Keep
       // the complete customer source instead of guessing positive/negative
       // voice instructions from keywords or preserving an invented speaker.
-      const dialogue = "画面内无人物对白；画外旁白、配音及声音内容严格按客户原文要求执行；客户未明确请求时不新增人声。"
+      const dialogue = narrative && spoken === "none"
+        ? "画面无人，原片无对白、无旁白、无可辨识人声。原生声只录制场内环境和动作声。后期配乐单独按交付要求执行。"
+        : "画面内无人物对白；画外旁白、配音及声音内容严格按客户原文要求执行；客户未明确请求时不新增人声。"
         + (intent ? `\n客户声音要求以完整原文为准：${intent}` : "");
       if (task.dialogue_requirement !== dialogue) {
         task.dialogue_requirement = dialogue;
@@ -241,6 +253,7 @@ export function normalizeCreativeThemeContract(
 
     const expectedAudience = audience
       ? `${audience}（客户原文明确）`
+      : proposedAudience ? proposedAudience + "（制作简报建议，客户未明确指定，待审核）"
       : "客户未明确指定；任何人群假设均为待审核";
     if (task.target_audience !== expectedAudience) {
       task.target_audience = expectedAudience;
@@ -264,7 +277,7 @@ export function normalizeCreativeThemeContract(
       noPerson ? "本片明确无人，不出现人物、人体局部或人物动作" : "",
       builtinWardrobeBoundary(metadata),
       "不得新增客户原文未提供的导演、影片或作品名",
-      "不得把未经 G1 核验的用户痛点、操作命令、使用效果或收益承诺写成既有事实",
+      narrative ? visualDirection : "不得把未经 G1 核验的用户痛点、操作命令、使用效果或收益承诺写成既有事实",
       claims.length ? `本次 G1 核验官方主张（以“官方仓库/官方主张”归属）：${claims.join("；")}` : "",
       route === "marketing" ? "客户 Brief 中的品类仅作检索归类，不是已核验来源原文" : "",
     ].filter(Boolean);
@@ -277,7 +290,7 @@ export function normalizeCreativeThemeContract(
     task._workloomThemeContractNormalization = {
       schemaVersion: "workloom.creative-theme-normalization/v1",
       noPerson,
-      audienceSource: audience ? "customer-or-brief" : "not-specified",
+      audienceSource: audience ? "customer" : proposedAudience ? "brief-proposal" : "not-specified",
       changes: [...new Set(changes)],
     };
   }

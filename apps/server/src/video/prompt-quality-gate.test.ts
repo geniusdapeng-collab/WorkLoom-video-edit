@@ -79,6 +79,7 @@ const source = {
 function passReview(): SemanticQualityReview {
   return {
     shotId: "S01",
+    commonSense: [{field:"scene", evidence:"薄雾贴着水面", expectation:"清晨临水处可以出现贴近水面的雾层。", verdict:"plausible"}],
     checks: SEMANTIC_QUALITY_CHECK_IDS.map((id) => ({
       id,
       pass: true,
@@ -1255,7 +1256,8 @@ describe("prompt semantic quality gate", () => {
     expect(result.shotContracts[0]?.contract.request.parameters.camera_fixed).toBe(true);
     expect(result.g6Eligible).toBe(true);
     expect(result.renderEligible).toBe(false);
-    expect(promptQualityAutoChecks(result)).toHaveLength(6);
+    expect(promptQualityAutoChecks(result)).toHaveLength(7);
+    expect(promptQualityAutoChecks(result)).toContainEqual(expect.objectContaining({id:"prompt-common-sense",status:"passed"}));
     expect(promptQualityRunProjection(result)).toMatchObject({
       schemaVersion: "workloom.video-prompt-quality/v2",
       status: "passed",
@@ -1337,4 +1339,77 @@ describe("prompt semantic quality gate", () => {
     expect(drift.valid).toBe(false);
     expect(drift.reasons).toContain("PROMPT_CONTRACT_DRIFT:S01");
   });
+});
+
+describe("常识检查与同一轮现场修补", () => {
+  const unsupported = "松开的石子在空中悬停，周围没有支撑。";
+  const fixed = "石子从松开的手中下落，没入水面。";
+  const observation = { field:"props", evidence:"石子在空中悬停", expectation:"写实镜头中没有支撑的石子松开后应受重力下落。",
+    verdict:"conflict" as const, repair:"保持原构图，让松开的石子落向水面。" };
+  it.each(["conflict", "uncertain"] as const)("五个旧问题都通过也能独立检出 %s，只修本镜并继续", async verdict => {
+    const f = workerModelFixture({rejectDuplicates:true});
+    f.evaluation.shots[0]!.source = {...source, fields:{...fields,props:unsupported}};
+    f.onReview.mockImplementation(({shotId,fields:current}) => ({
+      ...passReview(), shotId, commonSense: current.some((entry:{value:string})=>entry.value===unsupported) ?
+        [{...observation,verdict}] : passReview().commonSense,
+    }));
+    f.onRepair.mockImplementation(({allowedFields,findings})=>{
+      expect(allowedFields).toEqual([{field:"props",value:unsupported}]);
+      expect(findings).toContainEqual(expect.objectContaining({field:"props",failureCode:"COMMON_SENSE_"+verdict.toUpperCase()}));
+      return {changes:[{field:"props",value:fixed,reason:"表现重力下落"}]};
+    });
+    const result=await evaluatePromptPackage(f.evaluation);
+    expect(f.calls).toEqual(["review:S01","review:S02","repair:S01","review:S01"]);
+    expect(f.requests[0]).toContain("独立常识检查");
+    expect(result.g6Eligible).toBe(true);
+    expect(result.shotContracts.map(s=>s.source.fields)).toEqual([{...fields,props:fixed},fields]);
+    expect(result.semanticReports[0]?.initialCommonSense?.[0]?.verdict).toBe(verdict);
+    expect(result.semanticReports[0]?.commonSense[0]?.verdict).toBe("plausible");
+    expect(result.semanticReports[1]?.proofReuse?.sourcePass).toBe(1);
+    expect(result.shotOutcomes.map(o=>[o.status,o.contentRepairAttempts,o.nextAction])).toEqual([
+      ["repaired",1,"continue"],["accepted",0,"continue"]]);
+    expect(verifyCurrentPromptContracts({shots:result.shotContracts.map(row=>({source:row.source,compile}))},
+      promptContractSummary(result.shotContracts.map(row=>row.contract))).valid).toBe(true);
+  });
+  it("常识复验仍冲突只隔离该镜，保留其他镜头的通过结果", async()=>{
+    const f=workerModelFixture({rejectDuplicates:true});
+    f.evaluation.shots[0]!.source={...source,fields:{...fields,props:unsupported}};
+    f.onReview.mockImplementation(({shotId})=>({...passReview(),shotId,commonSense:shotId==="S01"?[observation]:passReview().commonSense}));
+    f.onRepair.mockReturnValue({changes:[{field:"props",value:unsupported+"尚未落下。",reason:"错误仍然存在"}]});
+    const result=await evaluatePromptPackage(f.evaluation);
+    expect(result.g6Eligible).toBe(false);
+    expect(result.renderEligible).toBe(false);
+    expect(f.calls).toEqual(["review:S01","review:S02","repair:S01","review:S01"]);
+    expect(result.shotOutcomes.map(o=>[o.status,o.contentRepairAttempts])).toEqual([["quarantined",1],["accepted",0]]);
+    expect(promptQualityAutoChecks(result)).toContainEqual(expect.objectContaining({id:"prompt-common-sense",status:"failed"}));
+  });
+  it.each([undefined,[],[observation],[{...observation,field:"negative"}],
+    [{...observation,field:"scene",evidence:"贴着水面",repair:undefined}],
+    [...passReview().commonSense,...passReview().commonSense],
+    [{...passReview().commonSense[0]!,expectation:"没问题"}]])("拒绝漏审、假证据、越权和无依据回复 %#", async ledger=>{
+      const review=vi.fn(async()=>({...passReview(),commonSense:ledger}));
+      const repair=vi.fn();
+      const result=await evaluatePromptPackage(input({review,repair}));
+      expect(result.g6Eligible).toBe(false);
+      expect(result.semanticReports[0]?.errors.join()).toContain("SEMANTIC_REVIEW_COMMON_SENSE");
+      expect(repair).not.toHaveBeenCalled();
+    });
+});
+
+it("常识与最终长度同时失败时，同一轮只修已诊断的一致性和获准精简的字段", async()=>{
+  const long = shotAtFinalLength(3001);
+  const prior = { ...long.source.fields as Record<string,unknown>, consistency:"保持木栏杆表面凭空多出两排齿轮。" };
+  const shot = {source:{ ...long.source, fields:prior },compile};
+  const before=compilePromptPackage({shots:[shot]})[0]!.contract;
+  const replacement="保持木栏杆的同一轮廓与纹理。";
+  const repair=vi.fn<NonNullable<SemanticQualityReviewer["repair"]>>(async ctx=>{
+    expect(ctx.allowedFields).toContain("consistency");
+    expect(ctx.allowedFields).not.toContain("portraits");
+    return {changes:[{field:"consistency",value:replacement,reason:"去掉无依据的部件"},
+      {field:"color_palette",value:fields.color_palette,reason:"精简重复描述"}]};
+  });
+  const result=await evaluatePromptPackage({...input({review:async()=>passReview(),repair}),shots:[shot],maxFinalPromptChars:3000});
+  expect(result.g6Eligible,result.repairAttempt?.reason).toBe(true);
+  expect(repair).toHaveBeenCalledOnce();
+  expect(result.shotContracts[0]!.contract.request).toEqual({...before.request,technical:{...before.request.technical,consistency:replacement}});
 });

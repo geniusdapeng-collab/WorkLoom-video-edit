@@ -26,6 +26,7 @@ import type { AppPool, Scope } from "./gen/db.js";
 import type { RenderScriptLike } from "./gen/submit.js";
 import type { VideoGenParams } from "./gen/types.js";
 import { SubmissionError } from "./gen/submission-ledger.js";
+import { renderSigningKey as signingKey } from "./render-signing.js";
 import { productionReviewPin, reuseProductionReview } from "./production-review-reuse.js";
 import { G8_APPROVAL_SCHEMA, g8ApprovalBinding, g8ApprovalBindingHash } from "./g8-approval.js";
 import { canonicalRenderJson, compileRenderRequest, previousSeedanceCameraFixedPayloadHash, renderSha256, supportsCompiledRequest, type CompiledProviderRequest } from "./gen/compiled-request.js";
@@ -545,13 +546,6 @@ export async function listProductionShots(input: {
     ...(source.approvedSourceRepair ? { approvedSourceRepair: { ...source.approvedSourceRepair } } : {}) };
 }
 
-function signingKey(env: NodeJS.ProcessEnv): { key: Buffer; keyId: string } {
-  const secret = env.WORKLOOM_RENDER_SIGNING_SECRET;
-  if (!secret || Buffer.byteLength(secret) < 32) fail("QUALIFICATION_SIGNING_UNAVAILABLE", "服务未配置有效的独立 render 签发密钥");
-  const keyId = env.WORKLOOM_RENDER_SIGNING_KEY_ID?.trim() || "render-v1";
-  if (!/^[a-zA-Z0-9._-]{1,64}$/.test(keyId)) fail("QUALIFICATION_SIGNING_UNAVAILABLE", "render 签发 keyId 非法");
-  return { key: Buffer.from(secret), keyId };
-}
 function signature(payload: TokenPayload, env: NodeJS.ProcessEnv): string {
   return createHmac("sha256", signingKey(env).key).update(canonicalRenderJson(payload)).digest("base64url");
 }
@@ -579,6 +573,14 @@ function payloadFor(row: QualificationIdentity): TokenPayload {
     promptsSha256: row.prompts_sha256, scriptId: row.script_id!, scriptVersion: row.script_version!, modelId: row.model_id,
     provider: row.provider, providerModel: row.provider_model, requestHash: row.request_hash, payloadHash: row.payload_hash,
     issuedAt: new Date(row.issued_at).toISOString(), expiresAt: new Date(row.expires_at).toISOString() };
+}
+
+/** Completed-source verification does not authorize a new submit, even when
+ * the original short-lived qualification has expired. */
+export function verifyCompletedQualification(row: QualificationIdentity & { signature: string | null }, env: NodeJS.ProcessEnv) {
+  if (!row.signature || row.key_id !== signingKey(env).keyId || row.signature !== signature(payloadFor(row), env)) {
+    fail("QUALIFICATION_RECONCILIATION_REQUIRED", "既有任务的资格签名无法核实，请先核对原签发服务");
+  }
 }
 
 type G8Lookup = { approvalId: string } | { projectId: string; shotId: string };

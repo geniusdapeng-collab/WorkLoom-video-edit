@@ -1092,6 +1092,14 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
           });
         } else {
           const approvedProductionPlan = approvedProductionPlanFor(structuredPromptPackage);
+          // Only pass explicitly labelled review hints within this attempt.
+          // They can trigger verification, never confer authority on a fact.
+          const realityHints = ["G3_INSIGHT", "G4_PRD"].flatMap(stage => {
+            const proof = gateProofs.get(stage);
+            if (!proof?.approved || !Array.isArray(proof.advisories)) return [];
+            return proof.advisories.filter((line): line is string => typeof line === "string" && /^常识检查/u.test(line.trim()))
+              .slice(0, 8).map(line => ({ stage, note: line.trim().slice(0, 320) }));
+          });
           const packageShots = structuredPromptPackage.map((source) => ({
             source: {
               ...source,
@@ -1113,6 +1121,7 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
               pipelineKind,
               intent: input.intent,
               brief: runInput.metadata?.brief ?? null,
+              ...(realityHints.length ? { realityHints } : {}),
               ...(approvedProductionPlan ? { approvedProductionPlan } : {}),
             },
           });
@@ -1512,6 +1521,7 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
   let marketingDossierRef: string | undefined;
   const studioConfig: StudioConfig = {
     llm,
+    skillUsageRunId: entry.runId,
     workDir: runWorkDir,
     onApproval,
     onEvent,

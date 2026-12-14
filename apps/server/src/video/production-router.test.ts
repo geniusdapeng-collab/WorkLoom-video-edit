@@ -1,7 +1,7 @@
 /** 实际 tRPC caller：schema/身份/参数传递与门禁使用真实路由，权限事实和业务边界显式替身。 */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { TrpcContext } from "../trpc/context.js";
-const d = vi.hoisted(() => ({ query: vi.fn(), qualify: vi.fn(), shots: vi.fn(), load: vi.fn(), submit: vi.fn(),
+const d = vi.hoisted(() => ({ query: vi.fn(), serviceFilm: vi.fn(), qualify: vi.fn(), shots: vi.fn(), load: vi.fn(), submit: vi.fn(),
   status: vi.fn(), recover: vi.fn(), judge: vi.fn(), budget: vi.fn(), cap: vi.fn(), writable: true }));
 vi.mock("@workloom/db", () => ({ getAppPool: () => ({ connect: async () => ({ query: d.query, release: vi.fn() }) }), getGatewayPool: () => ({}) }));
 vi.mock("../service/access-authority.js", async original => ({ ...await original<Record<string, unknown>>(),
@@ -9,6 +9,7 @@ vi.mock("../service/access-authority.js", async original => ({ ...await original
   memberAccessGrants: () => ({ actionPermissions: d.writable ? ["workspace.write"] : [] }),
 }));
 vi.mock("./production-authority.js", () => ({ qualifyProductionShot: d.qualify, listProductionShots: d.shots, loadQualifiedRenderInput: d.load, productionG8Status: d.status, recoverG8Qualification: d.recover }));
+vi.mock("./service-film.js", () => ({ serviceFilmSources: d.serviceFilm }));
 vi.mock("./gen/submit.js", () => ({ submitGenJob: d.submit }));
 vi.mock("./archive-host.js", async original => ({ ...await original<Record<string, unknown>>(), makeStageArchive: () => null }));
 vi.mock("@workloom/base/fence-engine", async original => ({ ...await original<Record<string, unknown>>(), judge: d.judge }));
@@ -56,6 +57,27 @@ describe("生产入口正常可达且不能覆盖已审核请求", () => {
     expect(result).toMatchObject({ mock: false, durationSec: 5, clamped: false });
     expect(d.submit).toHaveBeenCalledWith(expect.objectContaining({ script: canonical().script, params: canonical().params,
       qualificationToken: "test-token", modelId: "doubao-seedance-2-5", mode: "manual", durationProvenance: { source: "script-fields", planSeconds: 5, requestedSeconds: 5, mismatchSeconds: 0, strict: true } }));
+  });
+  it("服务原片只取当前登录范围，禁用自报路径、归属或交付结论，允许只读查询", async () => {
+    const input = { projectId: "P1", runId: "RUN-1", attempt: 1, includeDelivery: true };
+    d.writable = false;
+    d.serviceFilm.mockResolvedValue({ receipt: null, progress: [{ shotId: "S1", state: "rendering" }] });
+    expect(await caller().production.serviceFilm(input)).toMatchObject({ receipt: null, postAllowed: false });
+    expect(d.serviceFilm).toHaveBeenCalledWith(expect.objectContaining({ ...input,
+      scope: { tenantId: identity.tenantId, workspaceId: identity.workspaceId } }));
+    for (const patch of [{ postAllowed: true }, { workspaceId: "foreign" }, { mediaRoot: "/tmp" }, { delivered: true }, { attempt: 0 },
+      { includeDelivery: "true" }, { runId: "" }, { projectId: "x".repeat(201) }]) {
+      await expect(caller().production.serviceFilm({ ...input, ...patch } as never)).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    }
+    await expect(videoRouter.createCaller({ ...context, identity: null, session: null }).production.serviceFilm(input))
+      .rejects.toMatchObject({ code: "UNAUTHORIZED" });
+    expect(d.serviceFilm).toHaveBeenCalledTimes(1);
+    d.writable = true;
+    expect(await caller().production.serviceFilm(input)).toMatchObject({ postAllowed: true });
+    d.writable = false;
+    expect(await caller().production.serviceFilm(input)).toMatchObject({ postAllowed: false });
+    expect(d.submit).not.toHaveBeenCalled();
+    expect(d.qualify).not.toHaveBeenCalled();
   });
   it("精简资格走同一正式签发和权限范围，只返回签名回执", async () => {
     const input = { projectId: "P1", shotId: "S1", modelId: "doubao-seedance-2-5", params: { durationSec: 10 } };

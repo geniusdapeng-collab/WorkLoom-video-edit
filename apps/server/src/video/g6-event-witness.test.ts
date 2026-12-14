@@ -85,7 +85,9 @@ function nativeReviewer(replacements: Record<string, string>, { secondFailure = 
     } else {
       const fields = Object.fromEntries(context.fields.map(({ field, value }: { field: string; value: string }) => [field, value]));
       const names = ["action", "props", "camera_movement", "lighting", "scene"];
-      output = { shotId: context.shotId, checks: SEMANTIC_QUALITY_CHECK_IDS.map((id, index) => ({ id, pass: true,
+      output = { shotId: context.shotId, commonSense: [{ field: "scene", evidence: fields.scene,
+        expectation: "同一封闭赛道内的路面应连续，边线与地面透视应一致。", verdict: "plausible" }],
+        checks: SEMANTIC_QUALITY_CHECK_IDS.map((id, index) => ({ id, pass: true,
         field: names[index], evidence: fields[names[index]!]!,
         ...(secondFailure && reviewedBefore && index === 3 ? { pass: false, failureCode: "FIXTURE_NEW_FULL_REVIEW_FAILURE",
           repair: "修正当前完整复验发现的光照问题。" } : {}),

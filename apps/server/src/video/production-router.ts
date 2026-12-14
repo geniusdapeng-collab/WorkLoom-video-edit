@@ -2,8 +2,10 @@
 import { z } from "zod";
 import { TRPCError } from "@trpc/server";
 import { getAppPool } from "@workloom/db";
+import { memberAccessGrants } from "../service/access-authority.js";
 import { protectedProcedure, router, scopeOf, writeProcedure } from "../trpc/context.js";
 import { listProductionShots, productionG8Status, qualifyProductionShot } from "./production-authority.js";
+import { serviceFilmSources } from "./service-film.js";
 import { SubmissionError } from "./gen/submission-ledger.js";
 
 const params = z.object({
@@ -34,6 +36,16 @@ async function qualify<T>(request: () => Promise<T>): Promise<T> {
 }
 
 export const productionRouter = router({
+  serviceFilm: protectedProcedure.input(z.object({ projectId: z.string().min(1).max(200),
+    runId: z.string().min(1).max(200), attempt: z.number().int().positive(), includeDelivery: z.boolean().optional() }).strict())
+    .query(({ ctx, input }) => qualify(async () => {
+      // The read projection remains available to viewers. Only the current
+      // workspace.write grant allows a client to create a shared master.
+      const { role, plan, memberNo } = ctx.identity;
+      const grants = memberAccessGrants({ role, plan, guest: memberNo === "GUEST", permissions: ctx.memberPermissions });
+      const progress = await serviceFilmSources({ app: getAppPool(), scope: scopeOf(ctx.identity), ...input });
+      return { ...progress, postAllowed: grants.actionPermissions.includes("workspace.write") };
+    })),
   g8Status: protectedProcedure.input(z.object({ projectId: z.string().min(1).max(200), shotId: z.string().min(1).max(200) }).strict())
     .query(({ ctx, input }) => qualify(() => productionG8Status({ app: getAppPool(), scope: scopeOf(ctx.identity), ...input }))),
   shots: protectedProcedure.input(z.object({ projectId: z.string().min(1).max(200) }).strict()).query(async ({ ctx, input }) => {

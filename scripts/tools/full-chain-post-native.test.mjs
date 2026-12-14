@@ -130,7 +130,7 @@ test("single native master discloses the external sources, reason and missing lo
   assert.equal(candidates.length, 1);
   const expression = candidates[0].expression.getText(source);
   const assembly = native => JSON.parse(vm.runInNewContext(`JSON.stringify(${expression})`, {
-    NATIVE_480P_ASSEMBLY: native, POST_ONLY_REASON: reason, postOnlyMissingReceipts: ["S1", "S2"],
+    NATIVE_480P_ASSEMBLY: native, serviceSources: null, POST_ONLY_REASON: reason, postOnlyMissingReceipts: ["S1", "S2"],
   }, { timeout: 1000 }));
   assert.deepEqual(assembly(true), { assembly: { mode: "post-only", reason, shotReceiptsMissing: ["S1", "S2"] } });
   assert.deepEqual(assembly(false), {});

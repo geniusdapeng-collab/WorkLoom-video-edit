@@ -362,6 +362,7 @@ describe("预生产原始结果与诚实终态", () => {
   );
 
   it.each([
+    { drift: false, frozen: false, commonSenseOnly: true },
     { drift: false, frozen: false },
     { drift: true, frozen: false },
     { drift: false, frozen: true },
@@ -372,7 +373,7 @@ describe("预生产原始结果与诚实终态", () => {
     { drift: false, frozen: false, late: "duration" },
     { drift: false, frozen: false, late: "order" },
     { drift: false, frozen: false, late: "missing" },
-  ])("真实 worker G6 修复后检查 G7 与脱离引用的归档交接（$drift, $frozen, $assignedOnly, $late）", async ({ drift, frozen, assignedOnly, late }) => {
+  ])("真实 worker G6 修复后检查 G7 与脱离引用的归档交接（$drift, $frozen, $assignedOnly, $late，仅常识冲突 $commonSenseOnly）", async ({ drift, frozen, assignedOnly, late, commonSenseOnly }) => {
     doubles.realModelRouting = true;
     doubles.emitGates = false;
     vi.stubEnv("PROMPT_CONTRACT_V2", "enforce");
@@ -383,6 +384,9 @@ describe("预生产原始结果与诚实终态", () => {
     vi.stubEnv("LLM_FORCE_MODEL", "deepseek-flash");
     const originalCamera = "短镜连续绕场一周";
     const fixedCamera = "固定机位轻微缓推";
+    const suspended = "水滴脱离叶尖后悬在半空，没有任何支撑。";
+    const falling = "水滴脱离叶尖，向下落入湖面，漾起浅浅涟漪。";
+    const gravity = "在写实场景中，水滴脱离叶尖后应受重力向下落。";
     const fields: Record<string, unknown> = Object.fromEntries(promptFieldPolicy(SHOT_FIELD_SCHEMA_V2, false).fields.map(
       ({ key, label }) => [key, `${label}配合晨光和水面动作`],
     ));
@@ -392,7 +396,8 @@ describe("预生产原始结果与诚实终态", () => {
     const shots = ["S01", "S02"].map((shotId) => ({ shotId, duration: 5,
       sceneType: frozen && shotId === "S01" ? "opening" : "content", noPeople: true,
       prompt: "原生分镜提示词", fields: { ...fields, ...(frozen ? { constraint: staleTemplate } : {}),
-        camera_movement: shotId === "S01" ? originalCamera : fixedCamera } }));
+        ...(commonSenseOnly && shotId === "S01" ? { props: suspended } : {}),
+        camera_movement: shotId === "S01" && !commonSenseOnly ? originalCamera : fixedCamera } }));
     // The real vendor deep-detaches result.shots from result.prompts before G6.
     const cards = structuredClone(shots).map((shot, index) => ({
       ...shot, sceneId: `scene-${index}`, timing: { start: index * 5, duration: 5, end: (index + 1) * 5 },
@@ -414,8 +419,21 @@ describe("预生产原始结果与诚实终态", () => {
           ? { id, field, evidence, pass: false, failureCode: "CAMERA_TOO_LONG", repair: "只改为可执行单动作" }
           : { id, field, evidence, pass: true };
       });
-      const content = repair ? { changes: [{ field: "camera_movement", value: fixedCamera, reason: "收敛为单动作" }] }
-        : { shotId: context.shotId, checks };
+      const inspectDrop = commonSenseOnly && context.shotId === "S01";
+      if (inspectDrop && repair) {
+        expect(context.allowedFields).toEqual([{ field: "props", value: suspended }]);
+        expect(context.findings).toEqual([expect.objectContaining({ field: "props", failureCode: "COMMON_SENSE_CONFLICT" })]);
+      } else if (inspectDrop) {
+        expect(checks.map(check => check.pass)).toEqual([true, true, true, true, true]);
+      }
+      const observation = inspectDrop
+        ? { field: "props", evidence: values.get("props"), expectation: gravity, ...(values.get("props") === suspended
+          ? { verdict: "conflict", repair: "保留叶尖和湖面，改为水滴向下落入湖面。" } : { verdict: "plausible" }) }
+        : { field: "scene", evidence: values.get("scene"), expectation: "晨光照在湖面，反射应与水面起伏一致。", verdict: "plausible" };
+      const content = repair ? { changes: [inspectDrop
+        ? { field: "props", value: falling, reason: "恢复水滴脱离叶尖后的重力下落" }
+        : { field: "camera_movement", value: fixedCamera, reason: "收敛为单动作" }] }
+        : { shotId: context.shotId, checks, commonSense: [observation] };
       return Response.json({ model: "deepseek-flash", choices: [{ finish_reason: "stop", message: { content: JSON.stringify(content) } }],
         usage: { prompt_tokens: 100, completion_tokens: 40, total_tokens: 140 } });
     });
@@ -455,6 +473,18 @@ describe("预生产原始结果与诚实终态", () => {
     const gateDir = path.join(doubles.workDir, "workspaces", scope.workspaceId, "gates", projectId, "attempt-1");
     const semantic = JSON.parse(await readFile(path.join(gateDir, "prompt-quality/semantic-quality-report.json"), "utf8"));
     expect(semantic.reports[1]).toMatchObject({ shotId: "S02", proofReuse: { sourcePass: 1 } });
+    if (commonSenseOnly) {
+      expect(semantic.reports[0]).toMatchObject({ shotId: "S01",
+        initialCommonSense: [{ field: "props", evidence: suspended, expectation: gravity, verdict: "conflict" }],
+        commonSense: [{ field: "props", evidence: falling, expectation: gravity, verdict: "plausible" }] });
+      expect(semantic.shotOutcomes).toMatchObject([
+        { shotId: "S01", status: "repaired", contentRepairAttempts: 1, nextAction: "continue" },
+        { shotId: "S02", status: "accepted", contentRepairAttempts: 0, nextAction: "continue" },
+      ]);
+      expect(shots[0]!.prompt).toContain(falling);
+      expect(shots[0]!.prompt).not.toContain(suspended);
+      expect(doubles.runPreproduction).toHaveBeenCalledTimes(1);
+    }
     const eligibility = JSON.parse(await readFile(path.join(gateDir, "render-eligibility.json"), "utf8"));
     expect(eligibility).toMatchObject({ current: !drift, eligible: !drift });
     expect(verdicts.G7_FINAL).toMatchObject({ approved: !drift });
@@ -982,6 +1012,7 @@ describe("完整原生前期到正式 CLI 草稿交接", () => {
     const secondRun = worker.startRun(scope, { projectId: first.projectId, intent: "第二轮明确需求" });
     await vi.waitFor(() => expect(worker.getRun(secondRun, scope.workspaceId)?.finishedAt).not.toBeNull(), { timeout: 3_000, interval: 10 });
     expect(worker.getRun(secondRun, scope.workspaceId)?.status).toBe("finished");
+    expect(doubles.studioConfigs.map(config => config.skillUsageRunId)).toEqual([first.runId, secondRun]);
     const secondOutput = await archiveOutput(first.projectId, 2), next = await archiveJson(first.projectId, String(secondOutput.cliShotlistRef));
     expect(next.value.source).toMatchObject({ runId: secondRun, attempt: 2 }); expect(next.value.shots[0]).toMatchObject({ shotId: "SECOND", duration: 7, prompt: "第二轮原始提示词" });
     expect((await archiveJson(first.projectId, String(firstOutput.cliShotlistRef))).bytes.equals(previous.bytes)).toBe(true);
@@ -1289,9 +1320,11 @@ describe("预生产恢复接入实际 worker 租约", () => {
     } else {
       expect(launch.kind).toBe("started");
       if (launch.kind !== "started") throw new Error("synthetic launch expected");
+      expect(launch.runId).not.toBe(source.runId);
       await vi.waitFor(() => expect(worker.getRun(launch.runId, scope.workspaceId)?.finishedAt).not.toBeNull(),
         { timeout: 3_000, interval: 10 });
       expect(doubles.runPreproduction).toHaveBeenCalledTimes(1);
+      expect(doubles.studioConfigs[0]?.skillUsageRunId).toBe(launch.runId);
       expect(doubles.release).toHaveBeenCalledTimes(1);
     }
     expect(doubles.lease).toHaveBeenCalledExactlyOnceWith(scope, projectId);

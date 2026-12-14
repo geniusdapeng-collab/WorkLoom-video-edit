@@ -6,7 +6,7 @@ import type { MediaModel, VideoGenParams } from "./types.js";
 import type { Scope } from "./db.js";
 import type { RenderScriptLike } from "./submit.js";
 import { SubmissionError, submissionRequestHash } from "./submission-ledger.js";
-import { HAPPY_WAN_CREATE, happyWanBase, happyWanBody } from "./happywan.js";
+import { HAPPY_WAN_CREATE, compactHappyWanPrompt, happyWanBase, happyWanBody } from "./happywan.js";
 import { resolveProviderModel } from "./catalog.js";
 
 export interface CompiledProviderRequest {
@@ -46,6 +46,22 @@ function providerPayloadHash(
   body: Record<string, unknown>,
 ): string {
   return renderSha256(canonicalRenderJson({ provider, providerModel, endpoint, method, body }));
+}
+
+/** Read the prompt actually in the POST, not a script label or a negative
+ * prompt. Qualify only a body preserving the entire approved prompt. */
+export function verifiedProviderPrompt(request: CompiledProviderRequest, payloadHash: string, source: string): string {
+  const body = request.body;
+  const text = request.provider === "happywan" ? (body.input as Record<string, unknown> | undefined)?.prompt
+    : request.provider === "seedance" ? (Array.isArray(body.content) && body.content[0]?.type === "text" ? body.content[0].text : null)
+    : body.prompt;
+  const expected = request.provider === "happywan" ? compactHappyWanPrompt(source) : source;
+  if (!expected || text !== expected || request.method !== "POST" || request.schemaVersion !== "workloom.provider-request/v1"
+    || request.payloadHash !== payloadHash || request.bodyJson !== canonicalRenderJson(body)
+    || providerPayloadHash(request, body) !== payloadHash) {
+    throw new SubmissionError("PROVIDER_TEXT_MISMATCH", "最终请求正文、模型或请求摘要与授权内容不符");
+  }
+  return expected;
 }
 
 /** Used only to find a previously dispatched job for reconciliation. */
@@ -172,6 +188,7 @@ export function compileRenderRequest(input: {
     prompt, estimatedUnits: input.params.durationSec ?? 5, refId: input.script.id,
     params: { ...input.params, providerModel: resolveProviderModel(input.model, input.env) },
   }, providerEndpointOptions(input.model.provider, input.env));
+  verifiedProviderPrompt(compiled, compiled.payloadHash, prompt);
   const script = input.script;
   const requestHash = submissionRequestHash({ version: 2, scope: input.scope,
     script: { id: script.id, projectId: script.project_id, shotId: script.shot_id, key: script.script_key,
