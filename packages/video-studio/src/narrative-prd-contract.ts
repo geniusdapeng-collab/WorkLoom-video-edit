@@ -139,6 +139,8 @@ export function narrativeProductionView(generator: RecordValue, metadata: unknow
     "严格输出一个合法 JSON 对象。字符串内使用中文引号，属性名用英文双引号，不要尾逗号。音效与景别提示写具体短句。",
     "按各场情绪节点设计，保留高潮所在场次和之后的舒缓段。镜头建议数量与景别提示条数相符，光线写明色温和方向。",
     "场景详情已含首尾。按方括号内的编号写 sceneId，场景和 shotMapping 各一项对应一个编号。不要增删场景。",
+    "两组数组按以下顺序使用同一批带双引号的字符串编号，逐项原样复制 sceneId，补齐各自要求的其余字段。"
+      + JSON.stringify(scenes.map((_, index) => ({ sceneId: productionId(index) }))),
     bounds && capacity ? `每镜 ${bounds.minShotSeconds}–${bounds.maxShotSeconds} 整秒，全片独立镜头可行范围 ${capacity}。按各场动作与时长预估 estimatedShots。容量只表示时长边界，勿照抄示例镜数或把景别变化逐个算作切镜。最终切点由编剧按已审约束确定。` : "",
     "audioRequirements 逐场对应本场动作。soundDesign 写清如何按动作时点核验声音起止与画面同步，保留原始声音要求。",
     profile.speechPolicy === "none" ? "全程无对白、无旁白、无可辨识人声。dialogue 为空字符串。" : "",
@@ -351,6 +353,15 @@ export function normalizeNarrativePrdContract(
     const post = text(brief.requirements).split(/[。；\n]/u).filter(line => /后期|混音|烧录|旁挂/u.test(line));
     if (post.length) {
       delivery.postProduction = post;
+      // generateMarkdown renders deliverables, but omits postProduction. Keep the
+      // same explicit brief visible during G4 without mutating another spec.
+      const item = "brief_post_production";
+      const spec = JSON.stringify(post);
+      const prior = deliverables.filter(entry => entry.item === item);
+      if (prior.length > 1 || prior.some(entry => entry.spec !== spec || entry.priority !== "required")) {
+        throw new Error("NARRATIVE_DELIVERY_CONFLICT: 后期交付条目与本次要求不一致");
+      }
+      if (!prior.length) deliverables.push({ item, priority: "required", spec });
       changes.push("raw-and-post-separated");
     }
     delivery.deliverables = deliverables;

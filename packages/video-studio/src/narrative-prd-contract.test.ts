@@ -181,6 +181,19 @@ describe("explicit HappyWan narrative brief before G4", () => {
     expect(result.changes).toContain("happywan-production-profile-bound");
     expect(normalizeNarrativePrdContract(result.prd, context).prd.deliveryStandard).toEqual(result.prd.deliveryStandard);
   });
+  it("exposes the post brief in the reviewed delivery items exactly once and rejects conflicting copies", () => {
+    const post = ["后期叠加诗句", "混音双声道 48kHz"];
+    const meta = { ...context, brief: { ...brief, requirements: post.join("。") + "。实景不出现文字。",
+      productionRequirements: { ...requirements, subtitleMode: "burned" } } };
+    const first = normalizeNarrativePrdContract(source, meta).prd;
+    const second = normalizeNarrativePrdContract(first, meta).prd;
+    const items = (second.deliveryStandard as typeof source.deliveryStandard).deliverables.filter(row => row.item === "brief_post_production");
+    expect(items).toEqual([{ item: "brief_post_production", priority: "required", spec: JSON.stringify(post) }]);
+    expect(source.deliveryStandard.deliverables).toHaveLength(1);
+    expect(second.deliveryStandard).toEqual(first.deliveryStandard);
+    items[0]!.spec = "other";
+    expect(() => normalizeNarrativePrdContract(second, meta)).toThrow("NARRATIVE_DELIVERY_CONFLICT");
+  });
   it("keeps the music choice independent from a ban on speech", () => {
     const result = normalizeNarrativePrdContract(source, { ...context, brief: { ...brief, requirements: "无配乐限制，保留原配乐" } });
     expect(result.prd.audioSpecification).toMatchObject({ musicStyle: "低频垫底" });
@@ -236,6 +249,7 @@ describe("HappyWan scenes and synchronous sound", () => {
     expect(prompt).toContain("无对白");
     expect(prompt).toContain("SC01");
     expect(prompt).toContain("SC04");
+    expect(prompt).toContain(JSON.stringify(["SC01", "SC02", "SC03", "SC04"].map(sceneId => ({ sceneId }))));
     for (const scene of metadata._workloomRequirementContract.scenes) expect(prompt).toContain(scene.purpose);
     expect(data).toEqual(initial);
     expect(generator.agent3._buildPrompt(data)).toEqual(JSON.stringify(initial.sceneStructure));
