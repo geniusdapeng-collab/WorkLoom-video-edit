@@ -173,6 +173,14 @@ export function normalizeCreativeThemeContract(
   const changes: string[] = [];
 
   for (const task of list(result.tasks).filter(isRecord)) {
+    // The theme summary and the discovery worksheet consume creative_style
+    // before the script engine reads the explicit per-project override.
+    const intensity = metadata.creativeIntensity;
+    if (typeof intensity === "number" && Number.isFinite(intensity) && intensity >= 0 && intensity <= 1
+      && task.creative_style !== intensity) {
+      task.creative_style = intensity;
+      changes.push("explicit-creative-intensity-bound");
+    }
     const duration = Number(brief.duration);
     if (Number.isFinite(duration) && duration > 0) {
       if (task.duration_sec !== duration || task.duration !== duration) {
