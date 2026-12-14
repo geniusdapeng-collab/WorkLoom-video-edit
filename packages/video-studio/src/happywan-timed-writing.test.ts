@@ -222,6 +222,47 @@ describe("HappyWan timed pre-G6 writing", () => {
     await writeTimedPrompts([s], metadata(), id, root, engine);
     expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
+  it("keeps native sentence punctuation in the source while requiring a fresh timed subject", async () => {
+    const character = "无人物出场。画面主体是一朵红荷。";
+    const s = Object.assign(draft(), { character });
+    s.fields.character = character;
+    const before = structuredClone(s);
+    const { engine, fetchImpl } = engineFor(answer());
+    await writeTimedPrompts([s], metadata(), id, root, engine);
+    const dir = join(root, "timed-writing");
+    const source = join(dir, readdirSync(dir)[0]!, "source.json");
+    expect(JSON.parse(readFileSync(source, "utf8")).prompts[0]).toEqual(before);
+    expect(fetchImpl).toHaveBeenCalledOnce();
+    expect(s).toEqual(before);
+    await expect(writeTimedPrompts([s], metadata(), id, root, engineFor({ ...answer(), character }).engine))
+      .rejects.toThrow("HAPPYWAN_TIMED_SUBJECT");
+  });
+  it.each(["无人物出场。演员走近", "无人物出场。image://a", "无人物出场。", "无人物出场。人物入镜", "灯罩为黄铜"])(
+    "keeps conflicting or undeclared aliases out of the draft %s", async character => {
+      const { engine, fetchImpl } = engineFor();
+      const s = Object.assign(draft(), { character });
+      await expect(writeTimedPrompts([s], metadata(), id, root, engine)).rejects.toThrow("HAPPYWAN_TIMED_ASSET");
+      expect(fetchImpl).not.toHaveBeenCalled();
+    });
+  it.each([["缓慢前推", "push"], ["沿轴线拉远", "pull"], ["固定机位", "static"]])(
+    "hands the selected %s operation to the timed writer", async (camera_movement, expected) => {
+      const s = draft();
+      const fields = { action: "微风掠过，光线透过玻璃，水面倒影被涟漪推开，波纹逐层向外扩散。", camera_movement };
+      const { router } = verifiedCinematicRegistry();
+      const plan = (await planCinematicSkills([{ shotId: s.shotId, fields, mood: "静谧" }],
+        { genre: "documentary" }, router, { noCast: true })).get(s.shotId)!;
+      expect(plan.directives.some(d => d.kind === "camera" || d.kind === "geometry")).toBe(true);
+      const shot = bindCinematicPlan(s, plan);
+      const a = answer();
+      a.beats.forEach(b => { b.camera = camera_movement; });
+      const { engine } = engineFor(a);
+      await writeTimedPrompts([shot], metadata(), id, root, engine);
+      const dir = join(root, "timed-writing");
+      const input = JSON.parse(readFileSync(join(dir, readdirSync(dir)[0]!, "0.json"), "utf8"));
+      const request = JSON.parse(input.request.split("\n").at(-1));
+      expect(request.cameraMode).toBe(expected);
+      expect(request.cinematography).toEqual(plan.directives.map(d => d.instruction));
+    });
   it("rejects a fake success envelope", async () => {
     const engine = { reasonStructured: async () => ({ data: answer(), success: true, content: JSON.stringify(answer()) }) };
     await expect(writeTimedPrompts([draft()], metadata(), id, root, engine as unknown as WorkloomLLMEngine)).rejects.toThrow("SOURCE_OR_ROUTE");
@@ -300,6 +341,11 @@ describe("historical draft inside the native Studio gate loop", () => {
       expect(body).not.toContain("旧镜头高空航拍");
       const directives = readCinematicDirectives(shot);
       expect(directives.length).toBeGreaterThan(0);
+      const entry = directives.find(d => d.kind === "camera" || d.kind === "geometry");
+      const writerDir = join(root, "timed-writing");
+      const request = JSON.parse(readFileSync(join(writerDir, readdirSync(writerDir)[0]!, i + ".json"), "utf8")).request;
+      const context = JSON.parse(request.split("\n").at(-1));
+      expect(context.cameraMode).toBe(entry?.cameraMode === "any" ? undefined : entry?.cameraMode);
       expect(receipt.shots[i]).toMatchObject({router:"host-deterministic",selectorCalled:false,visualReview:"unverified"});
       for (const item of directives) {
         expect(body).toContain(item.instruction);

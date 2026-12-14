@@ -46,7 +46,7 @@ import { assertNoSpokenPromptPackage, FROZEN_NO_SPEECH_AUDIO_DISCIPLINE } from "
 import type { FrozenSegmentContract } from "./requirement-contract.js";
 import { REQUIRED_ANGLES, type PortraitIndex, type PortraitIndexEntry } from "./portrait-runtime.js";
 import {
-  CinematicSkillError, cinematicSkillHash, checkCinematicSkillCompliance, planCinematicSkills,
+  CinematicSkillError, cinematicSkillHash, checkCinematicSkillCompliance, normalizeCinematicSkillShot, planCinematicSkills,
   applyCinematicFusion, bindCinematicPlan, readCinematicDirectives,
   type CinematicSkillRouter, type CinematicSkillStatus, type CinematicSkillPlan,
 } from "./cinematic-skill-policy.js";
@@ -433,6 +433,33 @@ export function installVendorPhaseDiagnosticsBridge(options: PhaseDiagnosticsBri
   }
 }
 
+/** Only reject a lost declaration for the same object. A pending text label
+ * can identify the subject, but never authorizes a portrait or a new actor. */
+function lostNoCastDeclaration(metadata: unknown, shot: unknown, proposed: unknown): boolean {
+  if (!noCastNarrative(metadata) || !isPlainObject(metadata) || !isPlainObject(metadata.builtinCharacterSelection)
+    || !isPlainObject(shot) || !isPlainObject(shot.fields) || typeof proposed !== "string") return false;
+  const selected = metadata.builtinCharacterSelection.characters;
+  if (metadata.hasPerson === true || metadata.noCharacters === false
+    || selected !== undefined && !(Array.isArray(selected) && !selected.length)) return false;
+
+  const source = shot.fields.character;
+  if (typeof source !== "string" || shot.character !== undefined && shot.character !== source) return false;
+  const body = /^无人物出场[，,。](\S.*)$/u.exec(source)?.[1];
+  if (!body || /^无人物出场[，,。]/u.test(proposed)) return false;
+  // Only plain prose is eligible. Preserve mixed references, structured
+  // values and human cues for the native checks and the pre-G6 asset gate.
+  const objectText = (text: string) => /^[\p{Script=Han}，,。；;、（）()：: ]+$/u.test(text)
+    && !/人|演员|模特|男|女|身穿|身着|面部|定妆|素材|照片|图片|参考图|肖像/u.test(text)
+    && !normalizeCinematicSkillShot({ character: text }).subject.hasPerson;
+  if (!objectText(body)) return false;
+  if (proposed === body) return true;
+  const pending = typeof shot.characterRef === "string"
+    && /^(([\p{Script=Han}]+)(?:（[\p{Script=Han}]+）)?):\s*PENDING_GENERATION$/u.exec(shot.characterRef);
+  if (!pending || !body.includes(pending[2]!) || !proposed.startsWith(pending[1]!)) return false;
+  const description = /^[:：]\s*(\S.*)$/u.exec(proposed.slice(pending[1]!.length))?.[1];
+  return !!description && objectText(pending[1]!.replace(/主角(?=）$)/u, "")) && objectText(description);
+}
+
 /**
  * 字段质检桥（Phase 3.5，2026-09-22 真机修复）
  *
@@ -551,6 +578,14 @@ export function installVendorFieldQualityBridge(options: { log?: (line: string) 
             const outputKey = key.includes(".") ? field : key;
             if (outputKey !== key) changed = true;
             accepted.set(field, [outputKey, value]);
+          }
+          // Resolve aliases first. A rejected suggestion must never produce a
+          // native repair action or synchronize over either original field.
+          const character = accepted.get("character");
+          if (character && lostNoCastDeclaration(options.currentMetadata?.(), args[0], character[1])) {
+            accepted.delete("character");
+            changed = true;
+            log("[vendor-compat] character 修复丢失无人声明，保留原字段送审");
           }
           if (!changed) return reply;
           log(`[vendor-compat] 字段修复键归一：本批保留 ${accepted.size} 项，冲突 ${conflicts.size} 项`);

@@ -95,6 +95,8 @@ const instructions = [
   visualDirection,
   "保留已证实的场景、主体、动作与物理交接。初稿里泛称的表面细节不需要补成具体器官或附着物。不要搬入邻镜动作，不增加人物、文字、配乐或特效。",
   "将 cinematography 的技法落实为本镜起幅、运动、焦点变化、明暗层次和落幅。只取适合本场景的动作，不照搬别处人物、物件、片名或时钟。禁止同镜反向运镜或光源突然换边。",
+  "本镜 cameraMode 非空时，是已核验摄影动作的方向或支撑方式。每一拍的 camera 必须与它一致，末拍可以收缓。固定机位只拍主体运动，不推拉。移动镜头逐拍延续同一轨迹，不能中途写成定机位。将主体的动作写在 action，不用运镜术语描述物体。",
+  "只写画面可以看到的变化。景深之外不描述细微纹理，特写不同时展示远处全貌。前后景遮挡要符合机位，每一段都有看得清的起因和落点。各镜不凭空新增主体、表面附着物、物件或天气。",
   "每个字符串用简洁具体中文，常规字段各约20至45字，交接复杂时可稍长，不重复参数、不用标签或时间码，不写任何秒数或帧率。负面约束等六个锁定字段由原文直接提供，不返回。",
   "只用 beats 数组表达本镜连续摄影中的动作节奏。按动作转折分1至5个节拍，endSec 是本镜局部累计秒数，使用升序数字，精度半秒或整秒，最后恰为 duration。每拍 action 明确主体、可见变化与结果，camera 写同一时段的机位和一种可行运镜。两者各约20至40字。",
   "本镜一镜到底，只能有一种主运镜。机位、景别、焦点与构图互相吻合，保持主体清晰。无动作的相机用固定机位，有移动则不要写固定机位。运动轨迹只放在 beats。转场按原需求描述镜头边界，末镜自然结束。",
@@ -111,6 +113,14 @@ const references = /^(?:reference_?images?(?:_?urls?)?|portrait_?(?:paths?|bindi
 const media = /(?:https?:|image:|file:|portrait-set:)\/\/|data:(?:video|image)\//iu;
 const objectRole = (v: unknown) => typeof v === "string" && /^无人物出场[，,]/u.test(v)
   && !/演员|真人|男子|女子|人脸|身穿|身着|人物(?:入镜|出镜|出场)/u.test(v.replace(/无人物(?:出场|出镜|入镜)/gu, ""));
+
+// The native draft may end its no-cast declaration with a Chinese full stop.
+// Compare punctuation only. Keep every draft byte and require the normal
+// comma-prefixed field from the timed writer itself.
+function draftObjectRole(v: unknown): boolean {
+  return typeof v === "string" && !media.test(v)
+    && objectRole(v.replace(/^无人物出场。(?=\S)/u, "无人物出场，"));
+}
 
 function linkedAsset(v: unknown): boolean {
   if (Array.isArray(v)) return v.some(linkedAsset);
@@ -143,7 +153,7 @@ function checkDraft(shot: Row, aspect: string, limits: { min: number; max: numbe
     && typeof shot.prompt === "string" && shot.prompt.trim()
     && keys(f, policy.map(d => d.key)) && policy.every(({ key }) => typeof f[key] === "string" && f[key].trim() && !media.test(f[key])), "DRAFT");
   check(negativePortrait(f.portraits) && (!shot.portraits || negativePortrait(shot.portraits))
-    && objectRole(f.character) && (shot.character === undefined || objectRole(shot.character))
+    && draftObjectRole(f.character) && (shot.character === undefined || draftObjectRole(shot.character))
     && typeof f.constraint === "string" && f.constraint.startsWith(aspect + "画幅")
     && !hasSource(shot) && !hasSource(f)
     && (shot.characterRef == null || shot.characterRef === "NONE" || typeof shot.characterRef === "string"
@@ -180,7 +190,8 @@ export async function writeTimedPrompts(
     && (metadata as Row).brief === brief && isDeepStrictEqual(prompts, original)
     && receipts.every(r => nativeReasonCompleted(r) && nativeChatJsonObjectRouteCurrent(engine, r)), "SOURCE_OR_ROUTE_CHANGED");
   const drafts = original.map(s => writingView(s.fields as Row, frozen));
-  const directions = original.map(s => readCinematicDirectives(s).map(d => d.instruction));
+  const photography = original.map(s => readCinematicDirectives(s));
+  const directions = photography.map(items => items.map(d => d.instruction));
   save("grounding", original.map((s,i) => ({ shotId: s.shotId, claims: materialClaims(s.fields as Row, frozen),
     cinematography: directions[i], visualReview: "unverified" })));
   const sequence = original.map((s, i) => ({ shotId: s.shotId, duration: s.duration,
@@ -193,7 +204,12 @@ export async function writeTimedPrompts(
     // cast templates. Keep it in the source archive, out of the new brief.
     const f = drafts[index]!;
     const prior = next.map(item => writingView(item.fields as Row, frozen));
-    const context = { cinematography: directions[index], establishedSubjects: prior.map(prev => prev.consistency),
+    // The prose can describe the subject only. Supply the same verified
+    // operation checked by inspectCinematicConflicts, never an old camera field.
+    const operation = photography[index]!.find(d => d.kind === "camera" || d.kind === "geometry");
+    const context = { cinematography: directions[index],
+      ...(operation && operation.cameraMode !== "any" ? { cameraMode: operation.cameraMode } : {}),
+      establishedSubjects: prior.map(prev => prev.consistency),
       description: frozen.description, requirements: frozen.requirements, sequence,
       ...(direction ? { continuity: direction.continuity, thisCut: direction.cuts[index]!.note } : {}),
       ...(previous ? { previousRevisedShot: { subject: prior.at(-1)!.character, action: prior.at(-1)!.action,
