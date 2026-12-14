@@ -12,7 +12,7 @@ PROMPT_CONTRACT_V2=enforce
 
 - `off`：保持历史路径。内容镜与片头镜仍按旧 25/25 口径解释；不读取新合同，不改变请求。
 - `shadow`：G6/G7 生成字段合同、五问评审、修复尝试和差异报告，但不改写 vendor prompt，也不阻断旧提交路径。
-- `enforce`：G6 使用 `workloom.video-shot-card/v2`，内容镜必须 25 字段，片头必须 30 字段；G7 重新编译并校验哈希；G8 真实付费提交必须同时具备预算、当前资格和一次性人工授权单。
+- `enforce`：G6 使用 `workloom.video-shot-card/v2`，内容镜必须 25 字段，片头必须 30 字段；G7 重新编译并校验哈希；G8 真实付费提交必须同时具备预算、当前资格和一次性付费授权记录。
 
 `shadow` 只用于校准。未达到稳定门槛前不要直接全量 enforce；切换回 `off` 时保留所有合同、报告、修复计划和历史门事件。
 
@@ -94,11 +94,11 @@ G7 不重新评审审美，只验证 G6 决策、字段/提示词/请求哈希�
 `render_eligible` 只允许进入 G8，不等于付费提交。`enforce` 下 G8 还必须：
 
 1. 通过预算、成本上限、权限、围栏、供应商/模型与当前资格检查；
-2. 有一张未过期的 `l4_chairman` 人工授权单；
+2. 有一张未过期的 `l4_chairman` 记录，由服务核销受信任务授权或逐镜人工批准；
 3. 授权单绑定 `qualificationId + requestHash + payloadHash + modelId + shotId + durationSec + estimatedCny + allowOverage`；
 4. 授权单只能消费一次，替换 payload 或重放必须重新审批。
 
-没有 `g8ApprovalId` 时，`video.render.submit` 会创建待审批单并返回 `G8_HUMAN_APPROVAL_REQUIRED:<approvalId>`，不会调用供应商；审批完成后用同一资格与审批 ID 重试。
+已获任务授权的服务会自动核验逐镜请求并留存系统决定，详见[任务级付费授权](video-task-authorization.md)。未配置或未命中任务范围且没有 `g8ApprovalId` 时，`video.render.submit` 会创建待审批单并返回 `G8_HUMAN_APPROVAL_REQUIRED:<approvalId>`，不会调用供应商；审批完成后用同一资格与审批 ID 重试。
 
 ## 7. 回滚
 
