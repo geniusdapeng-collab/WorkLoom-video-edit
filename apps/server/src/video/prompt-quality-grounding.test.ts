@@ -2,7 +2,7 @@ import { createRequire } from "node:module";
 import { describe, expect, it, vi } from "vitest";
 import type { PromptCompileOptions } from "@hyperreality/video-studio";
 import { applyCinematicFusion, planCinematicSkills, readCinematicDirectives } from "@hyperreality/video-studio";
-import { createLlmSemanticQualityReviewer, evaluatePromptPackage, SEMANTIC_QUALITY_CHECK_IDS, type SemanticQualityReviewer } from "./prompt-quality-gate.js";
+import { createLlmSemanticQualityReviewer, evaluatePromptPackage, parseSemanticQualityReview, SEMANTIC_QUALITY_CHECK_IDS, type SemanticQualityReviewer } from "./prompt-quality-gate.js";
 import { compileProviderRequest, verifiedProviderPrompt } from "./gen/compiled-request.js";
 import { cinematicDelivery } from "./gen/cinematography-evidence.js";
 
@@ -81,6 +81,32 @@ const evaluate = (shots: Row[], brief = {}, repair?: SemanticQualityReviewer["re
     upstreamContext: { brief, pipelineKind: "narrative" } });
 
 describe("G6 实物、连戏与摄影动作独立复核", () => {
+  it("常识摘录只来自同镜允许字段，重复字段、拼接证据和错误修复标记仍拒绝", async () => {
+    const current = shot({ action: "树影轻摇，树影轻摇。水面映出白云，岸边起风。" });
+    const review = passedReview(current);
+    const reasonStructured = vi.fn(async (_prompt: string) => ({ success: true, data: review }));
+    const result = await evaluatePromptPackage({ mode: "enforce", projectId: "local", runId: "fixture", stageRunId: "fixture",
+      revision: 1, shots: [{ source: current, compile }], reviewer: createLlmSemanticQualityReviewer({ model: "fixture", reasonStructured } as never) });
+    expect(result.g6Eligible).toBe(true);
+    expect(reasonStructured).toHaveBeenCalledOnce();
+    const prompt = reasonStructured.mock.calls[0]![0];
+    const input = JSON.parse(prompt.slice(prompt.indexOf("\n{")));
+    expect(input.commonSenseExcerpts.action).toEqual(["树影轻摇", "水面映出白云"]);
+    expect(input.commonSenseExcerpts).not.toHaveProperty("negative");
+    expect(input.fields).toContainEqual({ field: "action", value: current.fields.action });
+    for (const [field, excerpts] of Object.entries<string[]>(input.commonSenseExcerpts)) {
+      expect(input.commonSenseFields).toContain(field);
+      for (const excerpt of excerpts) expect(current.fields[field]).toContain(excerpt);
+    }
+    const parse = (commonSense: unknown[]) => parseSemanticQualityReview({ ...review, commonSense },
+      result.shotContracts[0]!.contract, current);
+    const entry = { ...review.commonSense[0]!, field: "action", evidence: "岸边起风" };
+    expect(parse([entry]).valid).toBe(true);
+    expect(parse([entry, entry]).errors).toEqual(["SEMANTIC_REVIEW_COMMON_SENSE_INVALID:1"]);
+    for (const patch of [{ evidence: "树影轻摇…岸边起风" }, { repair: null }, { verdict: "conflict" }, { verdict: "uncertain" }]) {
+      expect(parse([{ ...entry, ...patch }]).errors).toEqual(["SEMANTIC_REVIEW_COMMON_SENSE_INVALID:0"]);
+    }
+  });
   it.each(["花瓶带有绒毛", "木梁覆盖鳞片", "金属板的分子结构清晰可见", "台灯额外长出一套齿轮"])(
     "模型全票通过也不能把多个字段的重复当作事实 %s", async text => {
       const result = await evaluate([shot({ props: text, consistency: text })]);
