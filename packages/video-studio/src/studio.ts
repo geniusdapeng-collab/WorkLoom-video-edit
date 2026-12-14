@@ -774,6 +774,10 @@ export class VideoStudio {
           }
           return normalized.result;
         };
+        // Vendor catches G4 twice. Its inner catch would fabricate a PRD and
+        // enter paid script work. Its outer catch returns a plain failed result.
+        // Keep the cause on this invocation only, including regeneration.
+        let blockedPrd: { error: unknown } | undefined;
         if (!prdAuthority) {
           const prdGenerator = (system as unknown as { prdGenerator?: Record<string, unknown> }).prdGenerator;
           if (!prdGenerator || typeof prdGenerator.generate !== "function") {
@@ -798,6 +802,33 @@ export class VideoStudio {
             }
             return normalized.prd;
           };
+          if (happyWanNarrative && !cfg.narrativeDraft) {
+            const instance = system as unknown as Record<string, unknown>;
+            let cause: unknown;
+            const remember = (error: unknown): never => {
+              cause = error ?? new Error("NARRATIVE_PRD_FAILED: G4 未提供失败原因");
+              throw cause;
+            };
+            for (const [owner, key] of [[prdGenerator, "generate"], [instance, "_confirmPRD"]] as const) {
+              const original = owner[key];
+              if (typeof original !== "function") continue;
+              owner[key] = async function (this: unknown, ...args: unknown[]) {
+                try { return await Reflect.apply(original, this, args); }
+                catch (error) { return remember(error); }
+              };
+            }
+            const markdown = prdGenerator.generateMarkdown;
+            if (typeof markdown === "function") {
+              prdGenerator.generateMarkdown = function (this: unknown, ...args: unknown[]) {
+                try { return Reflect.apply(markdown, this, args); }
+                catch (error) { return remember(error); }
+              };
+            }
+            instance._generateMinimalPRD = (): never => {
+              blockedPrd = { error: cause ?? new Error("NARRATIVE_PRD_FALLBACK: G4 失败，禁止使用简版 PRD 继续制作") };
+              throw blockedPrd.error;
+            };
+          }
         }
         /** 实例级放宽 rhythmProfiles（standard 12 / slow 15 → 模型上限），否则 30s 单镜会被重新夹紧 */
         applyDurationPolicyToManager(
@@ -857,6 +888,7 @@ export class VideoStudio {
         ), prdAuthority ? { authority: prdAuthority, validateAuthority: validateRequirementAuthority!,
           approvedTheme: () => approvedRequirementTheme && structuredClone(approvedRequirementTheme) } : undefined), validateRequirementAuthority,
           prdAuthority ? () => approvedRequirementTheme && structuredClone(approvedRequirementTheme) : undefined));
+        if (blockedPrd) throw blockedPrd.error;
         checkOpening?.();
         const normalizedResult = input.isMarketing
           ? normalizeMarketingPromptResult(nativeResult, promptOptions)
