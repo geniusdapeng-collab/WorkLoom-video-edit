@@ -210,7 +210,7 @@ NATS/Redis 的事件总线库可在源码中找到，但当前主业务入口未
 同名岗位由主包 `composition.presetOwners` 裁决：`ads-optimizer`、`publish-operator`、`review-analyst` 归 `geo-growth`，`company-ceo` 归 `hotel`。下方数量从 manifest 和岗位标识自动派生，避免手工维护另一套总数。当前三包均为 `candidate`；稳定包签名校验能力的存在不能变成“这些候选包已经完成生产验收”的结论。
 
 <!-- CAPABILITIES:BEGIN -->
-<!-- 本区块由 scripts/generate-capabilities.mjs 自动生成（2026-11-05），请勿手改；重跑 pnpm capabilities 更新 -->
+<!-- 本区块由 scripts/generate-capabilities.mjs 自动生成（2026-12-16），请勿手改；重跑 pnpm capabilities 更新 -->
 
 ## 代码与资产速览（自动生成）
 
@@ -229,6 +229,12 @@ NATS/Redis 的事件总线库可在源码中找到，但当前主业务入口未
 
 完整来源与边界见 [自动导览](docs/capabilities.auto.md) 和 [机器清单](docs/capabilities.auto.json)；首次体验按下文“快速开始”准备隔离环境。
 <!-- CAPABILITIES:END -->
+
+## 第一次使用人物档案
+
+安装依赖后，启动时可以跳过设置，直接试用李大鹏。也可以在 Codex 输入 `$edit-character`，或在 Claude Code 输入 `/edit-character`，附上一段自述和同一套造型的正面、斜侧面、近景、侧面照片。告诉助手“用这些资料建立我自己的角色，先只存本机”。以后可以直接说“把这个人物的职业和说话方式更新一下，照片保留”。
+
+[人物档案技能](.agents/skills/edit-character/SKILL.md) 随仓提供。终端可运行 `node scripts/tools/edit-character-start.mjs --guide`。本机档案与检出目录绑定，存放在用户主目录中的私有位置。通过 `--status` 查看生效路径。仅在明确要求发布时进入仓库模式。更换检出目录前保留自己的档案和源材料，已有部署的 `BUNDLES_ROOT` 优先。
 
 ## 内置角色与默认选角
 

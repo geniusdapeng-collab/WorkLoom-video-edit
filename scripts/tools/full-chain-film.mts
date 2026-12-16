@@ -49,6 +49,7 @@ import {
   accessSync, appendFileSync, closeSync, constants as fsConstants, copyFileSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, readSync, readdirSync,
   renameSync, rmSync, statSync, writeFileSync
 } from "node:fs";
+import { activeCharacterRoot } from "./edit-character-root.mjs";
 import { homedir } from "node:os";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -2378,7 +2379,7 @@ interface CharacterEntryLike {
  * 旧项目沿用冻结的角色 ID，不从历史目录名推断编号。
  */
 function characterLibraryRoots(): string[] {
-  const repoCharacters = join(REPO_ROOT, "bundles/ai-video/library/characters");
+  const repoCharacters = join(activeCharacterRoot(join(REPO_ROOT, "bundles")), "ai-video/library/characters");
   return resolve(LIBRARY) === resolve(repoCharacters)
     ? [repoCharacters]
     : [repoCharacters, resolve(LIBRARY)];
@@ -2393,7 +2394,7 @@ function loadCharacters(): Map<string, CharacterEntryLike> {
 
 /** registry.json：默认模特 + 姓名别名（别名解析在选角时用） */
 function loadCharacterRegistry() {
-  const file = join(REPO_ROOT, "bundles/ai-video/library/characters/registry.json");
+  const file = join(activeCharacterRoot(join(REPO_ROOT, "bundles")), "ai-video/library/characters/registry.json");
   const doc = JSON.parse(readFileSync(file, "utf8")) as {
     defaultModel: string;
     models: Array<{ id: string; ordinal: number; name: string; aliases?: string[] }>;

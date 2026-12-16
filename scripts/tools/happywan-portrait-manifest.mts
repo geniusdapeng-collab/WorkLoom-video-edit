@@ -1,5 +1,6 @@
 /** Offline operator tool. Select a verified built-in version, never a caller-supplied file list.
  * The operator must first check the actual owner's permission. This tool cannot grant it. */
+import { activeCharacterRoot } from "./edit-character-root.mjs";
 import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
@@ -66,7 +67,7 @@ function prepare() {
       || !entry.wardrobe?.some(item => item.id === entry.activeWardrobeId && shotIntentHash(item) === set.wardrobeHash)))) {
     throw new Error("真人档案、肖像授权或生效版本不符");
   }
-  const root = bundlesRoot();
+  const root = activeCharacterRoot(bundlesRoot());
   const assets = loadVerifiedBundleManifest("ai-video", root).integrity?.assets;
   const angles = happyWanPortraitAngles(set);
   if (assets?.[relative(join(root, "ai-video"), profile.path)] !== profile.sha256 || profile.path !== profile.realPath

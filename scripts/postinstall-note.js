@@ -4,7 +4,10 @@
  * pnpm install 是开发者克隆后的第一个必然动作——这就是"克隆后自动呈现"的正确 hook 点。
  * 仅在交互终端显示；CI 环境（CI=true）静默跳过。
  */
-if (process.env.CI || !process.stdout.isTTY) process.exit(0);
+if (process.env.CI) process.exit(0);
+import { characterStart } from "./tools/edit-character-start.mjs";
+await characterStart(["--notice"]);
+if (!process.stdout.isTTY) process.exit(0);
 const C = { mag: "\x1b[1;35m", cyn: "\x1b[1;36m", yel: "\x1b[1;33m", rst: "\x1b[0m" };
 console.log(`
 ${C.mag}╔══════════════════════════════════════════════════════════════════╗

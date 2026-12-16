@@ -4,6 +4,10 @@
 > 开始实质性工作前，必须先完整阅读根级 `AGENTS.md` 与 `WORKLOOM_PRODUCT_CONTEXT.md`；
 > 本文件只补充本仓的运行、验证与目录约定，**不替代、也不放宽**共享安全不变量与产品边界。
 
+## 初次启动与人物档案
+
+本地首次配置或启动时主动运行 `node scripts/tools/edit-character-start.mjs --status`。若状态为 new，自动使用随仓的 [edit-character](.agents/skills/edit-character/SKILL.md) 引导用户。可跳过，使用内置李大鹏继续体验。用户未指定建档时继续启动，不代选持久化偏好。已配置本地库、外置部署或已跳过时不反复询问。需要维护人设、定妆照或选角时随时使用该技能。
+
 ## 视频任务先读：本仓 AI 工作台调用指南
 
 接到视频制作、返修或交付请求，先完整读取 [`docs/ai-video-workbench-guide.md`](docs/ai-video-workbench-guide.md)，

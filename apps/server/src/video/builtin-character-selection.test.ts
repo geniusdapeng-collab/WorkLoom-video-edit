@@ -31,6 +31,30 @@ describe("video服务实际消费受控默认角色", () => {
     expect(intent).toContain("不得当成真人履历、品牌实测、产品性能证据或赛事成绩");
     expect(intent).toContain(selected.decision.characters[0]!.profileSha256);
   });
+  it.each([
+    { label: "虚构人物", cast: ["young-rider-01"] },
+    { label: "单一真人", cast: ["chen-zhuo"] },
+    { label: "多人", cast: ["chen-zhuo", "lin-yu-an"] },
+    { label: "自定义人物", cast: ["original"] },
+    { label: "混合名单", cast: ["young-rider-01", "original"] },
+  ])("$label 的提示只传档案摘要，保留本地核验路径与角色内容", ({ cast }) => {
+    const custom = { id: "original", name: "小岚", description: "穿绿色风衣的成年陶艺教师，习惯边做边讲。",
+      builtinCharacterSource: { profilePath: path.join(dir, "local-profile.json") } };
+    const selected = resolve("拍陶艺课", { characters: cast.map(id => id === custom.id ? custom : { id }) });
+    const before = structuredClone(selected);
+    const text = appendBuiltinCharacterGuidance("拍陶艺课", selected);
+    expect(text).not.toContain("profilePath");
+    expect(text).not.toContain("registryPath");
+    expect(text).not.toContain(fixture.bundleRoot);
+    expect(text).toContain(selected.decision.registrySha256!);
+    for (const actor of selected.decision.characters) {
+      expect(text).toContain(actor.profileSha256);
+      if (actor.source === "builtin") expect(actor.profilePath).toContain("profile.json");
+      else expect(text).toContain(custom.description);
+    }
+    expect(selected).toEqual(before);
+    expect(applyBuiltinCharacters({}, selected).builtinCharacterSelection).toEqual(before.decision);
+  });
   it("当前人物库嵌套persona的说话习惯与连续性行为原样进入角色合同", () => {
     const profile = fixture.profiles[0]! as unknown as Record<string, unknown>;
     const speakingStyle = { relationship: "像同学聊天", avoid: ["冒充真实品牌测评"] };
