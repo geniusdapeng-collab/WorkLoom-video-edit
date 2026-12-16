@@ -866,7 +866,7 @@
   },
   "integrity": {
     "algorithm": "sha256",
-    "digest": "35881b87e893debd1c28a1673de73c7aba4bbe113b7c3e27dbcb0c21e4fdc784",
+    "digest": "819c4a5d7d9ff1e04982568aa2bc8770530035b6d2707db45a9e570627cc3fe8",
     "assets": {
       "connectors/bgm-bridge/audio-stems-trust.mjs": "701b20e1705b16b026be2900bb49430ef875c8f01f83515f297a5b0b9a50cf93",
       "connectors/bgm-bridge/audio-stems.mjs": "d83bc554f015115ed0f4ea71ac6ced4cf5bd8f44d61094489776e3d2a5ffa751",
@@ -1051,7 +1051,7 @@
       "library/characters/model-04-li-dapeng/portraits/v1/li-dapeng-threeQuarter.jpg": "fc4228a2d7f488e2129b3fa9f8319c76c2f6aad0c5b326824eabff9fc286be00",
       "library/characters/model-04-li-dapeng/portraits/v1/li-dapeng-threeQuarterLeft.jpg": "f16c0341fd2ff8a4a0e8bcd8a8203862372cdb81dce9aecef362a2d96e638255",
       "library/characters/model-04-li-dapeng/portraits/v1/li-dapeng-threeQuarterRight.jpg": "a001765a83a36f239fffcafe92119d64f233daf5496b638b703ff7050e42799c",
-      "library/characters/model-04-li-dapeng/profile.json": "137d4b0d2e2ec8866ec77cdb348aa6aabed59ed8e25a017e96551f2d156a16ff",
+      "library/characters/model-04-li-dapeng/profile.json": "1d4cac5692ef8bd8f19c22bb4b69792082840e9966757bc51826bd251c26ff7d",
       "library/characters/model-04-li-dapeng/provenance/v1.json": "29f93297e245a8d40b4c77e82d6afa9c881fe6cd0b9bc0027c746b4bf42c2244",
       "library/characters/registry.json": "29d6fb494498a3212d00f668cbc218cb9deb871b9211c9edec452d297d38bf85",
       "library/color-recipes/recipes.json": "3c15130fac0df355b3cb8193f692bf635d7e7078623f30009062a82d4d4ad484",

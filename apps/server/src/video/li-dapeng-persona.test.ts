@@ -17,7 +17,7 @@ describe("李大鹏人设随真实内置档案传入 Studio", () => {
     const actor = selection.characters[0]!;
     expect(actor).toMatchObject({
       id: "li-dapeng", role: "protagonist", wardrobeId: "w1", kind: "authorized-real",
-      identity: { origin: "沂蒙山", occupation: "用 AI 搞经营的产品经理" },
+      identity: { origin: "沂蒙山", occupation: "千问 AI 产品经理", publicPositioning: "用 AI 搞经营的产品经理" },
       biography: expect.arrayContaining([expect.stringContaining("2017")]),
       persona: { name: "李大鹏人设", sceneBehavior: { personal: expect.stringContaining("生活场景") } },
       speakingStyle: profile.persona.speakingStyle, behavioralRules: profile.persona.behavioralRules,
@@ -29,6 +29,28 @@ describe("李大鹏人设随真实内置档案传入 Studio", () => {
     const text = appendBuiltinCharacterGuidance(intent, selection);
     expect(text.split("\n", 1)).toEqual([intent]);
     expect(text).toContain(JSON.stringify(profile.persona));
+  });
+
+  it("保留本人回顾、生活经验、自嘲及表演边界，原题与人物材料分开", () => {
+    const selection = resolveBuiltinCharacters(intent, { brief: { character: "李大鹏" } }, { bundleRoot });
+    const character = JSON.parse(String(selection.characters[0]!.description));
+    const { biography, persona } = character;
+    const history = biography.join(" ");
+    for (const detail of ["2026 年 12 月", "15 年", "B 端", "2017 年", "独立设计", "Agent IM", "WorkLoom", "自主经营",
+      "GPT-4", "GPT-6", "多智能体", "Harness", "几百万行", "CLI", "MCP"]) expect(history).toContain(detail);
+    expect(persona.archetype).toContain("文人的浪漫");
+    for (const trait of ["健谈", "爱钻研", "限时心算"]) expect(persona.coreTraits.join(" ")).toContain(trait);
+    expect(persona.interests).toMatchObject({
+      cooking: expect.stringMatching(/中餐.*法餐/), coffee: expect.stringMatching(/咖啡馆.*手冲.*对比实验/),
+      tea: expect.stringMatching(/茶器.*泡法.*产区/), drinks: expect.stringMatching(/红酒.*白酒.*鸡尾酒.*泡酒/),
+      travel: expect.stringMatching(/自驾.*野营.*烧烤/), technology: expect.stringContaining("AI"),
+    });
+    expect(persona.personalAnecdote.context).toContain("十年没见");
+    expect(persona.personalAnecdote.quote).toContain("我的体重跟模型的能力成正相关");
+    expect(persona.personalAnecdote.followUp).toContain("废寝忘食");
+    expect(persona.behavioralRules.join(" ")).toContain("只作人物背景");
+    expect(applyBuiltinCharacters({ customerOriginalIntent: intent }, selection).customerOriginalIntent).toBe(intent);
+    expect(appendBuiltinCharacterGuidance(intent, selection)).toContain(persona.personalAnecdote.quote);
   });
 
   it("不向默认人物、无人场景传播真人档案，也不接受冲突选角", () => {
