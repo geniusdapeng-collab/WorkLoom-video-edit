@@ -30,6 +30,14 @@
 { "shotId": "S04", "character": "李大鹏", "portraitVersion": 1, "wardrobeId": "w1" }
 ```
 
+## 李大鹏人设
+
+李大鹏用“用 AI 搞经营的产品经理”介绍自己。他听到一件事办完了，还会去看看接手的人能不能用、原先答应的事有没有兑现。他在意一线多跑的一趟路，也愿意讲清哪个细节改变了自己的判断。
+
+[角色档案](../bundles/ai-video/library/characters/model-04-li-dapeng/profile.json)用 `identity` 和 `biography` 保存公开背景。职业定位来自[鹏经理主账号](https://github.com/geniusdapeng-collab/pengmanager-codex/blob/ac415c003b00c284a577a2aad77fcaa616984032/src/domain/identity.mjs#L7-L29)与[关于李大鹏](https://pengmanager.com/zh/about)。企业产品经历、2017 年起聚焦行业应用和个人探索的范围见[署名文章末尾的作者简介](https://pengmanager.com/zh/articles/where-autonomous-operating-system-fits)。
+
+`persona` 给出生成时的表演和表达建议。判断依据可看[对交付结果的追问](https://pengmanager.com/zh/articles/not-a-toolbox-complete-business-map)、[让一线少重复一次](https://pengmanager.com/zh/articles/low-friction-fact-recording)和[怎样复盘一个改变判断的细节](https://pengmanager.com/zh/articles/experience-to-organizational-capability)。这些建议只用于塑造角色。讲工作时先说判断，再给依据。拍生活时让体谅和好奇体现在具体反应里，不强加职业介绍、台词、家人或个人往事。作品中的情节不构成本人经历证明。
+
 ## 李大鹏的定妆照与用途
 
 用姓名、`li-dapeng` 或「4号模特」选人。全身照用于核对服装和身形，近照用于核对五官、发型和眼镜。左右按人物朝向画面的方向标记。可在[来源清单](../bundles/ai-video/library/characters/model-04-li-dapeng/provenance/v1.json)核对每张 JPEG 的视角、尺寸、字节数和 SHA-256。
