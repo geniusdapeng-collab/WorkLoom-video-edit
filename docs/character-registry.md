@@ -32,9 +32,13 @@
 
 ## 李大鹏人设
 
-李大鹏用“用 AI 搞经营的产品经理”介绍自己。他听到一件事办完了，还会去看看接手的人能不能用、原先答应的事有没有兑现。他在意一线多跑的一趟路，也愿意讲清哪个细节改变了自己的判断。
+李大鹏是千问 AI 产品经理，平时用“用 AI 搞经营的产品经理”介绍自己。他说自己既严谨，又有文人的浪漫。想知道两杯手冲有什么差别，他会专门做实验。到了野外，他喜欢和朋友坐下来喝咖啡，慢慢感受一个地方。
 
-[角色档案](../bundles/ai-video/library/characters/model-04-li-dapeng/profile.json)用 `identity` 和 `biography` 保存公开背景。职业定位来自[鹏经理主账号](https://github.com/geniusdapeng-collab/pengmanager-codex/blob/ac415c003b00c284a577a2aad77fcaa616984032/src/domain/identity.mjs#L7-L29)与[关于李大鹏](https://pengmanager.com/zh/about)。企业产品经历、2017 年起聚焦行业应用和个人探索的范围见[署名文章末尾的作者简介](https://pengmanager.com/zh/articles/where-autonomous-operating-system-fits)。
+2026 年 12 月，李大鹏本人补充了职业履历、独立开发 WorkLoom 的经历和生活自述。他爱说、爱钻研，讲得清复杂系统怎么一步步做出来，也坦言限时心算慢半拍。十年没见的大学同学说他胖了，他拿模型能力的增长打趣自己。这段话收在 `persona.personalAnecdote`。职业年限、模型跨度、代码规模和作息都保留回顾时点，不充当实时指标。
+
+`persona.interests` 记录中餐、法餐、手冲、茶、酒、自驾露营和技术实验。`sceneBehavior` 里的日常动作是表演建议。选角传入完整人设，创作时按需取用。笑话不作固定台词，爱好不作必拍项目，外貌仍以本人的定妆照为准。
+
+[角色档案](../bundles/ai-video/library/characters/model-04-li-dapeng/profile.json)用 `identity` 和 `biography` 保存公开背景和本人的职业自述。职业定位来自[鹏经理主账号](https://github.com/geniusdapeng-collab/pengmanager-codex/blob/ac415c003b00c284a577a2aad77fcaa616984032/src/domain/identity.mjs#L7-L29)与[关于李大鹏](https://pengmanager.com/zh/about)。企业产品经历、2017 年起聚焦行业应用和个人探索的范围见[署名文章末尾的作者简介](https://pengmanager.com/zh/articles/where-autonomous-operating-system-fits)。
 
 `persona` 给出生成时的表演和表达建议。判断依据可看[对交付结果的追问](https://pengmanager.com/zh/articles/not-a-toolbox-complete-business-map)、[让一线少重复一次](https://pengmanager.com/zh/articles/low-friction-fact-recording)和[怎样复盘一个改变判断的细节](https://pengmanager.com/zh/articles/experience-to-organizational-capability)。这些建议只用于塑造角色。讲工作时先说判断，再给依据。拍生活时让体谅和好奇体现在具体反应里，不强加职业介绍、台词、家人或个人往事。作品中的情节不构成本人经历证明。
 
