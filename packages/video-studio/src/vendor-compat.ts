@@ -1784,6 +1784,7 @@ export function installVendorDurationProjectionBridge(options: DurationProjectio
   ): boolean => {
     const current = durationProjectionOptions(options);
     const silent = current.speechPolicy === "none";
+    const speechLanguage = spokenDirection(current)?.language;
     if (silent) assertNoSpokenPromptPackage(records, source);
     const minShot = current.minShotSeconds ?? 4;
     const maxShot = current.maxShotSeconds ?? 30;
@@ -1800,7 +1801,7 @@ export function installVendorDurationProjectionBridge(options: DurationProjectio
       }
       assertFrozenProductionTiming(records, contract, source, true);
       const shots = records.map((record, index) => {
-        const input = { shotId: idOf(record, `${kindLabel}-${index + 1}`),
+        const input = { shotId: idOf(record, `${kindLabel}-${index + 1}`), speechLanguage,
           dialogue: silent ? [] : spokenDialogue(record, index), emotion: record.emotion as string | undefined, mood: record.mood as string | undefined };
         const voiceFloorSeconds = computeVoiceFloor(input).seconds;
         if (!fitsFixedDialogueWindows(input, contract.secondsPerSegment)) return fail(`${input.shotId} 台词无法在冻结区间内完整呈现`);
@@ -1839,7 +1840,10 @@ export function installVendorDurationProjectionBridge(options: DurationProjectio
     const inputs = records.map((record, index) => ({
       shotId: shotIds[index]!,
       duration: plans[index]?.planSeconds,
-      dialogue: silent ? [] : timing ? spokenDialogue(record, index) : record.dialogue,
+      // The production engine serializes labels on both marketing and narrative shots.
+      // Only the exact source-verified serialization can be replaced for timing.
+      dialogue: silent ? [] : timing || speechLanguage === "en" ? spokenDialogue(record, index) : record.dialogue,
+      speechLanguage,
       emotion: (record.emotion as string | undefined) ?? (record.mood as string | undefined),
       mood: record.mood as string | undefined,
       sceneType: (record.sceneType ?? record.scene_type) as string | undefined,
@@ -2249,6 +2253,9 @@ export function installVendorDurationProjectionBridge(options: DurationProjectio
     if (typeof originalGenerateFix === "function") {
       const patched = function patchedGenerateFix(this: Recordish, shot: Recordish, issueType: string): Recordish | null {
         if (issueType !== "overflow") return originalGenerateFix.call(this, shot, issueType);
+        // Character slicing can cut an English word or invalidate a reviewed line.
+        // Let the projection assign more time or reject the infeasible shot.
+        if (spokenDirection(durationProjectionOptions(options))?.language === "en") return null;
         const duration = Number(shot.duration ?? (shot.timing as Recordish | undefined)?.duration ?? 0) || 0;
         const dialogue = shot.dialogue;
         const lines = extractDialogueLines(dialogue);

@@ -38,6 +38,8 @@ export interface ProjectionShotInput {
   /** 兼容：部分链路的时长只写在 timing 上 */
   timing?: { start?: number; duration?: number; end?: number };
   dialogue?: unknown;
+  /** Explicit speech language from this run, never inferred from a speaker or mood label. */
+  speechLanguage?: string;
   emotion?: string;
   mood?: string;
   sceneType?: string;
@@ -187,6 +189,37 @@ export function countVisibleUnits(text: string): number {
   return String(text ?? "").replace(PUNCTUATION, "").length;
 }
 
+type Meter = { count: (text: string) => number; normal: number; limit: number };
+let englishMeter: Meter | undefined;
+
+function speechMeter(shot: ProjectionShotInput): Meter {
+  // Preserve legacy counting for undeclared/Chinese speech and unverified serialized dialogue.
+  if (shot.speechLanguage !== "en" || (typeof shot.dialogue === "string" && shot.dialogue.includes("|"))) {
+    const speech = loadSpeechRate();
+    return { count: countVisibleUnits, normal: speech.NORMAL, limit: speech.LIMIT };
+  }
+  if (englishMeter) return englishMeter;
+  // Use the conservative word speeds from the native English delivery profiles.
+  // The brief's spoken language does not select a platform or change its visual rules.
+  const require = createRequire(resolvePath(repoRoot, "package.json"));
+  const { PROFILES } = require(resolvePath(repoRoot, "vendor/supermickey/hyperreality-system/config/platform-profiles.js")) as {
+    PROFILES: Record<string, { subtitleLanguage: string; speechRateWords?: { normal: number; limit: number } }>;
+  };
+  const rates = Object.values(PROFILES).flatMap(profile =>
+    profile.subtitleLanguage === "en" && profile.speechRateWords ? [profile.speechRateWords] : []);
+  if (!rates.length || rates.some(rate => !(rate.normal > 0 && rate.limit >= rate.normal && Number.isFinite(rate.limit)))) {
+    throw new Error("DURATION_WORD_RATE_INVALID: 英文语速配置不可用");
+  }
+  englishMeter = {
+    // Native DialogueTimingCalculator counts English words and digit groups.
+    // Count other letters individually so mixed text cannot disappear.
+    count: text => text.match(/[A-Za-z]+|[0-9]+|[\p{L}\p{N}]/gu)?.length ?? 0,
+    normal: Math.min(...rates.map(rate => rate.normal)),
+    limit: Math.min(...rates.map(rate => rate.limit)),
+  };
+  return englishMeter;
+}
+
 /**
  * 抽取台词文本。**取值优先级必须与 vendor 一致**（`dialogue-timing-calculator.js:281-292`）：
  * text → lines → blocks（三选一，不能相加，否则同一句会被计两遍、台词下限翻倍）。
@@ -220,18 +253,18 @@ export function extractDialogueLines(dialogue: unknown): string[] {
 /* ============================ 台词硬下限 ============================ */
 
 /** Native PromptFusion splits the rendered blocks at rounded equal-time cuts. */
-function dialogueWindows(shot: ProjectionShotInput): number[] {
+function dialogueWindows(shot: ProjectionShotInput, meter: Meter): number[] {
   const blocks = (shot.dialogue as { blocks?: unknown[] } | undefined)?.blocks;
   if (!Array.isArray(blocks) || blocks.length < 2) return [];
   return blocks.map(block => {
     const row = block as { line?: unknown; text?: unknown } | null;
-    return countVisibleUnits(String(row?.line ?? row?.text ?? ""));
+    return meter.count(String(row?.line ?? row?.text ?? ""));
   });
 }
 
-function fitsDialogueWindows(units: number[], seconds: number): boolean {
+function fitsDialogueWindows(units: number[], seconds: number, limit: number): boolean {
   if (!units.length) return true;
-  const span = seconds / units.length, limit = loadSpeechRate().LIMIT;
+  const span = seconds / units.length;
   return units.every((size, index) => {
     const window = Math.round((index + 1) * span) - Math.round(index * span);
     return window >= 1 && size <= limit * window;
@@ -239,16 +272,17 @@ function fitsDialogueWindows(units: number[], seconds: number): boolean {
 }
 
 export function fitsFixedDialogueWindows(shot: ProjectionShotInput, seconds: number): boolean {
-  return fitsDialogueWindows(dialogueWindows(shot), seconds);
+  const meter = speechMeter(shot);
+  return fitsDialogueWindows(dialogueWindows(shot, meter), seconds, meter.limit);
 }
 
-function firstDialogueWindow(units: number[]): number {
+function firstDialogueWindow(units: number[], limit: number): number {
   if (!units.length) return 0;
   const longest = units.reduce((a, b) => Math.max(a, b), 0);
-  const need = Math.max(1, Math.ceil(longest / loadSpeechRate().LIMIT));
+  const need = Math.max(1, Math.ceil(longest / limit));
   // Each allocated block has either floor(d/n) or ceil(d/n) seconds.
   for (let d = Math.max(units.length, (need - 1) * units.length + 1); d < need * units.length; d++) {
-    if (fitsDialogueWindows(units, d)) return d;
+    if (fitsDialogueWindows(units, d, limit)) return d;
   }
   return need * units.length;
 }
@@ -274,11 +308,12 @@ export function computeVoiceFloor(shot: ProjectionShotInput, emotionRaw?: string
   const dialogueSeconds = lines.length
     ? Math.max(0, Number(calculator.calculateDuration(shot.dialogue, RATE_KEY_TO_CALCULATOR_WORD[rateKey])) || 0)
     : 0;
-  const windows = dialogueWindows(shot);
-  const visibleUnits = Math.max(lines.reduce((sum, line) => sum + countVisibleUnits(line), 0),
+  const meter = speechMeter(shot);
+  const windows = dialogueWindows(shot, meter);
+  const visibleUnits = Math.max(lines.reduce((sum, line) => sum + meter.count(line), 0),
     windows.reduce((sum, count) => sum + count, 0));
-  const ratioSeconds = visibleUnits > 0 ? visibleUnits / speech.NORMAL / speech.MAX_DIALOGUE_RATIO : 0;
-  const lineLimitSeconds = Math.max(visibleUnits / speech.LIMIT, firstDialogueWindow(windows));
+  const ratioSeconds = visibleUnits > 0 ? visibleUnits / meter.normal / speech.MAX_DIALOGUE_RATIO : 0;
+  const lineLimitSeconds = Math.max(visibleUnits / meter.limit, firstDialogueWindow(windows, meter.limit));
   const candidates: Array<{ seconds: number; driver: ProjectionEntry["floorDriver"] }> = [
     { seconds: dialogueSeconds, driver: "dialogue-seconds" },
     { seconds: ratioSeconds, driver: "ratio-0.8" },
@@ -381,8 +416,11 @@ function fitPacing(entries: ProjectionEntry[], target: number, max: number): voi
  * set of legal integer cuts, minimizing squared changes to the pacing result.
  */
 function fitDialogueWindows(entries: ProjectionEntry[], shots: ProjectionShotInput[], target: number, min: number, max: number): boolean {
-  const windows = shots.map(dialogueWindows);
-  if (entries.every((entry, i) => fitsDialogueWindows(windows[i]!, entry.seconds))) return true;
+  const fits = shots.map(shot => {
+    const meter = speechMeter(shot), windows = dialogueWindows(shot, meter);
+    return (seconds: number) => fitsDialogueWindows(windows, seconds, meter.limit);
+  });
+  if (entries.every((entry, i) => fits[i]!(entry.seconds))) return true;
   const suffix = [0];
   for (let i = entries.length - 1; i >= 0; i--) {
     suffix.push(suffix.at(-1)! + Math.max(min, entries[i]!.voiceFloorSeconds));
@@ -395,7 +433,7 @@ function fitDialogueWindows(entries: ProjectionEntry[], shots: ProjectionShotInp
       const lo = Math.max(min, entry.voiceFloorSeconds, target - spent - rest * max);
       const hi = Math.min(max, target - spent - suffix[rest]!);
       for (let d = lo; d <= hi; d++) {
-        if (!fitsDialogueWindows(windows[i]!, d)) continue;
+        if (!fits[i]!(d)) continue;
         const cost = state.cost + (d - entry.seconds) ** 2;
         if ((next.get(spent + d)?.cost ?? Infinity) <= cost) continue;
         next.set(spent + d, { cost, values: [...state.values, d] });

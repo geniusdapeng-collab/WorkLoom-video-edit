@@ -37,4 +37,53 @@ describe("directing speech before production", () => {
     expect(() => assertSpeechPackage([{fields:{dialogue:"Here in the Yimeng Mountains."}}], english, gate)).not.toThrow();
     expect(() => speechLines({ ...shot, dialogueBlocks: [{ text: "Come home." }] })).toThrow("SPEECH_FIELD_CONFLICT");
   });
+
+  it.each(["G6_PROMPT", "G7_FINAL"])("checks native narration blocks and keeps the original lines at %s", gate => {
+    const english = resolveSpeechDirection({ character: "none", language: "en" }, "必须有英文旁白");
+    const line = "Meet the Yimeng Black Goat.";
+    const blocks = [{ speaker: "旁白", type: "narration", line }];
+    for (const shot of [
+      { dialogueBlocks: blocks },
+      { fields: { dialogue_blocks: blocks } },
+      { dialogue: { has_dialogue: true, lines: [], blocks } },
+      { fields: { dialogue: { lines: [{ text: line }], blocks } } },
+      { fields: { dialogue: line }, dialogueBlocks: blocks },
+    ]) {
+      const before = structuredClone(shot);
+      expect(speechLines(shot)).toEqual([line]);
+      expect(() => assertSpeechPackage([shot], english, gate)).not.toThrow();
+      expect(shot).toEqual(before);
+    }
+    expect(speechLines({ dialogueBlocks: [{ speaker: "小林", line: "无台词" }] })).toEqual(["无台词"]);
+    expect(speechLines({ dialogueBlocks: [{ line: "无台词" }, { line: "  " }, { speaker: "旁白" }] })).toEqual([]);
+  });
+
+  it.each(["G6_PROMPT", "G7_FINAL"])("rejects hidden block speech under a silent primary field at %s", gate => {
+    const blocks = [{ speaker: "旁白", line: "See the mountains." }];
+    for (const shot of [
+      { fields: { dialogue: "无台词。" }, dialogueBlocks: blocks },
+      { dialogue: "", fields: { dialogue_blocks: blocks } },
+      { dialogue: { has_dialogue: false, lines: [], blocks } },
+    ]) {
+      expect(() => assertSpeechPackage([{ dialogue: "Welcome." }, shot], ordinary, gate, true))
+        .toThrow("SPEECH_FIELD_CONFLICT");
+    }
+    expect(approvedStorySilence({ scenePlan: { scenes: [{ dialogueBlocks: blocks,
+      audioRequirements: "剧情留白：等待山路尽头的脚步远去" }] } })).toBe(false);
+  });
+
+  it.each(["G6_PROMPT", "G7_FINAL"])("checks the language of the block used for playback at %s", gate => {
+    const english = resolveSpeechDirection({ language: "en" }, "需要英文旁白");
+    const chinese = resolveSpeechDirection({ language: "zh" }, "需要中文旁白");
+    const blocks = [{ speaker: "旁白", line: "这里是沂蒙。" }];
+    for (const shot of [
+      { dialogueBlocks: blocks },
+      { fields: { dialogue: "Welcome home." }, dialogueBlocks: blocks },
+      { dialogue: { lines: [{ text: "Welcome home." }], blocks } },
+    ]) {
+      expect(() => assertSpeechPackage([shot], english, gate)).toThrow("SPEECH_LANGUAGE_MISMATCH");
+    }
+    expect(() => assertSpeechPackage([{ fields: { dialogue_blocks: [{ line: "Welcome home." }] } }], chinese, gate))
+      .toThrow("SPEECH_LANGUAGE_MISMATCH");
+  });
 });
