@@ -85,6 +85,25 @@ test("one-line plan preserves raw text and uses the canonical duration and brief
   assert.equal(existsSync(f.receipt), false);
 });
 
+test("a route selection changes only the routing field and its request digest", async (t) => {
+  const f = await fixture(t, { start: () => ({ ...normalStart, pipeline: "narrative" }) });
+  const plan = async route => (await cli(["--intent", intent, "--route", route])).body;
+  const auto = await plan("auto");
+  const narrative = await plan("narrative");
+  assert.deepEqual(narrative.input, { ...auto.input, route: "narrative" });
+  assert.notEqual(narrative.requestSha256, auto.requestSha256);
+  assert.equal((await plan("marketing")).input.route, "marketing");
+  for (const args of [[...f.start, "--route", "invalid"], [...f.status, "--route", "auto"],
+    [...f.start, "--route", "auto", "--route", "marketing"], ["--continue", "--receipt", f.receipt, "--route", "narrative"]]) {
+    assert.equal((await cli(args)).body.code, "ARGUMENTS_INVALID");
+  }
+  assert.equal(f.requests.length, 0);
+  const result = await cli([...f.start, "--route", "narrative"]);
+  assert.equal(result.body.state, "studio_started");
+  assert.equal(result.body.requestSha256, narrative.requestSha256);
+  assert.deepEqual(f.requests.map(request => request.input), [narrative.input]);
+});
+
 test("HappyWan plans bind the exact video model and propagate the approved audio switch to Studio", () => {
   for (const nativeAudio of [true, false]) {
     const brief = { ...wanBrief, productionRequirements: { ...wanProfile, nativeAudio }, characters: [], references: [], assets: [] };

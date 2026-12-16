@@ -26,7 +26,8 @@ const briefFields = new Set([...shortText, "duration", "brand", "productionRequi
   "segmentContract", "account", "accountId", "voice", "sound", "audio", "dialogue", "constraints", "references", "assets",
   "productId", "scenePolicy", "language", "style", "targetAudience", "specialRequirements", "videoModelId"]);
 const USAGE = [
-  "node --import tsx scripts/tools/codex-video-workflow.mjs --intent '<用户原话>' [--brief <JSON文件>]",
+  "node --import tsx scripts/tools/codex-video-workflow.mjs --intent '<用户原话>' [--brief <JSON文件>] [--route auto|narrative|marketing]",
+  "Studio 要求补选片型时，保留原回执，用新回执指定 --route，勿修改创作原文。",
   "同一命令加 --execute --api http://127.0.0.1:PORT --receipt <私有目录中的绝对回执路径>",
   "node --import tsx scripts/tools/codex-video-workflow.mjs --status --receipt <同一回执绝对路径>",
   "node --import tsx scripts/tools/codex-video-workflow.mjs --continue --receipt <同一回执绝对路径> [--cover-plan <同目录设计稿绝对路径> [--cover-title-layer <同目录透明PNG绝对路径>]]",
@@ -45,7 +46,7 @@ function parseArgs(argv) {
   const args = {};
   for (let i = 0; i < argv.length; i++) {
     const flag = argv[i];
-    check(["--intent", "--brief", "--api", "--receipt", "--execute", "--status", "--continue", "--service-post", "--cover-plan", "--cover-title-layer"]
+    check(["--intent", "--route", "--brief", "--api", "--receipt", "--execute", "--status", "--continue", "--service-post", "--cover-plan", "--cover-title-layer"]
       .includes(flag) && !Object.hasOwn(args, flag), "ARGUMENTS_INVALID");
     if (["--execute", "--status", "--continue", "--service-post"].includes(flag)) args[flag] = true;
     else {
@@ -55,6 +56,9 @@ function parseArgs(argv) {
     }
   }
   check((!args["--service-post"] || args["--continue"]) && (!args["--cover-plan"] || args["--continue"]) && (!args["--cover-title-layer"] || args["--cover-plan"]), "ARGUMENTS_INVALID");
+  if (args["--route"]) {
+    check(!args["--status"] && !args["--continue"] && ["auto", "narrative", "marketing"].includes(args["--route"]), "ARGUMENTS_INVALID");
+  }
   if (args["--api"]) {
     args["--api"] = parseEditLoopbackApi(args["--api"]);
   }
@@ -248,6 +252,7 @@ function launchIdentity(data) {
 
 async function launch(args) {
   const input = studioInput(args["--intent"], args["--brief"]);
+  if (args["--route"]) input.route = args["--route"];
   const request = JSON.stringify(input), requestSha256 = sha256(request);
   const durationSeconds = input.metadata.brief.duration;
   const configuredToken = process.env.WORKLOOM_ACCESS_TOKEN;
