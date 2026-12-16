@@ -26,6 +26,7 @@ function portraitNarrative(metadata: RecordValue): boolean {
 
 const portraitContinuity = "按选角与声音授权核对出镜人和说话人，画外音也须有对应的说话人资格。"
   + "只在已授权范围内创作。保持同一人物造型、时空、道具、声源、动作起止和事件次数一致。"
+  + "创意描述只写画面能呈现的事件及其变化。依据原题与人物特质原创，文字材料、人物资料、合同字段、示例和履历均不是剧本。不要把资料中的每个名词都当作出镜要求。"
   + "受众分析只说明动机和感受，不另编情节、道具、台词、时间点或镜头指标。风险缓解须保留已审事件及结果。";
 
 /** Keep the native creative generator and the complete user input. Its default

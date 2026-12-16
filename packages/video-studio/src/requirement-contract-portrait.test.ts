@@ -92,8 +92,15 @@ describe("G3 portrait narrative discovery", () => {
     expect(f.prompts[1]).toContain("说话人");
     expect(f.prompts[1]).toContain("动作起止");
     expect(f.prompts[1]).toContain("本次实际 SceneArchitect 响应 JSON Schema");
+    for (const i of [0, 2, 3]) {
+      expect(f.prompts[i]!.indexOf("输入资料结束。按末尾 JSON Schema 输出数据实例")).toBeGreaterThan(f.prompts[i]!.indexOf(f.input._originalStoryText));
+    }
+    expect(f.prompts[2]).toContain("顶层字段只可使用 technicalRisks、businessConstraints、mitigationSuggestions");
     expect(f.prompts[2]).toContain(JSON.stringify(f.scene));
     expect(f.prompts[2]).toContain(requirementHash(f.scene));
+    expect(f.prompts[2]).toContain("顶层恰有 technicalRisks、businessConstraints、mitigationSuggestions 三个数组");
+    expect(f.prompts[2]!.lastIndexOf("【本次响应边界】")).toBeGreaterThan(f.prompts[2]!.lastIndexOf(f.input.description));
+    for (const i of [0, 1, 3]) expect(f.prompts[i]).not.toContain("【本次响应边界】");
     expect(f.prompts[3]).toContain("filmReferences 和 adReferences 均必须是空数组");
     expect(result.sceneStructure).toEqual(f.scene);
     expect(result.referenceCases).toEqual(f.references);
@@ -137,6 +144,18 @@ describe("G3 portrait narrative discovery", () => {
       expect(f.prompts[2]).toContain("拆分为2-3个连续特写");
       expect(f.prompts[3]).toContain("【推荐心法】");
     });
+
+  it("propagates only the activated outfit through the four discovery agents", async () => {
+    const f = fixture();
+    Object.assign(f.metadata.characters[0]!, { activeWardrobeId: "w2",
+      wardrobe: [{ id: "w1", detail: "旧造型样例" }, { id: "w2", detail: "本次唯一造型样例" }] });
+    await f.run();
+    expect(f.prompts).toHaveLength(4);
+    for (const prompt of f.prompts) {
+      expect(prompt).toContain("本次唯一造型样例");
+      expect(prompt).not.toContain("旧造型样例");
+    }
+  });
 
   it("does not route concurrent risk assessments to another run's scene", async () => {
     const left = fixture("甲"), right = fixture("乙");

@@ -30,6 +30,13 @@ describe("李大鹏人设随真实内置档案传入 Studio", () => {
     const text = appendBuiltinCharacterGuidance(intent, selection);
     expect(text.split("\n", 1)).toEqual([intent]);
     expect(text).toContain(JSON.stringify(profile.persona));
+    expect(text).toContain("不得自行增加其他人物、画外应答、背景人声");
+    expect(text).toContain("不得按职业、头衔或背景另配服装");
+    expect(text).toContain("原文未给台词时");
+    expect(text.split("我的体重跟模型的能力成正相关")).toHaveLength(2);
+    expect(text).not.toContain(bundleRoot);
+    expect(text).toContain(createHash("sha256").update(profileBytes).digest("hex"));
+    expect(selection.decision.characters[0]?.profilePath).toContain(bundleRoot);
   });
 
   it("保留本人回顾、生活经验、自嘲及表演边界，原题与人物材料分开", () => {
@@ -58,6 +65,7 @@ describe("李大鹏人设随真实内置档案传入 Studio", () => {
     for (const brief of [{}, { character: "none" }]) {
       const result = resolveBuiltinCharacters(intent, { brief }, { bundleRoot });
       expect(appendBuiltinCharacterGuidance(intent, result)).not.toContain("李大鹏人设");
+      expect(appendBuiltinCharacterGuidance(intent, result)).not.toContain("[单人授权范围]");
       expect(result.builtinIds).toEqual("character" in brief ? [] : ["young-rider-01"]);
     }
     expect(() => resolveBuiltinCharacters("全片无人", { brief: { character: "li-dapeng" } }, { bundleRoot })).toThrow(/冲突/);

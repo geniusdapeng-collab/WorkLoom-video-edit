@@ -263,7 +263,29 @@ export function applyBuiltinCharacters(metadata: Json | undefined, resolution: B
 /** Vendor reads both the text and metadata; both receive the same complete stable contract. */
 export function appendBuiltinCharacterGuidance(intent: string, resolution: BuiltinCharacterResolution): string {
   if (resolution.mode === "none") return `${intent}\n[出镜角色合同] 本片明确无人；不新增、猜测或替换任何出镜人物。`;
-  return `${intent}\n[出镜角色合同 ${resolution.decision.schemaVersion}] ${JSON.stringify({ selection: resolution.decision, characters: resolution.characters })}`
+  const singleRealActor = resolution.mode === "builtin" && resolution.characters.length === 1
+    && resolution.characters[0]?.kind === "authorized-real";
+  const boundary = singleRealActor
+    ? "\n[单人授权范围] 创意、需求、分镜和声音设计只使用这位已授权角色。不得自行增加其他人物、画外应答、背景人声或依赖他人的动作。"
+      + "造型以 activeWardrobeId 对应的服装与 appearance 为准。不得按职业、头衔或背景另配服装。全程核对衣物材质、袖口、鞋裤与配饰的连续性。"
+      + "人物简介中的亲友和经历仅用于理解性格，不是本片演员或情节。原文未给台词时，不凭空添加旁白或对白。环境音只采用非人声声源。"
+      + "如客户明确要求超出授权范围的角色或声音，应报告冲突并暂停。"
+    : "";
+  // The generated description serializes the same profile a second time. Keep
+  // the original fields and digests in the prompt, disk paths in metadata only.
+  const contract = singleRealActor ? {
+    selection: {
+      ...resolution.decision, registryPath: undefined,
+      characters: resolution.decision.characters.map(person => ({ ...person, profilePath: undefined })),
+    },
+    characters: resolution.characters.map(person => ({
+      ...person, description: undefined,
+      builtinCharacterSource: plain(person.builtinCharacterSource)
+        ? { ...person.builtinCharacterSource, profilePath: undefined } : undefined,
+    })),
+  } : { selection: resolution.decision, characters: resolution.characters };
+  return `${intent}\n[出镜角色合同 ${resolution.decision.schemaVersion}] ${JSON.stringify(contract)}`
     + "\n剧本、角色系统、镜头卡、对白说话人及定妆照任务必须保持上述唯一人物ID和姓名，不能改为示例人物或凭旧提示猜测人脸。"
-    + "人物的identity/persona/biography/speakingStyle/behavioralRules用于角色语气、偏好和行为表达；虚构人物设定不得当成真人履历、品牌实测、产品性能证据或赛事成绩，营销事实只取本次通过审核的商品事实包。";
+    + "人物的identity/persona/biography/speakingStyle/behavioralRules用于角色语气、偏好和行为表达；虚构人物设定不得当成真人履历、品牌实测、产品性能证据或赛事成绩，营销事实只取本次通过审核的商品事实包。"
+    + boundary;
 }

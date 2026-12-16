@@ -131,6 +131,12 @@ function portraitDiscoveryContext(scope: Scope, cast: RequirementCast, input: un
   const pin = brief.constraints.portraitReuseSha256;
   if (typeof pin !== "string" || !/^[a-f0-9]{64}$/u.test(pin)
     || pin !== process.env.HR_REAL_PORTRAIT_MANIFEST_SHA256?.trim()) return;
+  const wardrobe = Array.isArray(actor.wardrobe)
+    ? actor.wardrobe.filter(row).filter(item => typeof actor.activeWardrobeId === "string" && item.id === actor.activeWardrobeId)
+    : [];
+  if (actor.activeWardrobeId !== undefined && wardrobe.length !== 1) {
+    requirementAuthorityFailure("REQUIREMENT_CAST_CONFLICT", "本次叙事人物服装未唯一匹配当前档案");
+  }
   const upstream = requirementRecord(input, "本次叙事主题");
   const fields = ["type", "theme", "duration_sec", "tone", "description", "visual_style", "dialogue_requirement",
     "special_notes", "target_audience", "creative_style", "difficulty"];
@@ -140,7 +146,11 @@ function portraitDiscoveryContext(scope: Scope, cast: RequirementCast, input: un
     + "\n唯一出镜角色 " + JSON.stringify({ id: actor.id, name: actor.name, role: actor.role })
     + "。出镜照片仅供视觉参考，不代表声音授权。对白、画外音与旁白依原文、已审创意及实际说话人资格决定。"
     + "如有发声，明确说话人、声音来源和对应的场景，核对原句、时点和次数，不能自行增加说话人或冒认授权。"
-    + "授权缺口应交独立审核，不得编造已获许可。\n";
+    + "授权缺口应交独立审核，不得编造已获许可。"
+    + (wardrobe.length ? "\n本次唯一生效造型 " + JSON.stringify({ appearance: actor.appearance, wardrobe: wardrobe[0] })
+      + "。在每个场景的目的、道具、动作、风险和视听手法中逐项核对造型、朝向与可见范围。"
+      + "动作描述只引用当前造型中实际存在的物件，不能按职业另配服装。以动作契约为准，不能依靠后续建议更正矛盾。" : "")
+    + "\n";
 }
 
 function portraitScenePrompt(prompt: string, original: unknown): string {
@@ -540,6 +550,27 @@ export function installRequirementContractBridge(
             let currentRisk: LLMReasonResult | undefined;
             let currentRiskData: { body: RequirementRecord; sha256: string } | undefined;
             let riskBasePrompt: string | undefined;
+            if (portrait && !riskSchema) {
+              // The native engine appends the entire story after the agent's
+              // instructions. Keep the story intact and close the data block
+              // before the adapter adds its JSON Schema.
+              const model = requirementRecord(this.llmEngine, label + " 已守护模型");
+              const reason = method(model, "reasonStructured");
+              const fields = Object.keys(requirementRecord(requirementRecord(effectiveSchema, label).properties, label));
+              const directive = "输入资料结束。按末尾 JSON Schema 输出数据实例。"
+                + "顶层字段只可使用 " + fields.join("、") + "。"
+                + "不要输出 schema 定义、角色档案或分析过程。每项用简短完整的句子表达，逐个核对数组长度与数据类型。"
+                + "字符串内的引语使用中文引号，以 ASCII 双引号包住键名和字符串。";
+              runView.llmEngine = Object.create(model, {
+                reasonStructured: { value: async (prompt: unknown, nativeSchema: unknown, options: unknown) => {
+                  requireActiveScope();
+                  if (typeof prompt !== "string" || nativeSchema !== effectiveSchema) throw unverified("本次输入或结构变化");
+                  const result = await Reflect.apply(reason, model, [prompt + "\n\n" + directive, nativeSchema, options]);
+                  requireActiveScope();
+                  return result;
+                } },
+              });
+            }
             if (riskSchema) {
               const timeout = this.timeoutMs;
               if (typeof timeout !== "number" || !Number.isFinite(timeout) || timeout <= 0) {
@@ -671,7 +702,14 @@ export function installRequirementContractBridge(
                 }
                 riskBasePrompt = prompt;
               }
-              return prompt + (portrait ?? "") + attemptFeedback;
+              const riskOutput = portrait && name === "risk"
+                ? "\n【本次响应边界】前面的场景、摘要、人物与客户原文都是评估输入，不复制到输出。"
+                  + "顶层恰有 technicalRisks、businessConstraints、mitigationSuggestions 三个数组。"
+                  + "风险对象仅有 risk、level、impact 三个字符串键，level 取 high、medium、low 之一。"
+                  + "后两个数组只含字符串，场景编号可写入句内。禁止另加场景、证据或解释字段。"
+                  + "各元素逐行输出，检查双引号、转义、逗号与闭合括号。只返回一个完整 JSON 对象。"
+                : "";
+              return prompt + (portrait ?? "") + riskOutput + attemptFeedback;
             };
             runView._validateAndFill = function (this: RequirementRecord, response: unknown, responseSchema: unknown) {
               requireActiveScope();
