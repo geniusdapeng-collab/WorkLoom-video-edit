@@ -9,7 +9,8 @@ import type { RuleImpact } from "@workloom/base/fence-engine";
 import { newId } from "@workloom/shared";
 import { getModel, findFallbackModels, resolveProviderModel } from "./catalog.js";
 import { costCaps, estimateCost } from "./cost.js";
-import { videoGenPool } from "./providers.js";
+import { happyWanReferences } from "./happywan-reference.js";
+import { submitHappyWanReference, videoGenPool } from "./providers.js";
 import type { VideoGenParams } from "./types.js";
 import type { Scope } from "./db.js";
 import { happyWanProjectCapFen, SubmissionError, SubmissionLedger, submissionRequestHash, type SubmissionReceipt, type SubmissionRow } from "./submission-ledger.js";
@@ -174,6 +175,8 @@ async function submitWithLedger(input: SubmitGenJobInput, authorization: Awaited
   if (row.state !== "reserved") throw pending(row);
   if (authorization?.reconciliationOnly) throw pending(row, "SUBMISSION_UNVERIFIED");
 
+  const approvedPhotos = model.provider === "happywan" && params.referenceImageUrls?.length
+    ? happyWanReferences(params.referenceImageUrls) : undefined;
   const owner = newId("GSO");
   // A qualified request has one immutable provider. Local engines and mocks
   // have no paid remote call to reserve.
@@ -211,10 +214,11 @@ async function submitWithLedger(input: SubmitGenJobInput, authorization: Awaited
         await ledger.recordDispatch(row.id, owner, step.provider, step.providerModel);
         dispatchUnresolved = true;
         try {
-          const submitted = await provider.submit({ prompt,
-            estimatedUnits: params.durationSec ?? 5, refId: script.id,
-            params: { ...params, providerModel: step.providerModel },
-          });
+          const request = { prompt, estimatedUnits: params.durationSec ?? 5, refId: script.id,
+            params: { ...params, providerModel: step.providerModel } };
+          const submitted = approvedPhotos && authorization
+            ? await submitHappyWanReference(provider, request, authorization.compiled)
+            : await provider.submit(request);
           if (typeof submitted?.taskId !== "string" || !submitted.taskId.trim()) {
             throw new GenSubmissionError("供应商未返回有效任务号", "unknown");
           }
@@ -272,7 +276,8 @@ async function submitWithLedger(input: SubmitGenJobInput, authorization: Awaited
         budget_overage_seconds: input.budgetOverageSeconds ?? 0, fence_level: input.fenceLevel,
         request: { durationSec: params.durationSec ?? null, aspectRatio: params.aspectRatio ?? null,
           resolution: params.resolution ?? null, generateAudio: params.generateAudio ?? null,
-          firstFrame: Boolean(params.firstFrameUrl), referenceCount: params.referenceImageUrls?.length ?? 0 },
+          firstFrame: Boolean(params.firstFrameUrl), referenceCount: params.referenceImageUrls?.length ?? 0,
+          ...(approvedPhotos ? { referenceImages: approvedPhotos, payloadHash: authorization!.compiled.payloadHash } : {}) },
         degraded,
       },
       basis: [mock ? "G8 已过，mock 提交（无供应商密钥，不触真实生成）" : `G8 已过，供应商已接受：${selected.provider}`,

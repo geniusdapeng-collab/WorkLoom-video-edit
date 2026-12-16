@@ -46,6 +46,21 @@ describe("production intent continuity", () => {
     expect(quiet.motion.requiresAcceleration).toBe(false);
   });
 
+  it("keeps inferred audience pain points out of the frozen customer motion profile", () => {
+    const input = { rawIntent: "《故园》", brief: { aspectRatio: "16:9" } };
+    const creativeContext = {
+      modelAudienceHypothesis: { painPoints: ["快节奏城市生活中找不到归属感。"] },
+      scenes: [{ action: "高速追车" }],
+    };
+    const frozen = deriveProductionIntentContract({ ...input, creativeContext });
+    expect(frozen).toEqual(deriveProductionIntentContract(input));
+    expect(frozen.motion).toMatchObject({ profile: "unspecified", evidence: [] });
+    expect(motionIntentForShot(creativeContext.scenes[0], frozen.motion)).toMatchObject({ intent: "dynamic", source: "shot-text" });
+    const directed = deriveProductionIntentContract({ ...input, rawIntent, brief, creativeContext });
+    expect(directed.motion.requiresAcceleration).toBe(true);
+    expect(directed.motion.evidence.every(entry => !entry.sourcePath.startsWith("creativeContext"))).toBe(true);
+  });
+
   it("fails closed when a later prompt drops an intent or rewrites speed as cruise", () => {
     const contract = deriveProductionIntentContract({ rawIntent, brief });
     const incomplete = `【需求意图延续合同】${contract.contractSha256}`;

@@ -6,7 +6,7 @@ import type { MediaModel, VideoGenParams } from "./types.js";
 import type { Scope } from "./db.js";
 import type { RenderScriptLike } from "./submit.js";
 import { SubmissionError, submissionRequestHash } from "./submission-ledger.js";
-import { HAPPY_WAN_CREATE, compactHappyWanPrompt, happyWanBase, happyWanBody } from "./happywan.js";
+import { HAPPY_WAN_CREATE, happyWanWirePrompt, happyWanBase, happyWanBody } from "./happywan.js";
 import { resolveProviderModel } from "./catalog.js";
 
 export interface CompiledProviderRequest {
@@ -55,7 +55,8 @@ export function verifiedProviderPrompt(request: CompiledProviderRequest, payload
   const text = request.provider === "happywan" ? (body.input as Record<string, unknown> | undefined)?.prompt
     : request.provider === "seedance" ? (Array.isArray(body.content) && body.content[0]?.type === "text" ? body.content[0].text : null)
     : body.prompt;
-  const expected = request.provider === "happywan" ? compactHappyWanPrompt(source) : source;
+  const media = (body.input as { media?: unknown } | undefined)?.media;
+  const expected = request.provider === "happywan" ? happyWanWirePrompt(source, Array.isArray(media) ? media.length : 0) : source;
   if (!expected || text !== expected || request.method !== "POST" || request.schemaVersion !== "workloom.provider-request/v1"
     || request.payloadHash !== payloadHash || request.bodyJson !== canonicalRenderJson(body)
     || providerPayloadHash(request, body) !== payloadHash) {

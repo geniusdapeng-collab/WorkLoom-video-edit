@@ -82,7 +82,7 @@ const nativeAudienceAnalysis = [
   "【原始故事文本是核心依据】所有结论必须能从原文细节里找到出处，禁止套模板。",
 ].join("\n");
 
-function frozenSilentAudiencePrompt(original: string): string {
+function boundedAudiencePrompt(original: string, portrait: boolean): string {
   const format = original.lastIndexOf("\n\n请输出 JSON 格式的受众分析：");
   const analysis = original.lastIndexOf("\n\n【分析心法】", format);
   if (!original.startsWith(`${nativeAudienceIntro}\n\n视频类型: `) || format < 0 || analysis < 0
@@ -90,6 +90,13 @@ function frozenSilentAudiencePrompt(original: string): string {
     requirementAuthorityFailure("REQUIREMENT_VENDOR_UNAVAILABLE", "AudienceProfiler 原始受众指令边界发生变化");
   }
   // Replace the pinned instructions, keeping identical text in input fields intact.
+  if (portrait) {
+    return "根据本次 G2 做受众分析，说明观众为什么能理解故事。"
+      + original.slice(nativeAudienceIntro.length, analysis)
+      + "\n\n受众假设仅说明可能的感受、理解与动机。情绪触发和内容期望只依据 G2 已有内容，"
+      + "不另编情节、道具、台词或出现时点，不指定镜头、事件次数或声音方案，不把推测写成客户要求。"
+      + original.slice(format);
+  }
   const rules = nativeAudienceAnalysis.replace(nativeAudienceRule,
     "3. contentExpectations 以可观察的画面、动作与原生声场描述观众如何理解或分享本片。"
     + "不新增对白、旁白、口播、传播短句或屏上文字；只保留冻结 Brief 已授权的后期文字。");
@@ -99,6 +106,49 @@ function frozenSilentAudiencePrompt(original: string): string {
     + "不得把未有来源的数字、时点、动作次数或商品名写成本片要求，不得把创作推测升级为商品事实。"
     + "商品事实只引用本次 G1 已接受且获本片使用的原文；不要从推测补齐或改写型号及用途。"
     + original.slice(format);
+}
+
+/** The worker validates the private manifest and its project claim. This view
+ * can only constrain discovery for that same pin. It never grants asset use. */
+function portraitDiscoveryContext(scope: Scope, cast: RequirementCast, input: unknown): string | undefined {
+  const row = (v: unknown): v is RequirementRecord => !!v && typeof v === "object" && !Array.isArray(v);
+  const { pipelineRoute, brief, customerOriginalIntent } = scope.metadata;
+  const actor = cast.characters[0];
+  if (scope.authority || !row(pipelineRoute) || pipelineRoute.kind !== "narrative"
+    || !row(brief) || brief.videoModelId !== "happywan" || !row(brief.constraints)
+    || cast.mode !== "builtin" || cast.characters.length !== 1 || actor?.kind !== "authorized-real"
+    || !row(actor.authorization) || actor.authorization.status !== "real-authorized" || actor.id !== brief.character) return;
+  const pin = brief.constraints.portraitReuseSha256;
+  if (typeof pin !== "string" || !/^[a-f0-9]{64}$/u.test(pin)
+    || pin !== process.env.HR_REAL_PORTRAIT_MANIFEST_SHA256?.trim()) return;
+  const upstream = requirementRecord(input, "本次叙事主题");
+  const fields = ["type", "theme", "duration_sec", "tone", "description", "visual_style", "dialogue_requirement",
+    "special_notes", "target_audience", "creative_style", "difficulty"];
+  return "\n\n## 本次 G2 叙事依据\n"
+    + JSON.stringify(Object.fromEntries(fields.map(key => [key, upstream[key]])))
+    + "\n客户原文及交付约束 " + JSON.stringify({ customerOriginalIntent, productionRequirements: brief.productionRequirements })
+    + "\n唯一出镜角色 " + JSON.stringify({ id: actor.id, name: actor.name, role: actor.role })
+    + "。出镜照片仅供视觉参考，不代表声音授权。对白、画外音与旁白依原文、已审创意及实际说话人资格决定。"
+    + "如有发声，明确说话人、声音来源和对应的场景，核对原句、时点和次数，不能自行增加说话人或冒认授权。"
+    + "授权缺口应交独立审核，不得编造已获许可。\n";
+}
+
+function portraitScenePrompt(prompt: string, original: unknown): string {
+  // structuredScenePrompt has already verified this entire terminal vendor
+  // block. Search only after the source fields and before the intent appendix.
+  const sourceEnd = typeof original === "string" ? original.lastIndexOf("\n\n请设计 ") : -1;
+  const start = prompt.indexOf("\n3. 场景按叙事节奏排列", sourceEnd);
+  const last = "【时长铁律】所有场景时长之和≈目标时长；climax 场景时长必须≥任一其他场景的1.3倍——重点不突出等于没有重点。";
+  const end = prompt.indexOf(last, start);
+  if (sourceEnd < 0 || start < sourceEnd || end <= start) {
+    requirementAuthorityFailure("REQUIREMENT_VENDOR_UNAVAILABLE", "SceneArchitect 叙事指令边界发生变化");
+  }
+  return prompt.slice(0, start)
+    + "\n3. 依 G2 和实际时长安排节奏与结尾。每场 purpose 写清可拍画面和叙事作用，keyElements 填 1–3 个真实可见元素。"
+    + "\n4. 逐场核对动作起止、接触对象、受力、位置、运动方向与结果。跨场衔接人物造型、可见道具状态、光线和声源，"
+    + "变化须有可见可听的依据。目的、关键元素和动作不能互相矛盾。逐段核对同一事件的先后和出现次数。"
+    + "\n5. 如有台词，在所属场景说明说话人及原句。仅按实际剧情和授权决定是否发声。只输出符合上述 schema 的 JSON。"
+    + prompt.slice(end + last.length);
 }
 
 const frozenSilentRiskBoundary = "商品身份、型号及用途以本次 G1 已接受原文为准，并遵守冻结 Brief 的使用范围；"
@@ -402,6 +452,7 @@ export function installRequirementContractBridge(
     return awaited(scope, async () => {
       check(scope); bindReceiver(scope, this);
       const cast = scopeCast(scope);
+      const portrait = portraitDiscoveryContext(scope, cast, input);
       const brief = scope.authority && scope.metadata.brief !== undefined
         ? requirementRecord(scope.metadata.brief, "冻结客户 Brief") : {};
       const techniqueOnly = typeof brief.requirements === "string"
@@ -414,12 +465,12 @@ export function installRequirementContractBridge(
       const agents = requirementRecord(this.agents, "需求洞察 agents");
       let sceneDraft: SceneDraft | undefined;
       if (scope.sceneSyntaxRecovery) requirementAuthorityFailure("REQUIREMENT_DISCOVERY_CHANGED", "本次运行已有绑定校正证据的原生洞察");
-      const inputHash = scope.authority ? requirementHash(input) : undefined;
+      const inputHash = scope.authority || portrait ? requirementHash(input) : undefined;
       const originalEngine = this;
       const requireActiveScope = () => {
         guard(scope, () => {
           check(scope);
-          if (scope.authority && (originalEngine.agents !== agents || requirementHash(input) !== inputHash)) {
+          if (inputHash && (originalEngine.agents !== agents || requirementHash(input) !== inputHash)) {
             requirementAuthorityFailure("REQUIREMENT_DISCOVERY_CHANGED", "需求输入或原始 agents 在本次调用中发生变化");
           }
         });
@@ -453,7 +504,7 @@ export function installRequirementContractBridge(
         };
         return [name, view];
       }));
-      if (scope.authority) {
+      if (scope.authority || portrait) {
         for (const [name, label] of [
           ["audience", "AudienceProfiler"], ["risk", "RiskAssessor"], ["reference", "ReferenceCurator"],
         ] as const) {
@@ -465,7 +516,7 @@ export function installRequirementContractBridge(
           agentView.run = async function (this: RequirementRecord, value: unknown, schema: unknown) {
             requireActiveScope();
             finalFailure = undefined;
-            const techniqueReference = name === "reference" && techniqueOnly;
+            const techniqueReference = name === "reference" && (techniqueOnly || !!portrait);
             const riskSchema = name === "risk" && scope.riskResponsesSchema
               ? guard(scope, () => verifiedNativeRiskSchema(schema)) : undefined;
             const effectiveSchema = riskSchema ?? (techniqueReference ? techniqueReferenceSchema(schema) : schema);
@@ -557,10 +608,10 @@ export function installRequirementContractBridge(
               const original = Reflect.apply(build, this, [input]);
               if (typeof original !== "string") requirementAuthorityFailure("REQUIREMENT_VENDOR_UNAVAILABLE", `${label} 原始 prompt 不是文本`);
               let prompt = original;
-              if (frozenSilent && name === "audience") {
-                prompt = guard(scope, () => frozenSilentAudiencePrompt(original));
+              if ((frozenSilent || portrait) && name === "audience") {
+                prompt = guard(scope, () => boundedAudiencePrompt(original, !!portrait));
               }
-              if (segments && name === "risk") {
+              if ((segments || portrait) && name === "risk") {
                 const boundary = original.lastIndexOf("\n\n【评估心法】");
                 const format = original.lastIndexOf("\n\n请输出 JSON 格式：");
                 if (boundary < 0 || format <= boundary) {
@@ -568,7 +619,15 @@ export function installRequirementContractBridge(
                 }
                 // Keep native input fields and output format. Replace generic
                 // examples that explicitly prescribe extra cuts or audiences.
-                prompt = original.slice(0, boundary)
+                if (portrait) {
+                  if (!sceneDraft) requirementAuthorityFailure("REQUIREMENT_DISCOVERY_CHANGED", "叙事风险评估缺少本轮已校验场景");
+                  prompt = original.slice(0, boundary)
+                    + "\n\n【本次评估】依据本次场景逐项核对人物、说话人、道具、动作、声源、时空与事件次数。"
+                    + "businessConstraints 只写真实约束。缓解建议须指明作用的原场景，保留其时长、动作起止和结果，"
+                    + "不另拆段、补拍、改变事件或引入额外角色。无法消除的冲突如实列为风险，交独立 G3 审核。"
+                    + original.slice(format)
+                    + "\n本次 SceneArchitect 已通过结构校验的场景草案，仍待 G3 审核。摘要 " + sceneDraft.hash + "\n" + sceneDraft.body;
+                } else prompt = original.slice(0, boundary)
                   + "\n\n【本次评估】逐段指出最可能影响交付的具体风险、影响与严重级别。"
                   + "businessConstraints 使用本次 Brief 的真实约束，mitigationSuggestions 只写符合精确分段合同且可执行的措施。"
                   + "无法消除的关键风险留在风险字段供独立 G3 裁决。"
@@ -585,7 +644,8 @@ export function installRequirementContractBridge(
                 if (fields < 0 || fields >= boundary) requirementAuthorityFailure("REQUIREMENT_VENDOR_UNAVAILABLE", "ReferenceCurator 原始主题字段边界发生变化");
                 prompt = "你是一位泡在片库里的剪辑指导。只提出适合本片的具体摄影、剪辑和声音手法。"
                   + original.slice(fields, boundary)
-                  + "\n\n客户只允许无品牌的视听手法。filmReferences 和 adReferences 均必须是空数组。"
+                  + (portrait ? "\n\n本次 G2 只提炼适用的视听手法，保持原叙事和声音要求。" : "\n\n客户只允许无品牌的视听手法。")
+                  + "filmReferences 和 adReferences 均必须是空数组。"
                   + "styleReferences 写 2–4 条可执行的具体手法，覆盖本片所需的摄影、剪辑与声音，不写导演、影片、作品、品牌或其他商业标识。"
                   + "只输出符合实际 schema 的完整 JSON 对象。";
               }
@@ -599,7 +659,7 @@ export function installRequirementContractBridge(
                 }
                 riskBasePrompt = prompt;
               }
-              return prompt + attemptFeedback;
+              return prompt + (portrait ?? "") + attemptFeedback;
             };
             runView._validateAndFill = function (this: RequirementRecord, response: unknown, responseSchema: unknown) {
               requireActiveScope();
@@ -609,7 +669,7 @@ export function installRequirementContractBridge(
                 currentFailure = { error: unverified("原生风险响应验证作用域、窗口或路由失效") };
                 throw currentFailure.error;
               }
-              const candidate = name === "risk" && !riskSchema ? projectDeclaredFields(response, responseSchema) : response;
+              const candidate = name === "risk" && !riskSchema && !portrait ? projectDeclaredFields(response, responseSchema) : response;
               try {
                 validateRequirementSchema(candidate, responseSchema, `${label} response`);
                 if (techniqueReference) validateTechniqueReferences(candidate);
@@ -810,7 +870,8 @@ export function installRequirementContractBridge(
             brief: scope.metadata.brief,
             creativeContext: input,
           });
-          return structuredScenePrompt(original, input, effectiveSchema, segments, intentContract)
+          const prompt = structuredScenePrompt(original, input, effectiveSchema, segments, intentContract);
+          return (portrait ? portraitScenePrompt(prompt, original) + portrait : prompt)
             + structuredSceneInstructions(cast, audience(scope), segments)
             + (segments && scope.sceneResponsesSchema ? strictSceneJsonPresentation : "") + attemptFeedback;
         };
@@ -821,6 +882,10 @@ export function installRequirementContractBridge(
           try {
             validateRequirementSchema(response, responseSchema);
             requirementScenes(response, cast, upstream.duration_sec, scope.metadata.brief ?? {});
+            if (portrait) {
+              if (sceneDraft) requirementAuthorityFailure("REQUIREMENT_DISCOVERY_CHANGED", "本轮叙事场景已有校验原件");
+              sceneDraft = Object.freeze({ body: JSON.stringify(response), hash: requirementHash(response) });
+            }
             if (segments) {
               validateFrozenSceneTiming(response, segments);
               if (!nativeSceneBody || sceneDraft) {
@@ -873,9 +938,10 @@ export function installRequirementContractBridge(
       const result = await awaited(scope, () => Reflect.apply(discover, engineView, [input]));
       if (currentScope() !== scope) throw new RequirementContractError("REQUIREMENT_SCOPE_CLOSED", "需求洞察结束时运行作用域已经关闭");
       const record = requirementRecord(result, "实际需求洞察结果");
+      if (portrait) requireActiveScope();
       requirementScenes(record.sceneStructure, cast, requirementRecord(input, "上游输入").duration_sec, scope.metadata.brief ?? {});
-      if (segments) {
-        validateFrozenSceneTiming(record.sceneStructure, segments);
+      if (segments || portrait) {
+        if (segments) validateFrozenSceneTiming(record.sceneStructure, segments);
         if (sceneDraft?.hash !== requirementHash(record.sceneStructure)) {
           throw new RequirementContractError("REQUIREMENT_DISCOVERY_CHANGED", "需求洞察结果不再匹配本次原始场景草案");
         }

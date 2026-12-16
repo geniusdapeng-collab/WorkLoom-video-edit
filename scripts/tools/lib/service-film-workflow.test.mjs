@@ -21,7 +21,7 @@ const profile = { duration: 5, requirements: "全片无配乐", aspectRatio: "16
   productionRequirements: { resolution: "480p", frameRate: 24, subtitleMode: "none", nativeAudio: true,
     speechPolicy: "none", openWithCover: false, coverIntroSeconds: 0, coverDelivery: "none", titleCard: false, durationToleranceFrames: 1 } };
 const digest = value => Buffer.from(JSON.stringify(value) + "\n");
-function fixture(t, real = false) {
+function fixture(t, real = false, brief = profile) {
   const folder = realpathSync(mkdtempSync(join(tmpdir(), "service-film-")));
   t.after(() => rmSync(folder, { recursive: true, force: true }));
   const env = { PATH: process.env.PATH, HOME: folder, WORKLOOM_EDIT_STUDIO_ROOT: join(folder, "studio"),
@@ -36,7 +36,7 @@ function fixture(t, real = false) {
   const shot = { shotId: "S-1", duration: 5, prompt: "逆光勾勒帆船，次镜同向追踪。", dialogue: [], scene: "日出海面", action: "向远处航行" };
   const source = { ...scope, projectId, runId, attempt, kind: "system-preproduction", issuer: "workloom.studio-worker" };
   const shotlist = { schemaVersion: "workloom.preproduction-cli-handoff/v1", projectId, source, aspect: "16:9", resolution: "480p",
-    durationSeconds: 5, characters: [], metadata: { platform: "通用", brief: profile, builtinCharacterSelection: {
+    durationSeconds: 5, characters: [], metadata: { platform: "通用", brief, builtinCharacterSelection: {
       schemaVersion: "workloom.video-character-selection/v1", mode: "none", characters: [] } }, shots: [shot] };
   const shotlistSha256 = hash(digest(shotlist)), promptsSha256 = hash(shot.prompt);
   const stem = "stages/preproduction/attempt-" + attempt;
@@ -266,6 +266,8 @@ test("local-only continuation rechecks original evidence and passes no credentia
       assert.equal(env.WORKLOOM_RENDER_RECEIPT_PUBLIC_KEY, f.publicKey);
       assert.equal(args[args.indexOf("--assembly-mode") + 1], "post-only");
       assert.ok(args.includes("--no-bgm"));
+      assert.ok(!args.includes("--bgm-genre") && !args.includes("--bgm-mood"));
+      assert.equal(env.WORKLOOM_BGM_KEEP_COMPOSITION, undefined);
       assert.doesNotMatch(args[args.indexOf("--stages") + 1], /videos|material-gen|plates|bgm/u);
       return { code: 1 };
     } };
@@ -320,7 +322,12 @@ test("the real Agent job follows run 3 and missing signing stops a new paid Stud
   let current;
   for (let n = 0; n < 100; n++) {
     current = await run("edit.video.workflow.status", { jobId });
-    if (current.state !== "pending" && current.state !== "dispatch_unknown") break;
+    // launch() fsyncs a start_unknown marker before contacting Studio. Under
+    // load we can observe it while the one worker is still making its request.
+    // Only read the same job again, never re-submit or accept an unknown result.
+    if (current.state === "start_unknown" && !current.errorCode) {
+      assert.ok(calls.length <= 1);
+    } else if (current.state !== "pending" && current.state !== "dispatch_unknown") break;
     await new Promise(done => setTimeout(done, 50));
   }
   assert.equal(current.state, "service_post_ready");
@@ -349,6 +356,37 @@ test("the real Agent job follows run 3 and missing signing stops a new paid Stud
   assert.deepEqual(done.renderMetrics, f.projected.renderMetrics);
   assert.deepEqual(done.cinematography, f.projected.cinematography);
   assert.equal(calls.length, 1);
+});
+
+test("signed service post with no music instruction mixes the built-in travel recipe locally", { timeout: 120_000 }, async t => {
+  const brief = structuredClone(profile);
+  delete brief.requirements;
+  const f = fixture(t, true, brief);
+  const call = async name => name.endsWith("serviceFilm") ? f.projected : f.input.production;
+  const progress = await readServiceProgress({ ...f.input, call, source: f.stage });
+  const job = join(f.input.env.WORKLOOM_EDIT_STUDIO_ROOT, "workspaces", scope.workspaceId, "service-film", projectId, "attempt-3");
+  const post = await serviceFilmContinuation({ ...f.input, call, progress, source: f.stage, recheck: f.input.refreshSource, execute: true });
+  assert.equal(post.state, "finished", post.errorCode + " " + readFileSync(join(job, "film.log"), "utf8").slice(-1600));
+  assert.equal(post.delivered, true);
+  assert.equal(post.delivery.technicalQuality, "passed");
+  assert.equal(post.delivery.durationSeconds, 5);
+  assert.equal(post.delivery.coverMode, "none");
+  assert.deepEqual(post.budget, { localPostOnly: true, paidCalls: 0 });
+  assert.deepEqual(JSON.parse(readFileSync(join(job, "film-brief.json"))), brief);
+  const manifestFile = join(job, post.delivery.manifestPath);
+  const manifest = JSON.parse(readFileSync(manifestFile));
+  assert.equal(manifest.bgm.layer, "on");
+  const mixes = manifest.generationQuality.processing.filter(row => row.stage === "bgm");
+  assert.equal(mixes.length, 1);
+  const { execution } = JSON.parse(readFileSync(join(dirname(manifestFile), mixes[0].path)));
+  assert.equal(execution.processorReport.winner, "travel");
+  assert.equal(execution.processorReport.sourceResolution.layer, "compose");
+  assert.match(execution.trackSha256, /^[a-f0-9]{64}$/u);
+  const { composed, report } = execution.processorReport;
+  assert.equal(composed.output, report.bgm.path);
+  assert.equal(hash(readFileSync(composed.output)), execution.trackSha256);
+  assert.equal(composed.sha256, execution.trackSha256);
+  assert.ok(report.beforeInputs.some(row => row.path === composed.output && row.sha256 === execution.trackSha256));
 });
 
 test("real local Film produces a current signed master, links a second job, and refuses changed originals", { timeout: 120_000 }, async t => {

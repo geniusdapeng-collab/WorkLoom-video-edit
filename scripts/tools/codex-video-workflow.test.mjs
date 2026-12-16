@@ -121,7 +121,7 @@ test("HappyWan hints in user requirements veto implicit Ark, but unrelated produ
   assert.throws(() => buildStudioInput(intent, { specialRequirements: "用 ＨａｐｐｙＷａｎ 生成" }), { code: "HAPPYWAN_EXPLICIT_MODEL_REQUIRED" });
 });
 
-test("HappyWan rejects default casting, explicit portraits and attached media before text admission", () => {
+test("HappyWan rejects default casting, unpinned portraits and attached media before text admission", () => {
   const { character, ...implicitCast } = wanBrief;
   assert.throws(() => buildStudioInput(intent, implicitCast), { code: "HAPPYWAN_TEXT_ONLY_REQUIRED" });
   for (const fields of [{ character: "actor-1" }, { characters: [{ id: "actor" }] }, { references: ["image.jpg"] },
@@ -129,6 +129,19 @@ test("HappyWan rejects default casting, explicit portraits and attached media be
     { sound: { reference_audio_urls: ["song.wav"] } }, { description: "image://portrait" }]) {
     assert.throws(() => buildStudioInput(intent, { ...wanBrief, ...fields }), { code: "HAPPYWAN_TEXT_ONLY_REQUIRED" });
   }
+});
+
+test("HappyWan accepts one manifest pin, never inline or contradictory sources", () => {
+  const constraints = { portraitReuseSha256: "a".repeat(64) };
+  const brief = { ...wanBrief, character: "actor-1", constraints };
+  assert.deepEqual(buildStudioInput(intent, brief).metadata.brief, { ...brief, audio: true });
+  for (const fields of [{ character: "../actor" }, { character: undefined }, { character: "actor-1,actor-2" },
+    { constraints: { portraitReuseSha256: "a".repeat(63) } }, { constraints: { portraitReuseSha256: ["a".repeat(64)] } },
+    { characters: ["actor-2"] }, { references: ["image.jpg"] }, { constraints: { ...constraints, media: [{ type: "reference_image" }] } },
+    { requirements: "data:image/jpeg;base64,Zm9v" }, { assets: ["https://example.org/ref.jpg"] }]) {
+    assert.throws(() => buildStudioInput(intent, { ...brief, ...fields }));
+  }
+  assert.throws(() => buildStudioInput(intent, { ...wanBrief, constraints }), { code: "HAPPYWAN_PORTRAIT_CONFLICT" });
 });
 
 test("HappyWan start verifies deferred rendering, retains the model on disk, preserves approval and routes to the service", async t => {

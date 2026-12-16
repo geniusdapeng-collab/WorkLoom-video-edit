@@ -286,15 +286,15 @@ export function deriveProductionIntentContract(input: {
   if (typeof input.rawIntent === "string") sourceEntries(input.rawIntent, "customerOriginalIntent", customerEntries);
   sourceEntries(input.brief, "brief", customerEntries);
   sourceEntries(input.shotlist, "shotlist", customerEntries);
-  const creativeEntries: Array<{ path: string; text: string }> = [];
-  sourceEntries(input.creativeContext, "creativeContext", creativeEntries);
   const sources = customerEntries.map((entry) => ({ path: entry.path, sha256: textSha256(entry.text) }));
   const directives = selectedDirectives(customerEntries);
   const payload = {
     schemaVersion: PRODUCTION_INTENT_CONTRACT_VERSION as typeof PRODUCTION_INTENT_CONTRACT_VERSION,
     sources,
     directives,
-    motion: motionIntent([...customerEntries, ...creativeEntries]),
+    // Generated audience hypotheses and mitigation notes cannot bind the customer.
+    // Shot-level movement remains available through motionIntentForShot.
+    motion: motionIntent(customerEntries),
   };
   return {
     ...payload,

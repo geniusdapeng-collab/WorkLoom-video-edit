@@ -1,5 +1,7 @@
 /** 实际发行/验签/文件/监制代码；PG 为明确 SQL 边界替身，模型 HTTP 仅返回测试裁决。 */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { spawnSync } from "node:child_process";
+import { realPortraitReuseFixture } from "./real-portrait-reuse.test-support.js";
 import { createHmac } from "node:crypto";
 import { mkdtemp, mkdir, writeFile, readFile, readdir, rm, realpath, stat, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -12,6 +14,8 @@ import { g8ApprovalBinding, g8ApprovalBindingHash, requireOrConsumeG8Approval } 
 import { gatewayAppendOnClient } from "@workloom/base/workdata";
 import { authorizeRenderSubmission, loadQualifiedRenderInput, listProductionShots, qualifyProductionShot, productionG8Status, recoverG8Qualification } from "./production-authority.js";
 import { canonicalRenderJson, renderSha256 } from "./gen/compiled-request.js";
+import { buildVideoGenPool, submitHappyWanReference } from "./gen/providers.js";
+import { matchRenderTask } from "./g8-task.js";
 import { submitGenJob } from "./gen/submit.js";
 import { acceptPortraitArchiveReuse, portraitReuseEvidence } from "./portrait-reuse-acceptance.js";
 import { portraitReuseFixture } from "./portrait-reuse.test-support.js";
@@ -78,6 +82,9 @@ class MemoryPool {
       const row: Row = { seq: String(this.qualifications.length + 1) };
       names.forEach((name, i) => { row[name] = ["compiled_request","params","producer_verdict"].includes(name) ? JSON.parse(values[i]) : values[i]; });
       this.qualifications.push(row);
+    } else if (sql.startsWith("SELECT * FROM production_qualifications") && sql.includes("ORDER BY seq DESC")) {
+      rows = this.qualifications.filter(row => row.tenant_id === values[0] && row.workspace_id === values[1]
+        && row.project_id === values[2] && row.shot_id === values[3]).slice(-1);
     } else if (sql.startsWith("SELECT * FROM production_qualifications")) rows = this.qualifications.filter(row => row.tenant_id === values[0] && row.workspace_id === values[1] && row.id === values[2]);
     else if (sql.includes("SELECT state FROM generation_submissions")) rows = this.submissionState ? [{ state: this.submissionState }] : [];
     else if (sql.includes("SELECT id FROM production_qualifications")) rows = this.qualifications.filter(row => row.tenant_id === values[0] && row.workspace_id === values[1] && row.project_id === values[2] && row.shot_id === values[3]).slice(-1);
@@ -191,7 +198,7 @@ beforeEach(async () => {
       },
     })); }));
 });
-afterEach(async () => { vi.unstubAllGlobals(); vi.restoreAllMocks(); await rm(dir, { recursive: true, force: true }); });
+afterEach(async () => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); vi.restoreAllMocks(); await rm(dir, { recursive: true, force: true }); });
 
 async function installPromptContract(image = Buffer.from("approved synthetic portrait bytes"), fieldOverrides: Record<string, unknown> = {}, extraImages: Buffer[] = []) {
   const portrait = path.join(dir, "workspaces", scope.workspaceId, "characters", "P1", "front.png");
@@ -719,5 +726,121 @@ describe("G8 continuation uses only the same native paid authorization", () => {
     expect(pool.qualifications[0]!.id).toBe(qualification.qualificationId);
     expect(approval.consumed_at).toBeNull();
     expect(calls).toHaveLength(1);
+  });
+});
+
+describe("HappyWan private G5 → G6 → review → G8 images", () => {
+  const enforced = { ...env, HAPPYWAN_WORKSPACE_ID: "ws-test", DASHSCOPE_API_KEY: "offline-only", PROMPT_CONTRACT_V2: "enforce" };
+  const qualify = (params = {}) => issue({ modelId: "happywan", params, env: enforced });
+  async function portraitShot() {
+    const workDir = path.join(dir, "workspaces", scope.workspaceId);
+    const { proof, evidence, copies } = await realPortraitReuseFixture(workDir, "P1", scope);
+    const { character, outputs, selectionReceipt } = copies;
+    const marker = { characterId: character.id, portraitVersion: selectionReceipt.selectedVersion, sceneId: "SC1",
+      visible: true, angles: [...character.angles] };
+    const portraits = marker.angles.map(angle => `portrait-set://${marker.characterId}/v${marker.portraitVersion}/${angle}`);
+    const fields = Object.fromEntries(promptFieldPolicy("workloom.video-shot-card/v2", false).fields.map(field => [field.key, field.label + "具体内容"]));
+    Object.assign(fields, { portraits, character: character.name + "走向镜头", constraint: "16:9画幅，480p分辨率，24fps，MP4格式",
+      timeline: "T00:00至T00:05", camera_movement: "缓慢侧移", dialogue: "无台词", negative: "无水印" });
+    const compiled = compilePromptShot({ shotId: "S1", duration: 5, fields }, {
+      delivery: { aspectRatio: "16:9", resolution: "480p", fps: 24, format: "mp4", generateAudio: true },
+      model: { modelId: "happywan", provider: "happywan", providerModel: "happywan", version: "test",
+        modes: ["t2v", "r2v"], durationSec: { min: 2, max: 45 }, aspectRatios: ["16:9"], resolutions: ["480p"],
+        maxReferenceImages: 4, maxPromptChars: 25000, cameraFixedSupported: false },
+      assets: outputs.map(file => ({ field: "portraits", role: "reference_image", sha256: file.sha256, bytes: file.bytes,
+        mediaType: "image/jpeg", sourceRef: path.relative(workDir, file.path) })),
+    });
+    expect(compiled.hardErrors).toEqual([]);
+    const file = path.join(workDir, "gates", "P1", "attempt-1", "prompt-quality", "prompt-contract-S1.json");
+    await mkdir(path.dirname(file), { recursive: true });
+    const bytes = JSON.stringify(compiled.contract);
+    await writeFile(file, bytes);
+    const gates = output.productionEvidence.gates;
+    gates[3] = { gate: "G5_PORTRAIT", status: "passed", approved: true, via: "archive-reuse-acceptance",
+      degraded: false, model: null, archiveReuse: proof, evidence };
+    gates[4].evidence.push({ path: file, sha256: renderSha256(bytes), scope: "complete-text" });
+    gates[4].promptContract = promptContractSummary([compiled.contract]); gates[5].promptContract = gates[4].promptContract;
+    gates[5].renderEligibility = { eligible: true };
+    Object.assign(prompts.shots[0], { fields, prompt: compiled.prompt, portraits, _workloomNarrativePortrait: marker });
+    await persist();
+    return { marker, outputs };
+  }
+
+  async function grant(source: unknown) {
+    const cwd = path.resolve(import.meta.dirname, "../../../..");
+    const sourceFile = path.join(dir, "source.json"), scopeFile = path.join(dir, "scope.json"), decision = path.join(dir, "decision.txt");
+    await writeFile(sourceFile, JSON.stringify(source)); await writeFile(decision, "Offline Test Only");
+    await writeFile(scopeFile, JSON.stringify({ ...scope, projectId: "P1", modelId: "happywan", memberNo: "MEM-ORIGINAL", capFen: 150,
+      resolution: "480p", aspectRatio: "16:9", generateAudio: true, expiresAt: new Date(Date.now() + 600_000).toISOString() }));
+    const run = spawnSync(process.execPath, ["--import", "tsx", "scripts/tools/render-task-grant.mts",
+      "--source", sourceFile, "--scope", scopeFile, "--decision", decision], { cwd, encoding: "utf8", timeout: 20_000,
+      env: { PATH: process.env.PATH, TMPDIR: process.env.TMPDIR, HR_WORK_DIR: dir,
+        HAPPYWAN_WORKSPACE_ID: enforced.HAPPYWAN_WORKSPACE_ID, HR_PORTRAIT_REUSE_MANIFEST: process.env.HR_PORTRAIT_REUSE_MANIFEST,
+        HR_REAL_PORTRAIT_TASK_ID: process.env.HR_REAL_PORTRAIT_TASK_ID, HR_REAL_PORTRAIT_MANIFEST_SHA256: process.env.HR_REAL_PORTRAIT_MANIFEST_SHA256 } });
+    if (run.error) throw run.error;
+    if (run.status !== 0) throw new Error(run.stderr);
+    return JSON.parse(run.stdout);
+  }
+  it("binds the grant hash to all four G5 JPEGs, withholds bytes in review and on both public responses", async () => {
+    const { outputs } = await portraitShot();
+    const listed = await listProductionShots({ app: pool.asPool(), scope, projectId: "P1", workDir: dir, env: enforced });
+    const expected = outputs.map(file => file.sha256);
+    expect(listed.shots[0]!.happyWanReferenceImages?.map(item => item.sha256)).toEqual(expected);
+    const task = await grant(listed);
+    const first = await qualify(), second = await qualify();
+    expect(first).toEqual(second);
+    expect(first.params).not.toHaveProperty("referenceImageUrls");
+    expect(task.shots[0]).toMatchObject({ payloadHash: first.payloadHash, fen: 150 });
+    const input = { app: pool.asPool(), scope, workDir: dir, env: enforced, qualificationToken: first.qualificationToken,
+      ...await loadQualifiedRenderInput(pool.asPool(), scope, first.qualificationToken, enforced) };
+    const native = { ...input, actor: "MEM-ORIGINAL", actorRole: "owner", estimatedCny: 1.5, allowOverage: false };
+    const binding = g8ApprovalBinding({ qualificationId: first.qualificationId, requestHash: first.requestHash,
+      payloadHash: first.payloadHash, modelId: "happywan", shotId: "S1", durationSec: 5, estimatedCny: 1.5, allowOverage: false });
+    expect(matchRenderTask(JSON.stringify(task), native, binding)?.shot.payloadHash).toBe(first.payloadHash);
+    expect(() => matchRenderTask(JSON.stringify(task), native, { ...binding, payloadHash: "0".repeat(64) })).toThrow();
+    await expect(authorizeRenderSubmission(input)).rejects.toThrow("G8_APPROVAL_REQUIRED");
+    vi.mocked(gatewayAppendOnClient).mockResolvedValue({ eventId: "EV-G8-FIXTURE" } as never);
+    const { approvalId } = await requireOrConsumeG8Approval(native);
+    pool.approvalRows[0]!.status = "approved";
+    await requireOrConsumeG8Approval({ ...native, approvalId });
+    const approved = await authorizeRenderSubmission(input);
+    try {
+      let captured: string | undefined;
+      vi.stubGlobal("fetch", vi.fn(async (_url: string, init: RequestInit) => {
+        captured = String(init.body);
+        return Response.json({ output: { task_id: "offline-test" } });
+      }));
+      await submitHappyWanReference(buildVideoGenPool({ env: enforced }).get("happywan")!, {
+        prompt: approved.script.md, params: { ...approved.params, providerModel: "happywan" }, estimatedUnits: 5,
+      }, approved.compiled);
+      expect(renderSha256(captured!)).toBe(renderSha256(approved.compiled.bodyJson));
+      expect(JSON.parse(captured!).input.media.map((item: Row) => renderSha256(Buffer.from(item.url.split(",")[1], "base64")))).toEqual(expected);
+    } finally { await approved.release(); }
+    const stored = pool.qualifications[0]!.compiled_request;
+    const payload = JSON.parse(stored.bodyJson);
+    expect(payload.input.prompt).toContain("图1、图2、图3、图4");
+    expect(payload.input.prompt).not.toContain("portrait-set://");
+    expect(payload.input.media.map((item: Row) => renderSha256(Buffer.from(item.url.split(",")[1], "base64")))).toEqual(expected);
+    const review = JSON.parse(await readFile(path.join(root, "qualifications", first.qualificationId + ".review.json"), "utf8"));
+    expect(review.compiledRequest.body.input.media.map((item: Row) => item.url.sha256)).toEqual(expected);
+    expect(JSON.parse(review.compiledRequest.bodyJson).input.media.map((item: Row) => item.url.sha256)).toEqual(expected);
+    expect(review.referenceImages.count).toBe(4);
+    expect(review.wireRequest.bodyJsonSha256).toBe(renderSha256(stored.bodyJson));
+    expect(JSON.stringify([review, task, first, second, listed, calls]).includes("data:image/")).toBe(false);
+    expect(calls).toHaveLength(1);
+    await expect(grant({ ...listed, shots: [{ ...listed.shots[0], happyWanReferenceImages: undefined }] })).rejects.toThrow("RENDER_TASK_INVALID");
+    listed.shots[0]!.happyWanReferenceImages!.reverse();
+    await expect(grant(listed)).rejects.toThrow("RENDER_TASK_INVALID");
+  }, 60_000);
+
+  it.each(["missing", "order", "external", "changed", "hidden"])("blocks %s before model access", async kind => {
+    const { marker, outputs } = await portraitShot();
+    if (kind === "missing") delete prompts.shots[0]._workloomNarrativePortrait;
+    if (kind === "order") marker.angles.reverse();
+    if (kind === "hidden") marker.visible = false;
+    if (kind === "changed") await writeFile(outputs[0]!.path, "changed");
+    await persist();
+    await expect(qualify(kind === "external" ? { referenceImageUrls: [] } : {})).rejects.toThrow(/PROMPT_CONTRACT|PREPRODUCTION_GATES/);
+    expect(calls).toHaveLength(0);
   });
 });

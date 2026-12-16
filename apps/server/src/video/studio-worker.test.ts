@@ -11,6 +11,7 @@ import { gatewayAppend, gatewayAppendOnClient } from "@workloom/base/workdata";
 import { applyScenePolicy, auditScenePolicy, fieldSpec, loadScenePolicies, normalizePrdProductionProfile, promptFieldPolicy, resolveShotCast, SHOT_FIELD_SCHEMA_V2, type ScenePolicyShot } from "@hyperreality/video-studio";
 import { verifyScenePolicyProductionSource } from "./scene-policy-render-gate.js";
 import { portraitReuseFixture } from "./portrait-reuse.test-support.js";
+import { realPortraitReuseFixture } from "./real-portrait-reuse.test-support.js";
 import { builtinCatalogFixture } from "./builtin-character-selection.test-support.js";
 import { canonicalRenderJson, renderSha256 } from "./gen/compiled-request.js";
 import { sha256Json } from "@workloom/pipeline-control";
@@ -555,6 +556,103 @@ describe("预生产原始结果与诚实终态", () => {
     vi.stubEnv("HR_PORTRAIT_REUSE_MANIFEST", path.join(doubles.workDir, "missing-manifest.json"));
     expect(() => worker.startRun(scope, { projectId: "VID-reuse-invalid", intent: "使用已有AI模特" })).toThrow("拒绝回退生成");
     expect(doubles.runPreproduction).not.toHaveBeenCalled(); expect(doubles.lease).not.toHaveBeenCalled();
+  });
+  it("真人复用逐项核对客户原文、授权摘要、显式模型、工作区和有序角度，失败不启动模型", async () => {
+    vi.stubEnv("BUNDLES_ROOT", path.resolve(import.meta.dirname, "../../../../bundles"));
+    vi.stubEnv("PROMPT_CONTRACT_V2", "enforce");
+    vi.stubEnv("HR_PORTRAIT_ENABLED", "1");
+    const projectId = `VID-reuse-real-${++projectSequence}`;
+    const f = await realPortraitReuseFixture(path.join(doubles.workDir, "workspaces", scope.workspaceId), projectId, scope);
+    const request = { projectId, intent: f.rawIntent, metadata: { brief: f.brief } };
+    for (const invalid of [
+      { constraints: {} }, { constraints: { portraitReuseSha256: "a".repeat(64) } },
+      { videoModelId: "doubao-seedance-2-5" }, { videoModelId: undefined }, { modelId: "another" },
+      { portraitReferenceSelection: { characterId: "li-dapeng", portraitVersion: 1, angles: ["front"] } },
+    ]) {
+      expect(() => worker.startRun(scope, { ...request, metadata: { brief: { ...f.brief, ...invalid } } })).toThrow("拒绝回退生成");
+    }
+    expect(() => worker.startRun(scope, { ...request, intent: f.rawIntent + "另一用途" })).toThrow("拒绝回退生成");
+    expect(() => worker.startRun({ ...scope, workspaceId: "other" }, request)).toThrow("拒绝回退生成");
+    expect(() => worker.startRun({ ...scope, tenantId: "other" }, request)).toThrow("拒绝回退生成");
+    vi.stubEnv("PROMPT_CONTRACT_V2", "shadow");
+    expect(() => worker.startRun(scope, request)).toThrow("拒绝回退生成");
+    expect(doubles.lease).not.toHaveBeenCalled();
+    expect(doubles.runPreproduction).not.toHaveBeenCalled();
+  });
+  it("HappyWan 真人镜从离线四图复用到正式 G6/G7 合同和两个交接包，无 Ark 出图及媒体库扩散", async () => {
+    vi.stubEnv("BUNDLES_ROOT", path.resolve(import.meta.dirname, "../../../../bundles"));
+    vi.stubEnv("PROMPT_CONTRACT_V2", "enforce");
+    vi.stubEnv("HR_PORTRAIT_ENABLED", "1");
+    vi.stubEnv("HR_DEFER_RENDER", "0");
+    const projectId = `VID-reuse-real-${++projectSequence}`;
+    const f = await realPortraitReuseFixture(path.join(doubles.workDir, "workspaces", scope.workspaceId), projectId, scope);
+    useNarrativeProject();
+    doubles.emitGates = false;
+    doubles.realModelRouting = true;
+    vi.stubEnv("LLM_PROVIDER", "deepseek");
+    vi.stubEnv("LLM_BASE_URL", "http://g6-worker.invalid/v1");
+    vi.stubEnv("LLM_API_KEY", "fixture-only");
+    vi.stubEnv("LLM_MODEL", "deepseek-flash");
+    vi.stubEnv("LLM_FORCE_MODEL", "deepseek-flash");
+    const angles = [...f.copies.character.angles];
+    const portraits = angles.map(angle => `portrait-set://li-dapeng/v1/${angle}`);
+    const fields = Object.fromEntries(promptFieldPolicy(SHOT_FIELD_SCHEMA_V2, false).fields.map(
+      ({ key, label }) => [key, `${label}配合晨光和水面动作`],
+    ));
+    Object.assign(fields, { character: "李大鹏站在桥上", portraits, dialogue: "无台词", constraint: "9:16画幅，480p分辨率，24fps，MP4格式",
+      camera_movement: "固定机位轻微缓推", timeline: "T00:00到T00:05，湖面轻晃" });
+    const shots = [{ shotId: "S01", duration: 5, prompt: "原生分镜提示词", fields, portraits,
+      _workloomNarrativePortrait: { characterId: "li-dapeng", portraitVersion: 1, sceneId: "opening", visible: true, angles },
+      portraitBindings: [{ mode: "studio", character: "李大鹏", source: "portrait-set://李大鹏",
+        portraits: angles.map((angle, i) => ({ angle, outputFile: f.proof.outputs[i]!.path })) }] }];
+    const cards = structuredClone(shots);
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      expect(String(url)).toBe("http://g6-worker.invalid/v1/chat/completions");
+      const prompt = String(JSON.parse(String(init?.body)).messages.at(-1).content).split("\n\n【硬性输出要求】", 1)[0]!;
+      const context = JSON.parse(prompt.slice(prompt.indexOf("\n{\n") + 1));
+      const values = new Map<string, unknown>(context.fields.map((field: { field: string; value: unknown }) => [field.field, field.value]));
+      const checks = Object.entries(context.questions).map(([id, question]) => {
+        const field = (question as { fields: string[] }).fields[0]!;
+        return { id, field, evidence: String(values.get(field)), pass: true };
+      });
+      const content = { shotId: context.shotId, checks,
+        commonSense: [{ field: "scene", evidence: values.get("scene"), expectation: "晨光照在湖面，反射随水面起伏。", verdict: "plausible" }] };
+      return Response.json({ model: "deepseek-flash", choices: [{ finish_reason: "stop", message: { content: JSON.stringify(content) } }],
+        usage: { prompt_tokens: 100, completion_tokens: 40, total_tokens: 140 } });
+    });
+    doubles.runPreproduction.mockImplementation(async () => {
+      const approve = doubles.studioConfigs[0]!.onApproval;
+      for (const gate of ["G2_THEME", "G3_INSIGHT", "G4_PRD", "G6_PROMPT", "G7_FINAL"]) {
+        const verdict = await approve({ gate, vendorType: "test-gate", runId: "vendor-run", title: "完整确认单",
+          contentMd: "具体场景、角色、动作与镜头交付标准。".repeat(20), structuredArtifact: shots });
+        if (!verdict.approved) throw new Error(gate + " " + verdict.reason);
+      }
+      return { ...success(), shots: cards, prompts: shots, stages: { ...success().stages, portraitStudio: f.stage,
+        scriptEngine: { report: { characters_count: 1 } } } };
+    });
+    const runId = worker.startRun(scope, { projectId, intent: f.rawIntent, metadata: {
+      brief: { ...f.brief, productionRequirements: { resolution: "480p", frameRate: 24, titleCard: false } },
+    } });
+    await vi.waitFor(() => expect(worker.getRun(runId, scope.workspaceId)?.finishedAt).not.toBeNull(), { timeout: 5_000, interval: 10 });
+    const entry = worker.getRun(runId, scope.workspaceId)!;
+    expect(entry.status, String(entry.error)).toBe("finished");
+    expect(doubles.studioConfigs[0]).toMatchObject({ deferRender: true, portraits: {
+      enabled: true, model: "", apiKey: "", archivedCharactersOnly: true } });
+    expect(doubles.ingest).not.toHaveBeenCalled();
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    const output = await archiveOutput(projectId, 1);
+    const proofs = (output.productionEvidence as { gates: Array<Record<string, any>> }).gates;
+    expect(proofs.find(proof => proof.gate === "G5_PORTRAIT")?.archiveReuse).toEqual(f.proof);
+    const g6 = proofs.find(proof => proof.gate === "G6_PROMPT")!;
+    const contractFile = g6.evidence.find((item: { path: string }) => path.basename(item.path).startsWith("prompt-contract-S01"));
+    const contract = JSON.parse(await readFile(contractFile.path, "utf8"));
+    expect(contract.request.inputMode).toBe("reference-image");
+    expect(contract.bindings.find((b: { field: string }) => b.field === "portraits").assets.map((a: { sha256: string }) => a.sha256))
+      .toEqual(f.proof.outputs.map(o => o.sha256));
+    for (const ref of [output.promptsRef, output.cliShotlistRef]) {
+      const { value } = await archiveJson(projectId, String(ref));
+      expect(value.shots[0]).toMatchObject({ portraits, _workloomNarrativePortrait: shots[0]!._workloomNarrativePortrait, fields: { portraits } });
+    }
   });
   it.each([false, true])("已有角色四角度复用 generated=%s：独立证据放行或失败，不插假人工审批", async generated => {
     const projectId = `VID-reuse-${++projectSequence}`, runDir = path.join(doubles.workDir, "workspaces", scope.workspaceId);

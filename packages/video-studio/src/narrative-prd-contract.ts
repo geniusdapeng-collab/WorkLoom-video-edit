@@ -99,6 +99,50 @@ export function noMusic(requirements: unknown): boolean {
 
 const productionId = (index: number) => "SC" + String(index + 1).padStart(2, "0");
 
+/** G4 describes the G3 cast. Only the worker can grant access to the photos,
+ * and G5 still has to verify the four copies before any reference is used. */
+function realPortraitPlan(metadata: RecordValue, scenes: RecordValue[]) {
+  const brief = metadata.brief;
+  if (!isRecord(brief) || brief.videoModelId !== "happywan" || !isRecord(brief.constraints)
+    || brief.constraints.portraitReuseSha256 === undefined) return;
+  const contract = metadata._workloomRequirementContract;
+  const cast = isRecord(contract) && isRecord(contract.cast) ? contract.cast : undefined;
+  const chosen = list(cast?.characters), selected = list(metadata.characters);
+  const person = chosen[0], actor = selected[0];
+  const fail = () => new Error("NARRATIVE_PORTRAIT_UNVERIFIED: G4 未匹配本次真人档案及逐场动作");
+  if (!/^[a-f0-9]{64}$/u.test(text(brief.constraints.portraitReuseSha256))
+    || cast?.mode !== "builtin" || chosen.length !== 1 || selected.length !== 1 || !isRecord(person) || !isRecord(actor)
+    || actor.kind !== "authorized-real" || person.kind !== actor.kind || !text(actor.id) || !text(actor.name)
+    || person.id !== actor.id || person.name !== actor.name
+    || !isRecord(actor.builtinCharacterSource) || !isRecord(person.builtinCharacterSource)
+    || !/^[a-f0-9]{64}$/u.test(text(actor.builtinCharacterSource.profileSha256))
+    || actor.builtinCharacterSource.profileSha256 !== person.builtinCharacterSource.profileSha256) throw fail();
+  const plan = scenes.map((scene, i) => {
+    const actions = list(scene.actions);
+    if (!text(scene.id) || !actions.length || actions.some(action =>
+      !isRecord(action) || ![actor.id, "$scene", "$product"].includes(action.actorId))) throw fail();
+    return { sceneId: productionId(i), visible: actions.some(a => isRecord(a) && a.actorId === actor.id), source: text(scene.id),
+      purpose: scene.purpose, keyElements: scene.keyElements, actions: actions.map(a => isRecord(a) ? a.description : "") };
+  });
+  const present = plan.filter(s => s.visible).map(s => s.source);
+  const absent = plan.filter(s => !s.visible).map(s => s.source);
+  if (!present.length) throw fail();
+  const { characterId, name, appearance, costume } = exactCharacters(metadata)[0]!;
+  const rule = "HappyWan 真人出镜场次（" + present.join("、") + "）的每个镜头必须绑定" + name
+    + "同一档案的四张 reference_image，禁止退回纯文字。"
+    + (absent.length ? "无人场次（" + absent.join("、") + "）不挂人像。" : "")
+    + "G5 仍须核验本次四角度复用回执。";
+  const directions = [
+    "本次 G3 已审场景是创作依据。受众假设和通用示例不能新增情节、台词、人物、片名或导演。",
+    "客户原文 " + JSON.stringify(text(metadata.customerOriginalIntent)),
+    "唯一人物档案 " + JSON.stringify({ characterId, name, appearance, costume }),
+    "逐场出镜要求 " + JSON.stringify(plan), rule,
+    "只在原文或已审场景有台词时保留其说话人和原句，不新增人物声音或重复台词。没有台词的场次 dialogue 为空字符串。",
+    "原生音频按各场动作与声源设计，后期字幕、配乐与原片分列。人物照片只用于视觉一致性，不能推定声音授权。",
+  ].join("\n");
+  return { rule, directions };
+}
+
 interface ShotBounds {
   minShotSeconds: number;
   maxShotSeconds: number;
@@ -122,6 +166,7 @@ export function narrativeProductionView(generator: RecordValue, metadata: unknow
   if (!isRecord(metadata) || !isRecord(metadata.pipelineRoute) || metadata.pipelineRoute.kind !== "narrative"
     || !isRecord(metadata.brief) || metadata.brief.videoModelId !== "happywan") return generator;
   const scenes = contractScenes(metadata);
+  const portrait = realPortraitPlan(metadata, scenes);
   if (!scenes.length) return generator;
   const agent = generator.agent3;
   if (!isRecord(agent) || typeof agent._buildPrompt !== "function") throw new Error("NARRATIVE_PRODUCTION_AGENT_UNAVAILABLE");
@@ -143,12 +188,31 @@ export function narrativeProductionView(generator: RecordValue, metadata: unknow
       + JSON.stringify(scenes.map((_, index) => ({ sceneId: productionId(index) }))),
     bounds && capacity ? `每镜 ${bounds.minShotSeconds}–${bounds.maxShotSeconds} 整秒，全片独立镜头可行范围 ${capacity}。按各场动作与时长预估 estimatedShots。容量只表示时长边界，勿照抄示例镜数或把景别变化逐个算作切镜。最终切点由编剧按已审约束确定。` : "",
     "audioRequirements 逐场对应本场动作。soundDesign 写清如何按动作时点核验声音起止与画面同步，保留原始声音要求。",
+    portrait?.directions,
     profile.speechPolicy === "none" ? "全程无对白、无旁白、无可辨识人声。dialogue 为空字符串。" : "",
     noMusic(metadata.brief.requirements) ? "无配乐，musicStyle 也写无配乐，音频参考只列环境与动作音效。" : "",
     isRecord(metadata.builtinCharacterSelection) && metadata.builtinCharacterSelection.mode === "none"
       && !list(metadata.characters).length ? "本片明确无人，characters 是空数组。" : "",
   ].filter(Boolean).join("\n");
   const view = Object.create(generator) as RecordValue;
+  if (portrait) {
+    const director = generator.agent2;
+    if (!isRecord(director) || typeof director._buildPrompt !== "function") throw new Error("NARRATIVE_CREATIVE_AGENT_UNAVAILABLE");
+    const buildCreative = director._buildPrompt;
+    const scopedDirector = Object.create(director) as RecordValue;
+    scopedDirector._buildPrompt = function(this: RecordValue, ...args: unknown[]) {
+      const prompt = Reflect.apply(buildCreative, this, args);
+      const boundary = typeof prompt === "string" ? prompt.lastIndexOf("\n【导演心法——你必须遵守的提炼标准】") : -1;
+      if (boundary < 0) throw new Error("NARRATIVE_CREATIVE_PROMPT_INVALID");
+      const rules = prompt.slice(boundary);
+      const line = /\n4\. keyMessages 的 P0 必须能用一句钉子台词说出来，[^\n]+\n5\. /u;
+      if (!line.test(rules)) throw new Error("NARRATIVE_CREATIVE_PROMPT_INVALID");
+      return prompt.slice(0, boundary) + rules.replace(line, "\n4. P0 概括本片核心信息，不强制写成台词。\n5. ")
+        + "\n" + portrait.directions;
+    };
+    scopedDirector.fallback = () => { throw new Error("NARRATIVE_CREATIVE_FALLBACK: 不得使用默认创意替代本次场景"); };
+    view.agent2 = scopedDirector;
+  }
   const scoped = Object.create(agent) as RecordValue;
   // The model and the generator both catch errors and substitute the same
   // unrelated three-beat template. Neither may go to another paid review.
@@ -173,6 +237,20 @@ export function narrativeProductionView(generator: RecordValue, metadata: unknow
     const input = { ...discovery, sceneStructure: { ...original, sceneCount: ordered.length, scenes: ordered } };
     const prompt = Reflect.apply(build, this, [input, ...args]);
     if (typeof prompt !== "string" || !prompt.trim()) throw new Error("NARRATIVE_PRODUCTION_PROMPT_INVALID");
+    if (portrait) {
+      // Only transform the fixed native template between the two source sections.
+      const prefix = "\n请输出 JSON 格式的制作规格（不要添加任何解释文本，只输出 JSON）：";
+      const suffix = "\n10. 只输出 JSON，不要任何 markdown 代码块标记，不要解释文本";
+      const start = prompt.indexOf(prefix), end = prompt.indexOf(suffix);
+      const castRule = "5. 角色数量根据场景推断（通常1-3个），每个角色必须完整填写9个字段";
+      const template = prompt.slice(start, end);
+      if (start < 0 || end <= start || prompt.lastIndexOf(prefix) !== start || prompt.lastIndexOf(suffix) !== end
+        || !template.includes(castRule) || !template.includes("超写实8K|写实")) {
+        throw new Error("NARRATIVE_PRODUCTION_PROMPT_INVALID");
+      }
+      return prompt.slice(0, start) + template.replace(castRule, "5. 只填写本次唯一角色，characterId 和姓名与档案一致")
+        .replace("超写实8K|写实", "写实") + prompt.slice(end) + "\n\n" + directions;
+    }
     return prompt + "\n\n" + directions;
   };
   view.agent3 = scoped;
@@ -421,6 +499,17 @@ export function normalizeNarrativePrdContract(
   }
 
   const productionConstraints = isRecord(prd.productionConstraints) ? prd.productionConstraints : {};
+  const portrait = realPortraitPlan(metadata, scenes);
+  if (portrait) {
+    const bounds = productionConstraints.modelCapabilityBounds;
+    if (!isRecord(bounds) || !["textual-description", "hybrid"].includes(text(bounds.consistencyStrategy))) {
+      throw new Error("NARRATIVE_PORTRAIT_UNVERIFIED: 原生人物一致性策略无法匹配四图参考");
+    }
+    bounds.consistencyStrategy = "hybrid";
+    const rules = list(productionConstraints.technicalConstraints);
+    if (!rules.includes(portrait.rule)) productionConstraints.technicalConstraints = [...rules, portrait.rule];
+    changes.push("happywan-real-portrait-plan-bound");
+  }
   const delivery = isRecord(prd.deliveryStandard) ? prd.deliveryStandard : {};
   const quality = isRecord(productionConstraints.qualityThresholds) ? productionConstraints.qualityThresholds : {};
   const acceptance = isRecord(delivery.acceptanceCriteria) ? delivery.acceptanceCriteria : {};

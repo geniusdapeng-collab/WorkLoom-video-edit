@@ -1,9 +1,13 @@
 /** Build a private, bounded service configuration. This command never submits a job. */
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
+import { join } from "node:path";
+import { archiveWorkDir } from "../../apps/server/src/video/archive-host.js";
+import { readCurrentPortraitArchiveCopies } from "../../apps/server/src/video/portrait-reuse-acceptance.js";
 import { parseArgs } from "node:util";
 import { getModel } from "../../apps/server/src/video/gen/catalog.js";
 import { estimateCost } from "../../apps/server/src/video/gen/cost.js";
 import { canonicalRenderJson, compileProviderRequest, renderSha256 } from "../../apps/server/src/video/gen/compiled-request.js";
+import { happyWanReferences, verifyHappyWanMedia, type HappyWanReference } from "../../apps/server/src/video/gen/happywan-reference.js";
 import { renderTaskSchema } from "../../apps/server/src/video/g8-task.js";
 
 const { values } = parseArgs({ options: {
@@ -28,7 +32,33 @@ function createGrant() {
   if (wan && (resolution !== "480p" || !aspectRatio || typeof generateAudio !== "boolean")) {
     throw new Error("须明确受支持的规格、画幅与原声选择");
   }
-  const shots = source.shots.map((row: { shotId: string; prompt: string; durationSec: number; promptSha256: string }, i: number) => {
+  // Recover the same G5 project copies from trusted service settings. Never take URLs or image bytes from the grant scope.
+  const withPortraits = wan && source.shots.some((row: { happyWanReferenceImages?: unknown }) => row.happyWanReferenceImages !== undefined);
+  let referenceUrls: string[] = [];
+  let portraitIds: string[] = [];
+  if (withPortraits) {
+    const path = process.env.HR_PORTRAIT_REUSE_MANIFEST?.trim();
+    const sha256 = process.env.HR_REAL_PORTRAIT_MANIFEST_SHA256?.trim();
+    if (!path || !sha256 || !/^[A-Za-z0-9_.:-]+$/.test(scope.workspaceId) || [".", ".."].includes(scope.workspaceId)) {
+      throw new Error("缺少本项目的受信肖像档案");
+    }
+    const current = readCurrentPortraitArchiveCopies({ projectId: scope.projectId,
+      workDir: join(realpathSync(archiveWorkDir()), "workspaces", scope.workspaceId), manifest: { path, sha256 } });
+    const consent = current.realPersonConsent;
+    if (!consent || consent.tenantId !== scope.tenantId || consent.workspaceId !== scope.workspaceId
+      || consent.modelId !== scope.modelId || consent.purpose !== "video-reference-only" || current.outputs.length !== 4) {
+      throw new Error("本项目肖像授权与镜头作用域不符");
+    }
+    portraitIds = current.character.angles.map(angle =>
+      `portrait-set://${current.character.id}/v${current.selectionReceipt.selectedVersion}/${angle}`);
+    referenceUrls = current.sources.map(file => {
+      const bytes = readFileSync(file.path);
+      if (renderSha256(bytes) !== file.sha256 || bytes.length !== file.bytes) throw new Error("读取时肖像档案已改变");
+      return "data:image/jpeg;base64," + bytes.toString("base64");
+    });
+  }
+  const shots = source.shots.map((row: { shotId: string; prompt: string; durationSec: number; promptSha256: string;
+    fields?: { portraits?: unknown; negative?: unknown }; happyWanReferenceImages?: HappyWanReference[] }, i: number) => {
     const { shotId, prompt, durationSec: seconds, promptSha256 } = row;
     const cny = estimateCost(model, { seconds }).cny;
     if (!cny || Math.round(cny * 100) / 100 !== cny || renderSha256(prompt) !== promptSha256) {
@@ -37,10 +67,23 @@ function createGrant() {
     let payloadHash = payloads?.[i]?.payloadHash;
     if (payloads && payloads[i]?.shotId !== shotId) throw new Error("锁定清单与源稿镜头不一致");
     if (wan) {
+      const hasImages = row.happyWanReferenceImages !== undefined;
+      const referenceImageUrls = hasImages ? referenceUrls : [];
+      const approved = row.happyWanReferenceImages ?? [];
+      const declared = row.fields?.portraits;
+      if (!Array.isArray(approved) || hasImages !== (approved.length > 0)
+        || (hasImages && (!Array.isArray(declared) || canonicalRenderJson(declared) !== canonicalRenderJson(portraitIds)))
+        || (Array.isArray(declared) && declared.length !== approved.length)
+        || (typeof declared === "string" && declared !== "NONE" && !hasImages)
+        || (hasImages && canonicalRenderJson(happyWanReferences(referenceImageUrls)) !== canonicalRenderJson(approved))) {
+        throw new Error("参考图的数量、角色、顺序或字节与 G6 不匹配");
+      }
       const compiled = compileProviderRequest("happywan", {
         refId: shotId, prompt, estimatedUnits: seconds,
-        params: { providerModel: model.providerModel, durationSec: seconds, resolution, aspectRatio, generateAudio, outputFormat: "mp4" },
+        params: { providerModel: model.providerModel, durationSec: seconds, resolution, aspectRatio, generateAudio, outputFormat: "mp4", referenceImageUrls,
+          ...(typeof row.fields?.negative === "string" ? { negativePrompt: row.fields.negative.trim() } : {}) },
       }, { workspaceId: process.env.HAPPYWAN_WORKSPACE_ID });
+      verifyHappyWanMedia(JSON.parse(compiled.bodyJson), approved);
       if (payloads && payloadHash !== compiled.payloadHash) throw new Error("供应商请求已变化");
       payloadHash = compiled.payloadHash;
     }

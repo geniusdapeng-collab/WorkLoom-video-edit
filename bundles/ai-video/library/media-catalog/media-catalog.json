@@ -744,19 +744,21 @@
     },
     {
       "id": "happywan",
-      "name": "HappyWan 标准 · 北京 480P 文生视频",
+      "name": "HappyWan 标准 · 北京 480P 文生与参考图生视频",
       "provider": "happywan",
       "providerModel": "happywan",
       "kind": "video",
       "modes": [
-        "t2v"
+        "t2v",
+        "r2v"
       ],
       "tier": "L3",
       "supports": [
         "duration",
         "aspectRatio",
         "resolution",
-        "audio"
+        "audio",
+        "references"
       ],
       "limits": {
         "durationSec": {
@@ -775,7 +777,7 @@
           "3:4",
           "21:9"
         ],
-        "maxReferenceImages": 0,
+        "maxReferenceImages": 4,
         "maxPromptChars": 25000
       },
       "pricing": {
@@ -783,12 +785,12 @@
         "usd": null,
         "cny": 0.3,
         "asOf": "2026-12-13",
-        "note": "北京 480P 纯文本输入，按输出秒数计。https://help.aliyun.com/zh/model-studio/happywan"
+        "note": "北京 480P 纯文本或已审 JPEG 参考图输入，按输出秒数计。https://help.aliyun.com/zh/model-studio/happywan"
       },
       "retentionDays": 1,
       "availability": "wired",
       "docs": "https://help.aliyun.com/zh/model-studio/happywan-video-generation-api-reference",
-      "notes": "显式选用，北京业务空间，24fps；不作为其他档位的自动备援。"
+      "notes": "显式选用，北京业务空间，24fps。每镜限 4 张已审 JPEG 参考图，禁止视频或音频输入。不作为其他档位的自动备援。"
     }
   ]
 }

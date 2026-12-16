@@ -64,7 +64,8 @@ import { createDataMiningExecutor } from "./data-mining-executor.js";
 import { prepareMarketingFacts, finalizeMarketingFacts, toJennyMarketingRaw, type PreparedMarketingFacts } from "./marketing-authority.js";
 import { createMarketingGateEvidenceGuard } from "./marketing-gate-evidence.js";
 import { canonicalRenderJson, renderSha256 } from "./gen/compiled-request.js";
-import { acceptPortraitArchiveReuse, loadPortraitReuseManifest, portraitReuseEvidence, readCurrentPortraitArchiveCopies } from "./portrait-reuse-acceptance.js";
+import { acceptPortraitArchiveReuse, bindRealPortraitProject, loadPortraitReuseManifest, portraitReuseEvidence,
+  readCurrentPortraitArchiveCopies, verifyRealPortraitPromptShots } from "./portrait-reuse-acceptance.js";
 import { applyBuiltinCharacters, appendBuiltinCharacterGuidance, resolveBuiltinCharacters, type BuiltinCharacterResolution } from "./builtin-character-selection.js";
 import { acquireProjectLease, archiveWorkDir, makeLedgerWriter, readProjectMeta, serializeProjectArchive, type ProjectLease } from "./archive-host.js";
 import {
@@ -360,6 +361,13 @@ function completePreproductionShots(
       return fail(`镜头 ${String(shot.shotId)} 的原生最终字段与 G6 不一致`);
     }
     const fields = native.fields as Record<string, unknown>;
+    if (jsonRecord(gates.get("G5_PORTRAIT")?.archiveReuse)?.realPersonConsent) {
+      for (const key of ["_workloomNarrativePortrait", "portraits"]) {
+        if (source[key] === undefined || native[key] === undefined || shot[key] === undefined
+          || canonicalRenderJson(native[key]) !== canonicalRenderJson(source[key])
+          || canonicalRenderJson(shot[key]) !== canonicalRenderJson(source[key])) return fail(`镜头 ${String(shot.shotId)} 的真人参考声明与 G6 不一致`);
+      }
+    }
     if (contract.bindings.some(binding => !Object.hasOwn(fields, binding.field)
       || fields[binding.field] === undefined || sha256Json(fields[binding.field]) !== binding.valueSha256)) {
       return fail(`镜头 ${String(shot.shotId)} 的原生最终字段摘要与 G6 不一致`);
@@ -691,16 +699,60 @@ function promptCompileOptionsFor(
   };
 }
 
-/** 定妆照出图配置（缺密钥则显式关闭：保持 vendor 规格包口径，不假装出图） */
-function portraitConfig(metadata?: Record<string, unknown>, selectedCharacters?: BuiltinCharacterResolution): StudioPortraitConfig {
+/** Resolve the separately pinned real-person path before consulting any image generation configuration. */
+function portraitConfig(metadata: Record<string, unknown>, selectedCharacters: BuiltinCharacterResolution,
+  scope: Scope, enforce: boolean): StudioPortraitConfig {
+  const enabled = (process.env.HR_PORTRAIT_ENABLED ?? "1") !== "0";
+  const reuseManifest = selectedCharacters.mode === "none" ? undefined : process.env.HR_PORTRAIT_REUSE_MANIFEST?.trim();
+  const brief = jsonRecord(metadata.brief);
+  const selectedReal = selectedCharacters.characters.some(person => person.kind === "authorized-real"
+    || jsonRecord(person.authorization)?.status === "real-authorized");
+  const portraitDigest = jsonRecord(brief?.constraints)?.portraitReuseSha256;
+  const modelIds = [metadata.modelId, metadata.videoModelId, brief?.modelId, brief?.videoModelId].filter(value => value !== undefined);
+  // Legacy planning with the portrait stage disabled does not select, copy, or dispatch portrait bytes.
+  if (selectedReal && !enabled && !reuseManifest && portraitDigest === undefined
+    && !modelIds.includes("happywan")) return { enabled: false };
+  if (selectedReal || portraitDigest !== undefined) {
+    try {
+      if (!enabled || !reuseManifest || !selectedReal || !enforce || selectedCharacters.mode !== "builtin"
+        || selectedCharacters.characters.length !== 1 || selectedCharacters.decision.characters.length !== 1
+        || typeof portraitDigest !== "string" || !/^[a-f0-9]{64}$/.test(portraitDigest)
+        || process.env.HR_REAL_PORTRAIT_MANIFEST_SHA256?.trim() !== portraitDigest) {
+        throw new Error("真人参考须启用完整提示词合同，绑定本人许可、内置档案和本次清单摘要");
+      }
+      const selected = selectedCharacters.decision.characters[0]!;
+      const model = contractModelFor(metadata);
+      if (!modelIds.length || modelIds.some(value => value !== "happywan") || model.id !== "happywan"
+        || model.provider !== "happywan" || model.providerModel !== "happywan" || model.availability !== "wired"
+        || !model.modes.includes("r2v") || (model.limits?.maxReferenceImages ?? 0) < 4) {
+        throw new Error("真人授权仅适用于明确指定且支持四图参考的 HappyWan");
+      }
+      const archive = loadPortraitReuseManifest(reuseManifest, portraitDigest);
+      const actor = archive.characters[0]!, consent = archive.realPersonConsent;
+      if (!consent || consent.tenantId !== scope.tenantId || consent.workspaceId !== scope.workspaceId
+        || archive.approvedSelection.rawIntent !== metadata.customerOriginalIntent
+        || selected.source !== "builtin" || selected.id !== actor.id || selected.name !== actor.name
+        || actor.profile.path !== selected.profilePath || actor.profile.sha256 !== selected.profileSha256
+        || selectedCharacters.characters[0]?.kind !== "authorized-real"
+        || selectedCharacters.characters[0]?.id !== actor.id || selectedCharacters.characters[0]?.name !== actor.name) {
+        throw new Error("真人授权与本任务租户、工作区、原话或受控人物档案不一致");
+      }
+      if (brief?.portraitReferenceSelection !== undefined && canonicalRenderJson(brief.portraitReferenceSelection)
+        !== canonicalRenderJson({ characterId: actor.id, portraitVersion: actor.version, angles: ["front", "threeQuarter", "closeup", "side"] })) {
+        throw new Error("真人参考选择与已授权人物、版本或四角度顺序不一致");
+      }
+      return { enabled: true, apiKey: "", model: "", archivedCharacters: archive, archivedCharactersOnly: true };
+    } catch (error) {
+      throw new StudioWorkerError("PORTRAIT_REUSE_INVALID", `真人参考证据不足，拒绝回退生成：${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
   const apiKey = (process.env.VOLCENGINE_ARK_API_KEY ?? process.env.ARK_API_KEY ?? "").trim();
   const model = (process.env.ARK_IMAGE_MODEL ?? process.env.SEEDREAM_MODEL ?? "").trim();
-  const enabled = (process.env.HR_PORTRAIT_ENABLED ?? "1") !== "0";
-  const reuseManifest = selectedCharacters?.mode === "none" ? undefined : process.env.HR_PORTRAIT_REUSE_MANIFEST?.trim();
   let archivedCharacters: ReturnType<typeof loadPortraitReuseManifest> | undefined;
   if (reuseManifest) {
     try {
       const supplied = loadPortraitReuseManifest(path.resolve(REPO_ROOT, reuseManifest));
+      if (supplied.realPersonConsent) throw new Error("真人授权不得用于无关角色或合成角色复用");
       const matchesSelected = !selectedCharacters || (selectedCharacters.characters.length === supplied.characters.length
         && selectedCharacters.characters.every(selected => supplied.characters.some(item => [item.id, item.name, ...(item.aliases ?? [])].some(alias => alias === selected.id || alias === selected.name))));
       if (matchesSelected) {
@@ -816,8 +868,10 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
     throw new StudioWorkerError("ARCHIVE_REQUIRED", "生产预生产必须启用档案与运行租约，拒绝 ARCHIVE_ENABLED=0");
   }
   // 在模型、vendor 桥、运行注册表和异步任务之前读取完整复用配置；坏 manifest 不可回退新出图。
-  const portraitOptions = portraitConfig(runInput.metadata, selectedBuiltinCharacters);
   const effectivePolicy = effectiveVideoPolicy(process.env);
+  const portraitOptions = portraitConfig(resolvedMetadata, selectedBuiltinCharacters, scope, effectivePolicy.promptContract === "enforce");
+  const realArchive = portraitOptions.enabled && portraitOptions.archivedCharacters?.realPersonConsent
+    ? portraitOptions.archivedCharacters : undefined;
   const llm = WorkloomLLMEngine.fromEnv();
   if (!llm) {
     throw new StudioWorkerError(
@@ -1025,7 +1079,9 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
             after: withGateLedger({ vendorType: req.vendorType, runId: entry.runId, title: req.title, ...proof },
               buildServerGateRecord({ gate, vendorType: req.vendorType, projectId: input.projectId, runId: entry.runId,
                 approved: true, verdict: { approved: true, via: proof.via, degraded: false,
-                  reason: "本任务明确选择既有合成角色；四角度、来源、选择快照与当前复制图逐字节一致" }, producerMode: PRODUCER_MODE })),
+                  reason: realArchive
+                    ? "本任务获本人授权，仅供 HappyWan 视频参考。四角度与当前项目复制图逐字节一致，未进行供应商身份认证。"
+                    : "本任务明确选择既有合成角色；四角度、来源、选择快照与当前复制图逐字节一致" }, producerMode: PRODUCER_MODE })),
             basis: ["仅消费本次明确选定既有角色的复用授权，不是新定妆照人工审批、模型图像评审或历史生成证明"] }, rule_impact: [],
         });
         gateProofs.set(gate, proof);
@@ -1108,6 +1164,10 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
             compile: promptCompileOptionsFor(runInput.metadata, promptContractModel, runWorkDir,
               path.join(runWorkDir, "characters", input.projectId), source, input.isMarketing, archiveCopies, promptContractMode === "enforce"),
           }));
+          if (realArchive) {
+            if (!archiveCopies) throw new Error("PORTRAIT_REUSE_UNVERIFIED: G6 缺少真人复制证据");
+            verifyRealPortraitPromptShots(archiveCopies, packageShots, runWorkDir);
+          }
           promptQualityForGate = await evaluatePromptPackage({
             mode: promptContractMode === "enforce" ? "enforce" : "shadow",
             projectId: input.projectId,
@@ -1204,6 +1264,10 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
             compile: promptCompileOptionsFor(runInput.metadata, promptContractModel, runWorkDir,
               path.join(runWorkDir, "characters", input.projectId), source, false, archiveCopies, promptContractMode === "enforce"),
           }));
+          if (realArchive) {
+            if (!archiveCopies) throw new Error("PORTRAIT_REUSE_UNVERIFIED: G7 缺少真人复制证据");
+            verifyRealPortraitPromptShots(archiveCopies, currentShots, runWorkDir);
+          }
           const currentness = verifyCurrentPromptContracts({
             shots: currentShots,
             ...(promptContractMode === "enforce" ? { maxFinalPromptChars: fieldSpec().lengths.hardMax } : {}),
@@ -1527,7 +1591,7 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
     onEvent,
     totalDeadlineMs: TOTAL_DEADLINE_MS,
     // 片型硬闸必须在 G8 之前审完整分镜，禁止 env 让 vendor 在审计前直接渲染。
-    deferRender: selectedScenePolicy.policy ? true : (process.env.HR_DEFER_RENDER ?? "1") !== "0",
+    deferRender: realArchive || selectedScenePolicy.policy ? true : (process.env.HR_DEFER_RENDER ?? "1") !== "0",
     portraits: portraitOptions,
     /** 营销路由 → 情报五站真跑（叙事路由不装配，vendor 也不会进情报层） */
     dataMining: input.isMarketing ? undefined : dataMiningConfigFor(runInput.metadata, llm, scope.workspaceId),
@@ -1552,6 +1616,10 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
       projectMeta = await readProjectMeta(scope, input.projectId);
       if (!projectMeta) throw new Error(`PROJECT_NOT_FOUND: 项目 ${input.projectId} 不存在或不属于当前工作区`);
       if (projectMeta.kind !== pipelineKind) throw new Error("PIPELINE_KIND_MISMATCH：预生产管线与服务项目类型不一致");
+      if (realArchive) {
+        mkdirSync(runWorkDir, { recursive: true, mode: 0o700 });
+        bindRealPortraitProject(realArchive, { ...scope, workDir: runWorkDir, projectId: input.projectId });
+      }
       await archive.ensure({ kind: projectMeta.kind, title: projectMeta.title, createdAt: projectMeta.createdAt });
       // 既有项目补跑可能改用新的明确片型；manifest 保存当前决策，旧值留在追加事件中。
       let previousScenePolicy: unknown;
@@ -1813,6 +1881,8 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
                     fieldKeys: shot.fields && typeof shot.fields === "object" ? Object.keys(shot.fields as object) : [],
                     prompt: String(shot.prompt ?? ""),
                     fields: shot.fields ?? null,
+                    ...(realArchive ? { portraits: structuredClone(shot.portraits),
+                      _workloomNarrativePortrait: structuredClone(shot._workloomNarrativePortrait) } : {}),
                   })),
                 }
               : null;
@@ -2035,7 +2105,8 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
        * 定妆照/商品图批量入库（kind=portrait / product_image）+ 营销管线商品档案投影。
        * 旁路写：整体 try/catch，任何失败只记日志，**不改 run 终态**（素材入库不该推翻"片子跑完了"）。
        */
-      if ((process.env.MEDIA_INGEST_ENABLED ?? "1") !== "0") {
+      // A task-only reference grant does not transfer the person's likeness into the reusable media library.
+      if (!realArchive && (process.env.MEDIA_INGEST_ENABLED ?? "1") !== "0") {
         try {
           const portraits = await ingestPortraitsFromIndex(getAppPool(), getGatewayPool(), scope, {
             projectId: input.projectId,

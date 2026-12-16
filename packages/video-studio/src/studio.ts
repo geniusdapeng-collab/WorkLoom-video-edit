@@ -39,6 +39,7 @@ import { assertNarrativeTitleFree, bindNarrativeOpening, narrativePackageCheck }
 import { writeTimedPrompts } from "./happywan-timed-writing.js";
 import { reviseNarrativeDraft, type CutDirection, type NarrativeDraft } from "./narrative-draft-revision.js";
 import { NarrativeTiming } from "./narrative-timing.js";
+import { NarrativePortraitTiming } from "./narrative-portrait.js";
 import { narrativeProductionView, normalizeNarrativePrdContract } from "./narrative-prd-contract.js";
 import { creativeThemeInputView, normalizeCreativeThemeContract } from "./creative-theme-contract.js";
 import {
@@ -346,6 +347,16 @@ export class VideoStudio {
       || profile?.resolution !== "480p" || profile?.frameRate !== 24)) {
       throw new Error("NARRATIVE_REVISION_POLICY");
     }
+    const portraitCfg = cfg.portraits;
+    const archive = portraitCfg && portraitCfg.enabled !== false ? portraitCfg.archivedCharacters : undefined;
+    const currentContract = () => currentRequirementMetadata()?._workloomRequirementContract;
+    if (archive?.realPersonConsent && (!happyWanNarrative || noPeople || cfg.deferRender !== true
+      || !portraitCfg || portraitCfg.enabled === false || portraitCfg.archivedCharactersOnly !== true
+      || archive.approvedSelection.rawIntent !== metadata.customerOriginalIntent)) {
+      throw new Error("NARRATIVE_PORTRAIT_UNVERIFIED: 本次真人授权只允许原项目复用并由宿主审核后提交");
+    }
+    const realPortraits: NarrativePortraitTiming | undefined = archive?.realPersonConsent
+      ? new NarrativePortraitTiming(currentContract, archive) : undefined;
     const requestedDuration = Number(prdAuthority?.profile.targetDuration ?? brief.duration ?? 0);
     const frozenSegments = prdAuthority
       ? frozenSegmentContract((prdAuthority.metadata.brief ?? {}) as Record<string, unknown>, requestedDuration)
@@ -501,12 +512,12 @@ export class VideoStudio {
          * 全部收敛到宿主投影器；`WORKLOOM_DURATION_PROJECTION=off` 可一键回到原行为（回滚开关）。
          */
         const projectionEnabled = (process.env.WORKLOOM_DURATION_PROJECTION ?? "on") !== "off";
-        if ((frozenSegments || silent) && !projectionEnabled) {
+        if ((frozenSegments || silent || realPortraits) && !projectionEnabled) {
           throw new Error("FROZEN_PRODUCTION_CONTRACT_UNVERIFIED: 本次明确剧本要求须启用原生制作检查");
         }
         let lastProjectedTarget: number | null = null;
         const projectionOptions: DurationProjectionBridgeOptions = {
-          ...(happyWanNarrative ? { narrativeTiming: new NarrativeTiming(() => currentRequirementMetadata()?._workloomRequirementContract) } : {}),
+          ...(happyWanNarrative ? { narrativeTiming: realPortraits ?? new NarrativeTiming(currentContract) } : {}),
           minShotSeconds: minSingleShot,
           maxShotSeconds: maxSingleShot,
           ...(frozenSegments ? { frozenSegments } : {}),
@@ -578,8 +589,7 @@ export class VideoStudio {
          * 定妆照真实出图（2026-09-21 真机修复）：不开则 vendor 停在 interactive+spec →
          * completedPortraits=0 → 渲染门 BINDING_MANIFEST_INVALID。
          */
-        const portraitCfg = cfg.portraits;
-        const portraitRuntime = portraitCfg && portraitCfg.enabled !== false && portraitCfg.apiKey
+        const portraitRuntime = portraitCfg && portraitCfg.enabled !== false && (portraitCfg.apiKey || realPortraits)
           ? createPortraitRuntime({
               ...portraitCfg,
               workDir: cfg.workDir,
@@ -587,7 +597,7 @@ export class VideoStudio {
               log
             })
           : null;
-        if (portraitCfg && portraitCfg.enabled !== false && !portraitCfg.apiKey) {
+        if (portraitCfg && portraitCfg.enabled !== false && !portraitCfg.apiKey && !realPortraits) {
           log("[studio] 定妆照真实出图未启用：缺少图像模型密钥（保持 vendor 规格包口径，不出图）");
         }
 
@@ -698,9 +708,14 @@ export class VideoStudio {
                 cfg.narrativeDraft ? direction : undefined);
               if (cfg.narrativeDraft && written !== true) throw new Error("NARRATIVE_REVISION_WRITER_REQUIRED");
             }
-            const placedPortraitReferences = bindApprovedPrdPortraitSelection(prompts);
+            const index = realPortraits && portraitRuntime?.snapshot();
+            if (realPortraits && (!index || verifiedReusedPortraitCount(index, input.projectId) !== archive?.approvedSelection.expectedPortraits)) {
+              throw new Error("NARRATIVE_PORTRAIT_UNVERIFIED: 本次真人定妆照没有完整复用回执");
+            }
+            const placedPortraitReferences = realPortraits && index
+              ? realPortraits.bind(prompts, index) : bindApprovedPrdPortraitSelection(prompts);
             const report = this._generatePromptsReport!(prompts)
-              + (placedPortraitReferences ? `\n\n## 本次 G4 批准的定妆参考绑定（等待 G6 读取当前文件）\n\n${JSON.stringify(placedPortraitReferences)}\n` : "");
+              + (placedPortraitReferences ? `\n\n## ${realPortraits ? "本次授权的真人" : "本次 G4 批准的"}定妆参考绑定（等待 G6 读取当前文件）\n\n${JSON.stringify(placedPortraitReferences)}\n` : "");
             const verdict = await handler({
               type: "prompt",
               content: report,
@@ -727,6 +742,7 @@ export class VideoStudio {
             confirmations: Record<string, unknown> | null,
           ) {
             checkOpening?.();
+            realPortraits?.verify(productionResult.prompts);
             if (titleFree) assertNarrativeTitleFree(productionResult.shots);
             const report = this._generatePreproductionReport!(productionResult, scriptResult, timing, confirmations);
             const verdict = await handler({
@@ -878,7 +894,8 @@ export class VideoStudio {
           createOptions.portraitExecutor = "api";
           createOptions.portraitRuntime = portraitRuntime;
           const modelName = portraitCfg && portraitCfg.enabled !== false ? portraitCfg.model : "未指定模型";
-          log(`[studio] 定妆照真实出图已启用（${modelName}，产物根 ${charactersDir}）`);
+          log(realPortraits ? "[studio] 按本次授权复用真人定妆照，禁止新出图"
+            : `[studio] 定妆照真实出图已启用（${modelName}，产物根 ${charactersDir}）`);
         }
         const nativeResult = await withVendorDurationProjectionScope(projectionOptions, () => withPrdAuthorityScope(prdAuthority, () => withRequirementContractScope(metadata, () => withPortraitArchivePlan(portraitRuntime, () =>
           cfg.narrativeDraft
@@ -901,6 +918,7 @@ export class VideoStudio {
         // can return before G5 while the runtime already contains prepared copies;
         // keep that original failure instead of replacing it with a success assertion.
         if (portraitRuntime && result.success === true) {
+          realPortraits?.handoff(result.shots, result.prompts);
           const index = portraitRuntime.snapshot();
           const characters = Object.keys(index.characters).length;
           const products = Object.keys(index.products).length;

@@ -14,6 +14,7 @@ import {
   type GenKind, type GenProvider, type GenRequest, type GenTaskStatus,
 } from "@workloom/base/model-router";
 import { HAPPY_WAN_CREATE, happyWanBase, happyWanConfigured } from "./happywan.js";
+import { happyWanReferences, verifyHappyWanMedia } from "./happywan-reference.js";
 import { ProviderError } from "./types.js";
 import { compileProviderRequest, type CompiledProviderRequest } from "./compiled-request.js";
 import { WhiteboardProvider } from "../whiteboard/provider.js";
@@ -239,8 +240,15 @@ class HappyWanProvider implements GenProvider {
   constructor(private readonly workspaceId: string, private readonly apiKey: string) {}
   compiledEndpoint(): string { return happyWanBase(this.workspaceId) + HAPPY_WAN_CREATE; }
   async healthy(): Promise<boolean> { return happyWanConfigured({ HAPPYWAN_WORKSPACE_ID: this.workspaceId, DASHSCOPE_API_KEY: this.apiKey }); }
-  async submit(req: GenRequest): Promise<{ taskId: string }> {
+  async submit(req: GenRequest, approved?: CompiledProviderRequest): Promise<{ taskId: string }> {
     const compiled = compileProviderRequest(this.providerId, req, { workspaceId: this.workspaceId });
+    if (approved || (compiled.body.input as { media?: unknown }).media !== undefined) {
+      if (!approved || compiled.payloadHash !== approved.payloadHash || compiled.bodyJson !== approved.bodyJson
+        || compiled.endpoint !== approved.endpoint) {
+        throw new ProviderError("BAD_REQUEST", "HappyWan 图片任务缺少匹配的受审请求");
+      }
+      verifyHappyWanMedia(JSON.parse(compiled.bodyJson), happyWanReferences(req.params?.referenceImageUrls));
+    }
     const response = await fetch(compiled.endpoint, { method: compiled.method, redirect: "error",
       headers: { "content-type": "application/json", "X-DashScope-Async": "enable", authorization: "Bearer " + this.apiKey },
       body: compiled.bodyJson, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
@@ -257,7 +265,8 @@ class HappyWanProvider implements GenProvider {
     if (!response.ok) throw new Error("HappyWan 查询失败 HTTP " + response.status);
     const data = await response.json() as {
       output?: { task_id?: string; task_status?: string; video_url?: string };
-      usage?: { output_video_duration?: number; input_video_duration?: number; SR?: number; fps?: number };
+      usage?: { output_video_duration?: number; input_video_duration?: number; SR?: number; fps?: number;
+        model?: string; video_count?: number; duration?: number };
     };
     const output = data?.output;
     if (output?.task_id !== taskId) throw new Error("HappyWan 查询回执与原任务不一致");
@@ -270,8 +279,12 @@ class HappyWanProvider implements GenProvider {
         const seconds = usage?.output_video_duration;
         if (typeof output.video_url !== "string" || !output.video_url.startsWith("https://")
           || typeof seconds !== "number" || !Number.isSafeInteger(seconds) || seconds < 2 || seconds > 45
-          || (usage?.input_video_duration ?? 0) !== 0 || usage?.SR !== 480 || usage.fps !== 24) {
-          throw new Error("HappyWan 成功回执缺少可核实的 480P/24fps 文生视频用量或地址，保留原任务待对账");
+          || usage?.SR !== 480 || usage.fps !== 24
+          || (usage.input_video_duration !== undefined && usage.input_video_duration !== 0)
+          || (usage.model !== undefined && usage.model !== "happywan")
+          || (usage.video_count !== undefined && usage.video_count !== 1)
+          || (usage.duration !== undefined && usage.duration !== seconds)) {
+          throw new Error("HappyWan 成功回执缺少可核实的 480P/24fps 无输入视频用量或地址，保留原任务待对账");
         }
         const url = new URL(output.video_url);
         if (url.username || url.password || !url.hostname.endsWith(".aliyuncs.com")) throw new Error("HappyWan 成片地址不可核实");
@@ -280,6 +293,12 @@ class HappyWanProvider implements GenProvider {
       default: throw new Error("HappyWan 查询状态未核实，保留原任务待对账");
     }
   }
+}
+
+/** Reference images require a byte-identical G8-approved request, including the exact workspace endpoint. */
+export async function submitHappyWanReference(provider: GenProvider, req: GenRequest, approved: CompiledProviderRequest) {
+  if (!(provider instanceof HappyWanProvider)) throw new ProviderError("BAD_REQUEST", "HappyWan 参考图任务不能替换适配器");
+  return provider.submit(req, approved);
 }
 
 /** Non-secret submission target from the same instance configuration used by poll(). */

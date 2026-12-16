@@ -31,7 +31,7 @@ const USAGE = [
   "node --import tsx scripts/tools/codex-video-workflow.mjs --status --receipt <同一回执绝对路径>",
   "node --import tsx scripts/tools/codex-video-workflow.mjs --continue --receipt <同一回执绝对路径> [--cover-plan <同目录设计稿绝对路径> [--cover-title-layer <同目录透明PNG绝对路径>]]",
   "--continue --service-post --receipt <原回执> 只核对当前服务全部原片并执行本机后期。",
-  "HappyWan 纯文本前期须明确 brief.videoModelId=happywan、character=none、480p/24fps 及完整 productionRequirements。渲染走正式服务。",
+  "HappyWan 须明确 brief.videoModelId=happywan、480p/24fps 及完整 productionRequirements。无人用 character=none，授权角色用角色 ID 和 constraints.portraitReuseSha256。渲染走正式服务。",
 ].join("\n");
 
 function check(condition, code) { if (!condition) throw new WorkflowError(code); }
@@ -113,12 +113,16 @@ function explicitSeconds(intent) {
   return values.values().next().value;
 }
 
-function requireTextOnly(intent, brief) {
-  // An omitted cast selects the default portrait in Studio. Text-only requests must explicitly opt out.
+function requireHappyWanSource(intent, brief) {
+  // Omission selects Studio's default actor. Require an explicit opt-out or pin
+  // the exact manifest. Only the service can resolve the actor and verify consent.
   const code = "HAPPYWAN_TEXT_ONLY_REQUIRED";
-  check(typeof brief.character === "string" && /^(?:none|无|无人|无人物|无角色)$/iu.test(brief.character.trim()), code);
+  const noCast = typeof brief.character === "string" && /^(?:none|无|无人|无人物|无角色)$/iu.test(brief.character.trim());
+  const pin = brief.constraints?.portraitReuseSha256;
+  if (noCast) check(pin === undefined, "HAPPYWAN_PORTRAIT_CONFLICT");
+  else check(validId(brief.character) && typeof pin === "string" && digestPattern.test(pin), code);
   check(brief.characters === undefined || Array.isArray(brief.characters) && brief.characters.length === 0, code);
-  const mediaKey = /^(?:references?|assets?|reference(?:image|video|audio)(?:s|urls?)?|portrait(?:s|path|url)?|(?:first|last)frame(?:url|path)?)$/iu;
+  const mediaKey = /^(?:media|references?|assets?|reference(?:image|video|audio)(?:s|urls?)?|portrait(?:s|path|url)?|(?:first|last)frame(?:url|path)?)$/iu;
   const inspect = value => {
     if (typeof value === "string") check(!/(?:asset|image):\/\/|data:(?:image|audio|video)\//iu.test(value), code);
     else if (Array.isArray(value)) value.forEach(inspect);
@@ -166,7 +170,7 @@ export function buildStudioInput(intent, brief = {}) {
   if (happyWan) {
     const { nativeAudio } = brief.productionRequirements;
     check(brief.audio === undefined || brief.audio === nativeAudio, "HAPPYWAN_PROFILE_INVALID");
-    requireTextOnly(intent, brief);
+    requireHappyWanSource(intent, brief);
     // G6 consumes brief.audio while the delivery contract consumes productionRequirements.nativeAudio.
     brief = { ...brief, audio: nativeAudio };
   }

@@ -21,6 +21,8 @@ import { existsSync, mkdirSync, readFileSync, statSync, lstatSync, realpathSync,
 import { createHash, randomUUID } from "node:crypto";
 import { shotIntentHash } from "./shot-intent.js";
 import { isAbsolute, join, resolve, relative, dirname, sep } from "node:path";
+import { verifyRealPortraitProject, type RealPersonConsent } from "./real-portrait-reuse.js";
+export { realPortraitProjectClaim, verifyRealPortraitSource, verifyRealPortraitProject, type RealPersonConsent } from "./real-portrait-reuse.js";
 
 /** vendor → 渲染核心要求的四个角度文件名（REQUIRED_ANGLES 口径） */
 const ANGLE_FILE_ALIASES: Record<string, string> = {
@@ -74,13 +76,14 @@ export interface PortraitReuseSelection {
 }
 export interface ArchivedPortraitCharacter {
   id: string; name: string; aliases?: string[]; version: number;
-  authorization: { status: "synthetic-no-real-person" };
+  authorization: { status: "synthetic-no-real-person" | "real-authorized" };
   profile: PortraitInputReceipt;
   files: Record<string, PortraitInputReceipt>;
   wardrobe?: Record<string, unknown>;
 }
 export interface ArchivedPortraitCharacters {
   manifestPath: string; manifestSha256: string;
+  realPersonConsent?: RealPersonConsent;
   approvedSelection: PortraitReuseSelection;
   characters: ArchivedPortraitCharacter[];
 }
@@ -155,7 +158,7 @@ export interface PortraitRuntimeOptions {
   fetchImpl?: typeof fetch;
   /** 失败重试次数（仅网络/限流/5xx 类，默认 2） */
   retries?: number;
-  /** Server-controlled, explicitly selected existing synthetic-character version. No generation fallback. */
+  /** Server-controlled archive. Owner-supplied views require a separate project-specific authorization. */
   archivedCharacters?: ArchivedPortraitCharacters;
   /** Strict reuse run: every portrait task must belong to the selected archive; no new image request. */
   archivedCharactersOnly?: boolean;
@@ -282,7 +285,15 @@ export function createPortraitRuntime(options: PortraitRuntimeOptions): Portrait
     retries = 2
   } = options;
   safeComponent(projectId, "projectId");
-  if (!model?.trim() || !apiKey?.trim()) throw new Error("PORTRAIT_CONFIG_INVALID: 缺model/apiKey");
+  const archived = options.archivedCharacters ? structuredClone(options.archivedCharacters) : undefined;
+  const reuseOnly = options.archivedCharactersOnly === true;
+  const real = archived?.realPersonConsent !== undefined;
+  if (real && archived) {
+    if (!reuseOnly || model || apiKey || referenceImages.length || characterAnchorImages.length) {
+      throw new Error("PORTRAIT_ARCHIVE_ONLY: 真人授权仅允许复制选定照片，不接受其他锚点或图像生成配置");
+    }
+    verifyRealPortraitProject(archived, { workDir, projectId });
+  } else if (!model?.trim() || !apiKey?.trim()) throw new Error("PORTRAIT_CONFIG_INVALID: 缺model/apiKey");
   if (!Number.isInteger(maxReferenceImages) || maxReferenceImages < 1 || maxReferenceImages > 4) throw new Error("PORTRAIT_CONFIG_INVALID: maxReferenceImages必须为1..4");
   if (!Number.isInteger(retries) || retries < 0 || retries > 5 || !Number.isFinite(timeoutMs) || timeoutMs <= 0 || timeoutMs > 900_000) throw new Error("PORTRAIT_CONFIG_INVALID: 重试次数或超时非法");
   const fetchImpl = options.fetchImpl ?? fetch;
@@ -302,9 +313,8 @@ export function createPortraitRuntime(options: PortraitRuntimeOptions): Portrait
   const charactersRoot = scopePath;
   const rootRealPath = realpathSync(charactersRoot);
   const indexFile = join(charactersRoot, "portrait-index.json");
-  const archived = options.archivedCharacters;
   let manifestReceipt: PortraitInputReceipt | undefined;
-  if (options.archivedCharactersOnly && !archived) throw new Error("PORTRAIT_ARCHIVE_REQUIRED: archivedCharactersOnly 缺少归档清单");
+  if (reuseOnly && !archived) throw new Error("PORTRAIT_ARCHIVE_REQUIRED: archivedCharactersOnly 缺少归档清单");
   if (archived) {
     if (!record(archived) || !Array.isArray(archived.characters) || archived.characters.length === 0
       || !record(archived.approvedSelection) || archived.approvedSelection.schemaVersion !== "workloom.portrait-reuse-selection/v1"
@@ -319,6 +329,7 @@ export function createPortraitRuntime(options: PortraitRuntimeOptions): Portrait
     if (manifestReceipt.sha256 !== archived.manifestSha256) throw new Error("PORTRAIT_ARCHIVE_CHANGED: 归档清单摘要不一致");
     const manifest = JSON.parse(readFileSync(manifestReceipt.realPath, "utf8"));
     if (manifest.schemaVersion !== "workloom.portrait-reuse-manifest/v1"
+      || (!real && manifest.realPersonConsent !== undefined)
       || shotIntentHash(manifest.characters) !== shotIntentHash(archived.characters)
       || shotIntentHash(manifest.approvedSelection) !== shotIntentHash(archived.approvedSelection)) {
       throw new Error("PORTRAIT_ARCHIVE_INVALID: 运行参数与实际归档清单不一致");
@@ -326,9 +337,9 @@ export function createPortraitRuntime(options: PortraitRuntimeOptions): Portrait
     const aliases = new Set<string>();
     for (const item of archived.characters) {
       if (!record(item) || typeof item.id !== "string" || !item.id.trim() || typeof item.name !== "string" || !item.name.trim()
-        || item.version !== archived.approvedSelection.selectedVersion || item.authorization?.status !== "synthetic-no-real-person"
+        || item.version !== archived.approvedSelection.selectedVersion || item.authorization?.status !== (real ? "real-authorized" : "synthetic-no-real-person")
         || !record(item.files) || REQUIRED_ANGLES.some(angle => !record(item.files[angle]))) {
-        throw new Error("PORTRAIT_ARCHIVE_INVALID: 只能复用本次选定、四角度齐备的纯AI角色");
+        throw new Error("PORTRAIT_ARCHIVE_INVALID: 只能复用本次授权、四角度齐备的选定角色");
       }
       for (const alias of new Set([item.id, item.name, ...(item.aliases ?? [])])) {
         if (typeof alias !== "string" || !alias.trim() || aliases.has(alias)) throw new Error("PORTRAIT_ARCHIVE_INVALID: 角色别名为空或有歧义");
@@ -336,7 +347,7 @@ export function createPortraitRuntime(options: PortraitRuntimeOptions): Portrait
       }
       verifySource(item.profile, 1);
       const profile = JSON.parse(readFileSync(item.profile.realPath, "utf8"));
-      if (!["synthetic-digital-human", "generated"].includes(profile.kind) || profile.authorization?.status !== "synthetic-no-real-person") {
+      if (!real && (!["synthetic-digital-human", "generated"].includes(profile.kind) || profile.authorization?.status !== "synthetic-no-real-person")) {
         throw new Error("PORTRAIT_ARCHIVE_INVALID: 源角色档案不支持纯AI归档复用");
       }
       for (const angle of REQUIRED_ANGLES) verifySource(item.files[angle]!);
@@ -345,6 +356,9 @@ export function createPortraitRuntime(options: PortraitRuntimeOptions): Portrait
 
   function archivedCharacter(id: string, name: string): ArchivedPortraitCharacter {
     const matches = archived?.characters.filter(item => [item.id, item.name, ...(item.aliases ?? [])].some(alias => alias === id || alias === name)) ?? [];
+    if (real && (!matches[0] || id !== matches[0].id || (name !== id && name !== matches[0].name))) {
+      throw new Error("PORTRAIT_ARCHIVE_IDENTITY_MISMATCH: 真人任务须使用授权档案的姓名和唯一人物ID");
+    }
     if (matches.length !== 1) throw new Error(`PORTRAIT_ARCHIVE_IDENTITY_MISMATCH: ${name || id} 没有唯一的本次选定归档，禁止重新生成`);
     return matches[0]!;
   }
@@ -484,6 +498,7 @@ export function createPortraitRuntime(options: PortraitRuntimeOptions): Portrait
     const file = join(dir, "portraits", `${key}-archive-v${item.version}-${source.sha256}-${angle}.${extension}`);
     return locked(async () => {
       if (shotIntentHash(task) !== taskHash) throw new Error("PORTRAIT_INPUT_CHANGED: 复用等待期间任务变化");
+      if (real) verifyRealPortraitProject(archived!, { workDir, projectId });
       verifySource(manifestReceipt!, 1); verifySource(item.profile, 1); verifySource(source);
       const bytes = snapshotFile(source.path).bytes;
       const previous = index.characters[key];
@@ -521,14 +536,23 @@ export function createPortraitRuntime(options: PortraitRuntimeOptions): Portrait
     if (!archived) return plan;
     verifySource(manifestReceipt!, 1);
     if (!record(plan) || !Array.isArray(plan.characterTasks)) throw new Error("PORTRAIT_ARCHIVE_PLAN_INVALID: 缺少角色计划");
+    if (real && plan.productTasks !== undefined && (!Array.isArray(plan.productTasks) || plan.productTasks.length)) {
+      throw new Error("PORTRAIT_ARCHIVE_ONLY: 真人参考任务不接受商品出图");
+    }
     const used = new Set<string>();
     const characterTasks = plan.characterTasks.map(task => {
-      const id = String(task.characterId ?? task.characterName ?? "");
-      const name = String(task.characterName ?? task.characterId ?? "");
+      const requestedId = String(task.characterId ?? task.characterName ?? "");
+      const requestedName = String(task.characterName ?? task.characterId ?? "");
+      // The vendor planner projects character_id-only objects to {id:name,name}.
+      // Normalize this one exact pair before publishing canonical task and index identities.
+      const actor = real ? archived.characters[0] : undefined;
+      const id = actor && requestedId === actor.name && requestedName === actor.name ? actor.id : requestedId;
+      const name = actor && requestedName === actor.id ? actor.name : requestedName;
       const item = archivedCharacter(id, name);
       if (used.has(item.id)) throw new Error("PORTRAIT_ARCHIVE_PLAN_INVALID: 同一选定角色被重复规划");
       used.add(item.id);
-      return { ...task, angleCount: REQUIRED_ANGLES.length, reuseSource: "existing-selected-archive", portraits: REQUIRED_ANGLES.map(angle => ({
+      return { ...task, ...(real ? { characterId: id, characterName: name } : {}),
+        angleCount: REQUIRED_ANGLES.length, reuseSource: "existing-selected-archive", portraits: REQUIRED_ANGLES.map(angle => ({
         portraitId: `${id}-${angle}`, characterId: id, characterName: name, angle,
         angleName: angle, status: "pending", outputFile: null,
         reuse: { archiveId: item.id, version: item.version, sourceSha256: item.files[angle]!.sha256 },
@@ -656,7 +680,7 @@ export function createPortraitRuntime(options: PortraitRuntimeOptions): Portrait
     const hasProduct = Boolean(task.productId || task.productName);
     if (hasCharacter && hasProduct) throw new Error("PORTRAIT_TASK_AMBIGUOUS: 角色和商品身份不能混在同一任务");
     const kind = hasCharacter ? "character" : hasProduct || task.view ? "product" : "character";
-    if (kind === "product" && options.archivedCharactersOnly) throw new Error("PORTRAIT_ARCHIVE_ONLY: 本次仅复用已选人物，禁止额外商品或未知主体出图");
+    if (kind === "product" && reuseOnly) throw new Error("PORTRAIT_ARCHIVE_ONLY: 本次仅复用已选人物，禁止额外商品或未知主体出图");
     const explicitId = kind === "product" ? task.productId || task.productName : task.characterId || task.characterName;
     const id = String(explicitId || stripAngleSuffix(String(task.portraitId ?? ""), angleRaw) || "subject");
     const name = String((kind === "product" ? task.productName || task.productId : task.characterName || characterNameFromPrompt(task.prompt)) || explicitId || id);
@@ -724,6 +748,7 @@ export function createPortraitRuntime(options: PortraitRuntimeOptions): Portrait
    * 作为后续 5 视角风格化的唯一真实锚点。
    */
   async function processImage(stage: ProcessingStageLike, images?: string[]): Promise<string> {
+    if (real) throw new Error("PORTRAIT_ARCHIVE_ONLY: 真人参考任务禁止复制未授权基准图");
     const candidates = [...(images ?? []), ...referenceImages].map((image) => resolveLocal(String(image), workDir));
     const sourcePath = candidates[0] ?? (stage.outputBaseImage ? resolveLocal(stage.outputBaseImage, workDir) : undefined);
     if (!sourcePath) throw new Error("参考图标准化失败：没有可用的真实参考图（禁止无参考生成）");
