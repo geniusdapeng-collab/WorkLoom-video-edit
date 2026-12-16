@@ -777,7 +777,7 @@
           "3:4",
           "21:9"
         ],
-        "maxReferenceImages": 4,
+        "maxReferenceImages": 50,
         "maxPromptChars": 25000
       },
       "pricing": {
@@ -790,7 +790,7 @@
       "retentionDays": 1,
       "availability": "wired",
       "docs": "https://help.aliyun.com/zh/model-studio/happywan-video-generation-api-reference",
-      "notes": "显式选用，北京业务空间，24fps。每镜限 4 张已审 JPEG 参考图，禁止视频或音频输入。不作为其他档位的自动备援。"
+      "notes": "显式选用，北京业务空间，24fps。最多 50 张已审 JPEG 参考图，仍受本地字节上限约束。禁止视频或音频输入。"
     }
   ]
 }

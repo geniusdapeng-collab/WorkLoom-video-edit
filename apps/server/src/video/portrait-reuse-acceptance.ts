@@ -6,11 +6,13 @@ import { isDeepStrictEqual } from "node:util";
 import { realPortraitProjectClaim, verifyRealPortraitProject, verifyRealPortraitSource, type RealPersonConsent,
   type ArchivedPortraitCharacters as RuntimeArchive, type PromptCompileOptions } from "@hyperreality/video-studio";
 
+import { HAPPY_WAN_MAX_REFERENCE_IMAGES } from "./gen/happywan-reference.js";
+
 type Json = Record<string, unknown>;
 export interface ReuseFileReceipt { path: string; realPath: string; sha256: string; bytes: number }
 export interface PortraitReuseSelection {
   schemaVersion: "workloom.portrait-reuse-selection/v1";
-  rawIntent: string; selectedVersion: number; expectedPortraits: 4; selectedAt: string;
+  rawIntent: string; selectedVersion: number; expectedPortraits: number; selectedAt: string;
 }
 export interface ArchivedPortraitCharacters {
   manifestPath: string; manifestSha256: string; approvedSelection: PortraitReuseSelection;
@@ -21,8 +23,9 @@ export interface ArchivedPortraitCharacters {
 }
 export interface PortraitArchiveReuseAcceptance {
   schemaVersion: "workloom.portrait-reuse-acceptance/v1"; projectId: string;
-  stage: { status: "completed"; characters: 1; products: 0; completedPortraits: 4; pendingPortraits: 0; reusedPortraits: 4; generatedPortraits: 0 };
+  stage: { status: "completed"; characters: 1; products: 0; completedPortraits: number; pendingPortraits: 0; reusedPortraits: number; generatedPortraits: 0 };
   manifest: { path: string; sha256: string }; selectionReceipt: PortraitReuseSelection;
+  selectedCharacter?: { id: string; name: string; angles: readonly string[] };
   realPersonConsent?: RealPersonConsent; projectBinding?: ReuseFileReceipt;
   index: ReuseFileReceipt; profile: ReuseFileReceipt; sources: ReuseFileReceipt[]; outputs: ReuseFileReceipt[];
 }
@@ -53,14 +56,15 @@ function verifyFile(value: unknown, label: string): ReuseFileReceipt {
 }
 function selection(value: unknown): PortraitReuseSelection {
   const item = object(value, "approvedSelection");
-  if (item.schemaVersion !== "workloom.portrait-reuse-selection/v1" || !Number.isInteger(item.selectedVersion) || Number(item.selectedVersion) <= 0 || item.expectedPortraits !== 4
-    || typeof item.selectedAt !== "string" || !Number.isFinite(Date.parse(item.selectedAt))) fail("缺少本次版本与四角度明确选择快照");
+  if (item.schemaVersion !== "workloom.portrait-reuse-selection/v1" || !Number.isInteger(item.selectedVersion) || Number(item.selectedVersion) <= 0 || !Number.isSafeInteger(item.expectedPortraits)
+    || Number(item.expectedPortraits) < ANGLES.length || Number(item.expectedPortraits) > HAPPY_WAN_MAX_REFERENCE_IMAGES
+    || typeof item.selectedAt !== "string" || !Number.isFinite(Date.parse(item.selectedAt))) fail("缺少本次版本与选图数量");
   text(item.rawIntent, "approvedSelection.rawIntent");
   return item as unknown as PortraitReuseSelection;
 }
-function fourKeys(value: unknown, label: string): Json {
+function selectedKeys(value: unknown, label: string, angles: readonly string[]): Json {
   const item = object(value, label);
-  if (Object.keys(item).length !== 4 || ANGLES.some(angle => !Object.hasOwn(item, angle))) fail(`${label} 必须正好包含四个必需角度`);
+  if (Object.keys(item).length !== angles.length || angles.some(angle => !Object.hasOwn(item, angle))) fail(`${label} 与本次选图清单不一致`);
   return item;
 }
 
@@ -82,8 +86,10 @@ export function loadPortraitReuseManifest(file: string, expectedSha256?: string)
     const profileValue = object(JSON.parse(readFileSync(profile.path, "utf8")), "角色档案正文");
     if (!real && (profileValue.id !== item.id || !["generated", "synthetic-digital-human"].includes(String(profileValue.kind))
       || object(profileValue.authorization, "档案授权").status !== "synthetic-no-real-person")) fail("manifest 不能把其他身份或真人档案改称纯AI角色");
-    const files = fourKeys(item.files, "角色四角度");
-    for (const angle of ANGLES) verifyFile(files[angle], `源图 ${angle}`);
+    const angles = real ? Object.keys(object(item.files, "实名角色源图")) : ANGLES;
+    if (angles.length !== approvedSelection.expectedPortraits) fail("角色图数量与授权记录不符");
+    const files = selectedKeys(item.files, "角色源图", angles);
+    for (const angle of angles) verifyFile(files[angle], `源图 ${angle}`);
   }
   const archive: ArchivedPortraitCharacters = { manifestPath: receipt.path, manifestSha256: receipt.sha256, approvedSelection,
     ...(real ? { realPersonConsent: manifest.realPersonConsent as RealPersonConsent } : {}),
@@ -113,16 +119,17 @@ export function acceptPortraitArchiveReuse(input: {
   workDir: string; projectId: string; stage: unknown; manifest: { path: string; sha256: string };
 }): PortraitArchiveReuseAcceptance {
   const stage = object(input.stage, "portrait stage");
-  const expectedStage = { status: "completed", characters: 1, products: 0, completedPortraits: 4, pendingPortraits: 0, reusedPortraits: 4, generatedPortraits: 0 } as const;
-  if (Object.entries(expectedStage).some(([key, value]) => stage[key] !== value)) fail("本次阶段必须恰好复用四张且没有新生成或待生成图片");
-  const { character: _character, ...current } = readCurrentPortraitArchiveCopies(input);
-  return { ...current, stage: expectedStage };
+  const { character, ...current } = readCurrentPortraitArchiveCopies(input);
+  const count = character.angles.length;
+  const expectedStage = { status: "completed", characters: 1, products: 0, completedPortraits: count, pendingPortraits: 0, reusedPortraits: count, generatedPortraits: 0 } as const;
+  if (Object.entries(expectedStage).some(([key, value]) => stage[key] !== value)) fail("本次阶段必须完整复用本次选图且没有新生成或待生成图片");
+  return { ...current, ...(current.realPersonConsent && count > ANGLES.length ? { selectedCharacter: character } : {}), stage: expectedStage };
 }
 
 /** Verify project copies before G6 without asserting a completed G5 stage. */
 export function readCurrentPortraitArchiveCopies(input: {
   workDir: string; projectId: string; manifest: { path: string; sha256: string };
-}): Omit<PortraitArchiveReuseAcceptance, "stage"> & { character: { id: string; name: string; angles: typeof ANGLES } } {
+}): Omit<PortraitArchiveReuseAcceptance, "stage"> & { character: { id: string; name: string; angles: readonly string[] } } {
   const configured = loadPortraitReuseManifest(input.manifest.path, input.manifest.sha256);
   const source = configured.characters[0]!;
   const projectBinding = configured.realPersonConsent ? verifyRealPortraitProject(configured, input) : undefined;
@@ -140,10 +147,13 @@ export function readCurrentPortraitArchiveCopies(input: {
   if (item.kind !== "character" || item.portraitVersion !== configured.approvedSelection.selectedVersion || item.pinnedVersion !== configured.approvedSelection.selectedVersion) fail("本次索引未锁定所选角色版本");
   if (projectBinding && (item.id !== source.id || item.name !== source.name
     || !isDeepStrictEqual(item.wardrobe, source.wardrobe) || Object.keys(object(index.baseImages ?? {}, "基准图")).length)) fail("真人复用混入其他人物、服装或基准图");
-  const files = fourKeys(item.files, "本次四角度"), receipts = fourKeys(item.reuseReceipts, "复用回执"), artifacts = fourKeys(item.artifacts, "复制产物回执");
+  // Project copies may finish out of order. Only the verified manifest selects the order.
+  const angles = projectBinding ? Object.keys(source.files) : ANGLES;
+  const files = selectedKeys(item.files, "本次选图", angles), receipts = selectedKeys(item.reuseReceipts, "复用回执", angles),
+    artifacts = selectedKeys(item.artifacts, "复制产物回执", angles);
   if (item.receipts !== undefined && Object.keys(object(item.receipts, "generation receipts")).length > 0) fail("复用分支混入生成回执");
   const sources: ReuseFileReceipt[] = [], outputs: ReuseFileReceipt[] = [];
-  for (const angle of ANGLES) {
+  for (const angle of angles) {
     const receipt = object(receipts[angle], `复用回执 ${angle}`);
     if (receipt.schemaVersion !== "workloom.portrait-reuse/v1" || receipt.projectId !== input.projectId || receipt.kind !== "character" || receipt.id !== item.id || receipt.angle !== angle
       || receipt.archiveId !== source.id || receipt.archiveName !== source.name || receipt.version !== configured.approvedSelection.selectedVersion || receipt.generationCount !== 0
@@ -155,10 +165,10 @@ export function readCurrentPortraitArchiveCopies(input: {
       || original.sha256 !== output.sha256 || original.bytes !== output.bytes || !isDeepStrictEqual(artifacts[angle], receipt.output)) fail(`${angle} 并非当前项目逐字节复制产物`);
     sources.push(original); outputs.push(output);
   }
-  if (new Set(outputs.map(item => item.path)).size !== 4 || new Set(sources.map(item => item.path)).size !== 4) fail("角度文件重复");
+  if (new Set(outputs.map(item => item.path)).size !== angles.length || new Set(sources.map(item => item.path)).size !== angles.length) fail("角度文件重复");
   return { schemaVersion: "workloom.portrait-reuse-acceptance/v1", projectId: input.projectId,
     ...(projectBinding ? { realPersonConsent: configured.realPersonConsent, projectBinding } : {}),
-    character: { id: source.id, name: source.name, angles: ANGLES }, manifest: input.manifest, selectionReceipt: configured.approvedSelection, index: indexFile.receipt,
+    character: { id: source.id, name: source.name, angles }, manifest: input.manifest, selectionReceipt: configured.approvedSelection, index: indexFile.receipt,
     profile: verifyFile(source.profile, "角色档案"), sources, outputs };
 }
 
@@ -172,8 +182,10 @@ export function portraitReuseEvidence(proof: PortraitArchiveReuseAcceptance): Ar
 /** Enforce the host's scene-to-person decision on every G6/G7 compile before semantic review. */
 export function verifyRealPortraitPromptShots(copies: ReturnType<typeof readCurrentPortraitArchiveCopies>,
   shots: Array<{ source: Json; compile: PromptCompileOptions }>, workDir: string): void {
-  if (!copies.realPersonConsent || !copies.projectBinding || copies.outputs.length !== ANGLES.length) fail("缺少本次真人授权和四图");
-  const references = ANGLES.map(angle => `portrait-set://${copies.character.id}/v${copies.selectionReceipt.selectedVersion}/${angle}`);
+  const angles = copies.character.angles;
+  if (!copies.realPersonConsent || !copies.projectBinding || copies.outputs.length !== angles.length
+    || angles.length !== copies.selectionReceipt.expectedPortraits) fail("缺少本次真人授权和对应选图");
+  const references = angles.map(angle => `portrait-set://${copies.character.id}/v${copies.selectionReceipt.selectedVersion}/${angle}`);
   let appearances = 0;
   for (const { source, compile } of shots) {
     const marker = object(source._workloomNarrativePortrait, "本镜人物声明");
@@ -181,14 +193,14 @@ export function verifyRealPortraitPromptShots(copies: ReturnType<typeof readCurr
     const fields = object(source.fields, "本镜提示词字段");
     if (marker.characterId !== copies.character.id || marker.portraitVersion !== copies.selectionReceipt.selectedVersion
       || typeof marker.sceneId !== "string" || !marker.sceneId.trim() || typeof visible !== "boolean"
-      || !isDeepStrictEqual(marker.angles, visible ? ANGLES : [])
+      || !isDeepStrictEqual(marker.angles, visible ? angles : [])
       || !isDeepStrictEqual(source.portraits, visible ? references : "NONE")
       || !isDeepStrictEqual(fields.portraits, source.portraits)
       || compile.model.modelId !== "happywan" || compile.model.provider !== "happywan" || compile.model.providerModel !== "happywan") {
       fail("本镜人物、版本、角度顺序或目标模型与授权不符");
     }
     const assets = compile.assets ?? [];
-    if (assets.length !== (visible ? ANGLES.length : 0) || assets.some((asset, i) => {
+    if (assets.length !== (visible ? angles.length : 0) || assets.some((asset, i) => {
       const output = copies.outputs[i]!;
       return asset.field !== "portraits" || asset.role !== "reference_image" || asset.mediaType !== "image/jpeg"
         || asset.sha256 !== output.sha256 || asset.bytes !== output.bytes

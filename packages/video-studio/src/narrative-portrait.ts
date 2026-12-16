@@ -16,6 +16,9 @@ function requireMatch(value: unknown, reason: string): asserts value {
 /** One run only. The adapter drops source_scene_id, so retain the actual screenplay links here. */
 export class NarrativePortraitTiming extends NarrativeTiming {
   private readonly actor;
+  private readonly angles: readonly string[];
+  private readonly manifest;
+  private readonly selection;
   private readonly linkedShots = new Map<string, { sceneId: string; visible: boolean }>();
   private frozen?: unknown;
 
@@ -26,6 +29,11 @@ export class NarrativePortraitTiming extends NarrativeTiming {
       && archive.realPersonConsent?.modelId === "happywan" && archive.approvedSelection.selectedVersion === actor.version,
     "本轮缺少唯一且已授权的人物版本");
     this.actor = structuredClone(actor);
+    this.angles = Object.keys(actor.files);
+    requireMatch(this.angles.length === archive.approvedSelection.expectedPortraits && this.angles.length <= 50
+      && REQUIRED_ANGLES.every((angle, i) => this.angles[i] === angle), "本次选图数量或前四角度顺序无效");
+    this.manifest = { path: archive.manifestPath, sha256: archive.manifestSha256 };
+    this.selection = structuredClone(archive.approvedSelection);
   }
 
   private plan() {
@@ -129,12 +137,13 @@ export class NarrativePortraitTiming extends NarrativeTiming {
     const portrait = "按本镜出镜要求填写参考图序号或无人声明，不编造图片路径";
     const dialogue = '本镜有已审角色台词时逐字保留原句，无台词时只填"无台词"，不得新增、改写或跨镜重复。';
     const audio = "写明本镜原生环境声与同步动作声，只有已审台词才安排对应人声，不把后期配乐写进原声。";
+    const imageNames = this.angles.map((_, i) => "图" + (i + 1)).join("、");
     const direction = (shot: unknown) => {
       const id = row(shot) && shot.shotId;
       const source = typeof id === "string" && this.linkedShots.get(id);
       requireMatch(source, "融合镜号与本次分镜不匹配");
       return "镜号 " + JSON.stringify(id) + (source.visible
-        ? " 仅拍" + this.actor.name + "，character 写明本人姓名，保持人物档案和服装一致。portraits 填“图1、图2、图3、图4”，四图为同一人。"
+        ? " 仅拍" + this.actor.name + "，character 写明本人姓名，保持人物档案和服装一致。portraits 按顺序填“" + imageNames + "”，所有图片均为同一人。"
         : " 无人出场，character 以“无人物出场，”开头，服装、化妆、定妆照填“无角色出场，不适用”，不出现姓名或肢体。");
     };
     bind("_getSystemPrompt", "【25个字段】", text => {
@@ -172,6 +181,7 @@ export class NarrativePortraitTiming extends NarrativeTiming {
     });
     // This receipt participates in the native checkpoint hash.
     return { version: silent ? 1 : 2, constraint, characterId: this.actor.id, portraitVersion: this.actor.version,
+      angles: [...this.angles], manifestSha256: this.manifest.sha256,
       shots: [...this.linkedShots].map(([shotId, source]) => ({ shotId, ...source })) };
   }
 
@@ -179,22 +189,34 @@ export class NarrativePortraitTiming extends NarrativeTiming {
     const entries = Object.values(index.characters);
     const entry = entries[0];
     const actor = this.actor;
-    requireMatch(entry && entries.length === 1 && entry.id === actor.id && entry.name === actor.name
+    requireMatch(entry && entries.length === 1 && entry.kind === "character" && entry.id === actor.id && entry.name === actor.name
       && entry.portraitVersion === actor.version && entry.pinnedVersion === actor.version
-      && REQUIRED_ANGLES.every(angle => {
+      && isDeepStrictEqual(Object.keys(entry.files), this.angles)
+      && isDeepStrictEqual(Object.keys(entry.reuseReceipts ?? {}), this.angles)
+      && new Set(Object.values(entry.files)).size === this.angles.length
+      && !Object.keys(entry.receipts ?? {}).length
+      && this.angles.every(angle => {
         const receipt = entry.reuseReceipts?.[angle];
-        return receipt?.archiveId === actor.id && receipt.archiveName === actor.name
-          && isDeepStrictEqual(receipt.source, actor.files[angle]) && receipt.output.path === entry.files[angle];
-      }), "未取得本次人物的四张归档原图与项目复制回执");
+        return receipt?.schemaVersion === "workloom.portrait-reuse/v1" && receipt.kind === "character"
+          && receipt.archiveId === actor.id && receipt.archiveName === actor.name && receipt.id === actor.id
+          && receipt.version === actor.version && receipt.angle === angle && receipt.projectId === index.projectId
+          && receipt.generationCount === 0 && Number.isFinite(Date.parse(receipt.copiedAt))
+          && isDeepStrictEqual(receipt.manifest, this.manifest) && isDeepStrictEqual(receipt.selectionReceipt, this.selection)
+          && isDeepStrictEqual(receipt.profile, actor.profile) && isDeepStrictEqual(receipt.source, actor.files[angle])
+          && receipt.output?.path === entry.files[angle] && receipt.output.path !== receipt.source.path
+          && receipt.output.sha256 === receipt.source.sha256 && receipt.output.bytes === receipt.source.bytes
+          && (!entry.artifacts || isDeepStrictEqual(entry.artifacts[angle], receipt.output));
+      }), "未取得本次人物逐张归档原图与项目复制回执");
     requireMatch(prompts.length === this.linkedShots.size && !this.frozen, "镜头数量或绑定轮次异常");
     const order = [...this.linkedShots.keys()];
+    const completeBindings = new Map<string, Row>();
     const placements = prompts.map((shot, i) => {
       const id = order[i]!, source = this.linkedShots.get(id)!;
       const fields = shot.fields;
       requireMatch(shot.shotId === id && (shot.shot_id === undefined || shot.shot_id === id)
         && row(fields) && typeof fields.character === "string" && fields.character.trim()
         && !Object.hasOwn(shot, "_workloomNarrativePortrait"), "镜头顺序、身份或字段异常");
-      const angles = source.visible ? [...REQUIRED_ANGLES] : [];
+      const angles = source.visible ? [...this.angles] : [];
       const references = angles.map(angle => `portrait-set://${actor.id}/v${actor.version}/${angle}`);
       if (source.visible) {
         const bindings = shot.portraitBindings;
@@ -202,9 +224,18 @@ export class NarrativePortraitTiming extends NarrativeTiming {
         requireMatch(!empty(fields.character) && !empty(shot.character) && shot.noPeople !== true && binding?.mode === "studio"
           && (shot.characters == null || isDeepStrictEqual(shot.characters, [actor.id]))
           && binding.character === actor.name && [actor.name, actor.id].some(key => binding.source === "portrait-set://" + key)
-          && Array.isArray(binding.portraits) && binding.portraits.length === angles.length
-          && angles.every(angle => binding.portraits.some((p: unknown) => row(p)
-            && p.angle === angle && p.outputFile === entry.files[angle])), id + " 缺少本人四角度绑定，禁止降为文生视频");
+          && (binding.file === undefined || binding.file === entry.files.front)
+          && Array.isArray(binding.portraits)
+          && (binding.portraits.length === REQUIRED_ANGLES.length || binding.portraits.length === angles.length)
+          && angles.slice(0, binding.portraits.length).every((angle, position) => {
+            const p = binding.portraits[position];
+            return row(p) && p.angle === angle && p.outputFile === entry.files[angle];
+          }), id + " 本人参考图绑定缺失或错序，禁止降为文生视频");
+        // Some native resolvers expose only the four core views. Extend
+        // exactly that prefix from the independently checked G5 receipts.
+        completeBindings.set(id, { ...binding, portraits: angles.map((angle, position) => ({
+          angle, angleName: binding.portraits[position]?.angleName ?? angle, outputFile: entry.files[angle],
+        })) });
       } else {
         requireMatch(empty(fields.character) && !fields.character.includes(actor.name)
           && !conflictingCast.test(fields.character.replace(/无(?:任何|人类)?(?:人物|角色)(?:出场|出镜|入镜)/gu, ""))
@@ -217,6 +248,7 @@ export class NarrativePortraitTiming extends NarrativeTiming {
     requireMatch(placements.some(p => p.marker.visible), "未找到本人实际出镜镜头");
     for (const [i, shot] of prompts.entries()) {
       const { marker, references } = placements[i]!;
+      if (marker.visible) shot.portraitBindings = [completeBindings.get(order[i]!)!];
       shot._workloomNarrativePortrait = marker;
       shot.portraits = marker.visible ? references : "NONE";
       (shot.fields as Row).portraits = structuredClone(shot.portraits);

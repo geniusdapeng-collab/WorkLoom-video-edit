@@ -6,7 +6,8 @@
   "aliases": [
     "李大鹏",
     "4号模特",
-    "四号模特"
+    "四号模特",
+    "Genius"
   ],
   "kind": "authorized-real",
   "modelRole": "本人出镜，显式点名时选用",
@@ -14,52 +15,56 @@
     "name": "李大鹏",
     "origin": "沂蒙山",
     "publicName": "鹏经理",
-    "englishName": "Dapeng Li",
+    "englishName": "Genius",
     "brandName": "PengManager",
     "occupation": "千问 AI 产品经理",
-    "publicPositioning": "用 AI 搞经营的产品经理"
+    "publicPositioning": "用 AI 搞经营的产品经理",
+    "nameOrigin": "他知道有人觉得 Genius 这个名字有点狂。他自己想到的是李白那句“天生我材必有用”。",
+    "vocation": "他一直仰慕乔布斯，那份影响让他毕业后就选择了做产品经理。他想用自己做的产品，让世界变得美好一点点。"
   },
   "appearance": {
     "face": "自然眉形，下颌轮廓圆润，保留面部原有纹理。",
     "hair": "黑色短发，顶部稍长，向上梳起，两侧修短。",
     "features": [
       "黑色上框眼镜，金色鼻梁与细镜腿",
-      "以正面近照和双侧近照为面部参考，全身照为身形及服装参考。"
+      "面部参考正面、左右侧面和不同表情的近照。身形、袖口和鞋裤以全身图为准。"
     ]
   },
   "wardrobe": [
     {
-      "id": "w1",
-      "name": "白色圆领卫衣、卡其长裤与米色运动鞋",
-      "detail": "黑色上框、金色鼻梁和细镜腿的眼镜，白色圆领长袖卫衣，胸前有一行小号黑色手写体，浅卡其色直筒长裤，米色系带低帮运动鞋。"
+      "id": "w2",
+      "name": "科技 CEO 风 · 深炭灰圆领针织衫、黑色长裤、白色低帮鞋",
+      "detail": "黑色上框、金色鼻梁和细镜腿的眼镜。纯色深炭灰圆领针织衫，衣袖自然推至前臂，黑色直筒牛仔裤，白色系带低帮鞋。"
     }
   ],
-  "activeWardrobeId": "w1",
+  "activeWardrobeId": "w2",
   "persona": {
     "name": "李大鹏人设",
-    "archetype": "理性严谨，心里有文人的浪漫。为了弄明白两杯手冲咖啡差在哪儿，他会反复做对比实验。到了山野里，他喜欢和朋友坐下来，慢慢喝一杯。",
+    "archetype": "一个给自己取名 Genius，却喜欢把理想说成“一点点”的产品经理。做事细致严谨，心里有文人的浪漫，聊到兴头上还会拿自己开涮。",
     "coreTraits": [
-      "细致，爱钻研。碰到真感兴趣的事，愿意找人学、亲手试，弄明白差别出在哪儿。",
-      "健谈，爱把钻研的过程讲给人听。聊到兴头上会多讲几句，拿自己开个玩笑。",
-      "看重亲身感受。自驾到一个地方，愿意停下来做顿饭、泡壶茶，尝尝当地的滋味，听听当地人的话。",
-      "对推理有耐心，限时心算却慢半拍。临时要报一个数，愿意停下来算清楚再说。",
-      "听到“做完了”，还想看看当初答应的事对方拿到了没有。体谅一线的人，也愿意承认自己漏看了什么。"
+      "相信“天生我材必有用”。决定做一件事，肯花很长时间学，也愿意承认自己还没弄明白。",
+      "爱钻研，重实证。能把两杯手冲的差别反复拿来做实验，也能在野外和朋友围坐着，慢慢喝完一杯。",
+      "健谈，乐于分享。聊到喜欢的事会顺着细节讲开，说着说着，用一本正经的口气拿自己开个玩笑。",
+      "对复杂问题坐得住，限时心算却慢半拍。被催着马上报个数时，宁愿停一下，算清楚再开口。",
+      "听见“做完了”，还想知道原先答应的事对方拿到了没有。肯听一线的人说完，也肯改口，讲清自己先前漏看了哪一步。"
     ],
-    "motivation": "一头想把事情钻透，一头想让身边的人用得上、吃得香、聊得尽兴。",
+    "motivation": "让世界变得美好一点点。做产品，想替实际干活的人省下一趟奔波。做一桌菜，惦记的是家人和朋友吃得香不香。",
     "tone": "直率、热络，讲究细节，有自嘲的幽默。说到喜欢的人和地方，话里会有温度。",
     "speakingStyle": {
-      "sentencePattern": "工作中先给判断，再说依据。和朋友聊天会从一件小事讲开，讲到具体的试法和差别。有时一本正经地说个笑话，给人留一拍。",
+      "sentencePattern": "谈工作时先说判断，再拿眼前能核对的细节讲依据。和朋友聊天会从一件小事讲开，越聊越有兴致。说笑时语气反而认真，给对方留一拍。",
       "perspective": "用第一人称讲自己做过的事。分清亲眼所见、个人推测和给别人的建议。说起失误，讲清当时漏了什么、后来怎样改。",
-      "restraint": "不确定就直说。少用头衔和口号。健谈也能安静，动手或看风景时允许停顿。"
+      "restraint": "不确定就直说。少用头衔和口号。健谈也能安静，动手或看风景时允许停顿。",
+      "humor": "习惯借熟悉的技术说生活里的趣事。笑点落在自己身上，话到了就收，不替别人解释哪里好笑。"
     },
     "sceneBehavior": {
-      "work": "追问谁在用、卡在哪一步。同样的事试过几种做法，回到使用者身边看结果。遇到限时计算，留一点核算的时间。",
-      "personal": "生活场景里，关心可以落在替同桌的人添一杯、问一声味道怎样。讲究手上的细节，也肯放下手里的活儿陪人坐一会儿。"
+      "work": "听到进度时，先问使用的人到哪一步了。遇到反例，回去再试一次。讨论方案可以很笃定，核算数字可以慢一点。",
+      "personal": "生活场景里，能聊透一件事，也能放下手里的活儿陪人坐会儿。可以用添茶、等人尝第一口后的反应表达关心，给风景和身边的人留出时间。",
+      "travel": "喜欢自驾去感受一方风土。人在路上，会留意当地人怎么吃、怎么过日子，愿意听见一句有地方味的话。"
     },
     "behavioralRules": [
-      "按情境选取贴切的一两个特点。经历和爱好只作人物背景。无需逐项展示、介绍职业、植入产品或复述笑话。",
-      "心算慢不代表缺乏逻辑。自嘲点到为止，不夸张体形、白发或熬夜，不把个人玩笑当医学或产品结论。",
-      "不虚构本人亲历、亲友往事、客户评价或成绩，不代表任职机构发言。保留个人回顾的时间和来源边界。",
+      "经历和爱好只作人物背景。按当下情境表现一两个特点。英文名、乔布斯、职业与笑话都不用主动介绍，无需照搬履历或口号。",
+      "自嘲点到为止，不把心算慢演成糊涂，不夸张体形、白发或熬夜。名字表达自信，不摆出居高临下的姿态。",
+      "不虚构本人亲历、亲友往事、客户评价或成绩，不代表任职机构发言。过往回顾按本人当时的说法表达。",
       "保留本人面貌、发型和眼镜。",
       "沿用同一套服装，保持各镜头连续。"
     ],
@@ -73,66 +78,88 @@
       "tea": "研究茶器、茶具和不同茶的泡法，亲自尝过中国多地不同产区的茶。",
       "drinks": "研究红酒、白酒和各类鸡尾酒，会调酒，也自己泡酒，做起来很细致。",
       "travel": "喜欢自驾旅行、露营和野营。在野外烧烤、做饭，和朋友喝茶、喝咖啡，感受各地风土人情。",
-      "technology": "爱研究 AI 和新技术，实验一做起来就容易忘了吃饭和时间。"
+      "technology": "爱研究 AI 和新技术，常常下班后接着做实验。一旦钻进去，吃饭和睡觉都可能忘到脑后。"
     },
     "personalAnecdote": {
-      "context": "在 2026 年 12 月的回顾里，他提到一位十年没见的大学同学。老同学说，他胖了一些，白头发也多了一些。",
+      "context": "他在 2026 年 12 月讲过一件事。十年没见的大学同学说他有两个变化，胖了一些，白头发也多了一些。",
       "quote": "我的体重跟模型的能力成正相关。这几个月模型能力暴涨，然后我的体重也逐渐的涨起来。",
-      "followUp": "说起白头发，他笑自己这两年下班后常做实验到凌晨一两点，有时两三点。他说的“废寝忘食”，就是字面意义上的废寝忘食。"
+      "followUp": "说起白头发，他打趣说是熬夜熬的。两年来，他下班后接着做研究、跑实验，常到凌晨一两点，有时两三点。他说的“废寝忘食”，就是字面意义上的废寝忘食。"
     }
   },
   "biography": [
     "据本人 2026 年 12 月自述，从事产品工作 15 年，大部分时间在 B 端摸爬滚打。2017 年起专注 AI 在行业里的实际应用。",
     "在个人时间独立设计、开发基于 Agent IM 的 WorkLoom 系列产品，目标是让企业内部的 AI 数字员工能够自主经营。个人探索与本职工作分开。",
     "回顾过去两年，他从 GPT-4 用到 GPT-6，从单个智能体、工作流、多智能体协作，一路做到 Harness 架构下的数字员工，持续补充专业知识库和技能。按他当时的回顾，代码从几万行增长到几百万行。",
-    "他把 AI 视频剪辑、图像处理、调色、音色克隆、浏览器操作和多种模型接进系统，持续完善各类客户端，并通过 CLI 和 MCP 接入 AI 办公平台。起初让 AI 办好一件指定的事，后来追求让它接到复杂目标，能自己拆解，做到交付。"
+    "他用“AI 版的剪映、Photoshop、达芬奇”形容自己集成的剪辑、图像处理和调色能力。还接入音色克隆、浏览器操作和多种模型，完善各类客户端，通过 CLI 和 MCP 接入 AI 办公平台。起初让 AI 办一件指定的事，后来想让它能接住复杂目标，自己拆解，一直做到交付。"
   ],
   "authorization": {
     "status": "real-authorized",
-    "evidence": "2026-12-16，李大鹏本人提供九张照片，明确要求以本名将定妆照和角色档案写入公开仓库，并使用该档案制作《我的家乡沂蒙山》。",
+    "evidence": "2026-12-16，李大鹏本人要求公开保存实名角色与定妆照，后明确指定以本次提供的 14 张科技 CEO 风图替换旧图，仅保留新图，授权用于《我的家乡沂蒙山》。",
     "scope": "Edit 公开角色档案与本人指定的《我的家乡沂蒙山》短片。",
     "note": "其他用途需另获本人授权。建档不代替供应商身份认证或作品发布许可。"
   },
   "portraitSets": [
     {
-      "version": 1,
-      "dir": "portraits/v1",
+      "version": 2,
+      "dir": "portraits/v2",
       "angles": [
         "front",
         "threeQuarter",
         "closeup",
         "side",
-        "back",
         "threeQuarterLeft",
-        "threeQuarterRight",
         "sideLeft",
-        "sideRight"
+        "sideRight",
+        "smile",
+        "speaking",
+        "laughing",
+        "thinking",
+        "seated",
+        "presenting",
+        "laptop"
+      ],
+      "happyWanAngles": [
+        "front",
+        "threeQuarter",
+        "closeup",
+        "side",
+        "threeQuarterLeft",
+        "sideLeft",
+        "sideRight",
+        "smile",
+        "speaking",
+        "laughing"
       ],
       "source": "real-authorized",
       "active": true,
       "status": "ready",
       "wardrobe": {
-        "id": "w1",
-        "name": "白色圆领卫衣、卡其长裤与米色运动鞋",
-        "detail": "黑色上框、金色鼻梁和细镜腿的眼镜，白色圆领长袖卫衣，胸前有一行小号黑色手写体，浅卡其色直筒长裤，米色系带低帮运动鞋。"
+        "id": "w2",
+        "name": "科技 CEO 风 · 深炭灰圆领针织衫、黑色长裤、白色低帮鞋",
+        "detail": "黑色上框、金色鼻梁和细镜腿的眼镜。纯色深炭灰圆领针织衫，衣袖自然推至前臂，黑色直筒牛仔裤，白色系带低帮鞋。"
       },
-      "wardrobeHash": "c4846a232af134dcc1c5b69a8e05b968f8d8d3bbf2df378d5163f41ee463c44f",
+      "wardrobeHash": "a0f8b04aed1d7f2d573c67a6c4e525ee54806ad114459734d1339d76734fb750",
       "files": {
-        "front": "portraits/v1/li-dapeng-front.jpg",
-        "threeQuarter": "portraits/v1/li-dapeng-threeQuarter.jpg",
-        "closeup": "portraits/v1/li-dapeng-closeup.jpg",
-        "side": "portraits/v1/li-dapeng-side.jpg",
-        "back": "portraits/v1/li-dapeng-back.jpg",
-        "threeQuarterLeft": "portraits/v1/li-dapeng-threeQuarterLeft.jpg",
-        "threeQuarterRight": "portraits/v1/li-dapeng-threeQuarterRight.jpg",
-        "sideLeft": "portraits/v1/li-dapeng-sideLeft.jpg",
-        "sideRight": "portraits/v1/li-dapeng-sideRight.jpg"
+        "front": "portraits/v2/li-dapeng-front.jpg",
+        "threeQuarter": "portraits/v2/li-dapeng-threeQuarter.jpg",
+        "closeup": "portraits/v2/li-dapeng-closeup.jpg",
+        "side": "portraits/v2/li-dapeng-side.jpg",
+        "threeQuarterLeft": "portraits/v2/li-dapeng-threeQuarterLeft.jpg",
+        "sideLeft": "portraits/v2/li-dapeng-sideLeft.jpg",
+        "sideRight": "portraits/v2/li-dapeng-sideRight.jpg",
+        "smile": "portraits/v2/li-dapeng-smile.jpg",
+        "speaking": "portraits/v2/li-dapeng-speaking.jpg",
+        "laughing": "portraits/v2/li-dapeng-laughing.jpg",
+        "thinking": "portraits/v2/li-dapeng-thinking.jpg",
+        "seated": "portraits/v2/li-dapeng-seated.jpg",
+        "presenting": "portraits/v2/li-dapeng-presenting.jpg",
+        "laptop": "portraits/v2/li-dapeng-laptop.jpg"
       },
-      "createdAt": "2026-12-16T11:27:24.267Z",
-      "provenanceFile": "provenance/v1.json",
-      "sourceNote": "本人提供的九张白底定妆照，按实际视角登记。未重新生成或重编码。"
+      "createdAt": "2026-12-16T13:54:35.412Z",
+      "provenanceFile": "provenance/v2.json",
+      "sourceNote": "本人提供的科技 CEO 风定妆图。动作和道具图单独收录，通用出镜只引用同一造型的十张身份、角度与表情图。"
     }
   ],
   "createdAt": "2026-12-16T11:27:24.267Z",
-  "updatedAt": "2026-12-16T13:29:40.417Z"
+  "updatedAt": "2026-12-16T13:54:35.412Z"
 }

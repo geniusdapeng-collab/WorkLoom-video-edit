@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { loadCharacterEntry, REQUIRED_PORTRAIT_ANGLES } from "./character-archive.js";
+import { loadCharacterEntry, REQUIRED_PORTRAIT_ANGLES, type PortraitSet } from "./character-archive.js";
 import { assessPortraitDecision, selectPortraitDecisionRecord } from "./portrait-decision.js";
 import type { ArchivedPortraitCharacters, PortraitInputReceipt } from "./portrait-runtime.js";
 import { shotIntentHash } from "./shot-intent.js";
@@ -18,6 +18,20 @@ export interface RealPortraitProject { workDir: string; projectId: string }
 function fail(message: string): never { throw new Error(`REAL_PORTRAIT_UNVERIFIED: ${message}`); }
 const hash = (value: Buffer | string) => createHash("sha256").update(value).digest("hex");
 const text = (value: unknown): value is string => typeof value === "string" && !!value.trim();
+
+/** This is the approved order, not a quota to fill from the rest of the catalog. */
+export function happyWanPortraitAngles(set: PortraitSet & { happyWanAngles?: readonly string[] }): string[] {
+  const angles = set.happyWanAngles === undefined ? REQUIRED_PORTRAIT_ANGLES : set.happyWanAngles;
+  if (!Array.isArray(angles) || angles.length < REQUIRED_PORTRAIT_ANGLES.length || angles.length > 50
+    || new Set(angles).size !== angles.length || REQUIRED_PORTRAIT_ANGLES.some((angle, i) => angles[i] !== angle)
+    || !set.files || !Array.isArray(set.angles) || Array.from(angles).some(angle =>
+      typeof angle !== "string" || !/^[a-zA-Z][a-zA-Z0-9]{0,63}$/u.test(angle)
+      || angle === "prototype" || Object.hasOwn(Object.prototype, angle)
+      || !set.angles.includes(angle) || !Object.hasOwn(set.files!, angle) || !text(set.files![angle]))) {
+    fail("HappyWan 须指定 4–50 个不重复且有原图路径的角度，前四个按标准顺序");
+  }
+  return [...angles];
+}
 function readJson(file: string): { value: unknown; receipt: PortraitInputReceipt } {
   if (realpathSync(file) !== file) fail("授权来源不得经过符号链接");
   const stat = lstatSync(file);
@@ -33,9 +47,9 @@ export function verifyRealPortraitSource(archive: ArchivedPortraitCharacters): R
   if (consent?.schemaVersion !== "workloom.real-portrait-consent/v1" || consent.modelId !== "happywan"
     || consent.purpose !== "video-reference-only" || !text(consent.ownerStatement) || !text(consent.tenantId)
     || !text(consent.workspaceId) || !text(consent.taskId) || Object.keys(consent).length !== 7
-    || !text(selection.rawIntent) || selection.expectedPortraits !== 4
+    || !text(selection.rawIntent) || !Number.isSafeInteger(selection.expectedPortraits)
     || selection.schemaVersion !== "workloom.portrait-reuse-selection/v1" || !Number.isFinite(Date.parse(selection.selectedAt))
-    || !Number.isSafeInteger(selection.selectedVersion) || selection.selectedVersion < 1) fail("缺少本人本次授权、用途、版本或四角度选择");
+    || !Number.isSafeInteger(selection.selectedVersion) || selection.selectedVersion < 1) fail("缺少本人本次授权、用途、版本或选图数量");
   if (process.env.HR_REAL_PORTRAIT_TASK_ID?.trim() !== consent.taskId
     || process.env.HR_REAL_PORTRAIT_MANIFEST_SHA256?.trim() !== archive.manifestSha256
     || process.env.HR_PORTRAIT_REUSE_MANIFEST?.trim() !== archive.manifestPath) fail("服务端未绑定本次真人授权清单和任务");
@@ -64,10 +78,29 @@ export function verifyRealPortraitSource(archive: ArchivedPortraitCharacters): R
     const rows = readFileSync(ledger, "utf8").split("\n").filter(line => line.trim()).map(line => JSON.parse(line));
     if (assessPortraitDecision(selectPortraitDecisionRecord(rows, `portrait:${item.id}:v${item.version}`)).blocking) fail("角色账本已否决当前版本");
   }
-  if (Object.keys(item.files).length !== 4 || new Set(Object.values(item.files).map(file => file.sha256)).size !== 4
-    || REQUIRED_PORTRAIT_ANGLES.some(angle => !set.files?.[angle] || !item.files[angle]
-      || item.files[angle]!.path !== item.files[angle]!.realPath
-      || !isDeepStrictEqual(item.files[angle], entry.verification.assets[angle]))) fail("四角度必须逐一绑定当前真人档案的不同源图");
+  // Deep object equality and the canonical JSON digest do not preserve key
+  // order. Compare both the signed file and the live view against the profile.
+  const angles = happyWanPortraitAngles(set);
+  const stored = (manifest.value as ArchivedPortraitCharacters).characters[0]!;
+  if (!item.files || selection.expectedPortraits !== angles.length
+    || !isDeepStrictEqual(Object.keys(stored.files), angles) || !isDeepStrictEqual(Object.keys(item.files), angles)) {
+    fail("授权清单、选图顺序或数量与本版本的 HappyWan 选择不符");
+  }
+  const seen = new Set<string>();
+  for (const angle of angles) {
+    const file = item.files[angle];
+    if (!file || file.path !== file.realPath || file.path !== resolve(dir, set.files![angle]!)
+      || !isDeepStrictEqual(file, entry.verification.assets[angle]) || seen.has(file.sha256)
+      || !/\.jpe?g$/iu.test(file.path) || file.bytes > 25 * 1024 * 1024) {
+      fail("所有角度必须逐一绑定当前真人档案的不同 JPEG 源图");
+    }
+    const bytes = readFileSync(file.path);
+    if (bytes.length !== file.bytes || bytes.readUInt16BE(0) !== 0xffd8 || bytes[2] !== 0xff
+      || bytes.readUInt16BE(bytes.length - 2) !== 0xffd9 || hash(bytes) !== file.sha256 || realpathSync(file.path) !== file.path) {
+      fail("真人 JPEG 格式、路径或摘要无效");
+    }
+    seen.add(file.sha256);
+  }
   return consent;
 }
 

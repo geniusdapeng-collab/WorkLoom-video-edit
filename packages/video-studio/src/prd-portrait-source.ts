@@ -43,9 +43,11 @@ function readEvidence(file: string, expectedSha256?: string): { binding: FileBin
   return { binding: { path: file, sha256 }, bytes };
 }
 
-function verifyOriginals(originals: Record<string, PortraitInputReceipt>): void {
-  if (Object.keys(originals).length !== REQUIRED_PORTRAIT_ANGLES.length) invalid("原始定妆照角度不完整");
-  for (const angle of REQUIRED_PORTRAIT_ANGLES) {
+function verifyOriginals(originals: Record<string, PortraitInputReceipt>, real = false): void {
+  // The real-person caller has verified both the profile and manifest order.
+  const angles = real ? Object.keys(originals) : REQUIRED_PORTRAIT_ANGLES;
+  if (Object.keys(originals).length !== angles.length) invalid("原始定妆照角度不完整");
+  for (const angle of angles) {
     const source = originals[angle];
     if (!source || source.path !== source.realPath || requirementHash(readPortraitArtifact(source.path)) !== requirementHash(source)) {
       invalid(`原始定妆照 ${angle} 与清单不一致`);
@@ -61,12 +63,19 @@ export function preparePrdPortraitReferenceSelection(value: unknown,
   if (Object.keys(selection).length !== 3 || typeof characterId !== "string"
     || typeof portraitVersion !== "number" || !Number.isSafeInteger(portraitVersion)
     || !Array.isArray(angles) || !angles.length || new Set(angles).size !== angles.length
-    || angles.some(angle => typeof angle !== "string" || !REQUIRED_PORTRAIT_ANGLES.some(valid => valid === angle))) {
+    || angles.some(angle => typeof angle !== "string")) {
     invalid("定妆参考选择必须明确人物 ID、版本与无重复的有序角度");
   }
   const matched = sources.filter(source => source.characterId === characterId && source.portraitVersion === portraitVersion);
   if (matched.length !== 1 || angles.some(angle => !Object.hasOwn(matched[0]!.originals, angle))) {
     invalid("冻结定妆参考选择缺少本次相同人物、版本与原始字节用途授权");
+  }
+  if (matched[0]!.ownerAuthorization.basis === "task-bound-real-person-consent") {
+    if (requirementHash(angles) !== requirementHash(Object.keys(matched[0]!.originals))) {
+      invalid("真人参考必须逐一使用本次批准的完整选图顺序");
+    }
+  } else if (angles.some(angle => !REQUIRED_PORTRAIT_ANGLES.some(valid => valid === angle))) {
+    invalid("定妆参考选择必须明确人物 ID、版本与无重复的有序角度");
   }
   return { characterId, portraitVersion, angles: [...angles] };
 }
@@ -79,14 +88,14 @@ export function preparePrdPortraitSources(archive: ArchivedPortraitCharacters | 
     || selection.rawIntent !== metadata.customerOriginalIntent) invalid("定妆照选择未绑定本次客户原文");
   const manifest = readEvidence(archive.manifestPath, archive.manifestSha256);
   const stored = requirementRecord(JSON.parse(manifest.bytes.toString("utf8")), "定妆照来源清单");
+  const real = archive.realPersonConsent !== undefined;
   if (stored.schemaVersion !== "workloom.portrait-reuse-manifest/v1"
     || requirementHash(stored.approvedSelection) !== requirementHash(selection)
     || requirementHash(stored.characters) !== requirementHash(archive.characters)
     || selection.schemaVersion !== "workloom.portrait-reuse-selection/v1"
-    || selection.expectedPortraits !== archive.characters.length * REQUIRED_PORTRAIT_ANGLES.length) invalid("本次选择与归档清单不一致");
+    || (!real && selection.expectedPortraits !== archive.characters.length * REQUIRED_PORTRAIT_ANGLES.length)) invalid("本次选择与归档清单不一致");
   const cast = requirementCast(metadata);
   if (archive.characters.length !== cast.characters.length) invalid("定妆照归档人数与本次选角不一致");
-  const real = archive.realPersonConsent !== undefined;
   if (real) {
     verifyRealPortraitSource(archive);
     const brief = requirementRecord(metadata.brief, "真人参考 Brief");
@@ -108,7 +117,7 @@ export function preparePrdPortraitSources(archive: ArchivedPortraitCharacters | 
       if (character.kind !== "authorized-real" || catalogProfile.path !== item.profile.path || catalogProfile.sha256 !== item.profile.sha256) {
         invalid("本人授权未绑定当前内置真人档案");
       }
-      verifyOriginals(item.files);
+      verifyOriginals(item.files, true);
       const { path: claimPath, sha256 } = realPortraitProjectLedger(archive);
       sources.push({ status: "source-verified-awaiting-current-g5", characterId: item.id, name: item.name, role: String(character.role),
         portraitVersion: item.version, manifest: manifest.binding, archiveProfile: structuredClone(item.profile), catalogProfile,
@@ -162,10 +171,11 @@ export function verifyPrdPortraitSources(sources: readonly PrdPortraitSource[] =
       if (item.id !== source.characterId || item.name !== source.name || item.version !== source.portraitVersion
         || owner.ledger.path !== claim.path || owner.ledger.sha256 !== claim.sha256
         || requirementHash(item.files) !== requirementHash(source.originals)
+        || requirementHash(Object.keys(item.files)) !== requirementHash(Object.keys(source.originals))
         || requirementHash(item.profile) !== requirementHash(source.archiveProfile)
         || source.catalogProfile.path !== item.profile.path || source.catalogProfile.sha256 !== item.profile.sha256
         || requirementHash(owner.receipt) !== requirementHash(source.manifest)) invalid("本人授权或原图与审核前不一致");
     }
-    verifyOriginals(source.originals);
+    verifyOriginals(source.originals, owner.basis === "task-bound-real-person-consent");
   }
 }

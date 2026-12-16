@@ -725,7 +725,7 @@ function portraitConfig(metadata: Record<string, unknown>, selectedCharacters: B
       if (!modelIds.length || modelIds.some(value => value !== "happywan") || model.id !== "happywan"
         || model.provider !== "happywan" || model.providerModel !== "happywan" || model.availability !== "wired"
         || !model.modes.includes("r2v") || (model.limits?.maxReferenceImages ?? 0) < 4) {
-        throw new Error("真人授权仅适用于明确指定且支持四图参考的 HappyWan");
+        throw new Error("真人授权仅适用于明确指定且支持多图参考的 HappyWan");
       }
       const archive = loadPortraitReuseManifest(reuseManifest, portraitDigest);
       const actor = archive.characters[0]!, consent = archive.realPersonConsent;
@@ -737,9 +737,12 @@ function portraitConfig(metadata: Record<string, unknown>, selectedCharacters: B
         || selectedCharacters.characters[0]?.id !== actor.id || selectedCharacters.characters[0]?.name !== actor.name) {
         throw new Error("真人授权与本任务租户、工作区、原话或受控人物档案不一致");
       }
+      if (archive.approvedSelection.expectedPortraits > (model.limits?.maxReferenceImages ?? 0)) {
+        throw new Error("本次实名选图超过所选模型的图片数量上限");
+      }
       if (brief?.portraitReferenceSelection !== undefined && canonicalRenderJson(brief.portraitReferenceSelection)
-        !== canonicalRenderJson({ characterId: actor.id, portraitVersion: actor.version, angles: ["front", "threeQuarter", "closeup", "side"] })) {
-        throw new Error("真人参考选择与已授权人物、版本或四角度顺序不一致");
+        !== canonicalRenderJson({ characterId: actor.id, portraitVersion: actor.version, angles: Object.keys(actor.files) })) {
+        throw new Error("真人参考选择与已授权人物、版本或选图顺序不一致");
       }
       return { enabled: true, apiKey: "", model: "", archivedCharacters: archive, archivedCharactersOnly: true };
     } catch (error) {
@@ -1080,7 +1083,7 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
               buildServerGateRecord({ gate, vendorType: req.vendorType, projectId: input.projectId, runId: entry.runId,
                 approved: true, verdict: { approved: true, via: proof.via, degraded: false,
                   reason: realArchive
-                    ? "本任务获本人授权，仅供 HappyWan 视频参考。四角度与当前项目复制图逐字节一致，未进行供应商身份认证。"
+                    ? "本任务获本人授权，仅供 HappyWan 视频参考。已选参考与当前项目复制图逐字节一致，未进行供应商身份认证。"
                     : "本任务明确选择既有合成角色；四角度、来源、选择快照与当前复制图逐字节一致" }, producerMode: PRODUCER_MODE })),
             basis: ["仅消费本次明确选定既有角色的复用授权，不是新定妆照人工审批、模型图像评审或历史生成证明"] }, rule_impact: [],
         });

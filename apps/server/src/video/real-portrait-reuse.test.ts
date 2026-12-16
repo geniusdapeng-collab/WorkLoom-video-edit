@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createPortraitRuntime, preparePrdPortraitSources, REQUIRED_ANGLES, verifyPrdPortraitSources,
+import { createPortraitRuntime, preparePrdPortraitSources, verifyPrdPortraitSources,
   type PromptCompileOptions } from "@hyperreality/video-studio";
 import { bindRealPortraitProject, loadPortraitReuseManifest, verifyPortraitArchiveReuseAcceptance, verifyRealPortraitPromptShots } from "./portrait-reuse-acceptance.js";
 import { resolvePromptAssets } from "./prompt-quality-gate.js";
@@ -21,10 +21,10 @@ function fixture() {
 type Fixture = Awaited<ReturnType<typeof fixture>>;
 
 function shot({ copies, project }: Fixture, visible: boolean) {
-  const angles = visible ? [...REQUIRED_ANGLES] : [];
-  const portraits = visible ? angles.map(angle => `portrait-set://li-dapeng/v1/${angle}`) : "NONE";
+  const angles = visible ? [...copies.character.angles] : [];
+  const portraits = visible ? angles.map(angle => `portrait-set://li-dapeng/v2/${angle}`) : "NONE";
   const source = {
-    _workloomNarrativePortrait: { visible, characterId: "li-dapeng", portraitVersion: 1, sceneId: "opening", angles },
+    _workloomNarrativePortrait: { visible, characterId: "li-dapeng", portraitVersion: 2, sceneId: "opening", angles },
     portraits, fields: { portraits, character: visible ? "李大鹏" : "无人物" },
     ...(visible ? { portraitBindings: [{ mode: "studio", character: "李大鹏", source: "portrait-set://李大鹏",
       portraits: angles.map((angle, index) => ({ angle, outputFile: copies.outputs[index]!.path })) }] } : {}),
@@ -34,23 +34,25 @@ function shot({ copies, project }: Fixture, visible: boolean) {
   const compile: PromptCompileOptions = {
     assets, delivery: { format: "mp4", aspectRatio: "16:9", resolution: "480p", fps: 24, generateAudio: true },
     model: { provider: "happywan", providerModel: "happywan", modelId: "happywan", version: "v1", modes: ["t2v", "r2v"],
-      durationSec: { min: 2, max: 45 }, aspectRatios: ["16:9"], resolutions: ["480p"], maxReferenceImages: 4, maxPromptChars: 25000 },
+      durationSec: { min: 2, max: 45 }, aspectRatios: ["16:9"], resolutions: ["480p"], maxReferenceImages: 50, maxPromptChars: 25000 },
   };
   return { source, compile };
 }
 
-describe("本人的 HappyWan 四图参考只对指定项目生效", () => {
-  it("无出图密钥，并发复制四张真人图，G4、G5、G6、G7 的原图顺序和哈希一致", async () => {
+describe("本人的 HappyWan 十图参考只对指定项目生效", () => {
+  it("无出图密钥，并发复制十张真人图，G4、G5、G6、G7 的原图顺序和哈希一致", async () => {
     const f = await fixture();
     const sources = preparePrdPortraitSources(f.archive, f.metadata);
     expect(sources[0]?.ownerAuthorization).toMatchObject({ basis: "task-bound-real-person-consent", decisionOwnerRole: "depicted-person" });
     verifyPrdPortraitSources(sources);
     verifyPortraitArchiveReuseAcceptance({ ...f.input, proof: f.proof, evidence: f.evidence });
-    expect(f.proof.stage).toMatchObject({ reusedPortraits: 4, generatedPortraits: 0 });
+    expect(f.proof.stage).toMatchObject({ reusedPortraits: 10, generatedPortraits: 0 });
     expect(f.runtime.snapshot().characters["li-dapeng"]?.name).toBe("李大鹏");
     expect(f.runtime.snapshot().characters["li-dapeng"]?.receipts).toBeUndefined();
     const appearance = shot(f, true), landscape = shot(f, false);
     verifyRealPortraitPromptShots(f.copies, [appearance, landscape], f.project.workDir);
+    expect(appearance.compile.assets).toHaveLength(10);
+    expect(f.proof.selectedCharacter?.angles).toEqual(f.copies.character.angles);
     expect(landscape.compile.assets).toEqual([]);
     expect(appearance.compile.assets?.map(a => a.sha256)).toEqual(f.proof.sources.map(s => s.sha256));
     for (const [index, file] of f.proof.outputs.entries()) {
@@ -94,6 +96,21 @@ describe("本人的 HappyWan 四图参考只对指定项目生效", () => {
     if (kind === "wardrobe") item.wardrobe = { id: "other" };
     f.seal();
     if (kind === "pin") vi.stubEnv("HR_REAL_PORTRAIT_MANIFEST_SHA256", "");
+    expect(() => loadPortraitReuseManifest(f.manifestPath)).toThrow();
+    expect(f.options.fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it.each(["first-four", "omit-last", "reorder", "swap-last", "duplicate-last"])("重新签摘要也不能改变档案选图 %s", async kind => {
+    const f = await fixture();
+    const item = f.manifest.characters[0]!;
+    const entries = Object.entries(item.files);
+    if (kind === "first-four") item.files = Object.fromEntries(entries.slice(0, 4));
+    if (kind === "omit-last") delete item.files.laughing;
+    if (kind === "reorder") item.files = Object.fromEntries([...entries.slice(0, 4), ...entries.slice(4).reverse()]);
+    if (kind === "swap-last") [item.files.laughing, item.files.smile] = [item.files.smile!, item.files.laughing!];
+    if (kind === "duplicate-last") item.files.laughing = item.files.closeup!;
+    f.manifest.approvedSelection.expectedPortraits = Object.keys(item.files).length;
+    f.seal();
     expect(() => loadPortraitReuseManifest(f.manifestPath)).toThrow();
     expect(f.options.fetchImpl).not.toHaveBeenCalled();
   });

@@ -152,7 +152,7 @@ export interface PortraitRuntimeOptions {
    * 进而污染整条真人出镜链路。打开后没有描述即拒绝出图（fail-closed）。
    */
   requireCharacterDescription?: boolean;
-  /** 单次生成随附参考图上限（Seedance/Seedream 一致性口径 4 张） */
+  /** 单次生成随附参考图上限。真人仅逐张复制已选图，数量取自已核验清单。 */
   maxReferenceImages?: number;
   log?: (line: string) => void;
   fetchImpl?: typeof fetch;
@@ -294,7 +294,10 @@ export function createPortraitRuntime(options: PortraitRuntimeOptions): Portrait
     }
     verifyRealPortraitProject(archived, { workDir, projectId });
   } else if (!model?.trim() || !apiKey?.trim()) throw new Error("PORTRAIT_CONFIG_INVALID: 缺model/apiKey");
-  if (!Number.isInteger(maxReferenceImages) || maxReferenceImages < 1 || maxReferenceImages > 4) throw new Error("PORTRAIT_CONFIG_INVALID: maxReferenceImages必须为1..4");
+  const limit = real ? 50 : 4;
+  if (!Number.isInteger(maxReferenceImages) || maxReferenceImages < 1 || maxReferenceImages > limit) throw new Error(`PORTRAIT_CONFIG_INVALID: maxReferenceImages必须为1..${limit}`);
+  // Only the verified real-person branch can use a larger, ordered selection.
+  const approvedAngles: readonly string[] = real ? Object.keys(archived!.characters[0]!.files) : REQUIRED_ANGLES;
   if (!Number.isInteger(retries) || retries < 0 || retries > 5 || !Number.isFinite(timeoutMs) || timeoutMs <= 0 || timeoutMs > 900_000) throw new Error("PORTRAIT_CONFIG_INVALID: 重试次数或超时非法");
   const fetchImpl = options.fetchImpl ?? fetch;
   const log = options.log ?? (() => undefined);
@@ -321,9 +324,9 @@ export function createPortraitRuntime(options: PortraitRuntimeOptions): Portrait
       || typeof archived.approvedSelection.rawIntent !== "string" || !archived.approvedSelection.rawIntent.trim()
       || !Number.isInteger(archived.approvedSelection.selectedVersion) || archived.approvedSelection.selectedVersion < 1
       || !Number.isInteger(archived.approvedSelection.expectedPortraits)
-      || archived.approvedSelection.expectedPortraits !== archived.characters.length * REQUIRED_ANGLES.length
+      || archived.approvedSelection.expectedPortraits !== archived.characters.length * approvedAngles.length
       || !Number.isFinite(Date.parse(archived.approvedSelection.selectedAt))) {
-      throw new Error("PORTRAIT_ARCHIVE_INVALID: 缺少本次用户选择或完整四角度数量");
+      throw new Error("PORTRAIT_ARCHIVE_INVALID: 缺少本次用户选择或选图数量不符");
     }
     manifestReceipt = snapshotFile(archived.manifestPath, 1).receipt;
     if (manifestReceipt.sha256 !== archived.manifestSha256) throw new Error("PORTRAIT_ARCHIVE_CHANGED: 归档清单摘要不一致");
@@ -338,7 +341,7 @@ export function createPortraitRuntime(options: PortraitRuntimeOptions): Portrait
     for (const item of archived.characters) {
       if (!record(item) || typeof item.id !== "string" || !item.id.trim() || typeof item.name !== "string" || !item.name.trim()
         || item.version !== archived.approvedSelection.selectedVersion || item.authorization?.status !== (real ? "real-authorized" : "synthetic-no-real-person")
-        || !record(item.files) || REQUIRED_ANGLES.some(angle => !record(item.files[angle]))) {
+        || !record(item.files) || approvedAngles.some(angle => !record(item.files[angle]))) {
         throw new Error("PORTRAIT_ARCHIVE_INVALID: 只能复用本次授权、四角度齐备的选定角色");
       }
       for (const alias of new Set([item.id, item.name, ...(item.aliases ?? [])])) {
@@ -350,7 +353,7 @@ export function createPortraitRuntime(options: PortraitRuntimeOptions): Portrait
       if (!real && (!["synthetic-digital-human", "generated"].includes(profile.kind) || profile.authorization?.status !== "synthetic-no-real-person")) {
         throw new Error("PORTRAIT_ARCHIVE_INVALID: 源角色档案不支持纯AI归档复用");
       }
-      for (const angle of REQUIRED_ANGLES) verifySource(item.files[angle]!);
+      for (const angle of approvedAngles) verifySource(item.files[angle]!);
     }
   }
 
@@ -490,7 +493,7 @@ export function createPortraitRuntime(options: PortraitRuntimeOptions): Portrait
   async function reusePortrait(task: PortraitTask, id: string, name: string, angle: string): Promise<string> {
     const item = archivedCharacter(id, name);
     const source = item.files[angle];
-    if (!source || !REQUIRED_ANGLES.includes(angle as typeof REQUIRED_ANGLES[number])) throw new Error(`PORTRAIT_ARCHIVE_ANGLE_MISSING: ${item.name}/${angle} 未选定且禁止补图`);
+    if (!source || !approvedAngles.includes(angle)) throw new Error(`PORTRAIT_ARCHIVE_ANGLE_MISSING: ${item.name}/${angle} 未选定且禁止补图`);
     const taskHash = shotIntentHash(task);
     const key = identityKey(id);
     const dir = join(charactersRoot, key);
@@ -503,11 +506,12 @@ export function createPortraitRuntime(options: PortraitRuntimeOptions): Portrait
       const bytes = snapshotFile(source.path).bytes;
       const previous = index.characters[key];
       const own = previous?.id === id && previous.kind === "character" ? previous : undefined;
-      const mainViews = <T>(values: Record<string, T> | undefined): Record<string, T> => Object.fromEntries(Object.entries(values ?? {}).filter(([key]) => REQUIRED_ANGLES.includes(key as typeof REQUIRED_ANGLES[number])));
-      // An explicit four-view selection replaces the active index, while old files remain immutable.
-      if (own) {
-        own.files = mainViews(own.files); own.artifacts = mainViews(own.artifacts); own.reuseReceipts = mainViews(own.reuseReceipts);
-      }
+      // Publish in approved order even when concurrent tasks finish in a
+      // different order. A new selection leaves historical image files alone.
+      const selected = <T>(prior: Record<string, T> | undefined, next: T): Record<string, T> => {
+        const updated = { ...prior, [angle]: next };
+        return Object.fromEntries(approvedAngles.filter(key => Object.hasOwn(updated, key)).map(key => [key, updated[key]!]));
+      };
       atomicWrite(file, bytes);
       const output = snapshotFile(file).receipt;
       verifySource(source);
@@ -522,9 +526,9 @@ export function createPortraitRuntime(options: PortraitRuntimeOptions): Portrait
       index.characters[key] = {
         kind: "character", id, name, dir, portraitVersion: item.version, pinnedVersion: item.version,
         ...(item.wardrobe ? { wardrobe: structuredClone(item.wardrobe), wardrobeHash: shotIntentHash(item.wardrobe) } : {}),
-        files: { ...(own?.files ?? {}), [angle]: file },
-        artifacts: { ...(own?.artifacts ?? {}), [angle]: output },
-        reuseReceipts: { ...(own?.reuseReceipts ?? {}), [angle]: receipt },
+        files: selected(own?.files, file),
+        artifacts: selected(own?.artifacts, output),
+        reuseReceipts: selected(own?.reuseReceipts, receipt),
       };
       persistIndex();
       log(`[portrait] 复用已选归档：${item.name} v${item.version}/${angle}，当前字节 ${source.sha256.slice(0, 12)}，本次生成0张`);
@@ -552,14 +556,14 @@ export function createPortraitRuntime(options: PortraitRuntimeOptions): Portrait
       if (used.has(item.id)) throw new Error("PORTRAIT_ARCHIVE_PLAN_INVALID: 同一选定角色被重复规划");
       used.add(item.id);
       return { ...task, ...(real ? { characterId: id, characterName: name } : {}),
-        angleCount: REQUIRED_ANGLES.length, reuseSource: "existing-selected-archive", portraits: REQUIRED_ANGLES.map(angle => ({
+        angleCount: approvedAngles.length, reuseSource: "existing-selected-archive", portraits: approvedAngles.map(angle => ({
         portraitId: `${id}-${angle}`, characterId: id, characterName: name, angle,
         angleName: angle, status: "pending", outputFile: null,
         reuse: { archiveId: item.id, version: item.version, sourceSha256: item.files[angle]!.sha256 },
       })) };
     });
     if (used.size !== archived.characters.length) throw new Error("PORTRAIT_ARCHIVE_PLAN_INVALID: 正式角色计划遗漏本次指定人物");
-    return { ...plan, characterTasks, summary: `${plan.summary ?? ""}\n本次角色复用：${archived.characters.map(item => `${item.name} v${item.version} 四角度`).join("、")}；角色生成0张；未选定的额外角度不再生成。` };
+    return { ...plan, characterTasks, summary: `${real ? "" : plan.summary ?? ""}\n本次角色复用：${archived.characters.map(item => `${item.name} v${item.version} ${real ? approvedAngles.length + "张" : "四角度"}`).join("、")}；角色生成0张；未选定的额外角度不再生成。` };
   }
 
   function buildPrompt(task: PortraitTask, kind: "character" | "product", angleRaw: string): string {

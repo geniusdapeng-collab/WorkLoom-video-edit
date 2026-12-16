@@ -1,0 +1,150 @@
+{
+  "schemaVersion": "workloom.owner-supplied-portraits/v1",
+  "characterId": "li-dapeng",
+  "portraitVersion": 2,
+  "source": "owner-supplied",
+  "processing": "本次交付的 14 张 PNG 保持原尺寸、构图和造型，单次转码为高质量 JPEG 4:4:4。源文件与入库文件分别记录 SHA-256。",
+  "orientation": "左右按人物朝向画面的方向。",
+  "angles": [
+    {
+      "angle": "front",
+      "file": "portraits/v2/li-dapeng-front.jpg",
+      "description": "正面全身，双手自然垂放",
+      "sha256": "24ad7ca9fa7a79e4e10469482fb70018b41a1a5a65e5c3b21017e77e93c919d4",
+      "bytes": 119479,
+      "width": 1024,
+      "height": 1536,
+      "sourceSha256": "da4bd48b9e3e78c7c762045b52f6f4ab06cdf90e81fa5c6fdd42ba2328b6815a"
+    },
+    {
+      "angle": "threeQuarter",
+      "file": "portraits/v2/li-dapeng-threeQuarter.jpg",
+      "description": "面向画面右侧的四分之三近景",
+      "sha256": "84fc101b35e5da6f55c80ccce9e61d77c72d51040eff906974d3bc7a99286ae0",
+      "bytes": 327350,
+      "width": 1122,
+      "height": 1402,
+      "sourceSha256": "67e7568fbbb2bc332b053b2b92186d8d7d96eac494aac75d09ea06816b920b07"
+    },
+    {
+      "angle": "closeup",
+      "file": "portraits/v2/li-dapeng-closeup.jpg",
+      "description": "正面特写，平静",
+      "sha256": "580c8fd1b8c6d9f2a794ebb6c11f84bd00492d024caf264493927c0637cdba7b",
+      "bytes": 324666,
+      "width": 1122,
+      "height": 1402,
+      "sourceSha256": "68435acd8a61622aac438a52fb9ca76c19e82ea23b86a7b8e429aa82d70858a5"
+    },
+    {
+      "angle": "side",
+      "file": "portraits/v2/li-dapeng-side.jpg",
+      "description": "面向画面左侧的侧面全身",
+      "sha256": "5fb38984e5e5eaba0ac9fdccccd2c770860e29cc3fc97466b02939be90c08663",
+      "bytes": 93928,
+      "width": 1024,
+      "height": 1536,
+      "sourceSha256": "40397e39f14e0908afd5628c5e2011c3460b0ae29bc2137f635e69e14cd5148c"
+    },
+    {
+      "angle": "threeQuarterLeft",
+      "file": "portraits/v2/li-dapeng-threeQuarterLeft.jpg",
+      "description": "面向画面左侧的四分之三近景",
+      "sha256": "48cf853899c2d4e841d3ab22d3e4f70c244bf143fcbd32d0538915b77a301a22",
+      "bytes": 332423,
+      "width": 1122,
+      "height": 1402,
+      "sourceSha256": "bf969c94d056622f102e6ba5a2959290ef18f9e272959affd3c656c9f873ab0c"
+    },
+    {
+      "angle": "sideLeft",
+      "file": "portraits/v2/li-dapeng-sideLeft.jpg",
+      "description": "左向侧脸特写",
+      "sha256": "c3c4ff36efbc81a58666bf4bda9681fa6e80441b214e6c6fc17e737da6e0721f",
+      "bytes": 265026,
+      "width": 1122,
+      "height": 1402,
+      "sourceSha256": "20377bbafe126f9aaa7a15d80f8f0f20a28b37a2d16c2350506f71c1bb6a7490"
+    },
+    {
+      "angle": "sideRight",
+      "file": "portraits/v2/li-dapeng-sideRight.jpg",
+      "description": "右向侧脸特写",
+      "sha256": "1577fa1767ba389b91e363e594007924253379cb7cc01508c1cd2974097f6720",
+      "bytes": 302745,
+      "width": 1122,
+      "height": 1402,
+      "sourceSha256": "bdf09de8962ba3aa0f8d4cc06365f3dc76a9924646cc5c945c07991bedabe1b2"
+    },
+    {
+      "angle": "smile",
+      "file": "portraits/v2/li-dapeng-smile.jpg",
+      "description": "正面半身，微笑",
+      "sha256": "083fab21b0d67a32e891af501551e124e54bfa676f31c7675dc7db3a0f268319",
+      "bytes": 300427,
+      "width": 1122,
+      "height": 1402,
+      "sourceSha256": "47af6e885cbb0e991871884e206303533194fd008ba2d38b3afecb3eae2d85c5"
+    },
+    {
+      "angle": "speaking",
+      "file": "portraits/v2/li-dapeng-speaking.jpg",
+      "description": "正面说话口型特写",
+      "sha256": "13d667406d99861a694ff402b29dbc5b8917928fcf831600ba1f4a9170117131",
+      "bytes": 294570,
+      "width": 1122,
+      "height": 1402,
+      "sourceSha256": "03389624d644fded03fbbceac7d5a2718d9b3d85f13f52311c2cacf9e3e49930"
+    },
+    {
+      "angle": "laughing",
+      "file": "portraits/v2/li-dapeng-laughing.jpg",
+      "description": "侧转自然笑容近景",
+      "sha256": "54a312e8b1cbbd5b434bf4f326ed14c0240a44bf0a98cba25ac652252122ebc1",
+      "bytes": 298969,
+      "width": 1122,
+      "height": 1402,
+      "sourceSha256": "e1fd2c291df681e3643ba9439d6a55dee66505c81a6be57fc323ab3865e2303e"
+    },
+    {
+      "angle": "thinking",
+      "file": "portraits/v2/li-dapeng-thinking.jpg",
+      "description": "托腮思考的手势与表情",
+      "sha256": "828391cde7cfb8f7e1dd78ef7bb2a60dd6f7913d2ec27f946241d4155a69e6af",
+      "bytes": 275760,
+      "width": 1122,
+      "height": 1402,
+      "sourceSha256": "942743e0713a095f271fc413572d7bfe495c713395e45c33adbd6236f886b0f5"
+    },
+    {
+      "angle": "seated",
+      "file": "portraits/v2/li-dapeng-seated.jpg",
+      "description": "坐在高脚凳上，正面全身",
+      "sha256": "dd007e9e8e643e15e1ccf197edc723712c1900ac4bf6f163366e0537a6f79859",
+      "bytes": 160531,
+      "width": 1024,
+      "height": 1536,
+      "sourceSha256": "0b3819329d9f4dca659233666cd839ce5caa2265c0c5076f3bc6b7a6968b5083"
+    },
+    {
+      "angle": "presenting",
+      "file": "portraits/v2/li-dapeng-presenting.jpg",
+      "description": "手持翻页器，站立讲解",
+      "sha256": "e0a9afe101a5f079381cc298a15261db1dad9c4e628f9a94abe266014140048e",
+      "bytes": 113143,
+      "width": 1024,
+      "height": 1536,
+      "sourceSha256": "e0ee510c7e2ff4e8d50f099c4f31009a42fbf7f548201a2097f0247eec7ec71c"
+    },
+    {
+      "angle": "laptop",
+      "file": "portraits/v2/li-dapeng-laptop.jpg",
+      "description": "手持合起的笔记本电脑站立",
+      "sha256": "608eb659dcc3975ca205c7c04414522c2a2a9342534543b723e09b74d6b71414",
+      "bytes": 105253,
+      "width": 1024,
+      "height": 1536,
+      "sourceSha256": "3612090741887f544003ec2dde5affcb1c7ae2f46b34b117aa8917dea0b42449"
+    }
+  ]
+}

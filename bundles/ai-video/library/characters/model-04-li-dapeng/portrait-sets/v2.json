@@ -1,0 +1,60 @@
+{
+  "version": 2,
+  "dir": "portraits/v2",
+  "angles": [
+    "front",
+    "threeQuarter",
+    "closeup",
+    "side",
+    "threeQuarterLeft",
+    "sideLeft",
+    "sideRight",
+    "smile",
+    "speaking",
+    "laughing",
+    "thinking",
+    "seated",
+    "presenting",
+    "laptop"
+  ],
+  "happyWanAngles": [
+    "front",
+    "threeQuarter",
+    "closeup",
+    "side",
+    "threeQuarterLeft",
+    "sideLeft",
+    "sideRight",
+    "smile",
+    "speaking",
+    "laughing"
+  ],
+  "source": "real-authorized",
+  "active": true,
+  "status": "ready",
+  "wardrobe": {
+    "id": "w2",
+    "name": "科技 CEO 风 · 深炭灰圆领针织衫、黑色长裤、白色低帮鞋",
+    "detail": "黑色上框、金色鼻梁和细镜腿的眼镜。纯色深炭灰圆领针织衫，衣袖自然推至前臂，黑色直筒牛仔裤，白色系带低帮鞋。"
+  },
+  "wardrobeHash": "a0f8b04aed1d7f2d573c67a6c4e525ee54806ad114459734d1339d76734fb750",
+  "files": {
+    "front": "portraits/v2/li-dapeng-front.jpg",
+    "threeQuarter": "portraits/v2/li-dapeng-threeQuarter.jpg",
+    "closeup": "portraits/v2/li-dapeng-closeup.jpg",
+    "side": "portraits/v2/li-dapeng-side.jpg",
+    "threeQuarterLeft": "portraits/v2/li-dapeng-threeQuarterLeft.jpg",
+    "sideLeft": "portraits/v2/li-dapeng-sideLeft.jpg",
+    "sideRight": "portraits/v2/li-dapeng-sideRight.jpg",
+    "smile": "portraits/v2/li-dapeng-smile.jpg",
+    "speaking": "portraits/v2/li-dapeng-speaking.jpg",
+    "laughing": "portraits/v2/li-dapeng-laughing.jpg",
+    "thinking": "portraits/v2/li-dapeng-thinking.jpg",
+    "seated": "portraits/v2/li-dapeng-seated.jpg",
+    "presenting": "portraits/v2/li-dapeng-presenting.jpg",
+    "laptop": "portraits/v2/li-dapeng-laptop.jpg"
+  },
+  "createdAt": "2026-12-16T13:54:35.412Z",
+  "provenanceFile": "provenance/v2.json",
+  "sourceNote": "本人提供的科技 CEO 风定妆图。动作和道具图单独收录，通用出镜只引用同一造型的十张身份、角度与表情图。"
+}
