@@ -2,8 +2,8 @@
 /**
  * 内置角色资产与声明一致性门禁（视频行业包 · T-2026-0925-0004）
  *
- * 背景：本仓**自带**默认模特「李英子」（`young-rider-01`）——角色档案 + 8 角度定妆照随仓分发；
- * 镜头卡不写 `character` 时，出片链路自动采用 `bundles/ai-video/library/characters/registry.json#defaultModel`。
+ * 默认人物李大鹏（`li-dapeng`）的角色档案和 14 张定妆照随仓分发。
+ * 项目需要人物但未指定人选时，Studio 采用 `bundles/ai-video/library/characters/registry.json#defaultModel`。
  * 但新下载项目的开发者与 AI Agent 常以为"仓库里没有人物资产"而重复建档、或找不到定妆照，
  * 因此本门禁把「资产在 + 声明在」一起守住：任一侧被删都会红灯。
  *

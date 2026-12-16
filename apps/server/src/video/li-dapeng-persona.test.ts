@@ -10,7 +10,7 @@ const profile = JSON.parse(profileBytes.toString("utf8"));
 const intent = "《我的家乡沂蒙山》";
 
 describe("李大鹏人设随真实内置档案传入 Studio", () => {
-  it.each(["li-dapeng", "李大鹏", "4号模特", "四号模特", "Genius", "genius"])("按 %s 显式选择时保持原题、人物、造型和表达边界", character => {
+  it.each(["li-dapeng", "李大鹏", "1号模特", "一号模特", "Genius", "genius"])("按 %s 显式选择时保持原题、人物、造型和表达边界", character => {
     const selection = resolveBuiltinCharacters(intent, { brief: { character } }, { bundleRoot });
     expect(selection.builtinIds).toEqual(["li-dapeng"]);
     expect(selection.decision.characters[0]?.profileSha256).toBe(createHash("sha256").update(profileBytes).digest("hex"));
@@ -61,13 +61,37 @@ describe("李大鹏人设随真实内置档案传入 Studio", () => {
     expect(appendBuiltinCharacterGuidance(intent, selection)).toContain(persona.personalAnecdote.quote);
   });
 
-  it("不向默认人物、无人场景传播真人档案，也不接受冲突选角", () => {
-    for (const brief of [{}, { character: "none" }]) {
-      const result = resolveBuiltinCharacters(intent, { brief }, { bundleRoot });
+  it.each(["讲一讲手冲咖啡", "做一部科幻短片", "自驾去露营", "产品介绍"])("任意主题 %s 未指定人选时使用完整的李大鹏人设", theme => {
+    const result = resolveBuiltinCharacters(theme, {}, { bundleRoot });
+    expect(result.builtinIds).toEqual(["li-dapeng"]);
+    expect(result.decision.reason).toContain("registry.defaultModel");
+    expect(result.characters).toMatchObject([{
+      id: "li-dapeng", ordinal: 1, wardrobeId: "w2", identity: { gender: "male" },
+      persona: profile.persona, authorization: { status: "real-authorized", scope: expect.stringContaining("任何主题") },
+    }]);
+    expect(JSON.stringify(result.characters[0]?.authorization)).not.toContain("沂蒙山");
+    expect(appendBuiltinCharacterGuidance(theme, result)).toContain("李大鹏人设");
+    expect(applyBuiltinCharacters({ customerOriginalIntent: theme }, result).customerOriginalIntent).toBe(theme);
+  });
+
+  it.each(["英子", "4号模特", "四号模特", "young-rider-01"])("点名 %s 时仍选李英子", character => {
+    const result = resolveBuiltinCharacters(intent, { brief: { character } }, { bundleRoot });
+    expect(result.builtinIds).toEqual(["young-rider-01"]);
+    expect(appendBuiltinCharacterGuidance(intent, result)).not.toContain("李大鹏人设");
+  });
+
+  it("无人、指定其他演员或选角冲突时不以真人默认档案补位", () => {
+    for (const result of [
+      resolveBuiltinCharacters(intent, { brief: { character: "none" } }, { bundleRoot }),
+      resolveBuiltinCharacters("全片无人", {}, { bundleRoot }),
+      resolveBuiltinCharacters("只拍风景", {}, { bundleRoot }),
+    ]) {
+      expect(result.builtinIds).toEqual([]);
       expect(appendBuiltinCharacterGuidance(intent, result)).not.toContain("李大鹏人设");
       expect(appendBuiltinCharacterGuidance(intent, result)).not.toContain("[单人授权范围]");
-      expect(result.builtinIds).toEqual("character" in brief ? [] : ["young-rider-01"]);
     }
+    expect(resolveBuiltinCharacters("陈卓出镜", {}, { bundleRoot }).builtinIds).toEqual(["chen-zhuo"]);
+    expect(resolveBuiltinCharacters("使用3号模特", {}, { bundleRoot }).builtinIds).toEqual(["lin-yu-an"]);
     expect(() => resolveBuiltinCharacters("全片无人", { brief: { character: "li-dapeng" } }, { bundleRoot })).toThrow(/冲突/);
   });
 });

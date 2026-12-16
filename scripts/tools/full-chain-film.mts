@@ -2374,9 +2374,8 @@ interface CharacterEntryLike {
   wardrobes: Array<{ id: string; name: string; detail: string; scene: string }>;
 }
 /**
- * 角色库装载（2026-09-24 扩展）：除 `HR_CHARACTER_LIBRARY` 外，**同时**装载随仓分发的默认模特库
- * `bundles/ai-video/library/characters/*`（系统默认 1 号模特 = 陈卓），并读取 registry.json 的别名表——
- * 这样"未指定模特时自动用陈卓""镜头卡写'陈卓'时解析到该档案"两条规则才能在管线里生效。
+ * 同时装载内置角色库和项目档案。默认人物、现行编号与别名以 registry.json 为准，
+ * 旧项目沿用冻结的角色 ID，不从历史目录名推断编号。
  */
 function characterLibraryRoots(): string[] {
   const repoCharacters = join(REPO_ROOT, "bundles/ai-video/library/characters");
@@ -2393,21 +2392,19 @@ function loadCharacters(): Map<string, CharacterEntryLike> {
 }
 
 /** registry.json：默认模特 + 姓名别名（别名解析在选角时用） */
-function loadCharacterRegistry(): { defaultModel: string | null; aliases: Array<{ id: string; names: string[] }> } {
+function loadCharacterRegistry() {
   const file = join(REPO_ROOT, "bundles/ai-video/library/characters/registry.json");
-  if (!existsSync(file)) return { defaultModel: null, aliases: [] };
-  try {
-    const doc = JSON.parse(readFileSync(file, "utf8")) as {
-      defaultModel?: string;
-      models?: Array<{ id: string; name?: string; aliases?: string[] }>;
-    };
-    return {
-      defaultModel: doc.defaultModel ?? null,
-      aliases: (doc.models ?? []).map((m) => ({ id: m.id, names: [m.id, m.name ?? "", ...(m.aliases ?? [])].filter(Boolean) }))
-    };
-  } catch {
-    return { defaultModel: null, aliases: [] };
+  const doc = JSON.parse(readFileSync(file, "utf8")) as {
+    defaultModel: string;
+    models: Array<{ id: string; ordinal: number; name: string; aliases?: string[] }>;
+  };
+  if (!doc.defaultModel || !Array.isArray(doc.models) || !doc.models.some(model => model.id === doc.defaultModel)) {
+    throw new Error("CHARACTER_REGISTRY_INVALID: 默认人物不在内置清单中");
   }
+  return {
+    defaultModel: doc.defaultModel,
+    aliases: doc.models.map(m => ({ id: m.id, ordinal: m.ordinal, names: [m.id, m.name, ...(m.aliases ?? [])].filter(Boolean) })),
+  };
 }
 
 function loadCharacterRoot(root: string, library: Map<string, CharacterEntryLike>): void {
@@ -2440,7 +2437,7 @@ function loadCharacterRoot(root: string, library: Map<string, CharacterEntryLike
         for (const angle of active.angles) {
           /**
            * 角度文件解析统一走 `findAngleFile`（2026-09-24 修复）：
-           * 早先这里按 `${profile.name}-${angle}` 前缀硬匹配，而随仓 1 号模特的
+           * 早先这里按 `${profile.name}-${angle}` 前缀硬匹配，而历史档案的
            * `portraits/v3/` 文件名前缀是"平江路讲述人"、档案 name 是"陈卓" →
            * 8 张定妆照全部匹配不到（G5 门当场亮红才发现）。
            */
@@ -2452,18 +2449,21 @@ function loadCharacterRoot(root: string, library: Map<string, CharacterEntryLike
     /** 档案 → 一段可用于纯文生图的人物描述（与 portrait-agent 的 appearanceOf 同口径，但不含任何地点/道具/时段） */
     const a = profile.appearance ?? {};
     const i = profile.identity ?? {};
-    const wardrobe = Array.isArray(profile.wardrobe) && profile.wardrobe.length > 0 ? profile.wardrobe[0]! : {};
+    const wardrobe = profile.wardrobe?.find(item => item.id === profile.activeWardrobeId) ?? profile.wardrobe?.[0] ?? {};
+    const age = String(i.age ?? "").trim();
+    const gender = String(i.gender ?? a.gender ?? "").trim();
+    const genderText = /^(?:male|男|男性)$/i.test(gender) ? "男性" : /^(?:female|女|女性)$/i.test(gender) ? "女性" : "";
     const identityText = [
-      `一位${String(i.age ?? "").trim()}${String(a.gender ?? i.gender ?? "女性") === "female" ? "女性" : String(a.gender ?? i.gender ?? "女性")}`,
+      age || genderText ? `一位${age}${age.includes(genderText) ? "" : genderText}` : "",
       a.face ? String(a.face) : "",
       a.skin ? `肤质：${String(a.skin)}` : "",
       a.eyes ? `眼睛：${String(a.eyes)}` : "",
-      a.hair ? `${String(a.hair)}发型` : "",
+      a.hair ? `发型：${String(a.hair)}` : "",
       Array.isArray(a.features) && a.features.length > 0 ? `特征：${(a.features as unknown[]).join("；")}` : "",
       a.bodyType ? `身形：${String(a.bodyType)}` : "",
       i.height ? `身高约 ${String(i.height)}` : "",
-    ].filter(Boolean).join("，");
-    const appearanceText = `${identityText}${wardrobe.name ? `，穿着${String(wardrobe.name)}${wardrobe.detail ? `（${String(wardrobe.detail)}）` : ""}` : ""}`;
+    ].map(part => part.replace(/[。，]+$/u, "")).filter(Boolean).join("，");
+    const appearanceText = [identityText, wardrobe.name ? `穿着${String(wardrobe.name)}${wardrobe.detail ? `（${String(wardrobe.detail)}）` : ""}` : ""].filter(Boolean).join("，");
     const wardrobes = (profile.wardrobe ?? []).map((item) => ({
       id: String(item.id ?? ""),
       name: String(item.name ?? ""),
@@ -2480,20 +2480,17 @@ function loadCharacterRoot(root: string, library: Map<string, CharacterEntryLike
 const strictSourceCast = flag("--strict-source-cast");
 const sourceCast = (sourceDocument.metadata as { builtinCharacterSelection?: { mode?: unknown; characters?: Array<{ id?: unknown }> } } | undefined)
   ?.builtinCharacterSelection;
-const characters = needsNewRender && (!strictSourceCast || sourceCast?.mode !== "none")
+const characters = needsNewRender && sourceCast?.mode !== "none"
   ? loadCharacters() : new Map<string, CharacterEntryLike>();
 if (strictSourceCast && needsNewRender && (!sourceCast || !Array.isArray(sourceCast.characters)
   || sourceCast.characters.some(({ id }) => typeof id !== "string" || !characters.has(id)))) {
   throw new Error("SOURCE_CAST_LIBRARY_MISMATCH");
 }
 /**
- * 选角（2026-09-24 规则）：
- *   ① 镜头卡/项目显式指定 → 用指定的；
- *   ② 文本里出现模特姓名或别名（如"陈卓"）→ 解析到该档案；
- *   ③ 都没指定 → 回落到 registry.json 的 **defaultModel（系统默认 1 号模特 = 陈卓）**；
- *   ④ 仍然没有 → 用库里第一个（并如实记录，不静默）。
+ * 本工位只绑定一名主角。冻结 ID 优先，显式点名和原始镜头卡次之。
+ * 只有没有点名的单人镜才可选用默认人物。授权、版本和出镜范围仍须单独核验。
  */
-const characterRegistry = loadCharacterRegistry();
+const characterRegistry = characters.size ? loadCharacterRegistry() : { defaultModel: null, aliases: [] };
 /**
  * Reference anchors are mandatory for newly generated person shots. The old
  * opt-in flag was the production cause of zero portrait images in a request
@@ -2504,26 +2501,59 @@ const characterRegistry = loadCharacterRegistry();
 const portraitRefsDisabled = flag("--no-portrait-refs");
 const usePortraitRefs = !portraitRefsDisabled;
 const lead = (() => {
-  const list = [...characters.values()];
-  const explicitId = shotlist.character?.id ?? "";
-  const explicitName = shotlist.character?.name ?? "";
-  const byExplicit = list.find((c) => c.id === explicitId || (!strictSourceCast && c.name === explicitName));
-  if (byExplicit) return byExplicit;
-  if (strictSourceCast) {
-    if (sourceCast?.mode !== "none" && needsNewRender) throw new Error("SOURCE_CAST_LIBRARY_MISMATCH");
+  if (!needsNewRender) return undefined;
+  const explicitId = declaredSourceCharacterId();
+  const explicitName = shotlist.character?.name?.trim();
+  if (sourceCast?.mode === "none") {
+    if (explicitId || explicitName || sourceCast.characters?.length) throw new Error("SOURCE_CAST_LIBRARY_MISMATCH");
     return undefined;
   }
-  const aliasHit = characterRegistry.aliases.find((a) => a.names.some((n) => n && n.length > 1 && explicitName.includes(n)));
-  if (aliasHit) return list.find((c) => c.id === aliasHit.id) ?? undefined;
-  if (characterRegistry.defaultModel) {
-    const preferred = list.find((c) => c.id === characterRegistry.defaultModel);
-    if (preferred) return preferred;
+  function select(id: string | null | undefined, reason: string) {
+    const entry = id && characters.get(id);
+    if (!entry) throw new Error("SOURCE_CAST_LIBRARY_MISMATCH");
+    const ordinal = characterRegistry.aliases.find(model => model.id === entry.id)?.ordinal;
+    log(`${reason}：${entry.name}（${entry.id}${ordinal ? `，${ordinal} 号` : ""}）`);
+    return entry;
   }
-  return list[0];
+  if (strictSourceCast) {
+    if (!explicitId || !sourceCast?.characters?.some(item => item.id === explicitId)) {
+      throw new Error("SOURCE_CAST_LIBRARY_MISMATCH");
+    }
+    return select(explicitId, "沿用冻结人物");
+  }
+  const identities = [...characters.values()].map(({ id, name }) => ({ id, name,
+    aliases: characterRegistry.aliases.find(model => model.id === id)?.names ?? [] }));
+  if (explicitName) {
+    const matches = identities.filter(c => c.name === explicitName || c.id === explicitName || c.aliases.includes(explicitName));
+    if (matches.length !== 1 || (explicitId && matches[0]!.id !== explicitId)) throw new Error("SOURCE_CAST_LIBRARY_MISMATCH");
+    return select(matches[0]!.id, "按项目点名选用模特");
+  }
+  if (explicitId) return select(explicitId, "按项目 ID 选用模特");
+  const named = new Set<string>();
+  let needsPerson = false;
+  for (const shot of sourceDocument.shots!) {
+    const shotId = String(shot.shotId);
+    if (isAssetShot(shot as ShotCard) || (ONLY.length && !ONLY.includes(shotId)) || hasRenderedSource(shotId)) continue;
+    const cast = resolveShotCast(shot, identities);
+    if (cast.status === "not_applicable") continue;
+    if (cast.status === "passed") {
+      for (const actor of cast.characters) named.add(actor.id);
+    } else if (cast.unmatched.length || cast.status === "failed") {
+      // A videos-only dry run with no prompt must still report the missing inputs in G7.
+      const videoInput = STAGES.has("videos") && (!DRY_RUN || existsSync(join(PROMPT_DIR, `${shotId}.txt`)));
+      if (videoInput || ["spec", "plates", "material-gen"].some(stage => STAGES.has(stage))) {
+        throw new Error(`PORTRAIT_CAST_UNVERIFIED: ${shot.shotId}; ${cast.notes.join(";")}`);
+      }
+    } else {
+      const { subject } = normalizeShotIntent(shot);
+      if (subject.hasPerson && subject.count === 1) needsPerson = true;
+    }
+  }
+  if (named.size > 1) throw new Error("PORTRAIT_CAST_UNSUPPORTED: 单主角工位不能替换多人身份");
+  if (named.size) return select([...named][0], "按镜头卡选用模特");
+  if (needsPerson) return select(characterRegistry.defaultModel, "未显式指定模特 → 使用系统默认模特");
+  return undefined;
 })();
-if (lead && characterRegistry.defaultModel && lead.id === characterRegistry.defaultModel) {
-  log(`未显式指定模特 → 使用系统默认模特：${lead.name}（${lead.id}，1 号）`);
-}
 /**
  * A project that declares products cannot render a person shot without the
  * product anchor. This prevents "person reference present, product silently
@@ -2828,7 +2858,7 @@ function videoImage(file: string, purpose: string, extra: Partial<VideoSubmissio
   return { ...extra, url: `data:${mime};base64,${bytes.toString("base64")}`, purpose,
     artifact: { path: file, sha256: artifact.sha256, bytes: artifact.bytes, mime } };
 }
-/** Visibility is taken from the immutable original card, never from a dialogue speaker or a global lead fallback. */
+/** A project lead alone is not evidence of visibility. Inspect the immutable original shot, never the dialogue speaker. */
 function leadVisibleInShot(shot: ShotCard): boolean {
   if (!usePortraitRefs || !lead || isAssetShot(shot)) return false;
   const original = sourceDocument.shots!.find((item) => String(item.shotId) === String(shot.shotId));
@@ -2837,7 +2867,7 @@ function leadVisibleInShot(shot: ShotCard): boolean {
   const declared = Array.isArray(appearance) && appearance.map(String).includes(String(shot.shotId));
   const identities = [...characters.values()].map((candidate) => ({ ...candidate,
     aliases: characterRegistry.aliases.find((entry) => entry.id === candidate.id)?.names ?? [] }));
-  const originalSource = normalizeShotIntent(original).source;
+  const { source: originalSource, subject } = normalizeShotIntent(original);
   const fields = originalSource.fields && typeof originalSource.fields === "object" && !Array.isArray(originalSource.fields) ? originalSource.fields as Record<string, unknown> : {};
   const identityValues = ["cast", "characters", "characterId", "character", "character_ref", "characterRef"].map((key) => originalSource[key] ?? fields[key]);
   const positiveIdentity = (value: unknown): boolean => {
@@ -2855,7 +2885,12 @@ function leadVisibleInShot(shot: ShotCard): boolean {
   }
   // An explicit project appearance is affirmative casting, but cannot override a contrary original card.
   const candidate = declared && !hasIdentity && !hasOffscreenOnly ? { ...originalSource, characterId: lead.id } : originalSource;
-  const resolved = resolveShotCast(candidate, identities);
+  let resolved = resolveShotCast(candidate, identities);
+  // An unnamed single-person card can use the project lead. This never grants permission to submit an image.
+  if (!declared && !hasIdentity && subject.hasPerson && subject.count === 1 && resolved.status === "unverified"
+    && resolved.unmatched.length === 0) {
+    resolved = resolveShotCast({ ...originalSource, characterId: lead.id }, identities);
+  }
   if (resolved.status === "not_applicable") {
     if (declared) throw new Error(`PORTRAIT_VISIBILITY_CONFLICT: ${shot.shotId}; ${resolved.notes.join(";")}`);
     return false;
@@ -3082,7 +3117,7 @@ function portraitVideoInputs(shot: ShotCard): {
     },
   };
 }
-const portraitReferenceClause = "【人物参考】图1与图2为同一原创虚构成年人物的正面全身和头肩近景，二图共同锚定同一人，不得生成两个人；若有图3，图3仅作商品外观与比例依据。预生产构图稿不作为视频首帧提交。";
+const portraitReferenceClause = "【人物参考】图1与图2为同一人物的正面全身和头肩近景，二图共同锚定同一人，不得生成两个人；若有图3，图3仅作商品外观与比例依据。预生产构图稿不作为视频首帧提交。";
 function portraitReferenceClauseFor(shot: ShotCard): string {
   const plan = bulletTimeReferencePlan(shot as unknown as Record<string, unknown>, BULLET_TIME_CAPABILITIES);
   return plan.applicable && plan.valid ? bulletTimeReferenceClause(plan.angles) : portraitReferenceClause;
@@ -3242,7 +3277,7 @@ log(`项目 ${PROJECT}｜镜头 ${shots.length} 个｜目标 ${totalSeconds}s｜
 log(`需求意图：${PRODUCTION_INTENT.directives.length} 条硬约束 · 运动 ${PRODUCTION_INTENT.motion.profile} · 合同 ${PRODUCTION_INTENT.contractSha256.slice(0, 12)} · 帧率转换 ${FRAME_INTERP_MODE}`);
 log(`媒体工具：ffmpeg=${FFMPEG}｜ffprobe=${FFPROBE}`);
 log(`后期缓存：${POST_DIR}｜交付目录：${OUT_DIR}`);
-log(`角色档案：${lead ? `${lead.name}（${lead.id}）角度 ${Object.keys(lead.files).join("/")}` : "未找到（人物一致性将降级为文字描述）"}`);
+log(`角色档案：${lead ? `${lead.name}（${lead.id}）角度 ${Object.keys(lead.files).join("/")}` : "本轮未绑定本地主角"}`);
 log(`阶段：${[...STAGES].join(" → ")}｜监制：${flag("--allow-fallback-approve") ? "允许降级放行" : "fail-closed"}`);
 if (DRY_RUN) log("⚠ dry-run：只做脚本/提示词/计划，不出图不出片");
 
@@ -4378,7 +4413,6 @@ if (STAGES.has("plates")) {
    * 只适合定妆照/角色档案资产与本地渲染。要两者兼得必须先把真人授权进 Ark 私域人像库（asset://）。
    */
   const plateAnchorMode = arg("--plate-anchor-mode", "none");
-  const portraitRefs = lead ? ["closeup", "front", "threeQuarter", "side"].map((a) => lead.files[a]).filter(Boolean) as string[] : [];
   const venueRefs = shots.length > 0 && Array.isArray((shots[0] as Record<string, unknown>).venueRefs)
     ? ((shots[0] as Record<string, unknown>).venueRefs as string[]).map(abs).filter(existsSync)
     : [];
@@ -4420,7 +4454,10 @@ if (STAGES.has("plates")) {
      */
     const cachedPlateExists = existsSync(plate);
     const cachedMeta = readPlateMeta(shot.shotId);
-    const basePlatePrompt = platePrompt(shot, lead?.name ?? "主角", lead?.appearanceText ?? "");
+    const subject = normalizeShotIntent(shot).subject;
+    const actor = subject.hasPerson && subject.count === 1 && leadVisibleInShot(shot) ? lead : undefined;
+    const portraitRefs = actor ? ["closeup", "front", "threeQuarter", "side"].map(a => actor.files[a]).filter(Boolean) as string[] : [];
+    const basePlatePrompt = platePrompt(shot, actor?.name ?? "", actor?.appearanceText ?? "");
     const anchors = plateAnchorMode === "real"
       ? ([portraitRefs[0], portraitRefs[1], venueRefs[0]].filter(Boolean) as string[])
       : venueRefs.slice(0, 1);

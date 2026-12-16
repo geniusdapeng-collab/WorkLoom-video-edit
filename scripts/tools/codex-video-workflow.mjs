@@ -32,7 +32,7 @@ const USAGE = [
   "node --import tsx scripts/tools/codex-video-workflow.mjs --status --receipt <同一回执绝对路径>",
   "node --import tsx scripts/tools/codex-video-workflow.mjs --continue --receipt <同一回执绝对路径> [--cover-plan <同目录设计稿绝对路径> [--cover-title-layer <同目录透明PNG绝对路径>]]",
   "--continue --service-post --receipt <原回执> 只核对当前服务全部原片并执行本机后期。",
-  "HappyWan 须明确 brief.videoModelId=happywan、480p/24fps 及完整 productionRequirements。无人用 character=none，授权角色用角色 ID 和 constraints.portraitReuseSha256。渲染走正式服务。",
+  "HappyWan 须明确 brief.videoModelId=happywan、480p/24fps 及完整 productionRequirements。无人用 character=none，不带清单摘要。真人出镜须提供本次 constraints.portraitReuseSha256，点名时用角色 ID，未点名时可省略 character，由 Studio 核验默认角色与清单。渲染走正式服务。",
 ].join("\n");
 
 function check(condition, code) { if (!condition) throw new WorkflowError(code); }
@@ -118,13 +118,14 @@ function explicitSeconds(intent) {
 }
 
 function requireHappyWanSource(intent, brief) {
-  // Omission selects Studio's default actor. Require an explicit opt-out or pin
-  // the exact manifest. Only the service can resolve the actor and verify consent.
+  // Preserve omission so Studio can resolve the raw intent or registry default.
+  // In either case it must verify the selected actor against this exact manifest.
   const code = "HAPPYWAN_TEXT_ONLY_REQUIRED";
   const noCast = typeof brief.character === "string" && /^(?:none|无|无人|无人物|无角色)$/iu.test(brief.character.trim());
   const pin = brief.constraints?.portraitReuseSha256;
   if (noCast) check(pin === undefined, "HAPPYWAN_PORTRAIT_CONFLICT");
-  else check(validId(brief.character) && typeof pin === "string" && digestPattern.test(pin), code);
+  else check((!Object.hasOwn(brief, "character") || validId(brief.character))
+    && typeof pin === "string" && digestPattern.test(pin), code);
   check(brief.characters === undefined || Array.isArray(brief.characters) && brief.characters.length === 0, code);
   const mediaKey = /^(?:media|references?|assets?|reference(?:image|video|audio)(?:s|urls?)?|portrait(?:s|path|url)?|(?:first|last)frame(?:url|path)?)$/iu;
   const inspect = value => {

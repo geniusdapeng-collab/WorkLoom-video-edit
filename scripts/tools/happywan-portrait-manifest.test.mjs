@@ -108,6 +108,37 @@ test("CLI binds only the ten approved JPEGs from the fourteen-view v2 catalog in
   assert.deepEqual(check, { code: 0, stdout: "", stderr: "" });
 });
 
+test("an unnamed lead resolves to the same verified profile as the task's explicit portrait authorization", async t => {
+  const rawIntent = "拍一条17秒的烘焙短片，主角从烤箱里取出面包。";
+  const { run, out } = fixture(t, { rawIntent });
+  const prepared = await run();
+  assert.equal(prepared.code, 0, prepared.stderr);
+  const { constraints } = JSON.parse(prepared.stdout);
+  const brief = { videoModelId: decision.modelId, duration: 17, aspectRatio: "16:9", constraints,
+    productionRequirements: { resolution: "480p", frameRate: 24, subtitleMode: "none", nativeAudio: true,
+      openWithCover: false, titleCard: false, durationToleranceFrames: 1 } };
+  const check = await run(["--input-type=module", "--eval", `
+    import assert from "node:assert/strict";
+    import { buildStudioInput } from "./scripts/tools/codex-video-workflow.mjs";
+    import { resolveBuiltinCharacters } from "./apps/server/src/video/builtin-character-selection.ts";
+    import { loadPortraitReuseManifest } from "./apps/server/src/video/portrait-reuse-acceptance.ts";
+    const { intent, metadata } = buildStudioInput(${JSON.stringify(rawIntent)}, ${JSON.stringify(brief)});
+    assert.equal(Object.hasOwn(metadata.brief, "character"), false);
+    const selection = resolveBuiltinCharacters(intent, metadata);
+    assert.deepEqual(selection.builtinIds, ["li-dapeng"]);
+    const actor = selection.decision.characters[0];
+    assert.equal(actor.ordinal, 1);
+    const archive = loadPortraitReuseManifest(process.env.HR_PORTRAIT_REUSE_MANIFEST, metadata.brief.constraints.portraitReuseSha256);
+    assert.equal(archive.approvedSelection.rawIntent, intent);
+    const approved = archive.characters[0];
+    assert.equal(approved.id, actor.id);
+    assert.equal(approved.profile.path, actor.profilePath);
+    assert.equal(approved.profile.sha256, actor.profileSha256);
+  `], { HR_PORTRAIT_REUSE_MANIFEST: out, HR_REAL_PORTRAIT_MANIFEST_SHA256: hash(readFileSync(out)),
+    HR_REAL_PORTRAIT_TASK_ID: decision.taskId });
+  assert.deepEqual(check, { code: 0, stdout: "", stderr: "" });
+});
+
 for (const [label, changes] of [
   ["missing tenant", { tenantId: undefined }], ["blank workspace", { workspaceId: " " }],
   ["non-text task", { taskId: 1 }], ["omitted statement", { ownerStatement: undefined }],
@@ -116,6 +147,7 @@ for (const [label, changes] of [
   ["supplied files", { files: ["private.jpg"] }], ["fractional version", { version: 1.25 }],
   ["zero version", { version: 0 }], ["nonexistent version", { version: 99999 }],
   ["retired v1", { version: 1 }], ["caller-selected angles", { happyWanAngles: core }],
+  ["omitted actor in authorization", { characterId: undefined, rawIntent: "拍一条烘焙短片。" }],
   ["name instead of ID", { characterId: "李大鹏" }], ["unknown ID", { characterId: "sensitive-test-selector" }],
   ["conflicting actor", { rawIntent: "李英子出镜。" }], ["no actor", { rawIntent: "全片无人。" }],
   ["synthetic profile", { characterId: "young-rider-01", version: 2, rawIntent: "李英子出镜。" }],

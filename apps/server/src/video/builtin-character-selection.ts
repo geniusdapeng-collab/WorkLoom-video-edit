@@ -77,7 +77,7 @@ function loadCatalog(root: string): Catalog {
 }
 
 function positiveIntent(raw: string): string {
-  return splitShotAssertions(raw.replace(/不用|不采用|不选用|不选择|弃用|排除/g, "不要")).positive;
+  return splitShotAssertions(raw.replace(/不用|不使用|不采用|不选用|不选择|不需要|别用|别让|弃用|排除/g, "不要")).positive;
 }
 function chineseOrdinal(value: string): number | null {
   if (/^\d+$/.test(value)) return Number(value);
@@ -87,6 +87,38 @@ function chineseOrdinal(value: string): number | null {
 function ordinalText(value: string): number | null {
   const match = /^(?:第\s*)?([0-9]{1,3}|[一二两三四五六七八九十])\s*号(?:\s*(?:模特|演员|人物|角色))?$/.exec(value.trim());
   return match ? chineseOrdinal(match[1]!) : null;
+}
+
+/** Keep a casting veto separate from directions about an actor's performance.
+ * Removing just the rejected selector preserves replacements such as “不要甲用乙”. */
+function castingIntent(raw: string, catalog: Catalog) {
+  const excluded = new Set<string>();
+  const aliases = new Map(catalog.models.flatMap(model => model.aliases.map(alias => [key(alias), model] as const)));
+  const names = [...aliases.keys()].sort((a, b) => b.length - a.length)
+    .map(alias => alias.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  const number = String.raw`(?:第\s*)?(?:[0-9]{1,3}|[一二两三四五六七八九十])\s*号(?:\s*(?:模特|演员|人物|角色))?`;
+  const choice = `${number}|默认(?:模特|演员|人物|角色)|真人|${names.join("|")}`;
+  const selector = String.raw`["“「]?(${choice})["”」]?`;
+  const before = String.raw`(?:不要|禁止|不得|不许|不能|不想|不希望|无需|不需要|别|禁用|弃用|排除|不(?=使用|采用|选|用|让|出现))\s*(?:在(?:本片|片中|视频中|这里))?(?:再|继续)?(?:使用|采用|选用|选择|让|用|选|出现|添加)?`;
+  const english = String.raw`\b(?:do not|don't|never|avoid|without|no)\s+(?:(?:use|cast|show|using|casting)\s+)?`;
+  const replacement = String.raw`(?:选|用)\s*["“「]?(?:${choice})`;
+  const after = String.raw`(?=\s*(?:了?(?:$|[，,。.;；、！？!?\n])|出镜|出演|上镜|入镜|主讲|(?:担任|做|当)(?:主角|演员)|的(?:形象|肖像|定妆照)|改用|换成|只让|${replacement}|但|而是|也不要))`;
+  const veto = (text: string, token: string) => {
+    if (token === "真人") {
+      for (const model of catalog.models) if (model.profile.kind === "authorized-real") excluded.add(model.id);
+      return "；";
+    }
+    const ordinal = ordinalText(token);
+    const model = ordinal !== null ? catalog.models.find(item => item.ordinal === ordinal)
+      : /^默认(?:模特|演员|人物|角色)$/.test(token) ? catalog.defaultModel : aliases.get(key(token));
+    if (!model) return text;
+    excluded.add(model.id);
+    return "；";
+  };
+  const remaining = raw.normalize("NFKC")
+    .replace(new RegExp(`(?:${before}|${english})\\s*${selector}${after}`, "giu"), veto)
+    .replace(new RegExp(selector + String.raw`\s*(?:不要|禁止|不得|不能|不许|不|别)(?:出镜|出演|上镜|入镜)`, "giu"), veto);
+  return { positive: positiveIntent(remaining), excluded };
 }
 function emptySelector(value: unknown): boolean { return value === undefined || value === null || (typeof value === "string" && !value.trim()) || (plain(value) && Object.keys(value).length === 0); }
 function completeCustom(value: unknown): value is Json {
@@ -103,8 +135,9 @@ function noPerson(rawIntent: string, metadata: Json, brief: Json, hasNamedActor:
   const explicit = fields.some(item => item.hasPerson === false || item.noCharacters === true || item.includeCharacters === false
     || (plain(item.subject) && (item.subject.hasPerson === false || item.subject.count === 0 || ["none", "object", "product", "environment", "landscape", "animal"].includes(String(item.subject.kind))))
     || [item.character, item.modelCharacter].some(value => typeof value === "string" && /^(?:none|无|无人|无人物|无角色)$/i.test(value.trim())));
-  const global = /全(?:片|程)(?:都)?(?:无人|无人物|无角色|空镜)|纯(?:产品|商品|风景|空镜)|只(?:拍|要|有)(?:产品|商品|风景|空镜)|不出现(?:任何)?(?:人物|人类|角色)|(?:不要|无需|不需要)(?:任何)?(?:人物|模特|角色)(?:出镜)?|\b(?:no (?:people|person|human|characters?)|product[- ]only)\b/i.test(rawIntent);
-  if (explicit || global) return true;
+  const global = /全(?:片|程)(?:都)?(?:无人(?!机)|无人物|无角色|空镜)|纯(?:产品|商品|风景|空镜)|只(?:拍|要|有)(?:产品|商品|风景|空镜)|不出现(?:任何)?(?:人物|人类|角色)|(?:不要|无需|不需要)(?:任何)?(?:人物|模特|角色)(?:出镜)?|\b(?:no (?:people|person|human|characters?)|product[- ]only)\b/i.test(rawIntent);
+  const nobody = /(?:不要|无需|不需要|禁止|不能|不得|不许|别|不出现)(?:有|出现|让)?(?:任何)?人(?=出镜|出演|入镜|出现|[，,。；;！!？?\s]|$)/u.test(rawIntent);
+  if (explicit || global || nobody || /^(?:空镜|无人|无人物|无角色)[。.!！]*$/u.test(rawIntent.trim())) return true;
   return /无人(?!机)|无人物|无角色|空镜/.test(rawIntent)
     && !/出镜|口播|演员|模特|女主|男主|主讲/.test(positiveIntent(rawIntent)) && !hasNamedActor();
 }
@@ -129,18 +162,19 @@ export function resolveBuiltinCharacters(rawIntent: string, metadata?: Json, opt
       if (source.characters.length) rosters.push(source.characters);
     }
   }
-  const positive = positiveIntent(rawIntent);
+  const preliminary = positiveIntent(rawIntent);
   let catalogCache: Catalog | undefined;
   const catalogFor = () => catalogCache ??= loadCatalog(options.bundleRoot ?? bundlesRoot());
   const hasNamedActor = () => singles.length > 0 || rosters.length > 0
-    || /(?:使用|采用|选用|选择|用|选)\s*(?:第\s*)?[0-9一二两三四五六七八九十]+\s*号/.test(positive)
-    || catalogFor().models.some(model => mentionsBuiltin(model, positive));
+    || /(?:使用|采用|选用|选择|用|选)\s*(?:第\s*)?[0-9一二两三四五六七八九十]+\s*号/.test(preliminary)
+    || catalogFor().models.some(model => mentionsBuiltin(model, preliminary));
   const absent = noPerson(rawIntent, data, brief, hasNamedActor)
-    || (!singles.length && !rosters.length && /风景|风光|自然景观|\blandscape\b/i.test(positive) && !/出镜|口播|演员|模特|女主|男主|主讲/.test(positive) && !hasNamedActor());
+    || (!singles.length && !rosters.length && /风景|风光|自然景观|\blandscape\b/i.test(preliminary) && !/出镜|口播|演员|模特|女主|男主|主讲/.test(preliminary) && !hasNamedActor());
   if (absent && (singles.length > 0 || rosters.length > 0)) invalid("明确无人/纯产品要求与具体出镜人选冲突");
-  if (absent && /(?:[0-9一二两三四五六七八九十]+\s*号\s*(?:模特|演员|角色|人物)|出镜|出演|主讲|女主|男主)/.test(positiveIntent(rawIntent))) invalid("明确无人/纯产品要求与原文出镜人选冲突");
+  if (absent && /(?:[0-9一二两三四五六七八九十]+\s*号\s*(?:模特|演员|角色|人物)|出镜|出演|主讲|女主|男主)/.test(preliminary)) invalid("明确无人/纯产品要求与原文出镜人选冲突");
   if (absent) return { mode: "none", characters: [], builtinIds: [], decision: { schemaVersion: "workloom.video-character-selection/v1", mode: "none", reason: "原始需求明确无人，保留无人流程", registryPath: null, registrySha256: null, characters: [] } };
   const catalog = catalogFor();
+  const { positive, excluded } = castingIntent(rawIntent, catalog);
   const custom = new Map<string, Json>();
   for (const roster of rosters) for (const item of roster) if (completeCustom(item)) {
     const id = String(item.id ?? item.character_id).trim();
@@ -228,6 +262,7 @@ export function resolveBuiltinCharacters(rawIntent: string, metadata?: Json, opt
     if ([...textModels.keys()].some(id => !selected.has(id))) invalid("原始需求点名的人物与metadata选择冲突");
   } else if (textModels.size > 1) invalid("原始需求中的编号与姓名指向多个模特；请明确characters名单");
   else rows.push({ model: [...textModels.values()][0] ?? catalog.defaultModel, custom: null });
+  if (rows.some(({ model }) => model && excluded.has(model.id))) invalid("出镜人选与原文明确排除的人物冲突，请指定其他人选或明确无人");
   const characters = rows.map((row, index): Json => {
     if (!row.model) {
       const user = structuredClone(row.custom!);

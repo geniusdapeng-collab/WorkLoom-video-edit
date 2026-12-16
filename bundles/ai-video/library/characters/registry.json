@@ -1,25 +1,25 @@
 {
   "schemaVersion": "workloom.character-registry/v1",
-  "defaultModel": "young-rider-01",
+  "defaultModel": "li-dapeng",
   "rules": [
-    "未指定模特时，自动使用 defaultModel（当前为 李英子）",
+    "任何主题的短片需要人物且未指定人选时，使用 defaultModel 李大鹏（Genius）。无人项目和空镜不加人。",
     "镜头卡里出现模特姓名或其别名（如“陈卓”）时，解析到对应档案",
     "多角色项目里，指定姓名的角色按姓名解析，其余未指定角色才回落到默认模特"
   ],
   "models": [
     {
       "ordinal": 1,
-      "id": "young-rider-01",
-      "name": "李英子",
+      "id": "li-dapeng",
+      "name": "李大鹏",
       "aliases": [
-        "李英子",
-        "英子",
+        "李大鹏",
         "1号模特",
-        "一号模特"
+        "一号模特",
+        "Genius"
       ],
-      "archive": "bundles/ai-video/library/characters/model-01-young-rider",
-      "authorization": "synthetic-no-real-person",
-      "note": "1号成年原创虚构AI人物李英子（英子）；唯一保留的v2由真实Seedream八次独立纯文字请求生成，原始PNG与逐请求来源随仓保留；旧imagegen v1已按所有者要求删除；默认ID/编号不变。"
+      "archive": "bundles/ai-video/library/characters/model-04-li-dapeng",
+      "authorization": "real-authorized",
+      "note": "Edit 默认人物李大鹏（Genius）。本人授权用于任何主题的短片。仅保留本人提供的 14 张科技 CEO 风 v2 定妆照。"
     },
     {
       "ordinal": 2,
@@ -51,17 +51,17 @@
     },
     {
       "ordinal": 4,
-      "id": "li-dapeng",
-      "name": "李大鹏",
+      "id": "young-rider-01",
+      "name": "李英子",
       "aliases": [
-        "李大鹏",
+        "李英子",
+        "英子",
         "4号模特",
-        "四号模特",
-        "Genius"
+        "四号模特"
       ],
-      "archive": "bundles/ai-video/library/characters/model-04-li-dapeng",
-      "authorization": "real-authorized",
-      "note": "本人提供的科技 CEO 风定妆图，仅保留 v2 共 14 张。仅显式选用，具体用途以档案授权为准。"
+      "archive": "bundles/ai-video/library/characters/model-01-young-rider",
+      "authorization": "synthetic-no-real-person",
+      "note": "4号成年原创虚构AI人物李英子（英子），按指定选用。保留 Seedream 生成的 v2 八张定妆照及来源记录。"
     }
   ]
 }

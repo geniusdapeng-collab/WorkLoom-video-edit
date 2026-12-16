@@ -7,9 +7,9 @@ import { loadCharacterEntry, loadCharacterLibrary, resolveShotCast, resolveShotC
 
 /**
  * 随仓内置角色库的门禁（T-2026-0928-0002）：
- *   ① 1 号李英子是唯一默认；2 号陈卓、3 号林予安保留独立身份和原路径；
+ *   ① 1 号李大鹏是唯一默认；2 号陈卓、3 号林予安保留独立身份和原路径；
  *   ② 原创虚构 AI 角色档案可装载、8 角度齐备、按名字可解析；
- *   ③ 清单里每个内置模特都要有可解析档案，4 号李大鹏按本人提供的十四张定妆照核验。
+ *   ③ 清单里每个内置模特都要有可解析档案，李大鹏按本人提供的十四张定妆照核验。
  */
 const REPO_ROOT = resolve(fileURLToPath(new URL(".", import.meta.url)), "../../..");
 const CHARACTERS_ROOT = resolve(REPO_ROOT, "bundles/ai-video/library/characters");
@@ -24,10 +24,10 @@ describe("随仓内置角色库", () => {
     models: Array<{ ordinal: number; id: string; name: string; archive: string }>;
   };
 
-  it("李英子保持默认1号，陈卓、林予安、李大鹏分别为2、3、4号", () => {
-    expect(registry.defaultModel).toBe("young-rider-01");
+  it("李大鹏为默认1号，陈卓、林予安、李英子分别为2、3、4号", () => {
+    expect(registry.defaultModel).toBe("li-dapeng");
     expect(registry.models.map((model) => [model.ordinal, model.id]))
-      .toEqual([[1, "young-rider-01"], [2, "chen-zhuo"], [3, "lin-yu-an"], [4, "li-dapeng"]]);
+      .toEqual([[1, "li-dapeng"], [2, "chen-zhuo"], [3, "lin-yu-an"], [4, "young-rider-01"]]);
   });
 
   it("在册角色具有可装载档案，按各自约定核对完整角度", () => {
@@ -73,7 +73,7 @@ describe("随仓内置角色库", () => {
 
   it("显式点名李大鹏只绑定本人，空镜与未封存版本不会回退到其他人物", () => {
     const library = loadCharacterLibrary(CHARACTERS_ROOT);
-    for (const character of ["李大鹏", "li-dapeng", "4号模特", "四号模特", "Genius"]) {
+    for (const character of ["李大鹏", "li-dapeng", "1号模特", "一号模特", "Genius"]) {
       const cast = resolveShotCharacters({ shotId: "S1", character, portraitVersion: 2, wardrobeId: "w2" }, library);
       expect(cast).toMatchObject({ status: "passed", characters: [{ id: "li-dapeng", activeSet: { version: 2 } }] });
     }
@@ -102,7 +102,7 @@ describe("随仓内置角色库", () => {
     expect(loadCharacterEntry(entry.dir, { pinnedVersion: 2, wardrobeId: "w2" })?.verification.status).toBe("unverified");
   });
 
-  it("默认1号是本次新创作的虚构AI人物，按姓名绑定而不冒充真人授权", () => {
+  it("4号李英子是虚构AI人物，按姓名绑定而不冒充真人授权", () => {
     const entry = loadCharacterEntry(resolve(CHARACTERS_ROOT, "model-01-young-rider"))!;
     expect(entry.kind).toBe("generated");
     expect(entry.subjectType).toBe("synthetic-digital-human");
@@ -114,7 +114,7 @@ describe("随仓内置角色库", () => {
     expect(wrongWardrobe.verification.status).toBe("unverified");
     expect(wrongWardrobe.files).toEqual({});
     const cast = resolveShotCast({ shotId: "S1", character: "李英子" }, [entry]);
-    expect(cast.characters.map((character) => character.id)).toEqual([registry.defaultModel]);
+    expect(cast.characters.map((character) => character.id)).toEqual(["young-rider-01"]);
     expect(entry.activeSet?.version).toBe(2);
     expect(entry.activeSet?.source).toBe("pure-t2i");
     expect(entry.verification.scope).toBe("legacy-current-bytes-only");

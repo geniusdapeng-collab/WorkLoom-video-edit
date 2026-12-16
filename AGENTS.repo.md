@@ -27,17 +27,11 @@
 
 ## 一、视频工位：内置角色资产（新接手最容易踩的一条）
 
-**本仓自带默认模特「李英子」（`young-rider-01`），开箱即用——不要以为"仓库里没有人物资产"而重复建档。**
+**Edit 系统默认人物是 1 号李大鹏（Genius，`li-dapeng`）。本人已授权人设和定妆照用于任何主题的短片。**
 
-用户已经指定人物时必须显式绑定对应档案，不能依赖默认模特补位；已批准资产复用，已有属性与授权记录不重复询问。
-
-- 资产位置：`bundles/ai-video/library/characters/`（`registry.json` + `model-01-young-rider/`，8 角度定妆照随仓分发）。
-- 默认规则：镜头卡**不写** `character` / `characters` 时，待新生成镜头的出片链路自动使用 `registry.json#defaultModel`；
-  运行日志会打印 `未显式指定模特 → 使用系统默认模特：李英子（young-rider-01，1 号）`。
-- 装载方式：`scripts/tools/full-chain-film.mts` 仅待新生成需要角色时装载 `bundles/ai-video/library/characters/**`
-  （再叠加 `--library` 指向的项目自有档案），因此**无需额外参数**。
-- 真人边界：真人肖像只能走平台授权通道（火山方舟「私域真人人像库」→ `asset://<asset ID>`）；
-  **直传真人照片会被平台隐私闸拦**（`InputImageSensitiveContentDetected.PrivacyInformation`），本仓不提供绕过手段。
+- 新项目需要人物、用户未指定人选时读取 `bundles/ai-video/library/characters/registry.json#defaultModel`。先核对用户原话和结构化选角。指定了人物就按指定身份绑定，无法解析或信息冲突时停止。纯产品、纯风景和无人空镜不添人，旁白也不能单独作为出镜依据。
+- 李大鹏的十四张科技 CEO 风定妆照保存在 `model-04-li-dapeng/portraits/v2/`，对应 w2 服装。陈卓为 2 号，林予安为 3 号，李英子为 4 号。目录前缀沿用历史编号，已绑定项目保留原 ID、路径和版本。
+- 按已有授权复用档案，避免重复建档或询问。真人素材按供应商授权通道提交。方舟使用 `asset://<asset ID>`，HappyWan 参考图按[任务授权流程](docs/video-task-authorization.md)生成本次清单并核验角色、版本、出镜表、实际请求和预算。本人声音与对外发布另需授权。
 - 读到这里的动作清单：先看 `docs/character-registry.md`（规则 + 常见问题），再看
   `bundles/ai-video/library/characters/README.md`（目录内说明）；改档案/加模特后跑
   `node scripts/verify-builtin-character-assets.mjs`。

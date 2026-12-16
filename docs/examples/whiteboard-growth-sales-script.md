@@ -2,7 +2,7 @@
 
 > 用途：`scripts/tools/whiteboard-film.mts --script docs/examples/whiteboard-growth-sales-script.md`
 > 素材来源：`WorkLoom获客增长系统-销售演示.pptx`（本人提供的销售演示版）逐页提炼，未新增任何数字或承诺。
-> 出镜设定：主讲人「陈卓」（本仓 1 号模特 / 音色档案 `chen-zhuo-film`），全程手绘白板讲解。
+> 出镜设定：本示例指定主讲人陈卓（`chen-zhuo`，音色档案 `chen-zhuo-film`），全程手绘白板讲解。
 > 写作口径：**# 开头的标题行不进配音**（只是脚本结构）；正文按句切分，逐句合成、逐句量时长。
 
 # 第一幕 开场与三笔账

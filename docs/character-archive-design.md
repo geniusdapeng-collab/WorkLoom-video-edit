@@ -3,12 +3,12 @@
 > 状态：设计与实现说明（2026-09-28，T-2026-0927-0036 更新）· 适用范围：AI 视频/漫剧出镜人物（1–10 人/项目）
 > 定位：**人物档案是客户的核心资产**——一次建档、跨项目复用；生成链路自动解析、自动调用、可版本化、可审计。
 
-> **开箱即用提示**：本仓**已经内置** 1 号默认模特「李英子」（`young-rider-01`）——档案 + 8 角度定妆照随仓分发在
-> `bundles/ai-video/library/characters/`。当前档案模块要求原镜头明确角色身份；不写人物、仅有旁白或库中仅一人均不会在缺少出镜证据时自动补人。默认模特由调用方从registry明确绑定；陈卓现为2号，林予安为3号。
+> **当前默认人物为 1 号李大鹏（Genius，`li-dapeng`）**。本人授权人设用于任何主题的短片。内置库位于 `bundles/ai-video/library/characters/`。陈卓为 2 号，林予安为 3 号，李英子为 4 号。ID 和历史目录保持不变。
+> 新项目需要人物且未指定人选时，调用方从 `registry.json#defaultModel` 选定角色。原镜头的出镜身份仍须逐一绑定，空镜和只有旁白的镜头不自动补人。提交真人参考图前另按[任务授权流程](video-task-authorization.md)执行。
 > 规则、用法与常见问题见 [`character-registry.md`](character-registry.md)；目录内说明见
 > [`../bundles/ai-video/library/characters/README.md`](../bundles/ai-video/library/characters/README.md)。
 
-> 调用边界：旧 `full-chain-film.mts` 还有独立的默认选角/无版本读取逻辑，其生产入口收口由后续任务处理。本次改变的是档案、绑定、生成 Agent 及其两个 CLI，不能据此宣称全部出片入口已消费同一版本。以下附录中的旧实测是历史记录，不是本次真实模型验证结果。
+> 下文记录 2026 年 9 月的设计和当时的实验。当前项目选角以 `apps/server/src/video/builtin-character-selection.ts` 为准。逐镜参考图配额和授权方式按实际供应商执行。
 
 ## 〇、为什么需要它（现状问题）
 

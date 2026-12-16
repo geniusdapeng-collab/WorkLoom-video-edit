@@ -5,13 +5,13 @@
   "aliases": [
     "李英子",
     "英子",
-    "1号模特",
-    "一号模特"
+    "4号模特",
+    "四号模特"
   ],
-  "ordinal": 1,
+  "ordinal": 4,
   "kind": "generated",
   "subjectType": "synthetic-digital-human",
-  "modelRole": "系统默认1号原创虚构AI模特；大学在读、热爱户外与极限运动的年轻讲述人；未指定人物时按registry选用",
+  "modelRole": "系统内置4号原创虚构AI模特，大学在读、热爱户外与极限运动的年轻讲述人，按指定选用",
   "identity": {
     "gender": "female",
     "height": "约168厘米（虚构设定）",
@@ -191,12 +191,11 @@
   "provenanceFile": "provenance/v2.json",
   "tags": [
     "原创虚构AI",
-    "1号模特",
+    "4号模特",
     "鹅蛋脸",
     "黑色高马尾",
-    "长裤",
-    "默认模特"
+    "长裤"
   ],
   "createdAt": "2026-10-24T01:28:26.517Z",
-  "updatedAt": "2026-10-26T16:49:55.763610+00:00"
+  "updatedAt": "2026-12-16T15:10:29.874Z"
 }

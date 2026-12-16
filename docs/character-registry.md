@@ -1,33 +1,33 @@
-# 内置角色库与默认模特（2026-10-24）
+# 内置角色库与默认选角
 
-本仓默认1号是 **李英子（`young-rider-01`），常用称呼英子**。她是本任务从纯文字开始重新生成的原创虚构AI成年女性：约20岁、鹅蛋脸、黑色高马尾、朝气蓬勃，黑色机车夹克、白T、深色长裤与黑靴。
-
-李英子常被叫作英子，设定为工业设计专业大二学生，喜欢攀岩、滑板、机车文化和运动摄影。她好奇、爽快，有一点要强，也会面对新挑战时紧张；习惯先准备、再练习，像和朋友聊天一样分享发现。这些个性与履历都是虚构设定，完整角色基线在profile的identity/persona/biography中。
-
-唯一事实源：[`registry.json`](../bundles/ai-video/library/characters/registry.json)；目录说明：[`characters/README.md`](../bundles/ai-video/library/characters/README.md)。
+**Edit 系统默认人物是 1 号李大鹏（Genius，`li-dapeng`）。** 本人已授权人设和定妆照用于任何主题的短片。短片需要人物且没有指定人选时，系统使用 [`registry.json`](../bundles/ai-video/library/characters/registry.json) 的 `defaultModel`。档案位置见[角色库目录说明](../bundles/ai-video/library/characters/README.md)。
 
 | 编号 | 姓名 / ID | 当前用途 | 档案与版本 |
 |---|---|---|---|
-| 1 | 李英子 / `young-rider-01` | 默认原创虚构AI模特 | `model-01-young-rider/profile.json`；唯一版本`portraits/v2` |
+| 1 | 李大鹏 / `li-dapeng` | 系统默认人物，实名授权 | [档案](../bundles/ai-video/library/characters/model-04-li-dapeng/profile.json) · [十四张定妆照](../bundles/ai-video/library/characters/model-04-li-dapeng/portraits/v2) |
 | 2 | 陈卓 / `chen-zhuo` | 原旗袍人物，显式点名时使用 | 历史路径 `model-01-chen-zhuo/profile.json`；`portraits/v3` |
 | 3 | 林予安 / `lin-yu-an` | 原2号原创虚构AI，显式点名时使用 | 历史路径 `model-02-lin-yu-an/profile.json`；`portraits/v1` |
-| 4 | 李大鹏 / `li-dapeng` | 本人提供的真人定妆照，显式点名时使用 | [档案](../bundles/ai-video/library/characters/model-04-li-dapeng/profile.json) · [十四张定妆照](../bundles/ai-video/library/characters/model-04-li-dapeng/portraits/v2) |
+| 4 | 李英子 / `young-rider-01` | 原创虚构 AI，按指定选用 | [档案](../bundles/ai-video/library/characters/model-01-young-rider/profile.json) · 唯一版本 `portraits/v2` |
 
-1 至 3 号角色各有八张标准定妆照。4 号保留本人提供的十四张科技 CEO 风定妆图。当前编号以 registry 与 profile 为准，目录名保留历史编号。更换默认角色时，已有项目仍按原 ID、路径、版本绑定人物。
+1 号保留本人提供的十四张科技 CEO 风定妆图。2 至 4 号各有八张定妆照。当前编号以角色清单和档案为准，目录名保留历史编号。已有项目按原 ID、路径和版本绑定人物。
 
-## 默认与显式人物
+## 选人规则
 
-角色库消费方读取 `registry.json#defaultModel`；未显式指定出镜模特时选择李英子。原镜头明确指定人物时优先逐人绑定，姓名/别名无法唯一匹配则明确失败，不用默认人物补位；空镜、产品或环境镜头没有出镜人物证据时不带入人物。
+- “拍一部科幻短片，主角独自去看日出”没有点名，选李大鹏。角色人设随项目传入，画面和情节按主题创作。
+- “请英子来讲滑板”选李英子。可按姓名、别名、ID 或当前编号指定人物。多角色项目逐人绑定。明确指定的身份无法解析、名单矛盾或与无人要求冲突时，应停止处理，不能用默认人物补位。
+- “只拍风景”保持无人。即使项目有主角，空镜、纯产品或环境镜头也不自动加人，旁白不能单独作为出镜依据。
+
+以下是逐镜指定人物的独立示例。HappyWan 单人参考的项目 Brief 另见[任务授权流程](video-task-authorization.md)。
 
 ```jsonc
-// 显式使用新默认1号
-{ "shotId": "S01", "character": "李英子", "costume": "黑色机车夹克、白T与深色长裤" }
-// 陈卓现在是2号，身份与历史旗袍资产继续保留
+// 1 号李大鹏，绑定科技 CEO 风 v2 和对应服装
+{ "shotId": "S01", "character": "li-dapeng", "portraitVersion": 2, "wardrobeId": "w2" }
+// 2 号陈卓
 { "shotId": "S02", "character": "陈卓", "costume": "月白色苏式改良旗袍（w1）" }
-// 林予安现在是3号
+// 3 号林予安
 { "shotId": "S03", "character": "林予安" }
-// 指定李大鹏的第二版定妆照和对应服装
-{ "shotId": "S04", "character": "李大鹏", "portraitVersion": 2, "wardrobeId": "w2" }
+// 4 号李英子
+{ "shotId": "S04", "character": "李英子", "costume": "黑色机车夹克、白T与深色长裤" }
 ```
 
 ## 李大鹏人设
@@ -46,9 +46,9 @@
 
 ## 李大鹏的定妆照与用途
 
-用姓名、Genius、`li-dapeng` 或「4号模特」选人。当前仅保留科技 CEO 风 v2，与 w2 服装对应。全身照用于核对服装和身形，近照用于核对五官、发型和眼镜。左右按人物朝向画面的方向标记。可在[来源清单](../bundles/ai-video/library/characters/model-04-li-dapeng/provenance/v2.json)核对每张 JPEG 的视角、尺寸、字节数和 SHA-256。
+可用李大鹏、Genius、`li-dapeng` 或「1号模特」点名。当前仅保留科技 CEO 风 v2，与 w2 服装对应。全身照用于核对服装和身形，近照用于核对五官、发型和眼镜。左右按人物朝向画面的方向标记。可在[来源清单](../bundles/ai-video/library/characters/model-04-li-dapeng/provenance/v2.json)核对每张 JPEG 的视角、尺寸、字节数和 SHA-256。
 
-本人授权在 Edit 公开仓库中保存实名档案与这组照片，并用于《我的家乡沂蒙山》。其他用途需另获本人授权。选角时读取档案，实际提交真人素材时还要核验本次用途、平台要求和实际请求。档案没有代填供应商认证 ID，也不授予影片外发权限。
+本人授权在 Edit 公开仓库中保存实名档案与这组照片，并用于任何主题的短片。实际提交真人参考图时仍须核对本次任务的授权、版本、平台准入、逐镜请求和预算。HappyWan 每个李大鹏出镜镜头按档案顺序传十张图，空镜不传图。使用本人声音和对外发布另需授权。
 
 ## 服装版本是身份参考的一部分
 
@@ -56,7 +56,9 @@
 
 这条规则同样服务于“同一人物不同作品、不同服装”的通用场景：身份保持同一人，服装由所选 wardrobe 版本保持同色系、同分区、同标识和同结构。不能把商品包装、商品车身或其他镜头的配色自动迁移为人物服装。
 
-## 来源与核验边界
+## 李英子的虚构设定与生成来源
+
+李英子常被叫作英子，设定为 20 岁的工业设计专业大二学生，喜欢攀岩、滑板、机车文化和运动摄影。她好奇、爽快，有一点要强，面对新挑战也会紧张，习惯先准备、再练习，像和朋友聊天一样分享发现。这些个性与履历都是虚构设定，完整角色基线见[个人档案说明](../bundles/ai-video/library/characters/model-01-young-rider/README.md)。
 
 本轮实际共11次纯文字POST，最终选用8张，另3张背面候选因服装/姿态不合要求未选；未选原图与原始来源在任务私有staging原样保留，输出SHA与排除记录见v2来源，不能把选中8张说成总共只生成8次。
 
@@ -70,7 +72,7 @@
 
 1. 新增独立角色目录，写profile、定妆照不可变版本与可核对的来源记录。
 2. registry追加唯一ID、唯一编号、姓名/别名、相对档案路径；profile编号同步。
-3. 换默认时显式改 `defaultModel`，默认角色编号设为1；其它角色顺延，保持既有ID和历史路径。
+3. 换默认时显式改 `defaultModel`，将新默认人物设为唯一的 1 号，同步原默认人物的编号与别名，保持既有 ID 和历史路径。
 4. 把随包运行资产加入 `bundle.json#workloom.provides.library` 并更新相应SHA与清单摘要。稳定包另需可信Ed25519签名。新增运行期账本和审阅记录不自动入索引；已在 `provides.library` 声明的历史 `gates.jsonl` / `reviews/*.json` 仍由对应资产SHA保护，保留原字节，不按未登记运行记录处理。README不入索引。
 
 官方门禁：`node scripts/verify-builtin-character-assets.mjs`；资产测试：`pnpm vitest run packages/video-studio/src/builtin-character-library.test.ts`。角色读取/选角实现是 `packages/video-studio/src/character-archive.ts`；正式行业包装载入口是 `packages/base/bundles/assembly.ts#loadVerifiedBundleManifest`。
