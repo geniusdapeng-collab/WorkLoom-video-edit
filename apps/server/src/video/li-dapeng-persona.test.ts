@@ -32,11 +32,24 @@ describe("李大鹏人设随真实内置档案传入 Studio", () => {
     expect(text).toContain(JSON.stringify(profile.persona));
     expect(text).toContain("不得自行增加其他人物、画外应答、背景人声");
     expect(text).toContain("不得按职业、头衔或背景另配服装");
-    expect(text).toContain("原文未给台词时");
+    expect(text).toContain("不得克隆或模仿本人声音");
+    expect(text).not.toContain("不凭空添加旁白或对白");
     expect(text.split("我的体重跟模型的能力成正相关")).toHaveLength(2);
     expect(text).not.toContain(bundleRoot);
     expect(text).toContain(createHash("sha256").update(profileBytes).digest("hex"));
     expect(selection.decision.characters[0]?.profilePath).toContain(bundleRoot);
+  });
+
+  it("只给片名时为默认主角设计自然台词和空镜旁白，保留有剧情理由的留白", () => {
+    const brief = { audio: true, productionRequirements: { nativeAudio: true, subtitleMode: "none" } };
+    const selection = resolveBuiltinCharacters(intent, { brief }, { bundleRoot });
+    const text = appendBuiltinCharacterGuidance(intent, selection);
+    expect(selection.builtinIds).toEqual(["li-dapeng"]);
+    expect(text).toContain("自然对白或独白");
+    expect(text).toMatch(/空镜[^。]*旁白/);
+    expect(text).toContain("剧情留白");
+    expect(text).toContain("普通合成音色");
+    expect(text).not.toContain("环境音只采用非人声声源");
   });
 
   it("保留本人回顾、生活经验、自嘲及表演边界，原题与人物材料分开", () => {

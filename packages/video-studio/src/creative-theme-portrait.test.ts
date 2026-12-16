@@ -80,7 +80,9 @@ describe("授权真人创意提取与 G2 失败处理", () => {
     expect(prompt).toContain("单人授权");
     expect(prompt).toContain("不得均分");
     expect(prompt).toContain("30 秒");
-    expect(prompt).toContain("不得虚构台词");
+    expect(prompt).toContain("自然对白或独白");
+    expect(prompt).toContain("禁止模仿本人");
+    expect(prompt).not.toContain("无授权台词时写明无人声");
     expect(prompt).not.toContain("手背老年斑");
     expect(infer).not.toHaveBeenCalled();
     expect(result).toMatchObject({ _originalStoryText: story, tasks: [{ ...authored, theme: "归途", duration_sec: 30,

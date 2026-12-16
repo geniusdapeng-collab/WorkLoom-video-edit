@@ -1,3 +1,4 @@
+import { resolveSpeechDirection } from "./speech-direction.js";
 import { visualDirection } from "./visual-grounding.js";
 import { noCastNarrative } from "./no-cast-projection.js";
 
@@ -24,7 +25,7 @@ export function portraitNarrative(metadata: RecordValue): boolean {
     && cast[0].kind === "authorized-real" && cast[0].id === brief.character;
 }
 
-const portraitContinuity = "按选角与声音授权核对出镜人和说话人，画外音也须有对应的说话人资格。"
+const portraitContinuity = "区分画面选角与配音。画外音也须有对应的说话人资格。画外叙述不增加画面角色，不虚构真实个人的原声、采访或背书。"
   + "只在已授权范围内创作。保持同一人物造型、时空、道具、声源、动作起止和事件次数一致。"
   + "创意描述只写画面能呈现的事件及其变化。依据原题与人物特质原创，文字材料、人物资料、合同字段、示例和履历均不是剧本。不要把资料中的每个名词都当作出镜要求。"
   + "受众分析只说明动机和感受，不另编情节、道具、台词、时间点或镜头指标。风险缓解须保留已审事件及结果。";
@@ -47,7 +48,7 @@ function portraitThemeRules(metadata: RecordValue): string {
     portraitContinuity,
     "单人授权只允许本次合同中的主角。完整阅读原文、选角和档案。题材从原题与客户创作意图提炼，人物兴趣不能替代题材。",
     "description 只写原创可拍的动作、变化和结果。不复制档案、合同 JSON、需求口径、制作参数或示例。人物资料中的引语不等于指定台词。",
-    "dialogue_requirement 分清人像与声音授权。不得虚构台词、旁白、画外应答或模仿本人声音。无授权台词时写明无人声，保留环境音与同步动作声。",
+    "dialogue_requirement 写清声源、语言、说话动机与场次。" + resolveSpeechDirection(brief, text(metadata.customerOriginalIntent)).instruction,
     "special_notes 写可核验的造型、道具、动作连续性与节奏。按动作起落、信息变化与停顿安排节奏，不得均分，不预设镜数或逐镜秒数。",
     "仅输出单层 JSON 对象，theme、type、description、tone、visual_style、dialogue_requirement、special_notes 均为非空字符串。",
     Number.isFinite(duration) && duration > 0 ? "总时长按本次简报 " + duration + " 秒，duration_sec 使用该数值。" : "",
@@ -201,7 +202,7 @@ function marketingTone(value: unknown): string {
 function safeDescription(theme: string, intent: string, noPerson: boolean): string {
   if (!noPerson) return "";
   const explicitVisuals = /(?:仅使用|只用|只拍)([^，。；\n]+)/u.exec(intent)?.[1]?.trim();
-  const visuals = explicitVisuals || "抽象界面、材质细节与环境光影";
+  const visuals = explicitVisuals || "商品主体、可核实的外观细节与使用环境";
   return `全片无人物，以${visuals}呈现「${theme}」；不出现人物、人体局部或人物动作，`
     + "不把未核实的使用痛点、操作命令或实际效果写成既有事实。";
 }
@@ -287,8 +288,7 @@ export function normalizeCreativeThemeContract(
   const audience = explicitAudience(intent, brief);
   const proposedAudience = text(brief.audience);
   const narrative = route === "narrative";
-  const requirements = isRecord(brief.productionRequirements) ? brief.productionRequirements : {};
-  const spoken = requirements.speechPolicy;
+  const speech = resolveSpeechDirection(noPerson ? { ...brief, character: "none" } : brief, intent);
   const story = (s: string) => s.split(/(?<=[。！？；\n])/u)
     .filter(sentence => !/^(?:原话中|测试备注|制作备注|工作要求|复盘要求|验收备注|技术备注)/u.test(sentence.trim())).join("").trim();
   const claims = officialClaims(metadata);
@@ -332,13 +332,13 @@ export function normalizeCreativeThemeContract(
         || "本次商品";
       const anchoredTheme = claims[0]
         ? `${product}｜官方自述：${claims[0]}`
-        : `${product}｜官方仓库可核实能力`;
+        : `${product}｜本次来源可核实的商品信息`;
       if (task.theme !== anchoredTheme) {
         task.theme = anchoredTheme;
         changes.push("marketing-theme-bound-to-g1");
       }
       const visualAnchors = /(?:仅使用|只用|只拍)([^，。；\n]+)/u.exec(intent)?.[1]?.trim()
-        || "抽象界面、材质细节与环境光影";
+        || "商品主体、已核实的外观细节与真实使用场景";
       task.description = `全片无人，以${visualAnchors}呈现本次 G1 的官方自述能力；`
         + "只使用有来源归属的原文事实，不把官方自述扩展成守护、安全、性能、使用效果或收益承诺。";
       changes.push("marketing-description-bound-to-g1");
@@ -368,10 +368,9 @@ export function normalizeCreativeThemeContract(
       // A visual cast decision cannot revoke requested off-screen audio. Keep
       // the complete customer source instead of guessing positive/negative
       // voice instructions from keywords or preserving an invented speaker.
-      const dialogue = narrative && spoken === "none"
-        ? "画面无人，原片无对白、无旁白、无可辨识人声。原生声只录制场内环境和动作声。后期配乐单独按交付要求执行。"
-        : "画面内无人物对白；画外旁白、配音及声音内容严格按客户原文要求执行；客户未明确请求时不新增人声。"
-        + (intent ? `\n客户声音要求以完整原文为准：${intent}` : "");
+      const dialogue = "画面内无人物对白。" + speech.instruction
+        + (intent && !(isRecord(brief.productionRequirements) && brief.productionRequirements.speechPolicy === "none")
+          ? `\n客户声音要求以完整原文为准：${intent}` : "");
       if (task.dialogue_requirement !== dialogue) {
         task.dialogue_requirement = dialogue;
         changes.push("no-person-dialogue-contract-normalized");
@@ -412,6 +411,7 @@ export function normalizeCreativeThemeContract(
       noPerson ? "本片明确无人，不出现人物、人体局部或人物动作" : "",
       builtinWardrobeBoundary(metadata),
       portraitNarrative(metadata) ? portraitContinuity : "",
+      noPerson ? "" : speech.instruction,
       "不得新增客户原文未提供的导演、影片或作品名",
       narrative ? visualDirection : "不得把未经 G1 核验的用户痛点、操作命令、使用效果或收益承诺写成既有事实",
       claims.length ? `本次 G1 核验官方主张（以“官方仓库/官方主张”归属）：${claims.join("；")}` : "",

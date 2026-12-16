@@ -1165,13 +1165,24 @@ const modelMethods = ["reason", "reasonStructured", "reasonRaw", "chat", "genera
 const originalModelMethods = modelMethods.map(key => [key, WorkloomLLMEngine.prototype[key]]);
 const llm = new WorkloomLLMEngine({ baseUrl: "https://example.invalid", apiKey: "offline-test-only", model: "deepseek-flash", fastModel: "deepseek-flash" });
 for (const key of modelMethods) WorkloomLLMEngine.prototype[key] = noModel;
-let installedAtCreate = false;
+let installedAtCreate = false, speechBound = false;
 let fail = false;
 OriginalSystem.prototype.create = async function () {
   controlledIdentities.push(this instanceof OriginalSystem && hasSameCache());
   modelEngineIdentities.push(this.llmEngine === llm && modelMethods.every(key => this.llmEngine[key] === noModel));
   installedAtCreate = installedAtCreate || listSharedBridges().some(x => x.key === "phase3-fusion-policy-v1");
-  const output = await makePhase({}, fail ? { canAfford: () => false } : {}).execute(makeState());
+  const phase = makePhase({}, fail ? { canAfford: () => false } : {});
+  // Keep real native templates, overriding only offline model and fusion transport.
+  const offline = phase.agents.promptFusion;
+  const agent = new PromptFusionAgent({});
+  const originalSystem = agent._getSystemPrompt;
+  agent._callLLM = offline._callLLM;
+  agent.process = async function (...args) {
+    speechBound = this._getSystemPrompt().includes("角色台词") && this._getSystemPrompt !== originalSystem;
+    return offline.process(...args);
+  };
+  phase.agents.promptFusion = agent;
+  const output = await phase.execute(makeState());
   return { success: output.success, stages: { productionEngine: { ...output.result, shots: output.shots } } };
 };
 const originalCwd = process.cwd();
@@ -1199,7 +1210,7 @@ try {
 const reacquired = acquireVendorRequirementEntry(lease.identity.entryPath);
 const reacquiredSame = reacquired.exports === entry && reacquired.exports.HyperrealitySystem === OriginalSystem && hasSameCache();
 reacquired.release();
-console.log("RESULT " + JSON.stringify({ success, status, failure, installedAtCreate, restored, events,
+console.log("RESULT " + JSON.stringify({ success, status, failure, installedAtCreate, speechBound, restored, events,
  controlledIdentities, modelEngineIdentities, cacheAfterSuccess, cacheAfterFailure, originalBridges, bridgesAfterSuccess, bridgesAfterFailure,
  cacheRetained, reacquiredSame, unexpectedModelCalls, modelMethodsRestored: originalModelMethods.every(([key, original]) => WorkloomLLMEngine.prototype[key] === original),
  createRestored: OriginalSystem.prototype.create === originalCreate }));
@@ -1208,6 +1219,7 @@ console.log("RESULT " + JSON.stringify({ success, status, failure, installedAtCr
     expect(result.status).toBe("passed");
     expect(result.failure).toBe("PHASE3_BUDGET_EXHAUSTED");
     expect(result.installedAtCreate).toBe(true);
+    expect(result.speechBound).toBe(true);
     expect(result.restored).toBe(true);
     expect(result.controlledIdentities).toEqual([true, true]);
     expect(result.modelEngineIdentities).toEqual([true, true]);
