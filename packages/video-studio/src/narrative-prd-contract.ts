@@ -1,3 +1,4 @@
+import { resolveSpeechDirection } from "./speech-direction.js";
 import { visualDirection } from "./visual-grounding.js";
 import { normalizePrdProductionProfile } from "./prd-authority.js";
 
@@ -137,14 +138,10 @@ function realPortraitPlan(metadata: RecordValue, scenes: RecordValue[]) {
     "客户原文 " + JSON.stringify(typeof metadata.customerOriginalIntent === "string" ? metadata.customerOriginalIntent : ""),
     "唯一人物档案 " + JSON.stringify({ characterId, name, appearance, costume }),
     "逐场出镜要求 " + JSON.stringify(plan), rule,
-    "创意、角色表、场景、镜头、声音设计和交付要求共用唯一人物档案。画内外均不得增加其他人物，包括配角、背景人物、画外说话人和旁白。"
-      + "逐场遵守 visible。为 true 时只允许本角色出镜，为 false 时不得出现人物、身体局部或人影。",
-    "人物照片只供视觉一致性使用，不能推定声音授权。不得虚构台词、模仿本人声音或增加任何未经授权的人声。"
-      + "不得把人声归入环境声，不添加远近人声、群声或不可辨认的说话声。",
-    isRecord(brief.productionRequirements) && brief.productionRequirements.speechPolicy === "none"
-      ? "全片禁止人声，逐场 dialogue 为空字符串。"
-      : "只保留客户原文或已审场景中明确列出且有授权依据的台词。说话人必须是本次唯一角色，逐字保留原句和已审发声位置、时点及次数，不跨场重复。"
-        + "若已审内容与人物或声音授权冲突，原样指出冲突并交审核，不改换说话人、不代写、不假定已获许可。",
+    "画面只有唯一档案角色，逐场遵守 visible。为 false 时不得出现人物、身体局部或人影。画外叙述不占出镜名额。",
+    resolveSpeechDirection(brief, text(metadata.customerOriginalIntent)).instruction,
+    "人物照片只供视觉一致性使用，不能推定声音授权。不得模仿本人，不得把人声归入环境声，不添加远近群声。",
+    "逐字保留客户给定的原句、说话人、声源、发声时点与次数。原创对白应符合已审场景，不能冒充真人原话。",
     "逐场核对 dialogue、audioRequirements 和 soundDesign 中的声源与动作。无台词时 dialogue 为空字符串，保留原生环境声和同步动作声，不加人声。"
       + "后期字幕、配乐与原片分列，不能把字幕或核心信息自动改作口播。",
   ].join("\n");
@@ -197,7 +194,7 @@ export function narrativeProductionView(generator: RecordValue, metadata: unknow
     bounds && capacity ? `每镜 ${bounds.minShotSeconds}–${bounds.maxShotSeconds} 整秒，全片独立镜头可行范围 ${capacity}。按各场动作与时长预估 estimatedShots。容量只表示时长边界，勿照抄示例镜数或把景别变化逐个算作切镜。最终切点由编剧按已审约束确定。` : "",
     "audioRequirements 逐场对应本场动作。soundDesign 写清如何按动作时点核验声音起止与画面同步，保留原始声音要求。",
     portrait?.directions,
-    profile.speechPolicy === "none" ? "全程无对白、无旁白、无可辨识人声。dialogue 为空字符串。" : "",
+    portrait ? "" : resolveSpeechDirection(metadata.brief, text(metadata.customerOriginalIntent)).instruction,
     noMusic(metadata.brief.requirements) ? "无配乐，musicStyle 也写无配乐，音频参考只列环境与动作音效。" : "",
     isRecord(metadata.builtinCharacterSelection) && metadata.builtinCharacterSelection.mode === "none"
       && !list(metadata.characters).length ? "本片明确无人，characters 是空数组。" : "",
@@ -488,7 +485,7 @@ export function normalizeNarrativePrdContract(
       priority: "required",
       spec: subtitleMode
         ? `subtitleMode=${subtitleMode}`
-        : "系统默认：成片烧录中文台词字幕；关闭平台自动字幕；未请求的SRT/VTT不作为交付物",
+        : "系统默认：成片烧录与台词原文同语种的字幕；关闭平台自动字幕；未请求的SRT/VTT不作为交付物",
     });
     deliveryForSubtitle.deliverables = deliverables;
     changes.push("subtitle-delivery-policy-explicit");

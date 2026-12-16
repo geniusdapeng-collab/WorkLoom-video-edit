@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { bundlesRoot, loadVerifiedBundleManifest } from "@workloom/base/bundles";
-import { shotIntentHash, shotText, splitShotAssertions } from "@hyperreality/video-studio";
+import { resolveSpeechDirection, shotIntentHash, shotText, splitShotAssertions, type SpeechDirection } from "@hyperreality/video-studio";
 
 type Json = Record<string, unknown>;
 interface BuiltinModel { id: string; name: string; ordinal: number; aliases: string[]; archive: string; profile: Json; profilePath: string; profileSha256: string }
@@ -16,6 +16,8 @@ export interface BuiltinCharacterResolution {
   mode: "builtin" | "custom" | "mixed" | "none";
   characters: Json[];
   builtinIds: string[];
+  /** Derived from the original request before scene and platform guidance are appended. */
+  speechDirection: SpeechDirection;
   decision: {
     schemaVersion: "workloom.video-character-selection/v1";
     mode: "builtin" | "custom" | "mixed" | "none"; reason: string;
@@ -131,7 +133,10 @@ function mentionsBuiltin(model: BuiltinModel, positive: string): boolean {
   return model.aliases.some(alias => alias.length > 1 && (/[\u3400-\u9fff]/.test(alias) ? positive.includes(alias)
     : new RegExp(`(?<![A-Za-z0-9_-])${alias.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![A-Za-z0-9_-])`, "i").test(positive)));
 }
-function noPerson(rawIntent: string, metadata: Json, brief: Json, hasNamedActor: () => boolean): boolean {
+function noPerson(intent: string, metadata: Json, brief: Json, hasNamedActor: () => boolean): boolean {
+  // “全片无人声” and “no human voices” concern sound, not who appears.
+  // Mask only these phrases for the visual check. Keep the customer's input intact.
+  const rawIntent = intent.replace(/(?:人(?:物|类)?|角色|模特)的?(?:声|对白|独白|台词|旁白|口播|说话|开口|发声|出声)|\b(?:people|person|human|characters?)\s+(?:voices?|dialogue|speech|speaking|talking)\b/giu, "音频");
   const fields = [metadata, brief];
   const explicit = fields.some(item => item.hasPerson === false || item.noCharacters === true || item.includeCharacters === false
     || (plain(item.subject) && (item.subject.hasPerson === false || item.subject.count === 0 || ["none", "object", "product", "environment", "landscape", "animal"].includes(String(item.subject.kind))))
@@ -173,7 +178,8 @@ export function resolveBuiltinCharacters(rawIntent: string, metadata?: Json, opt
     || (!singles.length && !rosters.length && /风景|风光|自然景观|\blandscape\b/i.test(preliminary) && !/出镜|口播|演员|模特|女主|男主|主讲/.test(preliminary) && !hasNamedActor());
   if (absent && (singles.length > 0 || rosters.length > 0)) invalid("明确无人/纯产品要求与具体出镜人选冲突");
   if (absent && /(?:[0-9一二两三四五六七八九十]+\s*号\s*(?:模特|演员|角色|人物)|出镜|出演|主讲|女主|男主)/.test(preliminary)) invalid("明确无人/纯产品要求与原文出镜人选冲突");
-  if (absent) return { mode: "none", characters: [], builtinIds: [], decision: { schemaVersion: "workloom.video-character-selection/v1", mode: "none", reason: "原始需求明确无人，保留无人流程", registryPath: null, registrySha256: null, characters: [] } };
+  const speechDirection = resolveSpeechDirection(absent ? { ...brief, character: "none" } : brief, rawIntent);
+  if (absent) return { mode: "none", characters: [], builtinIds: [], speechDirection, decision: { schemaVersion: "workloom.video-character-selection/v1", mode: "none", reason: "原始需求明确无人，保留无人流程", registryPath: null, registrySha256: null, characters: [] } };
   const catalog = catalogFor();
   const { positive, excluded } = castingIntent(rawIntent, catalog);
   const custom = new Map<string, Json>();
@@ -283,7 +289,7 @@ export function resolveBuiltinCharacters(rawIntent: string, metadata?: Json, opt
   });
   const builtinIds = rows.flatMap(row => row.model ? [row.model.id] : []);
   const mode = builtinIds.length === rows.length ? "builtin" : builtinIds.length ? "mixed" : "custom";
-  return { mode, characters, builtinIds, decision: { schemaVersion: "workloom.video-character-selection/v1", mode,
+  return { mode, characters, builtinIds, speechDirection, decision: { schemaVersion: "workloom.video-character-selection/v1", mode,
     reason: singles.length || rosters.length || textModels.size ? "按客户明确ID、姓名、编号或完整自定义档案选角" : "未指定人选，读取受控registry.defaultModel",
     registryPath: catalog.registryPath, registrySha256: catalog.registrySha256,
     characters: rows.map((row, index) => ({ id: String(characters[index]!.id), name: String(characters[index]!.name), ordinal: row.model?.ordinal ?? null,
@@ -298,13 +304,15 @@ export function applyBuiltinCharacters(metadata: Json | undefined, resolution: B
 
 /** Keep archive paths in local metadata while carrying the same identities and digests into the prompt. */
 export function appendBuiltinCharacterGuidance(intent: string, resolution: BuiltinCharacterResolution): string {
-  if (resolution.mode === "none") return `${intent}\n[出镜角色合同] 本片明确无人；不新增、猜测或替换任何出镜人物。`;
+  const speech = "\n[声音设计] " + resolution.speechDirection.instruction;
+  if (resolution.mode === "none") return `${intent}\n[出镜角色合同] 本片明确无人；不新增、猜测或替换任何出镜人物。` + speech;
   const singleRealActor = resolution.mode === "builtin" && resolution.characters.length === 1
     && resolution.characters[0]?.kind === "authorized-real";
   const boundary = singleRealActor
     ? "\n[单人授权范围] 创意、需求、分镜和声音设计只使用这位已授权角色。不得自行增加其他人物、画外应答、背景人声或依赖他人的动作。"
       + "造型以 activeWardrobeId 对应的服装与 appearance 为准。不得按职业、头衔或背景另配服装。全程核对衣物材质、袖口、鞋裤与配饰的连续性。"
-      + "人物简介中的亲友和经历仅用于理解性格，不是本片演员或情节。原文未给台词时，不凭空添加旁白或对白。环境音只采用非人声声源。"
+      + "人物简介中的亲友和经历仅用于理解性格。不得克隆或模仿本人声音。"
+      + (resolution.speechDirection.narration ? "空镜旁白沿用同一角色，不另设讲述人。" : "")
       + "如客户明确要求超出授权范围的角色或声音，应报告冲突并暂停。"
     : "";
   // The generated description repeats the built-in profile. A custom actor may
@@ -319,5 +327,5 @@ export function appendBuiltinCharacterGuidance(intent: string, resolution: Built
   return `${intent}\n[出镜角色合同 ${resolution.decision.schemaVersion}] ${prompt}`
     + "\n剧本、角色系统、镜头卡、对白说话人及定妆照任务必须保持上述唯一人物ID和姓名，不能改为示例人物或凭旧提示猜测人脸。"
     + "人物的identity/persona/biography/speakingStyle/behavioralRules用于角色语气、偏好和行为表达；虚构人物设定不得当成真人履历、品牌实测、产品性能证据或赛事成绩，营销事实只取本次通过审核的商品事实包。"
-    + boundary;
+    + boundary + speech;
 }

@@ -109,6 +109,38 @@ describe("video服务实际消费受控默认角色", () => {
     expect(resolve("不要英子，全片无人").mode).toBe("none");
     expect(resolve("英子出镜，不要有任何人声，不要用1号机位").builtinIds).toEqual(["young-rider-01"]);
   });
+  it.each(["全程无人声", "不要人物说话", "No human voices"])("声音要求「%s」不排除出镜人物", restriction => {
+    expect(resolve(`陈卓出镜，${restriction}`).builtinIds).toEqual(["chen-zhuo"]);
+    expect(resolve(`拍一部短片，${restriction}`).builtinIds).toEqual(["young-rider-01"]);
+  });
+  it.each([
+    { intent: "陈卓出镜，全程无人声", brief: {} },
+    { intent: "拍一部短片", brief: { productionRequirements: { speechPolicy: "none" } } },
+    { intent: "只拍风景", brief: { audio: false } },
+  ])("原文或简报明确禁声时不鼓励写台词 $intent", ({ intent, brief }) => {
+    const text = appendBuiltinCharacterGuidance(intent, resolve(intent, { brief }));
+    expect(text).toContain("全片不添加可辨识人声");
+    expect(text).not.toMatch(/自然对白或独白|设计简短画外旁白|尽可能有台词/);
+  });
+  it("只拍风景也能指定英文旁白，不加演员或对白", () => {
+    const intent = "只拍风景，使用英文旁白";
+    const selected = resolve(intent);
+    const text = appendBuiltinCharacterGuidance(intent, selected);
+    expect(selected.mode).toBe("none");
+    expect(text).toContain("英文原句");
+    expect(text).toContain("画外旁白");
+    expect(text).not.toContain("自然对白或独白");
+  });
+  it("只按客户原话与简报确定台词，不将后附的制作说明误作客户声音要求", () => {
+    const intent = "拍一部短片，不加旁白";
+    const selected = resolve(intent, { brief: { language: "en" } });
+    const text = appendBuiltinCharacterGuidance(intent + "\n全程无人声", selected);
+    expect(text).toContain("英文原句");
+    expect(text).toContain("自然对白或独白");
+    expect(text).not.toContain("设计简短画外旁白");
+    expect(text).not.toContain("全片不添加可辨识人声");
+    expect(applyBuiltinCharacters({}, selected).builtinCharacterSelection).not.toHaveProperty("speechDirection");
+  });
   it.each(["陈卓在山顶看风景", "陈卓走过山间，穿插风景空镜", "用2号拍一条风景短片"])("明确人名或编号在%s中不被风景启发式覆盖", intent => {
     expect(resolve(intent).builtinIds).toEqual(["chen-zhuo"]);
   });

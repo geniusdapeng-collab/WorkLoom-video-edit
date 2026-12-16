@@ -44,6 +44,8 @@ import { bindSilentScreenplayPrompt, bindSilentScreenplaySystemPrompt, hasExplic
   negatedNarrationScanView, SilentScreenplayError } from "./silent-screenplay.js";
 import { bindSilentNarrativeFusion } from "./silent-fusion.js";
 import { runSilentAudioPhase } from "./silent-audio-design.js";
+import type { SpeechDirection } from "./speech-direction.js";
+import { isNoSpeechDeclaration } from "./dialogue-contract.js";
 import { assertNoSpokenPromptPackage, FROZEN_NO_SPEECH_AUDIO_DISCIPLINE } from "./frozen-speech-policy.js";
 import type { FrozenSegmentContract } from "./requirement-contract.js";
 import { REQUIRED_ANGLES, type PortraitIndex, type PortraitIndexEntry } from "./portrait-runtime.js";
@@ -1258,7 +1260,8 @@ export function installVendorAudioDisciplineBridge(options: {
       fields: Record<string, unknown>,
       ratio: string
     ) {
-      const frozenNoSpeech = durationProjectionOptions({}).speechPolicy === "none";
+      const policy = durationProjectionOptions({});
+      const frozenNoSpeech = policy.speechPolicy === "none";
       const clause = frozenNoSpeech ? FROZEN_NO_SPEECH_AUDIO_DISCIPLINE : options.clause;
       const musicPattern = frozenNoSpeech
         ? /音乐|配乐|旋律|歌曲|\b(?:music|bgm|soundtrack)\b/i
@@ -1290,7 +1293,12 @@ export function installVendorAudioDisciplineBridge(options: {
       }
       const prompt = original.call(this, shot, fields, ratio);
       if (typeof prompt !== "string") return prompt;
-      let out = prompt;
+      // The native assembler adds a new Chinese-only rule even on a second
+      // assembly after refinement. Only its first standard heading is ours.
+      const direction = spokenDirection(policy);
+      let out = direction ? replaceSpeechRule(prompt,
+        /^01\.(?:【强制中文输出】)?【语言约束】全部字段必须使用中文输出[,，]禁止出现英文单词、英文短语、英文描述。/gu,
+        "01.【语言约束】" + dialogueLanguageRule(direction)) : prompt;
       if (!out.includes("【音频纪律】")) out += ` | ${clause}`;
       if (!/no background music/i.test(out)) out += ` | ${options.negativeTerms}`;
       patchedCount += 1;
@@ -1579,6 +1587,7 @@ export interface DurationProjectionBridgeOptions {
   maxShotSeconds?: number;
   frozenSegments?: FrozenSegmentContract;
   speechPolicy?: "none";
+  speechDirection?: SpeechDirection;
   narrative?: boolean;
 }
 
@@ -1590,6 +1599,7 @@ export async function withVendorDurationProjectionScope<T>(
   operation: () => T | Promise<T>,
 ): Promise<T> {
   const scope = { options: Object.freeze({ ...options,
+    ...(options.speechDirection ? { speechDirection: Object.freeze({ ...options.speechDirection }) } : {}),
     ...(options.frozenSegments ? { frozenSegments: structuredClone(options.frozenSegments) } : {}) }), active: true };
   return durationProjectionScopes.run(scope, async () => {
     try { return await operation(); }
@@ -1608,6 +1618,59 @@ function durationProjectionOptions(fallback: DurationProjectionBridgeOptions): D
     return { ...current, speechPolicy: "none", narrative: true };
   }
   return current;
+}
+
+function spokenDirection(policy: DurationProjectionBridgeOptions): SpeechDirection | undefined {
+  if (policy.speechPolicy === "none" || policy.speechDirection?.mode === "silent") return;
+  return policy.speechDirection;
+}
+
+/** Match only one pinned instruction. Never replace an occurrence inside
+ * source material, a quoted line, or the model's answer. */
+function replaceSpeechRule(prompt: string, pattern: RegExp, replacement: string): string {
+  if ([...prompt.matchAll(pattern)].length !== 1) throw new Error("SPEECH_TEMPLATE_CHANGED: 声音指令边界已变化");
+  return prompt.replace(pattern, () => replacement);
+}
+
+function dialogueLanguageRule(direction: SpeechDirection): string {
+  const language = direction.language ? "指定语言（" + direction.language + "）" : "原语种";
+  return "镜头说明用中文，已审台词按" + language + "逐字发声，不翻译、不改词。技术词和已审专名保留原文。";
+}
+
+function screenplaySpeech(prompt: string, direction: SpeechDirection, metadata: Record<string, unknown>): string {
+  const boundary = prompt.lastIndexOf("\n## 系统约束（不可违反）\n");
+  const end = prompt.indexOf("\n## 剧本结构模板\n", boundary);
+  if (boundary < 0 || end < boundary) throw new Error("SPEECH_TEMPLATE_CHANGED: 原生剧本约束缺失");
+  let rules = replaceSpeechRule(prompt.slice(boundary, end), /^2\. 每个场景必须有台词[^\n]*$/gmu,
+    "2. " + direction.instruction + " 服从本场已审台词、情绪停顿和留白。无人空镜不得增添说话人物或口型。"
+    + '无台词场景使用 dialogue: {"has_dialogue":false,"lines":[],"blocks":[]}。');
+  if (!direction.dialogue) {
+    rules = replaceSpeechRule(rules, /角色对话的 type 用 monologue\/dialogue\/reaction/gu,
+      "只使用画外旁白，不安排角色开口");
+  }
+  const suffix = replaceSpeechRule(prompt.slice(end),
+    /^4\. 每个场景的台词必须包含在场景中（不能旁白）$/gmu,
+    "4. 本镜实际台词只写在 dialogue 中，lines 与 blocks 逐字对应。" + (direction.narration ? "旁白不占用出镜人物身份。" : ""));
+  let result = prompt.slice(0, boundary) + rules + suffix;
+  result = replaceSpeechRule(result, /^□ 每句台词是否都能用动作演出来而不是说出来？(?=\n□ climax 场景时长)/gmu,
+    "□ 台词是否推进情节或补足画面信息，并为动作、反应与情绪留出停顿？");
+  const prd = metadata._prd;
+  const plan = isPlainObject(prd) ? prd.scenePlan : undefined;
+  if (isPlainObject(plan) && Array.isArray(plan.scenes)) {
+    const lines = plan.scenes.flatMap(scene => isPlainObject(scene) && typeof scene.dialogue === "string"
+      ? [{ sceneId: scene.sceneId, dialogue: scene.dialogue }] : []);
+    if (lines.length) result += "\n本次 PRD 的分场台词如下。原句按场次逐字保留，拆镜不重复。空值保留本场留白。\n"
+      + JSON.stringify(lines);
+  }
+  return result;
+}
+
+function screenplaySystemSpeech(prompt: string, direction: SpeechDirection, frozen: boolean): string {
+  const result = replaceSpeechRule(prompt,
+    /^2\. 台词极简主义：[^\n]*\n3\. 每句台词必须挂在物理动作上[^\n]*$/gmu,
+    "2. " + direction.instruction + "\n3. 每句台词用具体的画面或动作作触发点，简洁口语化，每句不超过30字。保持已审原句、说话人和发声位置，保留剧情留白。");
+  return frozen ? replaceSpeechRule(result, /^4\. 场景时长按情感权重分配：[^\n]*$/gmu,
+    "4. 场景时长和顺序严格遵守用户冻结的分段区间，台词与停顿在各自区间内完成。") : result;
 }
 
 /** Shared compatibility bridges must not retain the first project's logger. */
@@ -1878,14 +1941,26 @@ export function installVendorDurationProjectionBridge(options: DurationProjectio
       const policy = durationProjectionOptions(options);
       const terminal = generation.getStore()?.terminalError;
       if (terminal) throw terminal;
+      const direction = spokenDirection(policy);
+      const intent = args[0];
+      const metadata = direction && isPlainObject(intent) && isPlainObject(intent.metadata) ? intent.metadata : undefined;
+      if (direction?.language && metadata && isPlainObject(intent)) {
+        // Project the language into the vendor input instead of searching the
+        // prompt, which also carries the customer's unescaped original story.
+        args[0] = { ...intent, metadata: { ...metadata, language: direction.language } };
+      }
       let prompt = Reflect.apply(build, this, args);
       if (policy.speechPolicy === "none") prompt = bindSilentScreenplayPrompt(prompt, Boolean(policy.frozenSegments));
+      else if (direction && metadata) prompt = screenplaySpeech(prompt, direction, metadata);
       if (policy.frozenSegments) return bindFrozenScreenplayPrompt(prompt, policy.frozenSegments);
       return policy.narrativeTiming?.prompt(prompt, policy.minShotSeconds ?? 4, policy.maxShotSeconds ?? 30) ?? prompt;
     };
     prototype._resolveVoiceoverPolicy = function patchedVoiceoverPolicy(this: unknown, ...args: unknown[]): Recordish {
       const native = Reflect.apply(resolveVoiceover, this, args);
-      return durationProjectionOptions(options).speechPolicy === "none" ? { ...native, allowed: false } : native;
+      const policy = durationProjectionOptions(options);
+      if (policy.speechPolicy === "none") return { ...native, allowed: false };
+      const direction = spokenDirection(policy);
+      return direction ? { ...native, allowed: direction.narration } : native;
     };
     prototype._callLLM = function patchedScriptCall(
       this: { llmEngine?: { generate: (prompt: string, request: Recordish) => unknown } },
@@ -1893,13 +1968,16 @@ export function installVendorDurationProjectionBridge(options: DurationProjectio
     ): unknown {
       const policy = durationProjectionOptions(options);
       const engine = this.llmEngine;
-      if (policy.speechPolicy !== "none" || !engine) return Reflect.apply(call, this, args);
+      const direction = spokenDirection(policy);
+      if ((policy.speechPolicy !== "none" && !direction) || !engine) return Reflect.apply(call, this, args);
       // The native method sets a second set of rules in the system role. Use
       // an invocation-local receiver so concurrent calls share no mutable state.
       const receiver = Object.create(this, { llmEngine: { value: {
         generate(prompt: string, request: Recordish) {
           if (typeof request.systemPrompt !== "string") throw new SilentScreenplayError("原生编剧系统提示缺失");
-          const systemPrompt = bindSilentScreenplaySystemPrompt(request.systemPrompt, Boolean(policy.frozenSegments));
+          const systemPrompt = direction
+            ? screenplaySystemSpeech(request.systemPrompt, direction, Boolean(policy.frozenSegments))
+            : bindSilentScreenplaySystemPrompt(request.systemPrompt, Boolean(policy.frozenSegments));
           return engine.generate(prompt, { ...request, systemPrompt });
         },
       } } });
@@ -1943,7 +2021,9 @@ export function installVendorDurationProjectionBridge(options: DurationProjectio
     const checkForbidden = prototype?._checkForbiddenElements;
     if (!prototype || typeof voiceoverAllowed !== "function" || typeof checkDialogue !== "function") return;
     prototype._isVoiceoverAllowed = function patchedVoiceoverAllowed(this: unknown, ...args: unknown[]): boolean {
-      return durationProjectionOptions(options).speechPolicy === "none" ? false : Reflect.apply(voiceoverAllowed, this, args);
+      const policy = durationProjectionOptions(options);
+      if (policy.speechPolicy === "none") return false;
+      return spokenDirection(policy)?.narration ?? Reflect.apply(voiceoverAllowed, this, args);
     };
     prototype._checkDialogue = function patchedCheckDialogue(this: unknown, blueprint: unknown): Recordish[] {
       const native = Reflect.apply(checkDialogue, this, [blueprint]) as Recordish[];
@@ -2296,6 +2376,97 @@ function scopedFusionAgent(agent: FusionAgent, remaining: () => number, deadline
   return scoped;
 }
 
+// Do not resume prior spoken checkpoints whose native audio repair could
+// mistake a no-dialogue declaration for an actual line.
+function speechFusionHash(speech: SpeechDirection): string {
+  return cinematicSkillHash({ version: 2, speech });
+}
+
+/** Only the writer may design lines. Fusion, missing-field completion and
+ * refinement receive the actual lines, never a request to invent more. */
+function bindSpokenFusion(scoped: FusionAgent, direction: SpeechDirection, portrait: boolean) {
+  const language = dialogueLanguageRule(direction);
+  const placement = !direction.narration ? "只保留本镜已审角色台词，禁止旁白和画外音。"
+    : !direction.dialogue ? "只保留本镜已审画外旁白，角色不开口。"
+    : "区分已审的画外旁白与角色台词，不改变说话人或发声位置。";
+  const dialogue = placement + '没有台词时填"无台词"，保留停顿，不添词、不补句、不跨镜重复。';
+  const audio = "保留本镜实际环境声与动作声，仅在已有台词处安排人声。空镜不得为发声添加人物、口型或动作。";
+  const requireMethod = (target: FusionRecord, name: string) => {
+    const method = target[name];
+    if (typeof method !== "function") throw new Error("SPEECH_TEMPLATE_CHANGED: 缺少原生方法 " + name);
+    return (...args: unknown[]): string => {
+      const value = Reflect.apply(method, target, args);
+      if (typeof value !== "string") throw new Error("SPEECH_TEMPLATE_CHANGED: 原生提示词不是文本");
+      return value;
+    };
+  };
+  if (!portrait) {
+    // Portrait timing already scopes this check. On ordinary films keep
+    // silent intervals intact without suppressing checks on adjacent speech.
+    const native = fusionRecord(scoped.consistencyChecker, "台词与音频检查器");
+    const check = native._checkDialogueAudio;
+    if (typeof check !== "function") throw new Error("SPEECH_TEMPLATE_CHANGED: 缺少原生方法 _checkDialogueAudio");
+    const checker = Object.create(native) as FusionRecord;
+    checker._checkDialogueAudio = (input: unknown, ...args: unknown[]) => {
+      const fields = fusionRecord(input, "台词与音频字段");
+      const view = isNoSpeechDeclaration(fields.dialogue) ? { ...fields, dialogue: "" } : fields;
+      return Reflect.apply(check, checker, [view, ...args]);
+    };
+    scoped.consistencyChecker = checker;
+  }
+  const system = requireMethod(scoped, "_getSystemPrompt");
+  const batch = requireMethod(scoped, "_buildBatchPrompt");
+  const fill = requireMethod(scoped, "_buildFillPrompt");
+  scoped._getSystemPrompt = (...args: unknown[]) => {
+    let text = replaceSpeechRule(system(...args), /^15\. dialogue: [^\n]*$/gmu, "15. dialogue: " + dialogue + language);
+    if (!portrait) {
+      text = replaceSpeechRule(text, /^20\. audio: 音频\(环境音\+音乐风格\+BPM\)$/gmu, "20. audio: " + audio);
+      text = replaceSpeechRule(text, /^- 台词必须是角色直接对话,不要画外音\/旁白$/gmu, "- " + placement);
+    }
+    return text;
+  };
+  // A portrait binding appends reviewed scene material after the native footer.
+  // Keep both source regions intact, including literal examples of our rules.
+  scoped._buildBatchPrompt = (...args: unknown[]) => {
+    const text = batch(...args);
+    const end = text.lastIndexOf('\n输出:{"shots":[{"shotId":"SC01","fields":{...}}]}');
+    const start = text.lastIndexOf("\n【字段最低字符数 - 硬性要求", end);
+    if (start < 0 || end <= start) throw new Error("SPEECH_TEMPLATE_CHANGED: 融合模板缺少边界");
+    let rules = replaceSpeechRule(text.slice(start, end), /^ 1\. 每个字段只写中文正文[^\n]*$/gmu,
+      " 1. " + language + " 不加多余标签。");
+    rules = replaceSpeechRule(rules, /^1\. 【语言约束 - 强制】所有字段内容必须使用中文输出[^\n]*$/gmu,
+      "1. 【语言约束】" + language);
+    rules = replaceSpeechRule(rules, /^5\. dialogue 字段[^\n]*$/gmu, "5. dialogue 字段独立。" + dialogue);
+    if (!portrait) {
+      rules = replaceSpeechRule(rules, /^ 其余字段 ≥ 30 字符$/gmu, " dialogue 不计入字符下限，其余字段 ≥ 30 字符");
+      rules = replaceSpeechRule(rules, /^3\. 【台词】字段必须独立,角色直接对镜头说话[^\n]*$/gmu, "3. 【音频】" + audio);
+    }
+    return text.slice(0, start) + rules + text.slice(end);
+  };
+  scoped._buildFillPrompt = (...args: unknown[]) => {
+    const text = fill(...args);
+    const start = text.lastIndexOf("\n## 本次只补齐以下字段");
+    const end = text.indexOf("\n只输出 JSON,不要解释。", start);
+    if (!Array.isArray(args[1]) || start < 0 || end <= start) throw new Error("SPEECH_TEMPLATE_CHANGED: 补齐模板缺少边界");
+    let rules = text.slice(start, end);
+    if (args[1].includes("dialogue")) rules = replaceSpeechRule(rules, /^- dialogue:string,[^\n]*$/gmu, "- dialogue:string," + dialogue);
+    if (args[1].includes("audio")) rules = replaceSpeechRule(rules, /^- audio:string,[^\n]*$/gmu, "- audio:string,≥100字符," + audio);
+    return text.slice(0, start) + rules + language + "\n" + text.slice(end);
+  };
+  const semantic = fusionRecord(scoped._semanticPass, "语义精炼器");
+  const local = Object.create(semantic) as FusionRecord;
+  const refine = requireMethod(local, "_buildPrompt");
+  local._buildPrompt = (...args: unknown[]) => {
+    const text = refine(...args);
+    const end = text.indexOf("\n【待精炼提示词】\n");
+    if (end < 0) throw new Error("SPEECH_TEMPLATE_CHANGED: 精炼模板缺少边界");
+    let header = replaceSpeechRule(text.slice(0, end), /^- 全部中文（[^\n]*$/gmu, "- " + language + placement);
+    header = replaceSpeechRule(header, /^3\. 误伤修复：[^\n]*$/gmu, "3. 只修复非台词描述的排版误伤，台词与时间戳不得补写、改动或删减。");
+    return header + text.slice(end);
+  };
+  scoped._semanticPass = local;
+}
+
 /** Both new productions and pre-G6 revisions of legacy archives must use
  * the same checked source, routing rules and quarantine list. */
 export function verifiedCinematicRegistry(): {router: CinematicSkillRouter; registryHash: string} {
@@ -2431,6 +2602,11 @@ export function installVendorPhase3FusionBridge(options: { log?: (line: string) 
         if (policy.narrativeTiming instanceof NarrativePortraitTiming) {
           evidence.portraitFusion = policy.narrativeTiming.bindFusion(scoped, metadata);
         }
+        const speech = spokenDirection(policy);
+        if (speech) {
+          bindSpokenFusion(scoped, speech, Boolean(evidence.portraitFusion));
+          evidence.speechDirectionHash = speechFusionHash(speech);
+        }
         if (this.healthMonitor) {
           this.healthMonitor.setLongTaskMode("ProductionEngine", true, remaining());
           healthEnabled = true;
@@ -2451,6 +2627,7 @@ export function installVendorPhase3FusionBridge(options: { log?: (line: string) 
         requireBudget();
         const blueprintHash = cinematicSkillHash({ policy: PHASE3_FUSION_POLICY_VERSION, blueprint, registryHash, shots,
           ...(silentNarrative ? { speechPolicy: "none" } : {}),
+          ...(speech ? { speechDirectionHash: evidence.speechDirectionHash } : {}),
           ...(evidence.portraitFusion ? { portraitFusion: evidence.portraitFusion } : {}),
           ...(evidence.actorRefinement ? { noCastFusion: "v3" } : {}) });
         const pfResult = await scoped.process(this.cloneShots(shots), blueprint, { checkpointManager: this.checkpointManager, blueprintHash });
@@ -2527,6 +2704,7 @@ export function installVendorPhase3FusionBridge(options: { log?: (line: string) 
           qcRows.push({ shotId: id, ...qc });
           return { ...authored, _skillQC: qc, _workloomFusion: {
             schemaVersion: PHASE3_FUSION_POLICY_VERSION, status: "passed", sourceHash: p.sourceHash,
+            ...(speech ? { speechDirectionHash: evidence.speechDirectionHash } : {}),
             contextHash: p.contextHash, directiveHash: p.directiveHash, promptHash: cinematicSkillHash(authored.prompt),
             blueprintHash: evidence.blueprintHash, textHandoff: p.status,
             registryHash, semanticSkillExecution: "unverified",
@@ -2582,10 +2760,13 @@ export function installVendorPhase3FusionBridge(options: { log?: (line: string) 
       if (!phase) {
         const shots = Array.isArray(result.shots) ? result.shots as FusionRecord[] : [];
         const blueprintHash = cinematicSkillHash(blueprint);
+        const speech = spokenDirection(durationProjectionOptions({}));
+        const expectedSpeech = speech ? speechFusionHash(speech) : undefined;
         const verifiedResume = result.resumed === true && shots.length > 0 && shots.every((shot) => {
           const stamp = shot._workloomFusion as FusionRecord | undefined;
           return stamp?.schemaVersion === PHASE3_FUSION_POLICY_VERSION && stamp.status === "passed"
-            && stamp.blueprintHash === blueprintHash && stamp.registryHash === registryHash;
+            && stamp.blueprintHash === blueprintHash && stamp.registryHash === registryHash
+            && stamp.speechDirectionHash === expectedSpeech;
         });
         if (!verifiedResume) {
           throw new CinematicSkillError("PHASE3_FUSION_UNVERIFIED", "生产结果缺本版本融合凭据；旧断点或规则模式需重新融合", "unverified");

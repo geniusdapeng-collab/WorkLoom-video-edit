@@ -102,7 +102,7 @@ describe("creative theme host contract", () => {
     expect(task.protagonist).toBeNull();
     expect(task.dialogue_requirement).toContain(intent);
     expect(task.dialogue_requirement).not.toMatch(/无口播|无拟人旁白|禁止旁白/);
-    expect(task.dialogue_requirement).toContain("客户未明确请求时不新增人声");
+    expect(task.dialogue_requirement).toContain("本片必须有");
     if (kind === "marketing") expect(task.special_notes).toContain("未经 G1 核验");
   });
 
@@ -115,7 +115,7 @@ describe("creative theme host contract", () => {
     const task = (normalized.result.tasks as Array<Record<string, unknown>>)[0]!;
     expect(task.dialogue_requirement).toContain(intent);
     expect(task.dialogue_requirement).not.toContain("开发者口播");
-    expect(task.dialogue_requirement).toContain("客户未明确请求时不新增人声");
+    expect(task.dialogue_requirement).toContain("全片不添加可辨识人声");
   });
 });
 

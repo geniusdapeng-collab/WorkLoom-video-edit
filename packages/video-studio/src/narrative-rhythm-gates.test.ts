@@ -16,8 +16,9 @@ vi.mock("./vendor-requirement-entry.js", () => {
 
     async create(stage: string) {
       const durations = stage === "G6" ? [6, 6, 6, 6, 6] : [5, 7, 8, 6, 4];
-      const prompts = durations.map((duration, i) => ({ shotId: "S" + i, duration }));
+      const prompts = durations.map((duration, i) => ({ shotId: "S" + i, duration, fields: { dialogue: i === 1 && stage !== "mute6" ? "我回来了。" : "无台词。" } }));
       await this._confirmPrompts(prompts);
+      if (stage === "mute7") prompts[1]!.fields.dialogue = "无台词。";
       if (stage === "G7") prompts.forEach(shot => { shot.duration = 6; });
       await this._confirmPreproductionResult({ prompts, shots: structuredClone(prompts) }, null, null, null);
       return { success: true, stages: { productionEngine: { shots: prompts } } };
@@ -54,6 +55,11 @@ describe("HappyWan 叙事进入正式审批之前的时长检查", () => {
     const observed: string[] = [];
     await expect(run("normal", observed)).resolves.toMatchObject({ success: true });
     expect(observed).toEqual(["G6_PROMPT", "G7_FINAL"]);
+  });
+  it.each(["mute6", "mute7"])("台词在 %s 消失时在送审前阻断", async stage => {
+    const observed: string[] = [];
+    await expect(run(stage, observed)).rejects.toThrow(/SPEECH_REQUIRED/);
+    expect(observed).toEqual(stage === "mute6" ? [] : ["G6_PROMPT"]);
   });
   it.each(["G6", "G7"])("拒绝 %s 时出现的等长镜头，审批方不会收到无效包", async stage => {
     const observed: string[] = [];

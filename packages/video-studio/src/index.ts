@@ -87,3 +87,4 @@ export * from "./prd-authority.js";
 export * from "./prd-portrait-source.js";
 export * from "./marketing-prompt-contract.js";
 export * from "./audience-authority.js";
+export * from "./speech-direction.js";

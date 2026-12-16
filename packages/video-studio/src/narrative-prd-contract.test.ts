@@ -159,13 +159,13 @@ describe("G4 HappyWan real-person scene contract", () => {
     const upstream = { upstreamFields: { duration_sec: 20 } };
     for (const prompt of [view.agent2._buildPrompt(upstream), view.agent3._buildPrompt(upstream, {})]) {
       expect(prompt).toContain(JSON.stringify(data.customerOriginalIntent));
-      expect(prompt).toContain("画内外均不得增加其他人物");
+      expect(prompt).toContain("画面只有唯一档案角色");
       expect(prompt).toContain("不得把人声归入环境声");
       expect(prompt).toContain("保留原生环境声和同步动作声");
-      expect(prompt).toContain("不得虚构台词");
+      expect(prompt).toContain("不能冒充真人原话");
       expect(prompt).toContain("audioRequirements");
-      expect(prompt).toContain(silent ? "全片禁止人声" : "说话人必须是本次唯一角色");
-      expect(prompt).not.toContain(silent ? "说话人必须是本次唯一角色" : "全片禁止人声");
+      expect(prompt).toContain(silent ? "全片不添加可辨识人声" : "自然对白或独白");
+      expect(prompt).not.toContain(silent ? "自然对白或独白" : "全片不添加可辨识人声");
     }
     expect(data).toEqual(before);
   });

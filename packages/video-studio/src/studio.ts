@@ -33,6 +33,7 @@ import { preparePrdPortraitReferenceSelection, preparePrdPortraitSources } from 
 import { captureRequirementTheme, requirementThemeApprovalPayload, requirementThemeUsageBoundary, type RequirementApprovedTheme } from "./requirement-authority.js";
 import { frozenSegmentContract, requirementHash } from "./requirement-contract.js";
 import { assertFrozenProductionTiming } from "./frozen-production-duration.js";
+import { approvedStorySilence, assertSpeechPackage, resolveSpeechDirection } from "./speech-direction.js";
 import { assertNoSpokenPromptPackage } from "./frozen-speech-policy.js";
 import { castEnhancementOptions } from "./no-cast-projection.js";
 import { assertNarrativeTitleFree, bindNarrativeOpening, narrativePackageCheck } from "./narrative-opening.js";
@@ -341,7 +342,10 @@ export class VideoStudio {
     const happyWanNarrative = !input.isMarketing && brief.videoModelId === "happywan";
     const profile = prdAuthority?.profile ?? (declaredSpeech || titleDisabled || happyWanNarrative ? normalizePrdProductionProfile(metadata) : undefined);
     const titleFree = !input.isMarketing && profile?.titleCard === false;
-    const silent = profile?.speechPolicy === "none";
+    const speechDirection = resolveSpeechDirection(noPeople ? { ...brief, character: "none" } : brief,
+      typeof metadata.customerOriginalIntent === "string" ? metadata.customerOriginalIntent : input.intent);
+    const silent = profile?.speechPolicy === "none" || speechDirection.mode === "silent";
+    let reviewedSilence = false;
     if (cfg.narrativeDraft && (!happyWanNarrative || !titleFree || !silent || !noPeople
       || cfg.deferRender !== true || cfg.portraits?.enabled !== false || cfg.dataMining
       || profile?.resolution !== "480p" || profile?.frameRate !== 24)) {
@@ -381,6 +385,9 @@ export class VideoStudio {
       if (happyWanNarrative && (gate === "G6_PROMPT" || gate === "G7_FINAL")) assertNarrativeRhythm(req.structured);
       if ((silent || realPortraits?.approvedNoDialogue) && (gate === "G6_PROMPT" || gate === "G7_FINAL")) {
         assertNoSpokenPromptPackage(req.structured, gate, req.content);
+      }
+      if (!silent && (gate === "G6_PROMPT" || gate === "G7_FINAL")) {
+        assertSpeechPackage(req.structured, speechDirection, gate, reviewedSilence);
       }
       const normalizedPrompt = input.isMarketing && gate === "G6_PROMPT"
         ? normalizeMarketingPromptText(req.content, promptOptions)
@@ -518,6 +525,7 @@ export class VideoStudio {
         }
         let lastProjectedTarget: number | null = null;
         const projectionOptions: DurationProjectionBridgeOptions = {
+          speechDirection,
           ...(happyWanNarrative ? { narrativeTiming: realPortraits ?? new NarrativeTiming(currentContract) } : {}),
           minShotSeconds: minSingleShot,
           maxShotSeconds: maxSingleShot,
@@ -762,6 +770,18 @@ export class VideoStudio {
             };
           };
         }
+        // Only the PRD returned from the current native review can grant a story exception.
+        const reviewOwner = system as unknown as Record<string, unknown>;
+        const confirmPrd = reviewOwner._confirmPRD;
+        if (typeof confirmPrd === "function" && !silent) {
+          reviewOwner._confirmPRD = async function(this: unknown, ...args: unknown[]) {
+            reviewedSilence = false;
+            const decision = await Reflect.apply(confirmPrd, this, args);
+            if (decision?.approved === true && decision.prd === args[1] && !decision.suggestions?.length
+                && speechDirection.mode === "preferred") reviewedSilence = approvedStorySilence(args[1]);
+            return decision;
+          };
+        }
         const retryPolicy = configureRequirementRetryPolicy(
           (system as unknown as { requirementDiscoveryEngine?: unknown }).requirementDiscoveryEngine,
         );
@@ -854,6 +874,9 @@ export class VideoStudio {
                   const result = await Reflect.apply(original, this, args);
                   if (key === "_confirmPRD" && realPortraits) {
                     realPortraits.bindApprovedPortraitSpeech(args[1], result, metadata.customerOriginalIntent);
+                    if (realPortraits.approvedNoDialogue && !silent && !reviewedSilence) {
+                      throw new Error("SPEECH_REQUIRED: G4 真人场景全片无台词，缺少已审剧情留白理由");
+                    }
                     if (realPortraits.approvedNoDialogue) log("[studio] G3 与已审 G4 逐场一致，编剧及后续制作执行零对白核验");
                   }
                   return result;
