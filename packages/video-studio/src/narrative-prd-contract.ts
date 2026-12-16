@@ -134,11 +134,19 @@ function realPortraitPlan(metadata: RecordValue, scenes: RecordValue[]) {
     + "G5 仍须逐张核验本次选图的复用回执。";
   const directions = [
     "本次 G3 已审场景是创作依据。受众假设和通用示例不能新增情节、台词、人物、片名或导演。",
-    "客户原文 " + JSON.stringify(text(metadata.customerOriginalIntent)),
+    "客户原文 " + JSON.stringify(typeof metadata.customerOriginalIntent === "string" ? metadata.customerOriginalIntent : ""),
     "唯一人物档案 " + JSON.stringify({ characterId, name, appearance, costume }),
     "逐场出镜要求 " + JSON.stringify(plan), rule,
-    "只在原文或已审场景有台词时保留其说话人和原句，不新增人物声音或重复台词。没有台词的场次 dialogue 为空字符串。",
-    "原生音频按各场动作与声源设计，后期字幕、配乐与原片分列。人物照片只用于视觉一致性，不能推定声音授权。",
+    "创意、角色表、场景、镜头、声音设计和交付要求共用唯一人物档案。画内外均不得增加其他人物，包括配角、背景人物、画外说话人和旁白。"
+      + "逐场遵守 visible。为 true 时只允许本角色出镜，为 false 时不得出现人物、身体局部或人影。",
+    "人物照片只供视觉一致性使用，不能推定声音授权。不得虚构台词、模仿本人声音或增加任何未经授权的人声。"
+      + "不得把人声归入环境声，不添加远近人声、群声或不可辨认的说话声。",
+    isRecord(brief.productionRequirements) && brief.productionRequirements.speechPolicy === "none"
+      ? "全片禁止人声，逐场 dialogue 为空字符串。"
+      : "只保留客户原文或已审场景中明确列出且有授权依据的台词。说话人必须是本次唯一角色，逐字保留原句和已审发声位置、时点及次数，不跨场重复。"
+        + "若已审内容与人物或声音授权冲突，原样指出冲突并交审核，不改换说话人、不代写、不假定已获许可。",
+    "逐场核对 dialogue、audioRequirements 和 soundDesign 中的声源与动作。无台词时 dialogue 为空字符串，保留原生环境声和同步动作声，不加人声。"
+      + "后期字幕、配乐与原片分列，不能把字幕或核心信息自动改作口播。",
   ].join("\n");
   return { rule, directions };
 }

@@ -149,6 +149,26 @@ describe("G4 HappyWan real-person scene contract", () => {
     expect(generator.agent3._buildPrompt(upstream, {})).toContain("角色数量根据场景推断");
     expect(data).toEqual(before);
   });
+  it.each([false, true])("binds the same single-person sound policy in both G4 prompts (explicit silence %s)", silent => {
+    const data = context();
+    data.customerOriginalIntent = "  原始输入\n第二行  ";
+    if (silent) Object.assign(data.brief.productionRequirements, { speechPolicy: "none" });
+    const generator = new PRDGenerator();
+    const before = structuredClone(data);
+    const view = narrativeProductionView(generator, data) as typeof generator;
+    const upstream = { upstreamFields: { duration_sec: 20 } };
+    for (const prompt of [view.agent2._buildPrompt(upstream), view.agent3._buildPrompt(upstream, {})]) {
+      expect(prompt).toContain(JSON.stringify(data.customerOriginalIntent));
+      expect(prompt).toContain("画内外均不得增加其他人物");
+      expect(prompt).toContain("不得把人声归入环境声");
+      expect(prompt).toContain("保留原生环境声和同步动作声");
+      expect(prompt).toContain("不得虚构台词");
+      expect(prompt).toContain("audioRequirements");
+      expect(prompt).toContain(silent ? "全片禁止人声" : "说话人必须是本次唯一角色");
+      expect(prompt).not.toContain(silent ? "说话人必须是本次唯一角色" : "全片禁止人声");
+    }
+    expect(data).toEqual(before);
+  });
   it("requires the ordered selection and empty shots at G4 without fabricating G5 receipts", () => {
     const data = context(), input = source();
     const result = normalizeNarrativePrdContract(input, data);
