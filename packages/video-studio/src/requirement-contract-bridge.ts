@@ -671,7 +671,14 @@ export function installRequirementContractBridge(
                 }
                 riskBasePrompt = prompt;
               }
-              return prompt + (portrait ?? "") + attemptFeedback;
+              const riskOutput = portrait && name === "risk"
+                ? "\n【本次响应边界】前面的场景、摘要、人物与客户原文都是评估输入，不复制到输出。"
+                  + "顶层恰有 technicalRisks、businessConstraints、mitigationSuggestions 三个数组。"
+                  + "风险对象仅有 risk、level、impact 三个字符串键，level 取 high、medium、low 之一。"
+                  + "后两个数组只含字符串，场景编号可写入句内。禁止另加场景、证据或解释字段。"
+                  + "各元素逐行输出，检查双引号、转义、逗号与闭合括号。只返回一个完整 JSON 对象。"
+                : "";
+              return prompt + (portrait ?? "") + riskOutput + attemptFeedback;
             };
             runView._validateAndFill = function (this: RequirementRecord, response: unknown, responseSchema: unknown) {
               requireActiveScope();

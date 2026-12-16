@@ -94,6 +94,9 @@ describe("G3 portrait narrative discovery", () => {
     expect(f.prompts[1]).toContain("本次实际 SceneArchitect 响应 JSON Schema");
     expect(f.prompts[2]).toContain(JSON.stringify(f.scene));
     expect(f.prompts[2]).toContain(requirementHash(f.scene));
+    expect(f.prompts[2]).toContain("顶层恰有 technicalRisks、businessConstraints、mitigationSuggestions 三个数组");
+    expect(f.prompts[2]!.lastIndexOf("【本次响应边界】")).toBeGreaterThan(f.prompts[2]!.lastIndexOf(f.input.description));
+    for (const i of [0, 1, 3]) expect(f.prompts[i]).not.toContain("【本次响应边界】");
     expect(f.prompts[3]).toContain("filmReferences 和 adReferences 均必须是空数组");
     expect(result.sceneStructure).toEqual(f.scene);
     expect(result.referenceCases).toEqual(f.references);
