@@ -2,13 +2,12 @@
 
 > 规格来源：《制片档案与运维闭环机制 · 实施规格书 v1.0（2026-09-26）》
 > 落地任务卡：T-2026-0926-0001（档案骨架）、T-2026-0926-0002（渲染段纳管 + 恢复编排）、T-2026-0926-0003（监控闭环）
-> 适用仓：WorkLoom-growth（实验车道视频域）；其它行业仓如需复用，走提案任务卡后再实现。
+> 适用仓为 WorkLoom-video-edit。以下恢复与防重规则仅说明 Edit 本仓实现。
 
 ## 1. 一句话模型
 
 **一部片子 = 一个自包含档案夹**（文件是本体），PostgreSQL 里的 `production_stage_runs` 是索引面，
-`engineering_findings` 是第二类数据（工程发现）。任何会话/Agent 只凭 `projectId` 读档案即可续跑，
-不必依赖原始对话上下文。
+`engineering_findings` 记录工程发现。获准的工作区成员可凭 `projectId` 查档案。接续执行还须绑定原工作单、当前运行编号与轮次。
 
 ```
 <HR_WORK_DIR>/archive/<workspaceId>/<projectId>/
@@ -60,12 +59,23 @@ pnpm exec tsx --env-file=.env scripts/tools/archive-resume.mts receipt --finding
 pnpm exec trpc video.studio.resume '{ "projectId": "VID-1004" }'
 ```
 
-返回四种：
+仅传项目编号会检查断点。已有前期记录时，不会据此再启动一轮。带 `PREPRODUCTION_CHECKPOINT_REQUIRED` 的 `noaction` 会列出可核验的运行、轮次、已审门和首项问题。使用[原工作单命令](service-film.md#前期失败后如何使用原工作单)继续。
+
+本机客户端先核对 `/health/product` 的产品身份和 `videoStudio` 内的 `preproductionCheckpoint=1`、`serviceFilm=1`、`deferRender=true`。通过已验证的连接查询 `video.studio.status` 与 `video.studio.archive`，仅沿同一工作区、同一项目的连续轮次追踪到最新运行。操作人、租户及工作区由服务端登录身份确定。
+
+| 原工作单操作 | 写入路由与请求字段 | 受理回执 |
+|---|---|---|
+| `--continue --resume-preproduction` | POST `video.studio.continuePrompts`，严格限定 `projectId`、`expectedRunId`、`expectedAttempt` | `kind=resumed`、`stage=preproduction`，`runId` 和 `attempt` 均与本轮相同 |
+| `--continue --restart-preproduction` | POST `video.studio.resume`，上述三个字段加 `restartPreproduction=true` | `kind=resumed`、`stage=preproduction`、`mode=restart`，新 `runId` 及原 `sourceRunId`、`sourceAttempt` |
+
+同轮 G6 接续的服务端证据位于 `<HR_WORK_DIR>/workspaces/<workspaceId>/gates/<projectId>/attempt-<n>/g6-continuation/`。先写 `claim.json`，随后记录结果、失败或异常。目录本身也起防重作用。成功后以原失败输出摘要核对 `stages/preproduction/` 下保留的失败原件和回执，核对数据库、最新输出摘要及档案事件。任一处不一致都先对账。
+
+`video.studio.resume` 的返回值如下。
 
 | kind | 含义 | 下一步 |
 |---|---|---|
-| `resumed` | 预生产断点，已走既有补跑入口 | 看 `runId`；跑完核对档案里的 `resumed` 标记 |
-| `noaction` | 渲染/后期/交付段断点 | server 在跑即自动接续（轮询驱动），无需动作 |
+| `resumed` | 已受理明确重开 | 用原工作单核对新运行的台账和归档。 |
+| `noaction` | 未启动，可能需要断点证据、缺输入、已有生产记录或属于后续环节 | 查返回原因和原台账。渲染或交付按原轮询、入库与后期流程处理。 |
 | `awaiting_approval` | 本项目有 pending 审批门 | 去审批中心裁决，不要重跑（重跑会多出一张待批单） |
 | `busy` | 已有执行者持有运行租约 | 等它跑完；确认进程已死则用启动扫描或 `mark-interrupted` 归位 |
 
@@ -95,7 +105,7 @@ archive-watch 巡检 → engineering_findings（按 dedupe_key 幂等，occurren
 1. **Phase 级零重跑在真实模型下不成立**：vendor 用 blueprint 指纹校验 checkpoint，真实 LLM 每次生成的
    scenes 不同，指纹不匹配即删除 checkpoint 并全量重跑（实测 `VID-1004` attempt=3 与全量轮耗时持平、
    `resumed=false`）。根因修复见任务卡 #160（T-2026-0926-0004）；当前缓解 = 开跑前快照 + 巡检规则⑥。
-2. **resume 会真实消耗额度**：LLM/渲染都会重跑；`ARCHIVE_AUTO_RESUME` 默认关闭就是为了不让人不知情地烧钱。
+2. **接续审核和重新创作可能收费**。沿用原任务账本与限额，不自动授予额外费用或渲染权限。启动扫描只归位遗留运行。
 3. **只覆盖制片类管线**：`narrative-film` / `marketing-film`；`account-ops` / `ads-creative-factory` /
    `settlement-recon` 不在本机制范围。
 4. **台账 attempt 不等于业务重试次数**：`renderSubmit` 的 `skipped`（幂等命中）不开新 attempt，只在档案事件流留痕。
@@ -108,5 +118,5 @@ archive-watch 巡检 → engineering_findings（按 dedupe_key 幂等，occurren
 | 巡检报"台账/档案漂移" | `echo $HR_WORK_DIR` | server 与 CLI 必须解析出同一路径（`archiveWorkDir()` 已统一；跨机巡检要给绝对路径） |
 | 巡检报"恢复未生效" | 产物里的 `resumed` 与 `preCheckpointSnapshot` | `resumed=false` 即全量重跑；见限制 1 |
 | 启动扫描没动 running 行 | `ARCHIVE_AUTO_RESUME` / `ARCHIVE_STALE_RUNNING_MIN` | 默认 0 不扫描；阈值默认 10 分钟 |
-| `resume` 返回 busy | 是否有 run 在跑 | 进程真死了就 `mark-interrupted` 归位后再 resume |
+| `resume` 返回 busy | 是否有执行者持锁 | 先查心跳、原始回执和任务状态。确认进程已退出后再处理孤立记录，勿自动重投。 |
 | 渲染 job 停在 submitted/rendering | `video.render.poll` | 轮询是 PG 驱动、重启安全；确认 server 在跑且供应商密钥就绪 |

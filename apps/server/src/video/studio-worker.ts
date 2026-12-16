@@ -56,6 +56,9 @@ import {
   type StudioPortraitConfig,
 } from "@hyperreality/video-studio";
 import { buildServerGateRecord, withGateLedger } from "./gate-ledger-bridge.js";
+import { saveG6Checkpoint, type G6CheckpointReceipt } from "./g6-checkpoint.js";
+import { prepareG6Resume, type G6ResumeContext } from "./g6-resume-runner.js";
+import { reviewRecoveredPackage } from "./g6-resume-review.js";
 import { readApprovedProductionPlan } from "./approved-production-plan.js";
 import { startApprovedSourceRepairWorker } from "./approved-source-worker.js";
 import { selectNarrativeDraft } from "./narrative-revision-selection.js";
@@ -834,7 +837,26 @@ export async function startResumedRun(
   return { kind: "stale" };
 }
 
-function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: ProjectLease): string {
+/** Re-enter the original failed prompt stage. No new project, run, attempt or payment grant. */
+export async function continuePromptCheckpoint(scope: Scope, input: {
+  projectId: string; expectedRunId: string; expectedAttempt: number; operatorId: string;
+}) {
+  const checkpoint = await prepareG6Resume(scope, input);
+  try {
+    if (checkpoint.projectId !== input.projectId || checkpoint.lease.projectId !== input.projectId
+      || checkpoint.runId !== input.expectedRunId || checkpoint.attempt !== input.expectedAttempt) {
+      throw new Error("G6_RESUME_BINDING_CHANGED");
+    }
+    const runId = startRunWithLease(scope, { ...checkpoint.request, projectId: input.projectId }, checkpoint.lease, checkpoint);
+    return { kind: "resumed" as const, runId, attempt: checkpoint.attempt, stage: "preproduction" as const };
+  } catch (error) {
+    try { await checkpoint.lease.release(); }
+    catch (releaseError) { throw new AggregateError([error, releaseError], "G6_RESUME_RELEASE_FAILED"); }
+    throw error;
+  }
+}
+
+function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: ProjectLease, checkpoint?: G6ResumeContext): string {
   const resumeRequest = {
     intent: input.intent,
     rawIntent: input.rawIntent ?? input.intent,
@@ -875,6 +897,10 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
   const portraitOptions = portraitConfig(resolvedMetadata, selectedBuiltinCharacters, scope, effectivePolicy.promptContract === "enforce");
   const realArchive = portraitOptions.enabled && portraitOptions.archivedCharacters?.realPersonConsent
     ? portraitOptions.archivedCharacters : undefined;
+  if (checkpoint && (!realArchive || input.isMarketing || effectivePolicy.promptContract !== "enforce"
+    || PRODUCER_MODE !== "review" || !systemAutoApprovalEnabled() || process.env.HR_PRODUCER_FALLBACK_APPROVE === "1"
+    || checkpoint.projectId !== input.projectId || heldLease !== checkpoint.lease
+    || contractModelFor(runInput.metadata).id !== "happywan")) throw new Error("G6_RESUME_CONFIGURATION_CHANGED");
   const llm = WorkloomLLMEngine.fromEnv();
   if (!llm) {
     throw new StudioWorkerError(
@@ -928,7 +954,7 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
   const restoreRunLogs = teeRunLogs(input.projectId, runLogKey);
 
   const entry: RunEntry = {
-    runId: newId("RUN"),
+    runId: checkpoint?.runId ?? newId("RUN"),
     projectId: input.projectId,
     workspaceId: scope.workspaceId,
     status: "running",
@@ -975,7 +1001,11 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
   }, serializeProjectArchive(scope, input.projectId));
   /** 结构化日志镜像的"当前环节"（StageRunner 在环节边界更新；与文本 tee 并行） */
   const stageRef: { name: string | null; attempt: number } = { name: null, attempt: 0 };
-  const runner = new StageRunner(archive, makeLedgerWriter(scope), entry.runId, {
+  if (checkpoint) {
+    stageRef.name = "preproduction";
+    stageRef.attempt = checkpoint.attempt;
+  }
+  const runner = checkpoint?.runner ?? new StageRunner(archive, makeLedgerWriter(scope), entry.runId, {
     onStart: (stageId, attempt) => {
       stageRef.name = stageId;
       stageRef.attempt = attempt;
@@ -1104,7 +1134,9 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
     if (AUTO_GATES.has(gate)) {
       const producerStage = GATE_PRODUCER_STAGE[gate] ?? "script";
       let producerVerdict: Awaited<ReturnType<typeof reviewStage>> | null = null;
-      const artifact = writeGateArtifact(runWorkDir, path.join(input.projectId, `attempt-${stageRef.attempt}`), gate, req.contentMd ?? "");
+      const gateDirectory = checkpoint ? path.relative(path.join(runWorkDir, "gates"), checkpoint.continuationDir)
+        : path.join(input.projectId, `attempt-${stageRef.attempt}`);
+      const artifact = writeGateArtifact(runWorkDir, gateDirectory, gate, req.contentMd ?? "");
       const currentArtifact: ProducerArtifact = { path: artifact.path, kind: "text", note: req.title,
         ...(marketingGateEvidence ? { expectedSha256: renderSha256(req.contentMd ?? "") } : {}) };
       const gateCheckContent = gate === "G2_THEME" && marketingGateEvidence ? req.themeDraft ?? req.contentMd : req.contentMd;
@@ -1133,6 +1165,7 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
       let promptQualityEvidence: ReturnType<typeof writePromptQualityEvidence> | null = null;
       let promptQualityEvidenceFiles: Array<{ path: string; sha256: string; scope: "complete-text" }> = [];
       let promptQualityChecks: AutoApprovalCheck[] = [];
+      let promptCheckpoint: G6CheckpointReceipt | undefined;
       let promptQualityForGate: PromptQualityResult | null = null;
       if (gate === "G6_PROMPT" && promptContractMode !== "off") {
         if (!structuredPromptPackage || structuredPromptPackage.length === 0) {
@@ -1170,6 +1203,11 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
           if (realArchive) {
             if (!archiveCopies) throw new Error("PORTRAIT_REUSE_UNVERIFIED: G6 缺少真人复制证据");
             verifyRealPortraitPromptShots(archiveCopies, packageShots, runWorkDir);
+            if (!checkpoint && !input.isMarketing && promptContractMode === "enforce") {
+              promptCheckpoint = saveG6Checkpoint({ ...scope, projectId: input.projectId, runId: entry.runId,
+                attempt: stageRef.attempt, workDir: runWorkDir, manifest: archiveCopies.manifest,
+                shots: packageShots.map(item => item.source) });
+            }
           }
           promptQualityForGate = await evaluatePromptPackage({
             mode: promptContractMode === "enforce" ? "enforce" : "shadow",
@@ -1537,6 +1575,8 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
           !(producerVerdict?.evidence ?? []).some((existing) => existing.path === item.path))],
         autoApproval: auto.receipt,
         ...(gate === "G6_PROMPT" && promptQualityForGate ? {
+          ...(promptCheckpoint ? { promptCheckpoint } : {}),
+          ...(checkpoint ? { supersedesDecisionId: checkpoint.failure.decisionId } : {}),
           decisionId: promptQualityForGate.decision.id,
           promptContract: promptContractSummary(promptQualityForGate.shotContracts.map((item) => item.contract)),
           promptQuality: {
@@ -1645,7 +1685,8 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
         currentAttempt: () => stageRef.attempt,
       });
       await archive.appendJsonl("events.jsonl", {
-        kind: "run.started", runId: entry.runId, pipelineKind,
+        kind: checkpoint ? "run.continued" : "run.started", runId: entry.runId, pipelineKind,
+        ...(checkpoint ? { gate: "G6_PROMPT", attempt: checkpoint.attempt, sourceOutputSha256: checkpoint.failure.outputSha256 } : {}),
         threadId: projectMeta.threadId, intent: input.intent.slice(0, 200),
         scenePolicy: selectedScenePolicy.decision,
       });
@@ -1674,7 +1715,7 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
        * 制片档案口径（T-2026-0926-0001）：每次重跑 = 新 attempt（`claimRun` 原子递增），
        * 「第几次尝试、耗时、错误分类」全部落盘，历史不丢。
        */
-      const maxAttempts = effectivePolicy.producerRetry.maxAttempts;
+      const maxAttempts = checkpoint ? 1 : effectivePolicy.producerRetry.maxAttempts;
       const runOnce = async (): Promise<Awaited<ReturnType<VideoStudio["runPreproduction"]>>> => {
         const runnerStore = archive;
         // 档案 output 是给索引/交接包使用的摘要，不能取代 vendor 业务结果。
@@ -1697,7 +1738,13 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
             reviewedG4ArtifactSha256 = undefined;
             marketingGateEvidence?.reset(ctx.attempt);
             completedVendorResult = null;
-            const narrativeDraft = await selectNarrativeDraft({
+            if (checkpoint) {
+              for (const proof of checkpoint.gates) {
+                if (["G2_THEME", "G3_INSIGHT", "G4_PRD"].includes(String(proof.gate))) gateProofs.set(String(proof.gate), proof);
+              }
+              if (gateProofs.size !== 3 || ctx.attempt !== checkpoint.attempt) throw new Error("G6_RESUME_PREDECESSORS");
+            }
+            const narrativeDraft = checkpoint ? null : await selectNarrativeDraft({
               app: getAppPool(), scope: { tenantId: scope.tenantId, workspaceId: scope.workspaceId },
               projectId: input.projectId, workDir: WORK_DIR,
               projectCreatedAt: projectMeta?.createdAt ?? null, currentAttempt: ctx.attempt,
@@ -1712,7 +1759,7 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
              * （production-engine.js#_loadLatestCheckpoint），"曾经有断点但恢复没命中"这段证据
              * 会被重跑就地销毁。开跑前先只读快照进档案，供恢复对账与工程发现。
              */
-            const preCheckpoints = await runnerStore
+            const preCheckpoints = checkpoint ? { files: 0, bytes: 0 } : await runnerStore
               .snapshotExternalDir(
                 path.resolve(runWorkDir, "checkpoints", input.projectId),
                 `checkpoints/attempt-${ctx.attempt}-before`,
@@ -1741,7 +1788,7 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
               marketingDossierRef = path.posix.join("archive", scope.workspaceId, input.projectId, `${marketing.prefix}-dossier`);
             }
             const verifiedRawJson = marketing ? canonicalRenderJson(toJennyMarketingRaw(marketing.raw, marketing.bundle)) : undefined;
-            const studio = g1Approved ? new VideoStudio({ ...studioConfig, ...(narrativeDraft ? { narrativeDraft } : {}), ...(marketing ? { dataMining: {
+            const studio = !checkpoint && g1Approved ? new VideoStudio({ ...studioConfig, ...(narrativeDraft ? { narrativeDraft } : {}), ...(marketing ? { dataMining: {
               mode: "api", storeRoot: marketing.storeRoot, refresh: true,
               verifiedRaw: { projectId: input.projectId, rawJson: verifiedRawJson!, sha256: renderSha256(verifiedRawJson!), productQuery: marketing.bundle.productQuery,
                 prdAuthority: marketingGateEvidence!.forPrd() },
@@ -1750,7 +1797,9 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
              * 传入 runInput（而不是 input）：它带上了本轮的片型选型结论与注入指引，
              * vendor 的提示词/分镜必须按本次选中的知识条目生成；G1 营销事实仍取自原始 input。
              */
-            const r: Awaited<ReturnType<VideoStudio["runPreproduction"]>> = studio ? await studio.runPreproduction(runInput) : {
+            const r: Awaited<ReturnType<VideoStudio["runPreproduction"]>> = checkpoint
+              ? await reviewRecoveredPackage(checkpoint, onApproval)
+              : studio ? await studio.runPreproduction(runInput) : {
               success: false, stages: {}, confirmations: { hostG1: { approved: false, reason: "producer-rejected(G1_DOSSIER)：本次来源与事实未通过真实监制" } },
             };
             completedVendorResult = r;
@@ -1998,6 +2047,9 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
             return {
               output: {
                 success: r.success,
+                ...(checkpoint ? { promptContinuation: { runId: checkpoint.runId, stageRunId: checkpoint.stageRunId,
+                  attempt: checkpoint.attempt, sourceOutputSha256: checkpoint.failure.outputSha256,
+                  sourceDecisionId: checkpoint.failure.decisionId } } : {}),
                 ...(narrativeDraft ? { narrativeRevision: {
                   sourceAttempt: narrativeDraft.sourceAttempt, sourceRunId: narrativeDraft.runId,
                   sourceStageRunId: narrativeDraft.sourceStageRunId, sourceOutputSha256: narrativeDraft.sourceOutputSha256,

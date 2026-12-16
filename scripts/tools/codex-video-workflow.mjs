@@ -17,6 +17,14 @@ const GUIDE = "docs/ai-video-workbench-guide.md";
 const START = "video.studio.start";
 const STATUS = "video.studio.status";
 const ARCHIVE = "video.studio.archive";
+const RESUME_PROMPTS = "--resume-preproduction";
+const RESTART = "--restart-preproduction";
+const CHECKPOINT_NEXT = [
+  "先核对原工作单的运行编号、轮次、授权和剩余额度。普通 --continue 不重做前期。",
+  "--continue --resume-preproduction --receipt <原回执> 仅接续同轮 G6，缺少已核验断点时停止。",
+  "--continue --restart-preproduction --receipt <原回执> 从头重做前期，可能重新计费。",
+];
+const RECONCILE = ["--status --receipt <原回执>", "核对当前项目和原轮次的接续回执，禁止重复提交。"];
 const PRODUCTION_SHOTS = "video.production.shots";
 const ROOT = resolve(import.meta.dirname, "../..");
 const idPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/;
@@ -31,6 +39,7 @@ const USAGE = [
   "同一命令加 --execute --api http://127.0.0.1:PORT --receipt <私有目录中的绝对回执路径>",
   "node --import tsx scripts/tools/codex-video-workflow.mjs --status --receipt <同一回执绝对路径>",
   "node --import tsx scripts/tools/codex-video-workflow.mjs --continue --receipt <同一回执绝对路径> [--cover-plan <同目录设计稿绝对路径> [--cover-title-layer <同目录透明PNG绝对路径>]]",
+  ...CHECKPOINT_NEXT,
   "--continue --service-post --receipt <原回执> 只核对当前服务全部原片并执行本机后期。",
   "HappyWan 须明确 brief.videoModelId=happywan、480p/24fps 及完整 productionRequirements。无人用 character=none，不带清单摘要。真人出镜须提供本次 constraints.portraitReuseSha256，点名时用角色 ID，未点名时可省略 character，由 Studio 核验默认角色与清单。渲染走正式服务。",
 ].join("\n");
@@ -46,9 +55,9 @@ function parseArgs(argv) {
   const args = {};
   for (let i = 0; i < argv.length; i++) {
     const flag = argv[i];
-    check(["--intent", "--route", "--brief", "--api", "--receipt", "--execute", "--status", "--continue", "--service-post", "--cover-plan", "--cover-title-layer"]
+    check(["--intent", "--route", "--brief", "--api", "--receipt", "--execute", "--status", "--continue", "--service-post", "--cover-plan", "--cover-title-layer", RESUME_PROMPTS, RESTART]
       .includes(flag) && !Object.hasOwn(args, flag), "ARGUMENTS_INVALID");
-    if (["--execute", "--status", "--continue", "--service-post"].includes(flag)) args[flag] = true;
+    if (["--execute", "--status", "--continue", "--service-post", RESUME_PROMPTS, RESTART].includes(flag)) args[flag] = true;
     else {
       const value = argv[++i];
       check(typeof value === "string" && value.trim() && (flag === "--intent" || !value.startsWith("--")), "ARGUMENTS_INVALID");
@@ -56,6 +65,10 @@ function parseArgs(argv) {
     }
   }
   check((!args["--service-post"] || args["--continue"]) && (!args["--cover-plan"] || args["--continue"]) && (!args["--cover-title-layer"] || args["--cover-plan"]), "ARGUMENTS_INVALID");
+  if (args[RESUME_PROMPTS] || args[RESTART]) {
+    check(args["--continue"] && !(args[RESUME_PROMPTS] && args[RESTART])
+      && !args["--service-post"] && !args["--cover-plan"], "ARGUMENTS_INVALID");
+  }
   if (args["--route"]) {
     check(!args["--status"] && !args["--continue"] && ["auto", "narrative", "marketing"].includes(args["--route"]), "ARGUMENTS_INVALID");
   }
@@ -308,6 +321,64 @@ function matchingArchiveRecord(archive, receipt) {
   return { attempt: current.attempt, outputRef: current.outputRef, outputSha256: current.outputSha256 };
 }
 
+function checkpointSidecar(path, attempt) {
+  // One shared fence for both actions, even when a producer reused the run ID.
+  return path + ".preproduction-" + attempt + ".json";
+}
+
+async function dispatchCheckpoint({ call, service, receipt, path, result, archive, reportedAttempt, restart }) {
+  const { projectId, requestSha256, runId, currentAttempt: attempt } = result;
+  const completed = result.state === "preproduction_archived";
+  if (!completed && result.state !== "preproduction_failed") return result;
+  check(!completed || restart, "PREPRODUCTION_FAILED_REQUIRED");
+  // latestProjectRun already verified the continuous history from the original receipt.
+  const stage = archive?.stages.find(row => row?.stageId === "preproduction" && row.attempt === attempt);
+  check(archive?.archiveExists === true && archive.projectId === receipt.projectId && !archive.pendingApprovalId
+    && !archive.stages.some(row => row?.status === "running" || row?.errorClass === "RECEIPT_UNVERIFIED")
+    && Number.isSafeInteger(attempt) && attempt > 0 && attempt <= 2_147_483_647
+    && (reportedAttempt === undefined || reportedAttempt === attempt)
+    && stage?.runId === runId
+    && (completed ? stage.status === "done" : stage.status === "failed"
+      || (restart && stage.status === "interrupted" && !stage.outputRef && !stage.outputSha256)),
+  "PREPRODUCTION_CHECKPOINT_UNVERIFIED");
+  if (completed) {
+    const { progress, metrics } = await readServiceProgress({ call, service, receipt: { ...receipt, runId }, source: result.source });
+    check(progress.every(shot => shot.state === "unsubmitted") && metrics !== "unknown"
+      && Object.entries(metrics).every(([key, value]) => key === "firstPass" ? value === "unknown" : value === 0),
+    "PREPRODUCTION_RENDER_ACTIVITY_UNVERIFIED");
+  }
+  const input = { projectId, expectedRunId: runId, expectedAttempt: attempt, ...(restart ? { restartPreproduction: true } : {}) };
+  const identity = { projectId, requestSha256, sourceRunId: runId, sourceAttempt: attempt };
+  const marker = envelope("preproduction_dispatch_unknown", { ...identity, mode: restart ? "restart" : "resume", next: RECONCILE });
+  const sidecar = checkpointSidecar(path, attempt);
+  try {
+    writeExclusive(sidecar, marker);
+    syncReceiptDirectory(sidecar);
+  } catch (error) {
+    if (error.code === "RECEIPT_EXISTS") return envelope("preproduction_dispatch_exists", { ...identity, next: RECONCILE });
+    throw error;
+  }
+  let outcome;
+  try {
+    const data = await call(restart ? "video.studio.resume" : "video.studio.continuePrompts", input);
+    if (["busy", "noaction", "awaiting_approval", "stale"].includes(data?.kind)) {
+      outcome = { ...marker, state: "preproduction_not_started", kind: data.kind };
+    } else {
+      check(data?.kind === "resumed" && data.stage === "preproduction"
+        && (restart ? data.mode === "restart" && data.sourceRunId === runId && data.sourceAttempt === attempt
+          && validId(data.runId) && !archive.stages.some(row => row?.runId === data.runId)
+          : data.runId === runId && data.attempt === attempt), "STUDIO_RESPONSE_INVALID");
+      outcome = { ...marker, state: restart ? "preproduction_restarted" : "preproduction_resumed",
+        kind: data.kind, stage: data.stage, runId: data.runId, ...(!restart ? { attempt } : {}) };
+    }
+  } catch (error) {
+    outcome = { ...marker, errorCode: error instanceof WorkflowError ? error.code : "STUDIO_RESPONSE_UNKNOWN" };
+  }
+  try { commitReceipt(sidecar, outcome); }
+  catch { return { ...outcome, state: "receipt_persistence_failed", next: RECONCILE }; }
+  return outcome;
+}
+
 async function status(args) {
   const path = privateReceiptPath(args["--receipt"]);
   const receipt = readJsonFile(path, 64 * 1024, "RECEIPT_INVALID", true);
@@ -329,16 +400,31 @@ async function status(args) {
     && ["marketing", "narrative"].includes(receipt.pipeline), "RECEIPT_INVALID");
   const job = { receipt, receiptPath: path, root: ROOT };
   const currentFilm = await readFilmContinuation(job);
+  const checkpoint = args[RESUME_PROMPTS] || args[RESTART];
+  check(!checkpoint || !currentFilm, "PREPRODUCTION_HAS_FILM");
   const coverPlan = args["--cover-plan"], coverTitleLayer = args["--cover-title-layer"];
   if (currentFilm && !(coverPlan && currentFilm.state === "delivery_unverified"
     && currentFilm.errorCode === "DELIVERY_COVER_DRAFT")) return filmEnvelope(receipt, currentFilm);
   const token = memberToken();
   // Resolve source identity before opening the short-lived, authenticated Studio connection.
-  const sourceCommit = args["--continue"] ? cleanSourceCommit() : null;
+  const sourceCommit = args["--continue"] && !checkpoint ? cleanSourceCommit() : null;
   return withVerifiedEditService(api, token, async (call, service) => {
-    let archive;
+    let archive, reportedAttempt;
     const linked = service.videoStudio?.serviceFilm === 1;
-    const result = await readStudioStatus(receipt, token, call, value => { archive = value; }, linked);
+    const supported = linked && service.videoStudio.preproductionCheckpoint === 1 && service.videoStudio.deferRender === true;
+    if (checkpoint) {
+      check(supported, "PREPRODUCTION_CHECKPOINT_UNSUPPORTED");
+      const configuredStudio = process.env.WORKLOOM_EDIT_STUDIO_ROOT;
+      check(configuredStudio === undefined || service.videoStudio.workDirSha256 === sha256(configuredStudio),
+        "EDIT_STUDIO_HANDOFF_CONFIGURATION_MISMATCH");
+    }
+    const result = await readStudioStatus(receipt, token, call, (value, attempt) => {
+      archive = value; reportedAttempt = attempt;
+    }, linked);
+    if (checkpoint) return dispatchCheckpoint({ call, service, receipt, path, result, archive, reportedAttempt, restart: args[RESTART] });
+    if (result.state === "preproduction_failed" && supported && result.currentAttempt) {
+      result.next = lstatSync(checkpointSidecar(path, result.currentAttempt), { throwIfNoEntry: false }) ? RECONCILE : [ARCHIVE, ...CHECKPOINT_NEXT];
+    }
     if (result.state !== "preproduction_archived") return result;
     if (linked) {
       const active = { ...receipt, runId: result.runId };
@@ -440,15 +526,19 @@ async function readStudioStatus(receipt, token, call, observeArchive, linked) {
   }
   const studioStatus = ["running", "awaiting_approval", "finished", "failed", "aborted"].includes(actual.status) ? actual.status : "unrecognized";
   const stage = validId(actual.currentGate) && (!token || !actual.currentGate.includes(token)) ? actual.currentGate : null;
-  const pendingApprovalId = validId(actual.pendingApprovalId) && (!token || !actual.pendingApprovalId.includes(token)) ? actual.pendingApprovalId : null;
+  const approval = actual.pendingApprovalId || archive?.pendingApprovalId;
+  const pendingApprovalId = validId(approval) && (!token || !approval.includes(token)) ? approval : null;
   const current = { ...identity, studioStatus, currentGate: stage, pendingApprovalId, errorPresent: Boolean(actual.error),
     ...(linked ? { preproductionMetrics: preproductionMetrics(archive, receipt.runId, actual.runId) } : {}) };
-  if (studioStatus === "awaiting_approval" || actual.pendingApprovalId) {
+  if (studioStatus === "awaiting_approval" || actual.pendingApprovalId || archive?.pendingApprovalId) {
     return envelope("awaiting_approval", { ...current, next: ["在本机产品页核对并处理当前正式审批，再用原回执回读。"] });
   }
-  if (linked && ["failed", "aborted"].includes(studioStatus)) return envelope("preproduction_failed", {
-    ...current, next: [ARCHIVE, "核对当前失败记录后通过同一项目的正式恢复入口继续。"],
-  });
+  if (linked && ["failed", "aborted"].includes(studioStatus)) {
+    observeArchive(archive, actual.resultSummary?.attempt);
+    return envelope("preproduction_failed", {
+      ...current, next: [ARCHIVE, "核对当前失败记录后通过同一项目的正式恢复入口继续。"],
+    });
+  }
   if (studioStatus !== "finished") return envelope(studioStatus === "running" ? "preproduction_running" : "status_unavailable", {
     ...current, next: studioStatus === "running" ? [STATUS] : [ARCHIVE, "在 Studio 查看原错误，使用正式恢复入口。"],
   });
@@ -456,7 +546,7 @@ async function readStudioStatus(receipt, token, call, observeArchive, linked) {
   catch (error) { return envelope("preproduction_source_unverified", { ...current, errorCode: error.code, next: readback }); }
   const source = matchingArchiveRecord(archive, identity);
   if (!source || token && source.outputSha256.includes(token)) return envelope("preproduction_source_unverified", { ...current, next: [ARCHIVE, "核对同轮最新前期尝试和档案，不进入付费渲染。"] });
-  observeArchive(archive);
+  observeArchive(archive, actual.resultSummary?.attempt);
   if (requiresHappyWanService(receipt)) {
     return envelope("preproduction_archived", { ...current, source, videoModelId: "happywan", next: HAPPY_WAN_NEXT });
   }
@@ -471,7 +561,9 @@ if (resolve(process.argv[1] ?? "") === fileURLToPath(import.meta.url)) {
     else {
       const result = await (args["--status"] || args["--continue"] ? status(args) : launch(args));
       console.log(JSON.stringify(result, null, 2));
-      if (["start_unknown", "receipt_persistence_failed", "status_unavailable", "preproduction_source_unverified", "render_unverified", "render_failed", "film_dispatch_unknown", "film_interrupted", "delivery_unverified"].includes(result.state)) process.exitCode = 1;
+      if (["start_unknown", "receipt_persistence_failed", "status_unavailable", "preproduction_source_unverified",
+        "preproduction_dispatch_unknown", "preproduction_dispatch_exists", "preproduction_not_started",
+        "render_unverified", "render_failed", "film_dispatch_unknown", "film_interrupted", "delivery_unverified"].includes(result.state)) process.exitCode = 1;
     }
   } catch (error) {
     const code = error instanceof WorkflowError || error instanceof FilmContinuationError ? error.code : "WORKFLOW_FAILED";

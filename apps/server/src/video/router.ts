@@ -53,12 +53,12 @@ import { mediaUrl } from "./gen/ingest.js";
 /** PollReport 类型再导出（web 端 AppRouter 类型可移植性，TS2883） */
 export type { PollReport } from "./render-poller.js";
 import { dealRouter } from "./deal.js";
-import { getRun, startApprovedSourceRepairRun, startResumedRun, startRun, startVideoProjectRun, summarizeWorkspaceRuns, StudioWorkerError } from "./studio-worker.js";
+import { continuePromptCheckpoint, getRun, startApprovedSourceRepairRun, startResumedRun, startVideoProjectRun, summarizeWorkspaceRuns, StudioWorkerError } from "./studio-worker.js";
 import { resolveScenePolicyForIntent, ScenePolicyRouteError } from "./scene-policy-routing.js";
 import { resolvePlatformForIntent } from "./platform-routing.js";
 import { BuiltinCharacterSelectionError } from "./builtin-character-selection.js";
 import { archiveWorkDir, makeStageArchive, readProjectMeta } from "./archive-host.js";
-import { readArchiveSummary, readPersistedPreproductionRun, resumeProject, scanStaleRunsOnStartup } from "./archive-resume.js";
+import { prepareProjectStart, readArchiveSummary, readPersistedPreproductionRun, resumeProject, scanStaleRunsOnStartup } from "./archive-resume.js";
 import {
   ApprovedSourcePlanError, promptRepairCapabilityForKind, readPromptRepairPlan, repairApprovedSourcePrompts,
 } from "./approved-source-plan.js";
@@ -79,6 +79,25 @@ import {
 } from "./delivery.js";
 
 interface Scope { tenantId: string; workspaceId: string }
+
+const checkpointId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/u);
+const checkpointBinding = {
+  expectedRunId: checkpointId,
+  expectedAttempt: z.number().int().positive().max(2147483647),
+};
+const restartFields = {
+  restartPreproduction: z.boolean().optional(),
+  expectedRunId: checkpointBinding.expectedRunId.optional(),
+  expectedAttempt: checkpointBinding.expectedAttempt.optional(),
+};
+function validateRestart(input: {
+  projectId?: string; restartPreproduction?: boolean; expectedRunId?: string; expectedAttempt?: number;
+}) {
+  if ((!input.projectId && (input.expectedRunId || input.expectedAttempt))
+    || (input.restartPreproduction && (!input.projectId || !input.expectedRunId || !input.expectedAttempt))) {
+    throw new TRPCError({ code: "BAD_REQUEST", message: "PREPRODUCTION_CHECKPOINT_REQUIRED：重新制作必须指定原项目、运行编号与轮次。" });
+  }
+}
 
 /**
  * 分流用 LLM 调用面（T-2026-0925-0002）：只在规则判不准时被调用，
@@ -514,6 +533,7 @@ const studioRouter = router({
   start: writeProcedure
     .input(z.object({
       projectId: z.string().min(1).optional(),
+      ...restartFields,
       intent: z.string().min(1).max(2000),
       metadata: z.record(z.string(), z.unknown()).optional(),
       /** 兼容旧字段：显式指定营销/叙事；与 route 同时给出时以 route 为准 */
@@ -524,6 +544,7 @@ const studioRouter = router({
     .mutation(async ({ ctx, input }) => {
       // Reject malformed explicit values before route arbitration, project SQL or any worker can run.
       const durationSec = studioDurationOf(input.metadata);
+      validateRestart(input);
       const scope = scopeOf(ctx.identity);
       const explicitRoute = input.route !== "auto"
         ? input.route
@@ -534,13 +555,10 @@ const studioRouter = router({
             : "narrative";
 
       if (input.projectId) {
-        // 指定 projectId 的补跑：项目行已存在，仅重启管线（kind 以项目行为准，避免改写立项语义）
-        const rows = await scopedQuery<{ kind: string | null }>(
-          getAppPool(), scope,
-          `SELECT kind FROM video_projects WHERE id=$1 AND workspace_id=$2`,
-          [input.projectId, scope.workspaceId],
-        );
-        const projectKind = rows[0]?.kind === "marketing" ? "marketing" : "narrative";
+        const prepared = await prepareProjectStart(scope, input.projectId, input);
+        if (prepared.kind === "missing") throw new TRPCError({ code: "NOT_FOUND", message: "当前工作区没有此项目。" });
+        if (prepared.kind === "blocked") throw new TRPCError({ code: "PRECONDITION_FAILED", message: prepared.message });
+        const projectKind = prepared.source.pipelineKind === "marketing" ? "marketing" : "narrative";
         const decision = await routeVideoPipeline({
           text: input.intent,
           metadata: input.metadata,
@@ -559,7 +577,7 @@ const studioRouter = router({
         try {
           const selectedScenePolicy = resolveScenePolicyForIntent(input.intent, input.metadata);
           const selectedPlatform = resolvePlatformForIntent(input.intent, input.metadata);
-          runId = startRun(scope, {
+          const launch = await startResumedRun(scope, {
             projectId: input.projectId,
             rawIntent: input.intent,
             intent: buildPipelineIntent(input.intent, {
@@ -571,11 +589,17 @@ const studioRouter = router({
             isMarketing: decision.route === "marketing",
             selectedScenePolicy,
             selectedPlatform,
-          });
+          }, prepared.source);
+          if (launch.kind !== "started") throw new TRPCError({ code: "CONFLICT", message: launch.kind === "busy"
+            ? "项目已有执行者，本次没有启动新一轮。"
+            : "PREPRODUCTION_CHECKPOINT_REQUIRED：原轮次或审批已变化，请核对原任务工作单。本次没有启动新一轮。" });
+          runId = launch.runId;
         } catch (err) {
           preproductionRethrow(err);
         }
-        return { kind: "routed" as const, runId, projectId: input.projectId, pipeline: decision.route };
+        const prior = prepared.source.prior;
+        return { kind: "routed" as const, runId, projectId: input.projectId, pipeline: decision.route,
+          ...(prior ? { mode: "restart" as const, sourceRunId: prior.runId, sourceAttempt: prior.attempt } : {}) };
       }
 
       const decision = await routeVideoPipeline({
@@ -748,27 +772,29 @@ const studioRouter = router({
     };
   }),
 
-  /**
-   * 制片档案恢复（T-2026-0926-0002）：
-   * 从档案推导断点（台账里每个环节的**最新** attempt 为 running/failed/interrupted）→ 校验锁
-   * → 走既有补跑路径（`studio.start` 的 projectId 分支 + vendor `enableResume`）。
-   *
-   * 四种返回：resumed（预生产续跑）/ noaction（渲染/后期/交付段由轮询驱动，无需动作）
-   *          / awaiting_approval（待审批门：接续审批，不重跑、不产生第二张 approvals 行）/ busy（已有执行者）
-   */
+  /** 同轮接续只认原工作单绑定，操作人来自已授权成员。 */
+  continuePrompts: writeProcedure
+    .input(z.object({ projectId: checkpointId, ...checkpointBinding }).strict())
+    .mutation(async ({ ctx, input }) => {
+      try {
+        return await continuePromptCheckpoint(scopeOf(ctx.identity), { ...input, operatorId: ctx.identity.memberNo });
+      } catch (error) { preproductionRethrow(error); }
+    }),
+
+  /** 默认只检查预生产断点。审批与轮询沿用原路径，启动新一轮需要显式绑定原运行与轮次。 */
   resume: writeProcedure
     .input(z.object({
       projectId: z.string().min(1),
+      ...restartFields,
       fromStage: z.string().min(1).max(64).optional(),
       intent: z.string().max(2000).optional(),
     }))
     .mutation(async ({ ctx, input }) => {
       const scope = scopeOf(ctx.identity);
+      validateRestart(input);
       try {
         return await resumeProject(scope, {
-          projectId: input.projectId,
-          fromStage: input.fromStage,
-          intent: input.intent,
+          ...input,
           startRun: (runInput, source) => startResumedRun(scope, runInput, source),
           actor: { id: ctx.identity.memberNo, type: "human" },
         });

@@ -4,6 +4,7 @@ import type { TrpcContext } from "../trpc/context.js";
 
 const d = vi.hoisted(() => ({
   query: vi.fn(), connect: vi.fn(), release: vi.fn(), startRun: vi.fn(), startProject: vi.fn(),
+  continuePrompts: vi.fn(),
   createDraft: vi.fn(), routeLlmFactory: vi.fn(), routeLlm: vi.fn(), scenePolicy: vi.fn(), writable: true,
 }));
 vi.mock("@workloom/db", () => ({
@@ -18,7 +19,8 @@ vi.mock("../service/llm.js", async original => ({
   ...await original<Record<string, unknown>>(), routedLlmCall: d.routeLlmFactory,
 }));
 vi.mock("./studio-worker.js", async original => ({
-  ...await original<Record<string, unknown>>(), startRun: d.startRun, startVideoProjectRun: d.startProject,
+  ...await original<Record<string, unknown>>(), startResumedRun: d.startRun, startVideoProjectRun: d.startProject,
+  continuePromptCheckpoint: d.continuePrompts,
 }));
 vi.mock("./explainer/db.js", async original => ({
   ...await original<Record<string, unknown>>(), createExplainerDraft: d.createDraft,
@@ -61,8 +63,8 @@ function expectNoBusinessSideEffects() {
 beforeEach(() => {
   vi.clearAllMocks(); d.writable = true; vi.stubEnv("ARCHIVE_AUTO_RESUME", "0");
   d.connect.mockResolvedValue({ query: d.query, release: d.release });
-  d.query.mockResolvedValue({ rows: [{ kind: "marketing" }], rowCount: 1 });
-  d.startRun.mockReturnValue("RUN-existing");
+  d.query.mockResolvedValue({ rows: [{ kind: "marketing", id: null }], rowCount: 1 });
+  d.startRun.mockResolvedValue({ kind: "started", runId: "RUN-existing" });
   d.startProject.mockResolvedValue({ projectId: "VID-new", runId: "RUN-new" });
   d.createDraft.mockResolvedValue({ projectId: "EX-new", shotbookId: "BOOK-new" });
   d.routeLlmFactory.mockReturnValue(d.routeLlm);
@@ -92,7 +94,8 @@ describe.each(branches)("studio.start %s project duration", branch => {
       expect(d.startRun).not.toHaveBeenCalled(); expect(d.query).not.toHaveBeenCalled();
     } else {
       expect(d.startProject).not.toHaveBeenCalled();
-      expect(d.query).toHaveBeenCalledWith(expect.stringContaining("SELECT kind FROM video_projects"), ["VID-existing", identity.workspaceId]);
+      expect(d.query).toHaveBeenCalledWith(expect.stringContaining("FROM video_projects p JOIN workspaces"), [identity.workspaceId, "VID-existing"]);
+      expect(d.startRun.mock.calls[0]?.[2]).toMatchObject({ ...scope, projectId: "VID-existing", prior: null });
     }
   });
 
@@ -145,6 +148,80 @@ describe("studio.start explainer and authorization boundaries", () => {
     expect(d.startRun).not.toHaveBeenCalled(); expect(d.startProject).not.toHaveBeenCalled();
     expect(d.query).not.toHaveBeenCalled(); expect(d.routeLlm).not.toHaveBeenCalled();
   });
+
+describe("studio checkpoint authority", () => {
+  const binding = { projectId: "VID-existing", expectedRunId: "RUN-prior", expectedAttempt: 8 };
+  const prior = { kind: "marketing", id: "SR-prior", status: "failed", attempt: 8, run_id: binding.expectedRunId };
+  const restart = { ...binding, restartPreproduction: true };
+
+  it.each(["default", "metadata", "wrong-run", "wrong-attempt", "done"] as const)(
+    "rejects %s before routing or creating a worker even without a final output", async mode => {
+      d.query.mockResolvedValue({ rows: [{ ...prior, status: mode === "done" ? "done" : "failed" }] });
+      const request = input("existing", mode === "metadata" ? restart : {});
+      const override = mode === "wrong-run" ? { ...restart, expectedRunId: "RUN-other" }
+        : mode === "wrong-attempt" ? { ...restart, expectedAttempt: 7 } : {};
+      await expect(caller().start({ ...request, ...override })).rejects.toMatchObject({
+        code: "PRECONDITION_FAILED", message: expect.stringContaining("PREPRODUCTION_CHECKPOINT_REQUIRED"),
+      });
+      expect(d.routeLlmFactory).not.toHaveBeenCalled();
+      expect(d.startRun).not.toHaveBeenCalled();
+    });
+
+  it("distinguishes the explicitly bound prior run from the newly started run", async () => {
+    d.query.mockResolvedValue({ rows: [prior] });
+    const result = await caller().start({ ...input("existing"), ...restart });
+    expect(result).toMatchObject({ mode: "restart", sourceRunId: "RUN-prior", sourceAttempt: 8, runId: "RUN-existing" });
+    expect(d.startRun.mock.calls[0]?.[2]).toMatchObject({ ...scope, prior: { id: "SR-prior", runId: "RUN-prior", attempt: 8 } });
+  });
+
+  it.each([{ pending_approval: "APR-1" }, { status: "running" }, { error_class: "RECEIPT_UNVERIFIED" },
+    { production_started: true }, { unresolved: true }])(
+    "a matching explicit restart cannot override %j", async fault => {
+      d.query.mockResolvedValue({ rows: [{ ...prior, ...fault }] });
+      await expect(caller().start({ ...input("existing"), ...restart })).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
+      expect(d.startRun).not.toHaveBeenCalled();
+    });
+
+  it("rejects missing or foreign projects and conflicts during worker hand-off", async () => {
+    d.query.mockResolvedValue({ rows: [] });
+    await expect(caller().start(input("existing"))).rejects.toMatchObject({ code: "NOT_FOUND" });
+    expect(d.startRun).not.toHaveBeenCalled();
+    d.query.mockResolvedValue({ rows: [prior] });
+    d.startRun.mockResolvedValueOnce({ kind: "stale" });
+    await expect(caller().start({ ...input("existing"), ...restart })).rejects.toMatchObject({ code: "CONFLICT" });
+  });
+
+  it("requires a positive, explicit binding for both restart endpoints", async () => {
+    await expect(caller().start({ ...input("new"), ...restart, projectId: undefined })).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    await expect(caller().start({ ...input("new"), expectedRunId: binding.expectedRunId })).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    await expect(caller().resume({ ...restart, expectedRunId: undefined })).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    await expect(caller().start({ ...input("existing"), ...restart, expectedAttempt: 0 })).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    expectNoBusinessSideEffects();
+  });
+
+  it("continues the exact checkpoint as the authenticated member, without creating a new run", async () => {
+    const result = { kind: "resumed", runId: binding.expectedRunId, attempt: 8, stage: "preproduction" };
+    d.continuePrompts.mockResolvedValue(result);
+    expect(await caller().continuePrompts(binding)).toEqual(result);
+    expect(d.continuePrompts).toHaveBeenCalledExactlyOnceWith(scope, { ...binding, operatorId: identity.memberNo });
+    expectNoBusinessSideEffects();
+  });
+
+  it("rejects unknown fields, forged operators, invalid bindings, and read-only identities", async () => {
+    const forged = { ...binding, operatorId: "MEM-other" };
+    for (const request of [forged, restart, { ...binding, expectedAttempt: -1 }, { ...binding, expectedRunId: "" },
+      { ...binding, expectedAttempt: 2147483648 }, { ...binding, expectedAttempt: 2.4 }, { ...binding, projectId: "../P" },
+      { ...binding, expectedRunId: "RUN/x" }]) {
+      await expect(caller().continuePrompts(request)).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    }
+    d.writable = false;
+    await expect(caller().continuePrompts(binding)).rejects.toMatchObject({ code: "FORBIDDEN" });
+    await expect(videoRouter.createCaller({ ...context, identity: null, session: null }).studio.continuePrompts(binding))
+      .rejects.toMatchObject({ code: "UNAUTHORIZED" });
+    expect(d.continuePrompts).not.toHaveBeenCalled();
+    expectNoBusinessSideEffects();
+  });
+});
 
   it("rejects an invalid explicit duration before an explainer draft or route model can be created", async () => {
     await expect(caller().start({ intent: "走口播片：讲解光线原理。", metadata: { brief: { duration: 0 } } }))

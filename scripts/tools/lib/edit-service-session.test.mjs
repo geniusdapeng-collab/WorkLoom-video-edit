@@ -51,6 +51,27 @@ test("reading a repair plan never sends the execution mutation", async t => {
   assert.ok(f.calls.every(call => call.method === "GET"));
 });
 
+test("checkpoint operations use the verified socket and require the bound protocol even for direct callers", async t => {
+  const old = await fixture(t, { ...product, videoStudio: { serviceFilm: 1 } });
+  const f = await fixture(t, { ...product, videoStudio: { serviceFilm: 1, preproductionCheckpoint: 1 } });
+  const binding = { projectId: "VID-1", expectedRunId: "RUN-1", expectedAttempt: 2 };
+  for (const name of ["video.studio.continuePrompts", "video.studio.resume"]) {
+    await assert.rejects(withVerifiedEditService(old.api, token, call => call(name, binding)), /CHECKPOINT_UNSUPPORTED/u);
+    await assert.rejects(withVerifiedEditReadService(f.api, token, call => call(name, binding), ["workspace.profile"]),
+      /STUDIO_PROCEDURE_INVALID/u);
+  }
+  assert.ok(old.calls.every(c => c.path === "/health/product" && c.token === undefined));
+  assert.ok(f.calls.every(c => c.path === "/health/product" && c.token === undefined));
+  await withVerifiedEditService(f.api, token, async call => {
+    await call("video.studio.continuePrompts", binding);
+    await call("video.studio.resume", { ...binding, restartPreproduction: true });
+  });
+  const [health, resumed, restarted] = f.calls.slice(-3);
+  assert.ok([resumed, restarted].every(c => c.socketId === health.socketId && c.method === "POST" && c.token === `Bearer ${token}`));
+  assert.deepEqual(resumed.input, binding);
+  assert.deepEqual(restarted.input, { ...binding, restartPreproduction: true });
+});
+
 test("a product mismatch denies both new procedures before sending member credentials", async t => {
   const f = await fixture(t, { ...product, productId: "different-product" });
   await assert.rejects(withVerifiedEditService(f.api, token, call => call("video.studio.repairPrompts", {})), /STUDIO_PRODUCT_MISMATCH/u);

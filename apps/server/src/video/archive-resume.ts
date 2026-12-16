@@ -14,6 +14,7 @@
  *      恢复动作交人工 `video.studio.resume`（规格书 §6.3 改动 C）。
  */
 import path from "node:path";
+import { lstat, readFile, realpath } from "node:fs/promises";
 import { newId } from "@workloom/shared";
 import { getAppPool, getOwnerPool } from "@workloom/db";
 import { ArchiveStore, readContextBundle, type ContextBundle } from "@hyperreality/video-studio";
@@ -83,7 +84,7 @@ export function verifiedResumeRequest(
   return { intent: request.intent, rawIntent: request.rawIntent, metadata, isMarketing: expected.isMarketing };
 }
 
-export interface PreproductionResumeSource extends Scope {
+interface ArchivedInputSource extends Scope {
   projectId: string;
   projectCreatedAt: string | null;
   sourceStageRunId: string;
@@ -94,26 +95,234 @@ export interface PreproductionResumeSource extends Scope {
   inputSha256: string;
 }
 
+/** studio.start supplies a new request. Its project/attempt binding is server-derived, never taken from metadata. */
+interface ProjectStartSource extends Scope {
+  kind: "project-start";
+  projectId: string;
+  projectCreatedAt: string | null;
+  pipelineKind: string;
+  prior: { id: string; runId: string; attempt: number; status: string } | null;
+}
+
+export type PreproductionResumeSource = ArchivedInputSource | ProjectStartSource;
+
+interface RestartOptions {
+  restartPreproduction?: boolean;
+  expectedRunId?: string;
+  expectedAttempt?: number;
+}
+
 export type PreproductionResumeLaunch =
   | { kind: "started"; runId: string }
   | { kind: "busy" }
   | { kind: "stale" };
 
 interface PreproductionOrigin {
-  id: string;
-  attempt: number;
+  id: string | null;
+  attempt: number | null;
   run_id: string | null;
   input_ref: string | null;
+  output_ref: string | null;
+  output_sha256: string | null;
   status: string;
   error_class: string | null;
+  kind: string;
+  pending_approval: string | null;
+  production_started: boolean;
+  unresolved: boolean;
+  open_stages: StageBreakpoint[] | null;
   project_created_at: Date | string | null;
 }
 
-const LATEST_PREPRODUCTION_ORIGIN = `SELECT r.id, r.attempt, r.run_id, r.input_ref, r.status, r.error_class,
-       p.created_at AS project_created_at
-  FROM production_stage_runs r JOIN video_projects p ON p.id=r.project_id AND p.workspace_id=r.workspace_id
- WHERE r.workspace_id=$1 AND r.project_id=$2 AND r.stage_id='preproduction' AND r.pipeline_run_id IS NULL
- ORDER BY r.attempt DESC LIMIT 1`;
+// A missing project differs from a project whose first production has not yet started.
+// Keep approval and open-stage checks in the same scoped snapshot, including at lease hand-off.
+function latestPreproductionOrigin(locked = false) {
+  return `SELECT p.kind, p.created_at AS project_created_at, origin.*,
+       (EXISTS (SELECT 1 FROM generation_submissions s
+                WHERE s.tenant_id=w.tenant_id AND s.workspace_id=p.workspace_id AND s.project_id=p.id)
+          OR EXISTS (SELECT 1 FROM render_jobs j WHERE j.workspace_id=p.workspace_id AND j.project_id=p.id)
+          OR EXISTS (SELECT 1 FROM production_qualifications q
+                     WHERE q.tenant_id=w.tenant_id AND q.workspace_id=p.workspace_id AND q.project_id=p.id)) AS production_started,
+       EXISTS (SELECT 1 FROM production_stage_runs history
+               WHERE history.workspace_id=p.workspace_id AND history.project_id=p.id AND history.pipeline_run_id IS NULL
+                 AND (history.error_class='RECEIPT_UNVERIFIED' OR history.status='running'
+                   OR (history.status='interrupted' AND history.output_ref IS NOT NULL))) AS unresolved,
+       (SELECT a.approval_id FROM approvals a
+          JOIN biz_events e ON e.event_id=a.event_id AND e.workspace_id=a.workspace_id
+         WHERE a.workspace_id=$1 AND a.status='pending'
+           AND (e.payload->'object'->>'id'=$2 OR starts_with(e.payload->'object'->>'id', $2 || ':')
+             OR e.payload->'decision'->'after'->>'projectId'=$2)
+         ORDER BY a.created_at DESC LIMIT 1) AS pending_approval,
+       (SELECT json_agg(latest) FROM (
+          SELECT DISTINCT ON (stage_id) stage_id AS "stageId", attempt, status, error_class AS "errorClass"
+            FROM production_stage_runs
+           WHERE workspace_id=$1 AND project_id=$2 AND pipeline_run_id IS NULL
+           ORDER BY stage_id, attempt DESC
+        ) latest WHERE status IN ('running','interrupted','failed')) AS open_stages
+  FROM video_projects p JOIN workspaces w ON w.id=p.workspace_id AND w.tenant_id=current_setting('app.tenant_id')
+  LEFT JOIN LATERAL (
+      SELECT r.id, r.attempt, r.run_id, r.input_ref, r.output_ref, r.output_sha256, r.status, r.error_class
+        FROM production_stage_runs r
+       WHERE r.workspace_id=p.workspace_id AND r.project_id=p.id AND r.stage_id='preproduction' AND r.pipeline_run_id IS NULL
+       ORDER BY r.attempt DESC LIMIT 1 ${locked ? "FOR SHARE OF r" : ""}
+  ) origin ON true
+ WHERE p.workspace_id=$1 AND p.id=$2 ${locked ? "FOR SHARE OF p" : ""}`;
+}
+
+function matchesRestart(origin: PreproductionOrigin, opts: RestartOptions): boolean {
+  return opts.restartPreproduction === true && !!origin.run_id && opts.expectedRunId === origin.run_id
+    && typeof origin.attempt === "number" && origin.attempt > 0 && opts.expectedAttempt === origin.attempt;
+}
+
+async function unverifiedStage(archive: ArchiveStore, stages: StageBreakpoint[]) {
+  for (const stage of stages) {
+    const stem = `stages/${stage.stageId}/attempt-${stage.attempt}`;
+    const meta = await archive.readJson<{ errorClass?: string }>(`${stem}.meta.json`);
+    if (stage.errorClass === "RECEIPT_UNVERIFIED" || meta?.errorClass === "RECEIPT_UNVERIFIED"
+      || (stage.status === "interrupted" && await archive.readBytes(`${stem}.output.json`) !== null)) return stage;
+  }
+  return null;
+}
+
+async function restartBlocked(archive: ArchiveStore, current: PreproductionOrigin) {
+  if (current.production_started) return "项目已有生成提交、渲染或资格记录，请在原任务工作单接续或对账，禁止从头重做。";
+  if (current.pending_approval) return "项目有待审批门，请接续原审批。";
+  if (current.status === "running" || current.open_stages?.some(stage => stage.status === "running")) {
+    return "项目有运行中的阶段，请先核对原任务工作单。";
+  }
+  if (current.unresolved || current.error_class === "RECEIPT_UNVERIFIED" || await unverifiedStage(archive, current.open_stages ?? [])) {
+    return "完成回执待核实，请先核对原任务工作单和台账。";
+  }
+  return null;
+}
+
+/** A continuation can have called a reviewer before a crash, with no new production_stage_runs row. */
+async function restartNeedsReconciliation(scope: Scope, archive: ArchiveStore, origin: PreproductionOrigin) {
+  if (!origin.id) return false;
+  const root = archiveWorkDir();
+  const dir = path.join("workspaces", archive.workspaceId, "gates", archive.projectId, `attempt-${origin.attempt}`);
+  try {
+    await lstat(path.join(root, dir, "g6-continuation"));
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  // Only a scope-derived file can be inspected. Never follow a path from stored JSON.
+  let reportSha256: string | undefined;
+  const relative = path.join(dir, "prompt-quality", "semantic-quality-report.json");
+  try {
+    const file = path.join(root, relative);
+    const stat = await lstat(file);
+    if (!stat.isFile() || stat.size > 16_000_000 || stat.nlink !== 1
+      || await realpath(file) !== path.join(await realpath(root), relative)) return true;
+    const report = await readFile(file);
+    reportSha256 = renderSha256(report);
+    const shots = resumeRecord(JSON.parse(report.toString("utf8")))?.shotOutcomes;
+    if (!Array.isArray(shots) || !shots.length || shots.some(shot => !resumeRecord(shot)
+      || shot.status === "unknown_receipt" || shot.nextAction === "reconcile")) return true;
+  } catch (error) {
+    if (error instanceof SyntaxError) return true;
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  const ref = `stages/preproduction/attempt-${origin.attempt}.output.json`;
+  const bytes = await archive.readBytes(ref);
+  if (!bytes) return Boolean(origin.output_ref || origin.output_sha256 || reportSha256);
+  if (origin.output_ref !== ref || renderSha256(bytes) !== origin.output_sha256) return true;
+  let output: Record<string, unknown> | null;
+  try { output = resumeRecord(JSON.parse(bytes.toString("utf8"))); }
+  catch { return true; }
+  if (!output || output.receiptUnverified === true || output.promptContinuation) return true;
+  if (output.modelCallOutcomes !== undefined && (!Array.isArray(output.modelCallOutcomes)
+    || output.modelCallOutcomes.some(item => resumeRecord(item)?.dispatchOutcome !== "verified-complete"))) return true;
+  const proof = resumeRecord(output.productionEvidence);
+  if (!proof) return Boolean(reportSha256);
+  if (proof.tenantId !== scope.tenantId || proof.workspaceId !== archive.workspaceId || proof.projectId !== archive.projectId
+    || proof.runId !== origin.run_id || proof.attempt !== origin.attempt || !Array.isArray(proof.gates)) return true;
+  let expectedReport: unknown;
+  for (const item of proof.gates) {
+    const gate = resumeRecord(item);
+    const checks = resumeRecord(gate?.autoApproval)?.checks;
+    if (!gate || resumeRecord(gate.dispatchEvidence)?.receiptUnverified === true
+      || (Array.isArray(checks) && checks.some(check => check?.status === "failed" && check.repairClass === "reconcile"))) return true;
+    if (gate.gate === "G6_PROMPT") {
+      const evidence = resumeRecord(resumeRecord(gate.promptQuality)?.evidence);
+      expectedReport = resumeRecord(evidence?.sha256)?.semanticReport;
+    }
+  }
+  return reportSha256 !== expectedReport;
+}
+
+function createdAtOf(origin: PreproductionOrigin) {
+  return origin.project_created_at ? new Date(origin.project_created_at).toISOString() : null;
+}
+
+/** The request snapshot permits a new run only. Missing, partial and rejected outputs all stay protected.
+ * In particular a G6 prompt contract may already exist even if the worker died before writing its output. */
+async function checkpointRequired(scope: Scope, projectId: string, archive: ArchiveStore, origin: PreproductionOrigin) {
+  const runId = origin.run_id;
+  const attempt = origin.attempt;
+  const reviewedGates: Array<{ gate: string; approved: boolean }> = [];
+  let firstIssue: string | null = null;
+  const ref = `stages/preproduction/attempt-${attempt}.output.json`;
+  if (runId && origin.output_ref === ref && origin.output_sha256) {
+    const bytes = await archive.readBytes(ref);
+    if (bytes && renderSha256(bytes) === origin.output_sha256) {
+      let output: unknown;
+      try { output = JSON.parse(bytes.toString("utf8")); }
+      catch { firstIssue = "预生产输出格式异常，需要核对原回执"; }
+      const proof = resumeRecord(resumeRecord(output)?.productionEvidence);
+      if (proof?.schemaVersion === "workloom.preproduction-authority/v1" && proof.issuer === "workloom.studio-worker"
+        && proof.tenantId === scope.tenantId && proof.workspaceId === scope.workspaceId && proof.projectId === projectId
+        && proof.runId === runId && proof.attempt === attempt && Array.isArray(proof.gates)) {
+        for (const item of proof.gates) {
+          const gate = resumeRecord(item);
+          if (!gate || typeof gate.gate !== "string" || typeof gate.approved !== "boolean") continue;
+          reviewedGates.push({ gate: gate.gate, approved: gate.approved });
+          if (!gate.approved && !firstIssue) {
+            const issue = Array.isArray(gate.issues) ? gate.issues[0] : null;
+            const reason = [issue, resumeRecord(issue)?.message, gate.reason]
+              .find((text): text is string => typeof text === "string" && !!text.trim());
+            firstIssue = `${gate.gate} 未通过${reason ? "，" + reason.slice(0, 320) : ""}`;
+          }
+        }
+      } else firstIssue ??= "预生产输出与当前任务的绑定待核对";
+    } else firstIssue = "预生产输出缺失或摘要不符";
+  }
+  firstIssue ??= origin.error_class ?? (origin.status === "done" ? null : "预生产未完成");
+  return {
+    kind: "noaction" as const, stage: "preproduction" as const, code: "PREPRODUCTION_CHECKPOINT_REQUIRED" as const,
+    runId, attempt, reviewedGates, firstIssue, charged: false as const,
+    message: `PREPRODUCTION_CHECKPOINT_REQUIRED：项目 ${projectId} 已有预生产记录（${runId ?? "无运行编号"}，第 ${attempt} 轮）。`
+      + (firstIssue ? `${firstIssue}。` : "")
+      + "请在原任务工作单使用 --continue 查看进度。接续同轮 G6 用 --continue --resume-preproduction。"
+      + "仅明确要从头重做时用 --continue --restart-preproduction 并核对原轮次。本次没有启动新一轮，没有新增扣费。",
+  };
+}
+
+/** Never launch an existing project through the unguarded new-project worker. */
+export async function prepareProjectStart(scope: Scope, projectId: string, opts: RestartOptions) {
+  const [origin] = await scopedRows<PreproductionOrigin>(scope, latestPreproductionOrigin(), [scope.workspaceId, projectId]);
+  if (!origin) return { kind: "missing" as const };
+  const archive = new ArchiveStore(archiveWorkDir(), scope.workspaceId, projectId);
+  const blocked = await restartBlocked(archive, origin);
+  if (blocked) return { kind: "blocked" as const, message: "PREPRODUCTION_CHECKPOINT_REQUIRED：" + blocked };
+  if (origin.id && !matchesRestart(origin, opts)) {
+    const checkpoint = await checkpointRequired(scope, projectId, archive, origin);
+    return { kind: "blocked" as const, message: checkpoint.message };
+  }
+  if (await restartNeedsReconciliation(scope, archive, origin)) {
+    return { kind: "blocked" as const, message: "PREPRODUCTION_CHECKPOINT_REQUIRED：请先核对原任务工作单和接续回执。" };
+  }
+  if (!origin.id && opts.restartPreproduction === true) {
+    return { kind: "blocked" as const, message: "PREPRODUCTION_CHECKPOINT_REQUIRED：项目没有匹配的预生产记录，不能按指定轮次重启。" };
+  }
+  const source: ProjectStartSource = {
+    ...scope, projectId, kind: "project-start", projectCreatedAt: createdAtOf(origin), pipelineKind: origin.kind,
+    prior: origin.id && origin.run_id && origin.attempt
+      ? { id: origin.id, runId: origin.run_id, attempt: origin.attempt, status: origin.status } : null,
+  };
+  return { kind: "ready" as const, source };
+}
 
 /** Revalidate inside the worker's real, scoped project lease before starting any work. */
 export async function verifyPreproductionResumeSource(
@@ -124,16 +333,22 @@ export async function verifyPreproductionResumeSource(
   if (scope.workspaceId !== source.workspaceId || scope.tenantId !== source.tenantId || lease.projectId !== source.projectId) return false;
   return lease.withScopedTransaction(async (client) => {
     const result = await client.query<PreproductionOrigin>(
-      LATEST_PREPRODUCTION_ORIGIN + " FOR SHARE OF r,p",
+      latestPreproductionOrigin(true),
       [scope.workspaceId, source.projectId],
     );
     const current = result.rows[0];
-    if (!current || current.id !== source.sourceStageRunId || current.attempt !== source.attempt
+    if (!current || createdAtOf(current) !== source.projectCreatedAt) return false;
+    const archive = new ArchiveStore(archiveWorkDir(), scope.workspaceId, source.projectId);
+    if (await restartBlocked(archive, current) || await restartNeedsReconciliation(scope, archive, current)) return false;
+    if ("kind" in source) {
+      const prior = source.prior;
+      return current.kind === source.pipelineKind && (prior === null ? current.id === null
+        : current.id === prior.id && current.run_id === prior.runId
+          && current.attempt === prior.attempt && current.status === prior.status);
+    }
+    if (current.id !== source.sourceStageRunId || current.attempt !== source.attempt
       || current.run_id !== source.runId || current.status !== source.status || current.status === "running"
       || current.input_ref !== source.inputRef || current.error_class === "RECEIPT_UNVERIFIED") return false;
-    const createdAt = current.project_created_at ? new Date(current.project_created_at).toISOString() : null;
-    if (createdAt !== source.projectCreatedAt) return false;
-    const archive = new ArchiveStore(archiveWorkDir(), scope.workspaceId, source.projectId);
     const stem = `stages/preproduction/attempt-${source.attempt}`;
     if (source.inputRef !== `${stem}.input.json`) return false;
     const bytes = await archive.readBytes(source.inputRef);
@@ -144,9 +359,9 @@ export async function verifyPreproductionResumeSource(
   });
 }
 
-export interface ResumeOptions {
+export interface ResumeOptions extends RestartOptions {
   projectId: string;
-  /** 人工裁决：强制从指定环节重跑 */
+  /** 仅选择阶段，不能授权重做。 */
   fromStage?: string;
   /** 可显式改写本次意图，其他输入来自已归档的本次请求。 */
   intent?: string;
@@ -159,7 +374,8 @@ export interface ResumeOptions {
 export type ResumeResult =
   | { kind: "busy"; stage: null; message: string }
   | { kind: "awaiting_approval"; approvalId: string; stage: string; message: string }
-  | { kind: "resumed"; stage: "preproduction"; runId: string; attempt: number | null; message: string }
+  | { kind: "resumed"; mode: "restart"; stage: "preproduction"; runId: string; sourceRunId: string; sourceAttempt: number; message: string }
+  | Awaited<ReturnType<typeof checkpointRequired>>
   | { kind: "noaction"; stage: string; message: string };
 
 /** 最新 attempt 的断点（每个 stage 只看最新一次；假断点会被 stage2 的成功重跑覆盖） */
@@ -192,7 +408,8 @@ async function findPendingApproval(scope: Scope, projectId: string): Promise<str
        JOIN biz_events e ON e.event_id = a.event_id AND e.workspace_id = a.workspace_id
       WHERE a.workspace_id = $1
         AND a.status = 'pending'
-        AND (e.payload->'object'->>'id' = $2 OR e.payload->'object'->>'id' LIKE $2 || ':%')
+        AND (e.payload->'object'->>'id' = $2 OR starts_with(e.payload->'object'->>'id', $2 || ':')
+          OR e.payload->'decision'->'after'->>'projectId'=$2)
       ORDER BY a.created_at DESC
       LIMIT 1`,
     [scope.workspaceId, projectId],
@@ -242,26 +459,51 @@ export async function resumeProject(
       };
     }
 
-    /* 旧账归位：进程已死，状态不能继续撒谎 */
-    const interrupted = await client.query(
-      `UPDATE production_stage_runs SET status='interrupted', finished_at=now()
-        WHERE workspace_id=$1 AND project_id=$2 AND pipeline_run_id IS NULL AND status='running' RETURNING id`,
-      [scope.workspaceId, opts.projectId],
-    );
-    interruptedRows = interrupted.rowCount ?? 0;
-
     const pending = await client.query<{ approval_id: string }>(
       `SELECT a.approval_id
          FROM approvals a
          JOIN biz_events e ON e.event_id = a.event_id AND e.workspace_id = a.workspace_id
         WHERE a.workspace_id = $1
           AND a.status = 'pending'
-          AND (e.payload->'object'->>'id' = $2 OR e.payload->'object'->>'id' LIKE $2 || ':%')
+          AND (e.payload->'object'->>'id' = $2 OR starts_with(e.payload->'object'->>'id', $2 || ':')
+            OR e.payload->'decision'->'after'->>'projectId'=$2)
         ORDER BY a.created_at DESC
         LIMIT 1`,
       [scope.workspaceId, opts.projectId],
     );
     pendingApprovalId = pending.rows[0]?.approval_id ?? null;
+
+    // Legacy polling stages retain their interruption recovery. Inspecting preproduction itself stays read-only.
+    if (!pendingApprovalId && opts.restartPreproduction !== true) {
+      const legacy = await client.query(
+        `SELECT 1 FROM production_stage_runs WHERE workspace_id=$1 AND project_id=$2
+          AND pipeline_run_id IS NULL AND status='running' AND stage_id<>'preproduction'
+          AND NOT EXISTS (SELECT 1 FROM production_stage_runs WHERE workspace_id=$1 AND project_id=$2
+            AND pipeline_run_id IS NULL AND stage_id='preproduction') LIMIT 1`,
+        [scope.workspaceId, opts.projectId],
+      );
+      if (legacy.rows.length) {
+        await client.query(
+          `UPDATE production_stage_runs SET status='interrupted', finished_at=now()
+            WHERE workspace_id=$1 AND project_id=$2 AND pipeline_run_id IS NULL AND status='running'
+              AND stage_id<>'preproduction'`,
+          [scope.workspaceId, opts.projectId],
+        );
+      }
+    }
+    // Only a matching explicit restart may reconcile its orphan row.
+    if (!pendingApprovalId && opts.restartPreproduction === true && opts.expectedRunId && opts.expectedAttempt
+      && (!opts.fromStage || opts.fromStage === "preproduction")) {
+      const interrupted = await client.query(
+        `UPDATE production_stage_runs SET status='interrupted', finished_at=now()
+          WHERE workspace_id=$1 AND project_id=$2 AND pipeline_run_id IS NULL AND status='running'
+            AND stage_id='preproduction' AND run_id=$3 AND attempt=$4
+            AND attempt=(SELECT max(attempt) FROM production_stage_runs WHERE workspace_id=$1 AND project_id=$2
+              AND pipeline_run_id IS NULL AND stage_id='preproduction') RETURNING id`,
+        [scope.workspaceId, opts.projectId, opts.expectedRunId, opts.expectedAttempt],
+      );
+      interruptedRows = interrupted.rowCount ?? 0;
+    }
 
     await client.query("COMMIT");
   } catch (err) {
@@ -280,18 +522,12 @@ export async function resumeProject(
   breakpoints = await readStageBreakpoints(scope, opts.projectId);
   const stuckStage = opts.fromStage ?? breakpoints[0]?.stageId ?? "preproduction";
   const archive = new ArchiveStore(archiveWorkDir(), scope.workspaceId, opts.projectId);
-  for (const stage of breakpoints) {
-    // PG 完成写与失败补写可能同时不可用；本地 meta/output 仍是待对账证据。
-    const meta = await archive.readJson<{ errorClass?: string }>(`stages/${stage.stageId}/attempt-${stage.attempt}.meta.json`);
-    const pendingOutput = stage.status === "interrupted"
-      ? await archive.readJson<unknown>(`stages/${stage.stageId}/attempt-${stage.attempt}.output.json`)
-      : null;
-    if (stage.errorClass === "RECEIPT_UNVERIFIED" || meta?.errorClass === "RECEIPT_UNVERIFIED" || pendingOutput !== null) {
-      return {
-        kind: "noaction", stage: stage.stageId,
-        message: `阶段 ${stage.stageId} attempt=${stage.attempt} 的完成回执待核实；先对账已有产物与台账，禁止在未知外部结果下重跑。`,
-      };
-    }
+  const stage = await unverifiedStage(archive, breakpoints);
+  if (stage) {
+    return {
+      kind: "noaction", stage: stage.stageId,
+      message: `阶段 ${stage.stageId} attempt=${stage.attempt} 的完成回执待核实；先对账已有产物与台账，禁止在未知外部结果下重跑。`,
+    };
   }
 
   /**
@@ -299,7 +535,7 @@ export async function resumeProject(
    * 为什么：resume 重跑会产生新 event，而 approvals 的幂等键是 (event_id, channel)，
    * 挡不住"新事件 → 第二张 approvals 行"，会同时出现两张待批单。
    */
-  if (pendingApprovalId && !opts.fromStage) {
+  if (pendingApprovalId) {
     return {
       kind: "awaiting_approval",
       approvalId: pendingApprovalId,
@@ -308,7 +544,7 @@ export async function resumeProject(
     };
   }
 
-  if (breakpoints.length === 0 && !opts.fromStage) {
+  if (breakpoints.length === 0 && !opts.fromStage && opts.restartPreproduction !== true) {
     return { kind: "noaction", stage: stuckStage, message: "没有待恢复的阶段；已有完成回执的项目不会通过恢复入口重新执行。" };
   }
 
@@ -318,10 +554,18 @@ export async function resumeProject(
       return { kind: "noaction", stage: stuckStage, message: `项目 ${opts.projectId} 不存在或不属于当前工作区` };
     }
     const [origin] = await scopedRows<PreproductionOrigin>(
-      scope, LATEST_PREPRODUCTION_ORIGIN, [scope.workspaceId, opts.projectId],
+      scope, latestPreproductionOrigin(), [scope.workspaceId, opts.projectId],
     );
     if (origin?.status === "running") {
       return { kind: "busy", stage: null, message: "项目已有新的预生产执行者，当前恢复未启动。" };
+    }
+    if (origin?.id) {
+      const blocked = await restartBlocked(archive, origin);
+      if (blocked) return { kind: "noaction", stage: stuckStage, message: blocked };
+      if (!matchesRestart(origin, opts)) return checkpointRequired(scope, opts.projectId, archive, origin);
+      if (await restartNeedsReconciliation(scope, archive, origin)) {
+        return { kind: "noaction", stage: stuckStage, message: "请先核对原任务工作单和接续回执。本次没有启动新一轮，没有新增扣费。" };
+      }
     }
     const attempt = origin?.attempt;
     const breakpoint = breakpoints.find(stage => stage.stageId === "preproduction");
@@ -342,9 +586,9 @@ export async function resumeProject(
         inputSha256 = renderSha256(bytes);
       }
     }
-    if (!request || !inputSha256 || !origin?.run_id || attempt === undefined) {
+    if (!request || !inputSha256 || !origin?.run_id || !origin.id || !attempt) {
       return { kind: "noaction", stage: stuckStage,
-        message: "缺少当前尝试可核验的完整预生产输入。请从原始需求和完整资料通过 video.studio.start 的项目补跑入口恢复。" };
+        message: "缺少当前轮次可核验的完整预生产输入。请在原任务工作单核对记录。本次没有启动新一轮，没有新增扣费。" };
     }
     const launch = await opts.startRun({
       projectId: opts.projectId,
@@ -364,11 +608,11 @@ export async function resumeProject(
       kind: "resumed",
       stage: "preproduction",
       runId: launch.runId,
-      attempt,
+      mode: "restart",
+      sourceRunId: origin.run_id,
+      sourceAttempt: attempt,
       message:
-        `预生产断点（attempt=${attempt}，状态=${origin?.status ?? "无记录"}）→ 使用已核验的完整请求续跑。`
-        + `注意：vendor Phase checkpoint 仅在 blueprint 指纹一致时命中（真实模型下常不一致 → 全量重跑，重复计费风险）；`
-        + `本轮开跑前已把 checkpoint 快照进档案（checkpoints/attempt-<n>-before/），跑完看输出里的 resumed 标记。`
+        `已按明确指令从 ${origin.run_id} 第 ${attempt} 轮的归档输入重新启动预生产。新运行 ${launch.runId} 可能重新计费。`
         + (interruptedRows > 0 ? `已把 ${interruptedRows} 条 running 台账归位为 interrupted。` : ""),
     };
   }
