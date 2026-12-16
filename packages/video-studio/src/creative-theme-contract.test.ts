@@ -321,6 +321,7 @@ it("preserves the supplied portrait film title while retaining the native creati
   expect(prompt).toContain('theme 使用原题 "山海"');
   expect(prompt).not.toContain("必须点名");
   expect(prompt).toContain("画外音也须有对应的说话人资格");
+  expect(prompt).toContain("不要把资料中的每个名词都当作出镜要求");
   expect(prompt.endsWith("用户输入：\n《山海》")).toBe(true);
   expect(await generator.llmEngine.generate(original)).toBe(original);
   const draft = { tasks: [{ theme: "其他名称", description: "保留模型自己的创意" }], quality: { passed: false } };

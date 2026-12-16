@@ -550,6 +550,27 @@ export function installRequirementContractBridge(
             let currentRisk: LLMReasonResult | undefined;
             let currentRiskData: { body: RequirementRecord; sha256: string } | undefined;
             let riskBasePrompt: string | undefined;
+            if (portrait && !riskSchema) {
+              // The native engine appends the entire story after the agent's
+              // instructions. Keep the story intact and close the data block
+              // before the adapter adds its JSON Schema.
+              const model = requirementRecord(this.llmEngine, label + " 已守护模型");
+              const reason = method(model, "reasonStructured");
+              const fields = Object.keys(requirementRecord(requirementRecord(effectiveSchema, label).properties, label));
+              const directive = "输入资料结束。按末尾 JSON Schema 输出数据实例。"
+                + "顶层字段只可使用 " + fields.join("、") + "。"
+                + "不要输出 schema 定义、角色档案或分析过程。每项用简短完整的句子表达，逐个核对数组长度与数据类型。"
+                + "字符串内的引语使用中文引号，以 ASCII 双引号包住键名和字符串。";
+              runView.llmEngine = Object.create(model, {
+                reasonStructured: { value: async (prompt: unknown, nativeSchema: unknown, options: unknown) => {
+                  requireActiveScope();
+                  if (typeof prompt !== "string" || nativeSchema !== effectiveSchema) throw unverified("本次输入或结构变化");
+                  const result = await Reflect.apply(reason, model, [prompt + "\n\n" + directive, nativeSchema, options]);
+                  requireActiveScope();
+                  return result;
+                } },
+              });
+            }
             if (riskSchema) {
               const timeout = this.timeoutMs;
               if (typeof timeout !== "number" || !Number.isFinite(timeout) || timeout <= 0) {

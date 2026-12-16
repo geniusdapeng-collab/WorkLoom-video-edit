@@ -92,6 +92,10 @@ describe("G3 portrait narrative discovery", () => {
     expect(f.prompts[1]).toContain("说话人");
     expect(f.prompts[1]).toContain("动作起止");
     expect(f.prompts[1]).toContain("本次实际 SceneArchitect 响应 JSON Schema");
+    for (const i of [0, 2, 3]) {
+      expect(f.prompts[i]!.indexOf("输入资料结束。按末尾 JSON Schema 输出数据实例")).toBeGreaterThan(f.prompts[i]!.indexOf(f.input._originalStoryText));
+    }
+    expect(f.prompts[2]).toContain("顶层字段只可使用 technicalRisks、businessConstraints、mitigationSuggestions");
     expect(f.prompts[2]).toContain(JSON.stringify(f.scene));
     expect(f.prompts[2]).toContain(requirementHash(f.scene));
     expect(f.prompts[2]).toContain("顶层恰有 technicalRisks、businessConstraints、mitigationSuggestions 三个数组");
