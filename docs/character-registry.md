@@ -11,8 +11,9 @@
 | 1 | 李英子 / `young-rider-01` | 默认原创虚构AI模特 | `model-01-young-rider/profile.json`；唯一版本`portraits/v2` |
 | 2 | 陈卓 / `chen-zhuo` | 原旗袍人物，显式点名时使用 | 历史路径 `model-01-chen-zhuo/profile.json`；`portraits/v3` |
 | 3 | 林予安 / `lin-yu-an` | 原2号原创虚构AI，显式点名时使用 | 历史路径 `model-02-lin-yu-an/profile.json`；`portraits/v1` |
+| 4 | 李大鹏 / `li-dapeng` | 本人提供的真人定妆照，显式点名时使用 | [档案](../bundles/ai-video/library/characters/model-04-li-dapeng/profile.json) · [九张定妆照](../bundles/ai-video/library/characters/model-04-li-dapeng/portraits/v1) |
 
-三个身份各有8张标准定妆照。目录名的旧编号不承担当前编号语义；当前编号以registry与profile为准。更换默认不改变已有项目按ID、路径、版本绑定的人物。
+1 至 3 号角色各有八张标准定妆照。4 号保留本人提供的四张全身照和五张近照。当前编号以 registry 与 profile 为准，目录名保留历史编号。更换默认角色时，已有项目仍按原 ID、路径、版本绑定人物。
 
 ## 默认与显式人物
 
@@ -25,7 +26,15 @@
 { "shotId": "S02", "character": "陈卓", "costume": "月白色苏式改良旗袍（w1）" }
 // 林予安现在是3号
 { "shotId": "S03", "character": "林予安" }
+// 指定李大鹏的第一版定妆照和对应服装
+{ "shotId": "S04", "character": "李大鹏", "portraitVersion": 1, "wardrobeId": "w1" }
 ```
+
+## 李大鹏的定妆照与用途
+
+用姓名、`li-dapeng` 或「4号模特」选人。全身照用于核对服装和身形，近照用于核对五官、发型和眼镜。左右按人物朝向画面的方向标记。可在[来源清单](../bundles/ai-video/library/characters/model-04-li-dapeng/provenance/v1.json)核对每张 JPEG 的视角、尺寸、字节数和 SHA-256。
+
+本人授权在 Edit 公开仓库中保存实名档案与这组照片，并用于《我的家乡沂蒙山》。其他用途需另获本人授权。选角时读取档案，实际提交真人素材时还要核验本次用途、平台要求和实际请求。档案没有代填供应商认证 ID，也不授予影片外发权限。
 
 ## 服装版本是身份参考的一部分
 
