@@ -78,6 +78,28 @@ describe("台词硬下限（三条规则取 max）", () => {
     expect(countVisibleUnits("你好，世界！")).toBe(4);
     expect(countVisibleUnits("Done already.")).toBe(11);
   });
+
+  it("times declared English speech by words without changing Chinese or undeclared speech", () => {
+    const line = "Meet the Yimeng Black Goat.";
+    const english = shot("A", 5, line, { speechLanguage: "en" });
+    expect(computeVoiceFloor(english)).toMatchObject({ seconds: 3, driver: "ratio-0.8" });
+    expect(computeVoiceFloor(shot("A", 5, line)).seconds).toBe(8);
+    expect(computeVoiceFloor(shot("A", 5, line, { speechLanguage: "zh" })).seconds).toBe(8);
+    expect(computeVoiceFloor(shot("A", 5, undefined, { speechLanguage: "en" })).seconds).toBe(0);
+    expect(computeVoiceFloor(shot("A", 5, "山".repeat(24), { speechLanguage: "en" })).seconds).toBeGreaterThan(5);
+  });
+
+  it("enforces each English block window and rejects an impossible line without shortening it", () => {
+    const words = "one two three four five six seven";
+    const short = { shotId: "A", duration: 5, speechLanguage: "en",
+      dialogue: { blocks: [{ line: "Now." }, { line: words }] } };
+    expect(projectShotDurations([short], { targetSeconds: 5 })).toMatchObject({ ok: false, reason: "voice-floor-exceeds-target" });
+    expect(projectShotDurations([short], { targetSeconds: 6 })).toMatchObject({ ok: true, entries: [{ seconds: 6 }] });
+    const long = shot("B", 6, "black goat ".repeat(20), { speechLanguage: "en" });
+    const before = structuredClone(long);
+    expect(projectShotDurations([long], { targetSeconds: 6, maxSeconds: 6 })).toMatchObject({ ok: false, reason: "voice-floor-exceeds-model" });
+    expect(long).toEqual(before);
+  });
 });
 
 describe("守恒投影（性质测试）", () => {

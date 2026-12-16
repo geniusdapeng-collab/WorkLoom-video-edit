@@ -85,7 +85,21 @@ export function resolveSpeechDirection(brief: unknown, intent = ""): SpeechDirec
 function spoken(value: unknown): string[] {
   if (Array.isArray(value)) return value.flatMap(spoken);
   const item = row(value);
-  if (item.lines || item.blocks) return spoken(item.lines ?? item.blocks);
+  if (item.lines || item.blocks) {
+    const lines = spoken(item.lines);
+    const content = lines.length ? lines : spoken(item.blocks);
+    if (content.length && (item.has_dialogue === false || item.hasDialogue === false)) {
+      throw new Error("SPEECH_FIELD_CONFLICT: 分镜声明无台词，但台词行或分句包含原文");
+    }
+    return content;
+  }
+  // Native blocks store the utterance under line. Preserve the speaker so
+  // a literal spoken “无台词” stays distinct from a production note.
+  if (typeof item.line === "string" && item.line.trim()) {
+    return typeof item.speaker === "string" && item.speaker.trim()
+      ? dialogueLines({ dialogue: { speaker: item.speaker, text: item.line } })
+      : spoken(item.line);
+  }
   if (isNoSpeechDeclaration(value) || typeof value === "string" && /^(?:无台词|无对白|无旁白|无人声|none|no dialogue|silent|n\/a)[。.!！]?$/iu.test(value.trim())) return [];
   return dialogueLines({ dialogue: value });
 }
@@ -120,7 +134,11 @@ export function assertSpeechPackage(shots: unknown, direction: SpeechDirection, 
   if (!lines.length && (direction.mode === "required" || !allowStorySilence)) {
     throw new Error("SPEECH_REQUIRED: " + stage + " 未写出可听台词，须回到剧本设计对白、旁白，或提供已审剧情留白依据");
   }
-  for (const line of lines) {
+  // Native fusion renders blocks even when the display field has other text.
+  // Check their language without duplicating lines in the returned transcript.
+  const blocks = shots.flatMap(shot => [row(shot), row(row(shot).fields)].flatMap(part =>
+    [part.dialogueBlocks, part.dialogue_blocks, row(part.dialogue).blocks].flatMap(spoken)));
+  for (const line of new Set([...lines, ...blocks])) {
     const body = line.replace(/^(?:[^：“”\n]{1,18}[:：]\s*)?/u, "");
     if (direction.language === "en" && /\p{Script=Han}/u.test(body) && !/[a-z]{2,}/iu.test(body)) {
       throw new Error("SPEECH_LANGUAGE_MISMATCH: " + stage + " 英文台词中出现纯中文句子");

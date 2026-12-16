@@ -318,6 +318,43 @@ describe("原生编剧与时长来源", () => {
     normalize(shots, 12);
     expect(events.at(-1)?.shots[0]!.voiceFloorSeconds).toBeGreaterThan(3);
   });
+
+  it("keeps English marketing narration intact from serialized production scenes through phase 3", async () => {
+    if (!ProductionEngine) throw new Error("Actual vendor ProductionEngine is required");
+    const { Phase3PromptFusion } = vendorRequire(resolvePath(repoRoot,
+      "vendor/supermickey/hyperreality-system/engines/production-engine/phases/phase-3-prompt-fusion.js"));
+    const events: DurationProjectionEvent[] = [];
+    uninstall = installVendorDurationProjectionBridge();
+    const durations = [5, 6, 7, 5, 7];
+    const shots = ["Meet the Yimeng Black Goat.", "From the Yimeng Mountains.", "Watch it graze.",
+      "Ask us for pricing.", "Message us today."].map((line, i) => ({
+        shotId: "S0" + i, duration: durations[i]!, dialogue: "旁白|narration|calmly|" + line + "|LIP_SYNC:YES",
+        dialogueBlocks: [{ speaker: "旁白", type: "narration", emotion: "calmly", line }],
+      }));
+    const before = structuredClone(shots);
+    await withVendorDurationProjectionScope({
+      speechDirection: { mode: "required", language: "en", narration: true, dialogue: false, instruction: "英文旁白" },
+      minShotSeconds: 2, maxShotSeconds: 15, onEvent: event => events.push(event),
+    }, async () => {
+      const normalize = ProductionEngine.prototype._normalizeDurations as (shots: unknown, target: number) => unknown;
+      normalize(shots, 30);
+      const phase = (rows: unknown) => Phase3PromptFusion.prototype._checkDialogueTiming.call(
+        { log: () => undefined }, rows, { config: { target_duration: 30 } });
+      const output = await phase(shots);
+      expect(output).toMatchObject(before);
+      expect(events.map(event => event.source)).toEqual(["production-engine.normalize", "phase-3"]);
+      for (const event of events) {
+        expect(event.shots.map(row => row.seconds)).toEqual(durations);
+        expect(event.shots.map(row => row.voiceFloorSeconds)).toEqual([3, 2, 2, 2, 2]);
+      }
+      shots[0]!.dialogue += " Additional words".repeat(40);
+      await expect(phase(shots)).rejects.toThrow("DURATION_PROJECTION_INFEASIBLE");
+      const overlong = [scene("A", 5, "black goat ".repeat(40)), scene("B", 15), scene("C", 10)];
+      const original = structuredClone(overlong);
+      await expect(phase(overlong)).rejects.toThrow("DURATION_PROJECTION_INFEASIBLE");
+      expect(overlong).toEqual(original);
+    });
+  });
 });
 
 describe("逐镜来源不可臆测", () => {
