@@ -3,16 +3,19 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { loadCharacterEntry, loadCharacterLibrary, resolveShotCast, selectPortraitWardrobe } from "./character-archive.js";
+import { loadCharacterEntry, loadCharacterLibrary, resolveShotCast, resolveShotCharacters, selectPortraitWardrobe } from "./character-archive.js";
 
 /**
  * 随仓内置角色库的门禁（T-2026-0928-0002）：
  *   ① 1 号李英子是唯一默认；2 号陈卓、3 号林予安保留独立身份和原路径；
  *   ② 原创虚构 AI 角色档案可装载、8 角度齐备、按名字可解析；
- *   ③ 清单里每个内置模特都要有可解析档案（防止"只加清单不加资产"）。
+ *   ③ 清单里每个内置模特都要有可解析档案，4 号李大鹏按本人提供的九个视角核验。
  */
 const REPO_ROOT = resolve(fileURLToPath(new URL(".", import.meta.url)), "../../..");
 const CHARACTERS_ROOT = resolve(REPO_ROOT, "bundles/ai-video/library/characters");
+const CORE_VIEWS = ["front", "threeQuarter", "closeup", "side", "back"];
+const STANDARD_VIEWS = [...CORE_VIEWS, "actionPose", "emotionCloseup", "handDetail"];
+const LI_DAPENG_VIEWS = [...CORE_VIEWS, "threeQuarterLeft", "threeQuarterRight", "sideLeft", "sideRight"];
 
 describe("随仓内置角色库", () => {
   const registry = JSON.parse(readFileSync(resolve(CHARACTERS_ROOT, "registry.json"), "utf8")) as {
@@ -20,26 +23,56 @@ describe("随仓内置角色库", () => {
     models: Array<{ ordinal: number; id: string; name: string; archive: string }>;
   };
 
-  it("默认模特是1号李英子；陈卓改2号，林予安顺延3号", () => {
+  it("李英子保持默认1号，陈卓、林予安、李大鹏分别为2、3、4号", () => {
     expect(registry.defaultModel).toBe("young-rider-01");
     expect(registry.models.map((model) => [model.ordinal, model.id]))
-      .toEqual([[1, "young-rider-01"], [2, "chen-zhuo"], [3, "lin-yu-an"]]);
+      .toEqual([[1, "young-rider-01"], [2, "chen-zhuo"], [3, "lin-yu-an"], [4, "li-dapeng"]]);
   });
 
-  it("登记的内置模特都有可装载档案；必需角度齐备，声明了标准 8 角度的必须 8 角度齐备", () => {
-    const required = ["front", "threeQuarter", "closeup", "side"];
-    /** 随仓内置模特承诺标准8角度齐备。目录前缀不承担当前编号语义。 */
-    const declined = [...required, "back", "actionPose", "emotionCloseup", "handDetail"];
+  it("在册角色具有可装载档案，按各自约定核对完整角度", () => {
     for (const model of registry.models) {
       const entry = loadCharacterEntry(resolve(REPO_ROOT, model.archive));
       expect(entry, model.id).not.toBeNull();
       expect(entry!.id).toBe(model.id);
       expect((entry as unknown as { ordinal: number }).ordinal).toBe(model.ordinal);
       expect(entry!.verification.status, `${model.id}: ${entry!.verification.issues.join("；")}`).toBe("passed");
-      for (const angle of declined) {
-        expect(Object.keys(entry!.files), `${model.id} ${angle}`).toContain(angle);
-      }
+      const views = model.id === "li-dapeng" ? LI_DAPENG_VIEWS : STANDARD_VIEWS;
+      expect(Object.keys(entry!.files).sort(), model.id).toEqual([...views].sort());
     }
+  });
+
+  it("李大鹏的来源、版本、服装和九张不同照片逐项对应", () => {
+    const entry = loadCharacterEntry(resolve(CHARACTERS_ROOT, "model-04-li-dapeng"), { pinnedVersion: 1, wardrobeId: "w1" })!;
+    expect(entry).toMatchObject({
+      id: "li-dapeng", name: "李大鹏", kind: "authorized-real", authorization: { status: "real-authorized" },
+      activeSet: { active: true, version: 1, source: "real-authorized", provenanceFile: "provenance/v1.json" },
+      verification: { status: "passed", scope: "legacy-current-bytes-only" },
+    });
+    expect(entry.activeSet).toEqual(JSON.parse(readFileSync(resolve(entry.dir, "portrait-sets/v1.json"), "utf8")));
+    expect(entry.activeSet!.wardrobe).toEqual(selectPortraitWardrobe(entry));
+    const source = JSON.parse(readFileSync(resolve(entry.dir, "provenance/v1.json"), "utf8")) as {
+      angles: Array<{ angle: string; file: string; sha256: string; bytes: number }>;
+    };
+    expect(source).toMatchObject({ characterId: entry.id, portraitVersion: 1, source: "owner-supplied" });
+    expect(source.angles.map(item => item.angle).sort()).toEqual([...LI_DAPENG_VIEWS].sort());
+    expect(new Set(source.angles.map(item => item.sha256)).size).toBe(LI_DAPENG_VIEWS.length);
+    for (const { angle, file, sha256, bytes } of source.angles) {
+      expect(file).toBe(`portraits/v1/li-dapeng-${angle}.jpg`);
+      expect(bytes).toBeGreaterThan(50_000);
+      expect(entry.verification.assets[angle]).toMatchObject({ path: resolve(entry.dir, file), sha256, bytes });
+    }
+    expect(loadCharacterEntry(entry.dir, { pinnedVersion: 2 })?.verification.status).toBe("unverified");
+  });
+
+  it("显式点名李大鹏只绑定本人，空镜与未封存版本不会回退到其他人物", () => {
+    const library = loadCharacterLibrary(CHARACTERS_ROOT);
+    for (const character of ["李大鹏", "li-dapeng", "4号模特", "四号模特"]) {
+      const cast = resolveShotCharacters({ shotId: "S1", character, portraitVersion: 1, wardrobeId: "w1" }, library);
+      expect(cast).toMatchObject({ status: "passed", characters: [{ id: "li-dapeng", activeSet: { version: 1 } }] });
+    }
+    expect(resolveShotCharacters({ shotId: "S2", scene: "群山空镜" }, library).characters).toEqual([]);
+    expect(resolveShotCharacters({ shotId: "S3", character: "李大鹏", portraitVersion: 2 }, library))
+      .toMatchObject({ status: "unverified", characters: [] });
   });
 
   it("3号林予安按姓名可解析，且是原创虚构AI角色", () => {

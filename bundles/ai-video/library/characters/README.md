@@ -7,10 +7,24 @@
 | 1（默认） | 李英子 `young-rider-01`；原创虚构AI | [`model-01-young-rider/profile.json`](model-01-young-rider/profile.json) | `model-01-young-rider/portraits/v2/*.png`（唯一版本），8角度 |
 | 2 | 陈卓 `chen-zhuo`；原旗袍人物，授权真人历史档案 | [`model-01-chen-zhuo/profile.json`](model-01-chen-zhuo/profile.json) | `model-01-chen-zhuo/portraits/v3/*.png`，8角度 |
 | 3 | 林予安 `lin-yu-an`；原2号原创虚构AI | [`model-02-lin-yu-an/profile.json`](model-02-lin-yu-an/profile.json) | `model-02-lin-yu-an/portraits/v1/*.jpg`，8角度 |
+| 4 | 李大鹏 `li-dapeng`，本人提供的真人照片 | [`model-04-li-dapeng/profile.json`](model-04-li-dapeng/profile.json) | [四张全身照、五张近照](model-04-li-dapeng/portraits/v1) |
 
 编号以 `registry.json#models[].ordinal` 和档案 `ordinal` 为准。陈卓与林予安的目录前缀是历史路径，保留它们可使已有项目继续按原ID与路径绑定。显式指定陈卓或林予安时仍使用各自身份，不因默认变更而换人。
 
-## 新默认人物的生成证据
+## 李大鹏的九张定妆照
+
+按姓名、ID 或「4号模特」显式选择。第一版绑定 `w1` 白色卫衣、卡其长裤与米色运动鞋。本人授权公开存档并制作《我的家乡沂蒙山》，其他用途另需授权。实际出片仍须核验本次使用权限与供应商要求。
+
+| 取景 | [版本内的角度名](model-04-li-dapeng/portrait-sets/v1.json) |
+|---|---|
+| 全身正面、四分之三侧身、侧面、背面 | `front`、`threeQuarter`、`side`、`back` |
+| 正面近照 | `closeup` |
+| 朝画面左、右的四分之三近照 | `threeQuarterLeft`、`threeQuarterRight` |
+| 朝画面左、右的侧面近照 | `sideLeft`、`sideRight` |
+
+[来源清单](model-04-li-dapeng/provenance/v1.json)记录九张图的尺寸与摘要。入库时移除 JPEG 元数据，保留原压缩图像数据，不用特写替代未提供的手部特写、动作或表情照。
+
+## 李英子的生成证据
 
 本轮实际共11次纯文字POST，最终选用8张，另3张背面候选因服装/姿态不合要求未选；未选原图与原始来源在任务私有staging原样保留，输出SHA与排除记录见v2来源，不能把选中8张说成总共只生成8次。
 
@@ -34,7 +48,7 @@
 
 ## 完整性与维护
 
-`registry.json`、三名在册角色的档案/定妆照，以及AI角色的生成证据均登记在 `bundles/ai-video/bundle.json#workloom.provides.library`。李英子只登记V2版本与V2逐请求来源。修改在册文件须在同一提交重算相应资产SHA和清单摘要；稳定包另需合法签名。新增运行期 `gates.jsonl` / `reviews/*.json` 不自动进入索引；已明确纳入 `provides.library` 的账本和审阅记录仍按对应资产SHA保护。README不入索引。
+`registry.json`、四名在册角色的档案与定妆照、李大鹏的来源清单以及 AI 角色的生成证据均登记在 `bundles/ai-video/bundle.json#workloom.provides.library`。李英子只登记V2版本与V2逐请求来源。修改在册文件须在同一提交重算相应资产SHA和清单摘要；稳定包另需合法签名。新增运行期 `gates.jsonl` / `reviews/*.json` 不自动进入索引；已明确纳入 `provides.library` 的账本和审阅记录仍按对应资产SHA保护。README不入索引。
 
 新增角色时新增独立目录、档案与不可变版本，在registry追加唯一编号；换默认时显式改 `defaultModel`，并将默认角色编号设为1，同步其它当前编号与文档。不得覆盖旧身份或旧图片。
 

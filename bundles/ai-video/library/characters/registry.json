@@ -48,6 +48,19 @@
       "archive": "bundles/ai-video/library/characters/model-02-lin-yu-an",
       "authorization": "generated-original",
       "note": "系统内置3号原创虚构AI模特林予安，仅显式点名时使用"
+    },
+    {
+      "ordinal": 4,
+      "id": "li-dapeng",
+      "name": "李大鹏",
+      "aliases": [
+        "李大鹏",
+        "4号模特",
+        "四号模特"
+      ],
+      "archive": "bundles/ai-video/library/characters/model-04-li-dapeng",
+      "authorization": "real-authorized",
+      "note": "本人提供的九张定妆照。仅显式选用，具体用途以档案授权为准。"
     }
   ]
 }
