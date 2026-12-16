@@ -37,3 +37,9 @@ G2 核对创意和总时长。G4 已有场次时核算各场合计及首尾预�
 排查节奏时按同一项目和运行编号查看 `pipeline.duration.projected`。对照各阶段的 `shotDurations` 中的 `sourceSeconds`、`planSeconds`、`voiceFloorSeconds`、`seconds` 和实际区间。已审场长、编剧镜长和最后送审值分别保留。HappyWan 叙事在 G6 和 G7 前调用作品级守卫，三镜及以上无约定的整组等时会被拦截。保持已冻结分段的独立校验。不得手工改动送审稿、用任意错开一秒的办法绕过审核。
 
 回归见 `narrative-portrait-timing.test.ts`、`narrative-rhythm-gates.test.ts` 和 `narrative-portrait-refinement.test.ts`。
+
+## 真人创意的输入与失败处理
+
+使用 HappyWan 且已绑定单人真人档案时，G2 创意生成保留客户原话、时长、选角和完整档案。故事事件由创意模型撰写。人物兴趣不能代替片型，档案中的引语也不等于获准使用的台词。人像授权和声音授权分别核对。
+
+模型拒绝、缺少核心创意字段、合同误入故事或原生生成降级时，保留失败原因并在需求洞察前停止。网关报 `BUDGET_DUPLICATE_REQUEST` 时先查原账本与项目回执。不会通过重发同一调用取得结果。仅 JSON 格式错误可按原生机制纠正。回归见 `packages/video-studio/src/creative-theme-portrait.test.ts`。

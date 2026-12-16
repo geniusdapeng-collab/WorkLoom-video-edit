@@ -14,7 +14,7 @@ const isRecord = (value: unknown): value is RecordValue =>
 const text = (value: unknown): string => typeof value === "string" ? value.trim() : "";
 const list = (value: unknown): unknown[] => Array.isArray(value) ? value : [];
 
-function portraitNarrative(metadata: RecordValue): boolean {
+export function portraitNarrative(metadata: RecordValue): boolean {
   const brief = metadata.brief, selection = metadata.builtinCharacterSelection;
   const cast = list(metadata.characters);
   return isRecord(metadata.pipelineRoute) && metadata.pipelineRoute.kind === "narrative"
@@ -29,24 +29,103 @@ const portraitContinuity = "按选角与声音授权核对出镜人和说话人�
   + "创意描述只写画面能呈现的事件及其变化。依据原题与人物特质原创，文字材料、人物资料、合同字段、示例和履历均不是剧本。不要把资料中的每个名词都当作出镜要求。"
   + "受众分析只说明动机和感受，不另编情节、道具、台词、时间点或镜头指标。风险缓解须保留已审事件及结果。";
 
-/** Keep the native creative generator and the complete user input. Its default
- * instructions to rename the work and cite another film conflict with G2. */
+const portraitFields = ["type", "description", "tone", "visual_style", "dialogue_requirement", "special_notes"];
+const embeddedContract = /\[需求口径\]|\[出镜角色合同|\[单人授权范围\]|workloom\.video-character-selection|时长\s*[:：]\s*秒|["'](?:identity|persona|biography|builtinCharacterSource|profileSha256|wardrobeId)["']\s*:/u;
+
+function checkPortraitProposal(value: unknown, extracted: boolean): void {
+  if (!isRecord(value) || value._degraded || !text(value.description)
+    || (extracted && portraitFields.some(key => !text(value[key])))
+    || portraitFields.some(key => embeddedContract.test(text(value[key])))) {
+    throw new Error("CREATIVE_THEME_UNVERIFIED: 真人叙事缺少模型创意、含降级标记或混入了资料合同");
+  }
+}
+
+function portraitThemeRules(metadata: RecordValue): string {
+  const brief = metadata.brief as RecordValue;
+  const duration = Number(brief.duration);
+  return [
+    portraitContinuity,
+    "单人授权只允许本次合同中的主角。完整阅读原文、选角和档案。题材从原题与客户创作意图提炼，人物兴趣不能替代题材。",
+    "description 只写原创可拍的动作、变化和结果。不复制档案、合同 JSON、需求口径、制作参数或示例。人物资料中的引语不等于指定台词。",
+    "dialogue_requirement 分清人像与声音授权。不得虚构台词、旁白、画外应答或模仿本人声音。无授权台词时写明无人声，保留环境音与同步动作声。",
+    "special_notes 写可核验的造型、道具、动作连续性与节奏。按动作起落、信息变化与停顿安排节奏，不得均分，不预设镜数或逐镜秒数。",
+    "仅输出单层 JSON 对象，theme、type、description、tone、visual_style、dialogue_requirement、special_notes 均为非空字符串。",
+    Number.isFinite(duration) && duration > 0 ? "总时长按本次简报 " + duration + " 秒，duration_sec 使用该数值。" : "",
+  ].filter(Boolean).join("\n");
+}
+
+/** Guard one native extraction. A JSON syntax correction is distinct from a
+ * failed transport. Never send a second request after a terminal refusal. */
 function portraitThemeView<T extends RecordValue>(generator: T, metadata: RecordValue): T {
   const engine = generator.llmEngine;
-  if (!isRecord(engine) || typeof engine.generate !== "function") return generator;
+  if (!isRecord(engine) || typeof engine.generate !== "function") {
+    throw new Error("CREATIVE_THEME_UNVERIFIED: 缺少原生真人创意提取引擎");
+  }
   const generate = engine.generate;
   const view = Object.create(generator);
+  let refused: Error | undefined;
+  let failed: unknown;
   view.llmEngine = Object.create(engine);
-  view.llmEngine.generate = (prompt: string, ...args: unknown[]) => {
+  view.llmEngine.generate = async (prompt: string, ...args: unknown[]) => {
+    if (refused) throw refused;
     const boundary = prompt.indexOf("\n用户输入：\n");
-    if (boundary < 0) return Reflect.apply(generate, engine, [prompt, ...args]);
+    if (boundary < 0) throw new Error("CREATIVE_THEME_UNVERIFIED: 原生创意模板边界已变化");
     const title = text((metadata.brief as RecordValue).title);
     const rules = prompt.slice(0, boundary)
       .replace(/^5\. visual_style 必须点名可参考的影片.*$/mu,
-        "5. visual_style 写明机位、光线、色彩和材质，未指名的导演或作品不得添加。");
+        "5. visual_style 写明机位、光线、色彩和材质，未指名的导演或作品不得添加。")
+      .replace(/^7\. special_notes 提取原文中所有.*$/mu,
+        "7. special_notes 只保留本次原文与授权档案有依据的细节，未指定的外观不可新增。");
     const bound = title ? rules.replace(/^1\. theme.*$/mu, () => "1. theme 使用原题 " + JSON.stringify(title)
       + "，由你在 description 里原创构思，主角沿用出镜角色合同。") : rules;
-    return Reflect.apply(generate, engine, [bound + "\n" + portraitContinuity + prompt.slice(boundary), ...args]);
+    try {
+      const result = await Reflect.apply(generate, engine, [bound + "\n" + portraitThemeRules(metadata) + prompt.slice(boundary), ...args]);
+      if (isRecord(result) && result.success === false) {
+        const error = new Error(text(result.error) || "CREATIVE_THEME_UNVERIFIED: 创意提取请求失败");
+        if (result.retryable === false && !/^JSON 解析失败/u.test(error.message)) refused = error;
+        throw error;
+      }
+      return result;
+    } catch (error) {
+      const reason = error instanceof Error ? error : new Error(String(error));
+      if (/\b(?:HTTP\s*4\d\d|BUDGET_[A-Z_]+)\b/iu.test(reason.message)) refused = reason;
+      throw error;
+    }
+  };
+
+  const extract = generator._extractFieldsWithLLM, initial = generator._extractFields;
+  if (typeof generator.generate !== "function") return view;
+  if (typeof extract !== "function" || typeof initial !== "function") {
+    throw new Error("CREATIVE_THEME_UNVERIFIED: 缺少原生创意提取入口");
+  }
+  const parser = generator.inputParser;
+  if (isRecord(parser) && typeof parser._isRandomRequest === "function" && text(metadata.customerOriginalIntent)) {
+    const random = parser._isRandomRequest;
+    view.inputParser = Object.create(parser);
+    view.inputParser._isRandomRequest = () => Reflect.apply(random, parser, [metadata.customerOriginalIntent]);
+  }
+  view._extractFieldsWithLLM = async (input: string) => {
+    try {
+      const proposal = await Reflect.apply(extract, view, [input]);
+      checkPortraitProposal(proposal, true);
+      return proposal;
+    } catch (error) {
+      failed = refused ?? error;
+      throw failed;
+    }
+  };
+  view._extractFields = (parsed: RecordValue) => {
+    if (parsed.input !== text(view._lastInput)) throw new Error("CREATIVE_THEME_UNVERIFIED: 原始输入在解析时发生变化");
+    const fields = Reflect.apply(initial, view, [parsed]);
+    if (!["A", "D", "E"].includes(String(parsed.scene)) || (fields.theme && fields.type)) {
+      checkPortraitProposal(fields, true);
+    }
+    // In the pinned native generator this write is the exact transition
+    // from failed extraction to keyword inference and template generation.
+    Object.defineProperty(fields, "_degraded", { set() {
+      throw failed ?? new Error("CREATIVE_THEME_UNVERIFIED: 禁止使用规则创意替代模型提取");
+    } });
+    return fields;
   };
   return view;
 }
@@ -189,6 +268,11 @@ export function normalizeCreativeThemeContract(
 ): CreativeThemeNormalization {
   if (!isRecord(metadataValue)) return { result: resultValue, applied: false, changes: [] };
   const tasks = list(resultValue.tasks).filter(isRecord);
+  const portrait = portraitNarrative(metadataValue);
+  if (portrait) {
+    if (tasks.length !== 1 || list(resultValue.tasks).length !== 1) throw new Error("CREATIVE_THEME_UNVERIFIED: 缺少唯一的真人创意结果");
+    checkPortraitProposal(tasks[0], false);
+  }
   if (tasks.length === 0) return { result: resultValue, applied: false, changes: [] };
 
   const result = structuredClone(resultValue);
@@ -347,7 +431,8 @@ export function normalizeCreativeThemeContract(
     };
   }
 
-  if (normalizeDisplayPlaceholders(result, usageBoundary)) changes.push("display-placeholders-normalized");
+  const protectedText = portrait && typeof result._originalStoryText === "string" ? result._originalStoryText : usageBoundary;
+  if (normalizeDisplayPlaceholders(result, protectedText)) changes.push("display-placeholders-normalized");
   if (usageBoundary) for (const task of list(result.tasks).filter(isRecord)) {
     const notes = text(task.special_notes);
     if (notes.includes(usageBoundary)) continue;
