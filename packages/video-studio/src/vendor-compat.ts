@@ -38,6 +38,7 @@ import {
 } from "./duration-projection.js";
 import type { NarrativeShotOrigin, NarrativeTiming } from "./narrative-timing.js";
 import { NarrativePortraitTiming } from "./narrative-portrait.js";
+import { needsPortraitAuthoring } from "./narrative-portrait-refinement.js";
 import { assertFrozenProductionTiming, bindFrozenScreenplayPrompt } from "./frozen-production-duration.js";
 import { bindSilentScreenplayPrompt, bindSilentScreenplaySystemPrompt, hasExplicitSilentScreenplay,
   negatedNarrationScanView, SilentScreenplayError } from "./silent-screenplay.js";
@@ -629,9 +630,20 @@ export function installVendorFieldQualityBridge(options: { log?: (line: string) 
         const issues = Reflect.apply(format, this, [view]);
         return view === shot ? issues : objectLightingIssues(metadata, shot, issues);
       };
+      // The shared bridge must resolve the current execution at call time.
+      const portraitRun = () => durationProjectionOptions({}).narrativeTiming instanceof NarrativePortraitTiming;
+      if (typeof repair._completeElements === "function") {
+        const complete = repair._completeElements;
+        repair._completeElements = function(this: unknown, ...args: unknown[]) {
+          if (portraitRun() && needsPortraitAuthoring(args[0], "_completeElements")) return null;
+          return Reflect.apply(complete, this, args);
+        };
+        restores.push(() => { repair._completeElements = complete; });
+      }
       if (typeof repair._generateDefault === "function") {
         const generate = repair._generateDefault;
         repair._generateDefault = function(this: unknown, ...args: unknown[]) {
+          if (portraitRun() && needsPortraitAuthoring(args[0], "_generateDefault")) return null;
           if (args[0] === "bright_constraint") {
             const value = missingObjectBrightness(options.currentMetadata?.(), args[2]);
             if (value) return value;
@@ -645,7 +657,8 @@ export function installVendorFieldQualityBridge(options: { log?: (line: string) 
         // scene cannot be sliced mid-JSON and spliced into unrelated shots.
         const first = prd?.scenes?.[0];
         const structural = typeof first === "string" && /^\s*\{\s*"(?:scene_id|sceneId|scene_name)"\s*:/u.test(first);
-        return Reflect.apply(phrase, this, [structural && noCastNarrative(options.currentMetadata?.()) ? { ...prd, scenes: [] } : prd]);
+        const omitScene = structural && (portraitRun() || noCastNarrative(options.currentMetadata?.()));
+        return Reflect.apply(phrase, this, [omitScene ? { ...prd, scenes: [] } : prd]);
       };
       restores.push(() => { rule._checkFormat = format; repair._prdAnchorPhrase = phrase; });
     }
@@ -1587,7 +1600,14 @@ export async function withVendorDurationProjectionScope<T>(
 function durationProjectionOptions(fallback: DurationProjectionBridgeOptions): DurationProjectionBridgeOptions {
   const scope = durationProjectionScopes.getStore();
   if (scope && !scope.active) throw new Error("DURATION_PROJECTION_SCOPE_CLOSED: 时长投影所属运行已经结束");
-  return scope?.options ?? fallback;
+  const current = scope?.options ?? fallback;
+  // The scope predates G4. Read the reviewed state from this run only, leaving
+  // the customer's Brief and the immutable projection options untouched.
+  if (!current.frozenSegments && current.narrativeTiming instanceof NarrativePortraitTiming
+    && current.narrativeTiming.approvedNoDialogue) {
+    return { ...current, speechPolicy: "none", narrative: true };
+  }
+  return current;
 }
 
 /** Shared compatibility bridges must not retain the first project's logger. */

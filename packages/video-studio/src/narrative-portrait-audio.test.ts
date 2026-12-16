@@ -125,7 +125,7 @@ describe("HappyWan portrait fusion with per-shot speech", () => {
     const { timing, agent, view } = fixture();
     if (silent) bindSilentNarrativeFusion(view);
     const receipt = timing.bindFusion(view, metadata);
-    expect(receipt.templateRevision).toBe(2);
+    expect(receipt.templateRevision).toBe(3);
     const raw = '  原文 $&\r\n## 📖 原始故事文本（PromptFusion核心依据，必须忠实还原每个细节）\n'
       + '【字段最低字符数 - 硬性要求,不达标会被打回重写】\n手背老年斑与旧茧\n[出镜角色合同] {"说明":"门诊室"}  ';
     const person = { name: "示例甲", description: "原始服装说明，短发,站姿挺拔" };
@@ -138,9 +138,15 @@ describe("HappyWan portrait fusion with per-shot speech", () => {
     expect(batch).toContain(visible.scene);
     expect(batch).toContain(visible._skillContext);
     expect(batch).toContain("仅拍示例甲");
+    expect(batch).toContain('"actions":["示例甲接过杯子"]');
+    expect(batch).not.toContain('"actions":["水滴落下"]');
+    expect(batch).toContain("双手占用");
+    expect(batch).toContain("1600字");
     expect(batch).toContain("图1、图2、图3、图4");
     const empty = view._buildBatchPrompt([silentShot], "16:9", [person], { _originalStoryText: raw });
     expect(empty).toContain(raw);
+    expect(empty).toContain('"actions":["水滴落下"]');
+    expect(empty).not.toContain('"actions":["示例甲接过杯子"]');
     expect(empty).toContain("无人物出场，");
     expect(empty).not.toContain("图1、图2");
     for (const result of [batch, empty]) {
