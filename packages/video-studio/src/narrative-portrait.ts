@@ -13,6 +13,27 @@ function requireMatch(value: unknown, reason: string): asserts value {
   if (!value) throw new Error("NARRATIVE_PORTRAIT_UNVERIFIED: " + reason);
 }
 
+/** The vendor carries the story, cast contract and Brief together. Match the
+ * complete terminal block so even a verbatim heading inside the story survives. */
+function bindPortraitStoryHeading(scoped: Row): void {
+  const native = scoped._buildDirectorContext;
+  requireMatch(typeof native === "function", "缺少原生导演资料方法");
+  scoped._buildDirectorContext = (shots: unknown, blueprint: unknown) => {
+    const prompt = Reflect.apply(native, scoped, [shots, blueprint]);
+    const bp = blueprint || (Array.isArray(shots) && shots[0]?._blueprint) || {};
+    requireMatch(row(bp) && typeof prompt === "string", "原生导演资料结构已变化");
+    const fields = (row(bp.config) && bp.config._metadata) || bp._metadata;
+    const meta = bp.metadata || bp.meta;
+    const story = bp._originalStoryText || (row(fields) && fields._originalStoryText) || (row(meta) && meta._originalStoryText);
+    if (!story) return prompt;
+    requireMatch(typeof story === "string", "原生故事资料不是文本");
+    const block = "\n## 📖 原始故事文本（PromptFusion核心依据，必须忠实还原每个细节）\n" + story + "\n\n";
+    requireMatch(prompt.endsWith(block), "原生故事资料边界已变化");
+    return prompt.slice(0, -block.length)
+      + "\n## 原始输入与制作资料（保留客户原话，人物履历和制作约束只供核对，不作为剧情）\n" + story + "\n\n";
+  };
+}
+
 /** One run only. The adapter drops source_scene_id, so retain the actual screenplay links here. */
 export class NarrativePortraitTiming extends NarrativeTiming {
   private readonly actor;
@@ -84,8 +105,8 @@ export class NarrativePortraitTiming extends NarrativeTiming {
     }
   }
 
-  /** Apply the approved delivery format before the model call. Only the pinned
-   * native template suffix may change. Story, wardrobe and actor refinement stay intact. */
+  /** Change only pinned native instructions before the model call.
+   * Story, wardrobe and actor refinement stay intact. */
   bindFusion(scoped: Row, metadata: unknown) {
     const brief = row(metadata) && row(metadata.brief) ? metadata.brief : undefined;
     const specs = brief?.productionRequirements, ratio = brief?.aspectRatio ?? brief?.aspect_ratio;
@@ -117,6 +138,7 @@ export class NarrativePortraitTiming extends NarrativeTiming {
     const refiner = Object.create(scoped._contentRefiner) as Row;
     refiner.constraintTemplate = constraint;
     scoped._contentRefiner = refiner;
+    bindPortraitStoryHeading(scoped);
 
     const bind = (key: string, boundary: string, adapt: (text: string, args: unknown[]) => string) => {
       const native = scoped[key];
@@ -156,13 +178,31 @@ export class NarrativePortraitTiming extends NarrativeTiming {
       const next = replace(text, "2. baseline: 画质基础(8K/cinematic/photorealistic)", "2. baseline: " + baseline);
       return replace(next, "14. portraits: 定妆照路径(image://characters/...)", "14. portraits: " + portrait);
     });
-    bind("_buildBatchPrompt", "\n【字段最低字符数 - 硬性要求", (text, [shots]) => {
+    bind("_buildBatchPrompt", "\n【字段最低字符数 - 硬性要求,不达标会被打回重写】\n", (text, [shots]) => {
       requireMatch(Array.isArray(shots) && shots.length, "缺少当前待融合镜头");
+      requireMatch(text.endsWith('\n输出:{"shots":[{"shotId":"SC01","fields":{...}}]}'), "原生分镜提示词结尾已变化");
+      // This suffix is vendor-authored. The story, scene, cast and skill text
+      // above it can legitimately contain any of these exact phrases.
+      text = replace(text, '如"主体面部明亮,阴影不死黑"', "按本镜可见主体说明明暗层次");
+      text = replace(text, "（如：绝境处传承显形）", "（取自本镜对应的已审场景）");
+      text = replace(text, "（咬绳→穿引→回绕→收紧→手腕一翻）", "（依照已审动作的起止和顺序）");
+      text = replace(text, "手背老年斑与旧茧", "本镜已审动作和可见细节");
+      text = replace(text, "先点美学谱系（是枝裕和式克制/小津式静观），再给本镜唯一的执行准则（'凝视即尊重'/'安静就是设计'），最后给质感要求（胶片颗粒/绳纤维微距）。",
+        "先写已审影像风格，再给本镜唯一的执行准则，最后说明可见材质和光线。不得另引导演或作品。");
+      text = replace(text, '- 正确:"示例角色女士,穿[角色设定服装]的[角色名],[角色身份],短发,站姿挺拔"',
+        "- 出镜时沿用唯一已审人物档案中实际生效的造型，姿态和可见范围服从本镜动作。");
+      text = replace(text, "【角色】字段必须严格使用角色设定中的原始服装描述,不可自由发挥。",
+        "出镜时【角色】字段严格使用档案中的原始服装描述，空镜不写姓名、服装或肢体。");
+      text = replace(text, silent
+        ? '- 正确:"镜头缓慢推近,示例角色站立讲台前,转身提起道具并示意"'
+        : '- 正确:"镜头缓慢推近,示例角色站立讲台前,自然手势讲解"',
+        "- 保留已审场景的动作主体、道具、次数和结果，不增加人物或动作。");
+      text = replace(text, '3. 场景要具体专业(门诊室、宣教室、检查室),不要写"社区健身区"。场景中不得出现含文字的物品:如"有文字的报告单"、"标牌上的文字"、"商标"、"有字的海报"等。可以描述"空白报告单"、"无文字标识牌"、"图形海报"等不含文字的物品',
+        "3. 根据本镜已审场景写明实际地点、空间关系与可见物件。不得出现含文字的物品，不从资料、履历或示例另加情节。");
       if (!silent) {
         text = replace(text, "\n 其余字段 ≥ 30 字符\n", "\n dialogue 不计入字符下限，其余字段 ≥ 30 字符\n");
         text = replace(text, "5. dialogue 字段只放角色嘴里的台词（原样保留钉子台词），情绪用副词，触发用物理动作；旁白出现即废稿。",
           "5. dialogue 字段独立。" + dialogue);
-        text = replace(text, "示例角色站立讲台前,自然手势讲解", "示例角色站立讲台前,自然抬手示意");
         text = replace(text, '3. 【台词】字段必须独立,角色直接对镜头说话,不要写"画外音""旁白"',
           "3. 【音频】" + audio + "保持已审说话人、发声位置和时点，未安排台词的镜头不添加说话动作。");
       }
@@ -180,7 +220,7 @@ export class NarrativePortraitTiming extends NarrativeTiming {
       return text + "\n仅补齐所列字段，遵守本镜出镜要求。" + direction(shot);
     });
     // This receipt participates in the native checkpoint hash.
-    return { version: silent ? 1 : 2, constraint, characterId: this.actor.id, portraitVersion: this.actor.version,
+    return { version: silent ? 1 : 2, templateRevision: 2, constraint, characterId: this.actor.id, portraitVersion: this.actor.version,
       angles: [...this.angles], manifestSha256: this.manifest.sha256,
       shots: [...this.linkedShots].map(([shotId, source]) => ({ shotId, ...source })) };
   }

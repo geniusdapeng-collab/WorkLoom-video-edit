@@ -121,6 +121,58 @@ describe("HappyWan portrait fusion with per-shot speech", () => {
     expect(() => view.consistencyChecker.autoFix({ shotId: "S1", fields: { dialogue: "我回来了。", audio } })).toThrow();
   });
 
+  it.each([false, true])("keeps the source intact and excludes unrelated native examples (silent=%s)", silent => {
+    const { timing, agent, view } = fixture();
+    if (silent) bindSilentNarrativeFusion(view);
+    const receipt = timing.bindFusion(view, metadata);
+    expect(receipt.templateRevision).toBe(2);
+    const raw = '  原文 $&\r\n## 📖 原始故事文本（PromptFusion核心依据，必须忠实还原每个细节）\n'
+      + '【字段最低字符数 - 硬性要求,不达标会被打回重写】\n手背老年斑与旧茧\n[出镜角色合同] {"说明":"门诊室"}  ';
+    const person = { name: "示例甲", description: "原始服装说明，短发,站姿挺拔" };
+    const visible = { ...silentShot, shotId: "S1", scene: "讲台前，只保留已审动作", _skillContext: "绳纤维微距" };
+    const blueprint = { config: { _metadata: { _originalStoryText: raw } } };
+    const untouched = agent._buildBatchPrompt([visible], "16:9", [person], blueprint);
+    const batch = view._buildBatchPrompt([visible], "16:9", [person], blueprint);
+    expect(batch).toContain(raw);
+    expect(batch).toContain(person.description);
+    expect(batch).toContain(visible.scene);
+    expect(batch).toContain(visible._skillContext);
+    expect(batch).toContain("仅拍示例甲");
+    expect(batch).toContain("图1、图2、图3、图4");
+    const empty = view._buildBatchPrompt([silentShot], "16:9", [person], { _originalStoryText: raw });
+    expect(empty).toContain(raw);
+    expect(empty).toContain("无人物出场，");
+    expect(empty).not.toContain("图1、图2");
+    for (const result of [batch, empty]) {
+      const instructions = result.replace(raw, "").replace(person.description, "").replace(visible.scene, "").replace(visible._skillContext, "");
+      expect(instructions).not.toMatch(/必须忠实还原每个细节|绝境处|咬绳|老年斑|旧茧|绳纤维|是枝裕和|小津|女士|短发|讲台|门诊室|宣教室|检查室|社区健身区|报告单|海报/u);
+      expect(instructions).toContain("已审场景");
+      expect(instructions).toContain("角色服装锁定");
+      expect(instructions).toContain("no text anywhere in frame");
+      expect(instructions).toContain(silent ? '固定为"无台词"' : "逐字保留原句");
+    }
+    expect(agent._buildBatchPrompt([visible], "16:9", [person], blueprint)).toBe(untouched);
+  });
+
+  it.each(["story", "boundary", "example", "duplicate", "ending"])("rejects drift in the native %s before model transport", kind => {
+    const { timing, agent, view } = fixture();
+    if (kind === "story") {
+      view._buildDirectorContext = (...args: unknown[]) =>
+        agent._buildDirectorContext(...args).replace("必须忠实还原每个细节", "已变化");
+    } else {
+      view._buildBatchPrompt = (...args: unknown[]) => {
+        const batch = agent._buildBatchPrompt(...args);
+        if (kind === "boundary") return batch.replace("不达标会被打回重写", "已变化");
+        if (kind === "example") return batch.replace("旧茧", "已变化");
+        if (kind === "duplicate") return batch.replace("手背老年斑与旧茧", "$&和$&");
+        return batch + "\n越界内容";
+      };
+    }
+    timing.bindFusion(view, metadata);
+    expect(() => view._buildBatchPrompt([silentShot], "16:9", [], { _originalStoryText: "客户原话" }))
+      .toThrow("NARRATIVE_PORTRAIT_UNVERIFIED");
+  });
+
   it("rejects a missing checker or a changed vendor audio template", () => {
     const { timing, agent, view } = fixture();
     view.consistencyChecker = {};

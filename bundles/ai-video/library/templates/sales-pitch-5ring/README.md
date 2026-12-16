@@ -1,4 +1,5 @@
 # 销售讲解型营销片模板（sales-pitch-5ring）
+## 怎么用（一条命令）
 
 > 一句话：**一个主讲人 + 一条台词线 + 五段结构**，80–95 秒把一套 B 端系统讲清楚并卖出下一步。
 > 真机出处：T-2026-0926-0007（VID-GR01《WorkLoom 获客增长系统 · 85 秒销售片》，18 镜 / 89.5s / 9:16 1080p）。
@@ -10,13 +11,14 @@
 - 素材口径：全部镜头由系统生成（无实拍素材），人物使用随仓内置模特；
 - 需要"同一组素材产出 2–3 个风格版本"供客户挑选（多风格交付包）。
 
-## 怎么用（一条命令）
+新片需要主讲人且未指定人选时，Edit 默认选择 1 号李大鹏（Genius，`li-dapeng`）。本人授权人设用于任何主题的短片。使用真人参考图前应按[任务授权流程](../../../../../docs/video-task-authorization.md)核验素材和预算。以下历史示例保留陈卓及其配音配置，换人时需同时核对出镜档案和声音授权。
+
 
 ```bash
 node_modules/.bin/tsx scripts/tools/full-chain-film.mts \
   --shots    bundles/ai-video/library/templates/sales-pitch-5ring/examples/workloom-growth/shotlist.json \
   --project  VID-GR01 \
-  --library  <项目自有角色库，可省略（未指定人物时按registry默认1号李英子）> \
+  --library  <项目自有角色库，可省略> \
   --work-dir <.vm-work 根> --out <交付目录> \
   --brief    bundles/ai-video/library/templates/sales-pitch-5ring/examples/workloom-growth/brief.json \
   --stages   cine-kb,continuity,micromotion,spec,plates,videos,voice,compose,color,subtitle,bgm,cover,mux,deliver \
@@ -46,7 +48,7 @@ node_modules/.bin/tsx scripts/tools/full-chain-film.mts \
 | 字段齐备 | 内容镜 25 字段（含【景深】【道具】【节奏】【角色约束】） | `vendor PromptDeliveryGuard` |
 | 情绪字段 | 必须含可见部位微动作（眼/眉/嘴角/手/肩/呼吸…） | 同上（缺即打回） |
 | 场景字段 | 只写环境；人物、朝向、动作分别落在【角色】【构图】【动作】 | 监制评审纪律 |
-| 服装 | 以角色档案为准（默认李英子w1为机车夹克、白T与长裤；本历史示例显式指定陈卓时仍使用其w1月白旗袍）；换装先补档案造型 | `docs/character-registry.md` |
+| 服装 | 以角色档案为准。李大鹏的 w2 为深炭灰圆领针织衫、黑色牛仔裤和白色低帮鞋。本示例陈卓仍用 w1 月白旗袍。换装先补档案造型 | `docs/character-registry.md` |
 | 屏幕文字 | 一律虚化/过曝成色块，禁止可辨认文字与数字 | 监制硬纪律 |
 | 字幕 | 母版不烧字；旁挂 srt/ass/vtt + 软字幕轨副本 | `docs/video-delivery-and-revision.md` |
 | 变体差异 | 3 个变体必须实测可辨（画面平均像素差 / 音轨差异），雷同一票否决 | G-DLV1 |

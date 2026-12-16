@@ -107,24 +107,22 @@
 | `geo-growth/` | GEO 双域包 + 获客用增班组：25 preset（双域 16 + 增长 9，含 2 个 P2 条件岗）、25 围栏（双域 17 + 增长 8）、41 对象类、4 管线、15 技能（双域 6 + 增长 9） | `bundles/geo-growth/` |
 | `ai-video/` | 短视频创作域 | `bundles/ai-video/` |
 
-### L4.1 内置人物资产 · 开箱即用的默认模特（**别重复造角色**）
+### L4.1 内置人物资产与默认选角
 
-本仓自带 1 号模特「李英子」（`young-rider-01`）：档案正文 + 8 角度定妆照 + 默认选角规则随仓分发，克隆即可出片。
-**镜头卡不写 `character` 时，出片链路自动使用 `registry.json#defaultModel`**（日志：
-`未显式指定模特 → 使用系统默认模特：李英子（young-rider-01，1 号）`）；`full-chain-film.mts` 固定装载
-`bundles/ai-video/library/characters/**`，无需额外参数。
+**Edit 默认 1 号人物是李大鹏（Genius，`li-dapeng`）**。本人授权人设和定妆照用于任何主题的短片。
+需要人物且未指定人选时读取 `registry.json#defaultModel`。原始需求或结构化选角指定其他人时使用对应档案，无人空镜不加人。
 
 | 能力 | 调用 | 验证 |
 |---|---|---|
-| 角色档案库（事实源） | `bundles/ai-video/library/characters/registry.json`（`defaultModel` + `models[].aliases/archive`） | `node scripts/verify-builtin-character-assets.mjs` 校验默认模特可解析、四角度定妆照齐备（>50KB） |
-| 内置默认模特「李英子」（8 角度定妆照） | `bundles/ai-video/library/characters/model-01-young-rider/` | `provenance.json`逐角度输入/输出SHA；bundle完整性索引；原PNG保持不改 |
-| 选角解析（显式 / 姓名别名 / 默认回落 / 兜底） | `scripts/tools/full-chain-film.mts#loadCharacters`、`packages/video-studio/src/character-archive.ts` | `pnpm vitest run packages/video-studio`；跑一镜出片看默认模特日志 |
-| 真人肖像授权通道（`asset://`） | 方舟「私域真人人像库」授权素材；参考图绑定见 `packages/video-studio/src/portrait-binding.ts` | 直传真人图必被平台拦（`InputImageSensitiveContentDetected.PrivacyInformation`）——不得绕过 |
+| 角色档案库 | `bundles/ai-video/library/characters/registry.json`（`defaultModel`、编号、别名和目录） | `node scripts/verify-builtin-character-assets.mjs` 核对档案、编号、四个必需角度与文档声明 |
+| 内置默认模特李大鹏 | `bundles/ai-video/library/characters/model-04-li-dapeng/` | 对照 `provenance/v2.json` 和行业包索引核验十四张定妆照。HappyWan 出镜按规定顺序使用其中十张 |
+| 项目选角与逐镜绑定 | `apps/server/src/video/builtin-character-selection.ts`、`packages/video-studio/src/character-archive.ts` | `apps/server/src/video/builtin-character-selection.test.ts` 验证默认、显式、无人和冲突情形 |
+| 真人素材授权 | 方舟按授权使用 `asset://`，HappyWan 按[任务授权流程](video-task-authorization.md)生成本次清单 | 核验平台准入、版本、逐镜请求和预算。本人声音与对外发布另需授权 |
 | **认证真人 → 专业定妆照（每个客户认证新模特都要走一遍）** | 客户给一张「资产详情页截图」→ `scripts/tools/real-person-assets.mts reconcile`（清单对账，**不猜角度**）→ Agent 读缩略图给角度映射 → `scripts/tools/portrait-set-from-asset.mts`（**默认标准 8 角度**两段式出图；机器像不像**只留证**，不阻断、不触发重做）→ `scripts/tools/portrait-set-install.mts`（装档 + 写后复核）→ `scripts/tools/portrait-agent.mts accept`（**人类验收放行**，`via=owner-acceptance`）。SOP：[`real-person-portrait-set.md`](real-person-portrait-set.md)；速查：`bundles/ai-video/README.md` §6.1 | 机器判据**退出决策链**（同一批文件实测 92/15/86，不可作放行依据）；`portrait-set-install.mts` 写后复核 `verifyPortraitSet=passed`；放行/退回由人类验收记录决定 |
-| 加新模特 / 换默认 | 新建 `model-02-<拼音>/` + `registry.json#models` 追加 + `defaultModel` 改指向 | `node scripts/verify-builtin-character-assets.mjs` + `pnpm capabilities`（能力速览自动同步） |
+| 加新模特或更换默认人物 | 新建独立目录、登记唯一 ID 和编号，换默认时同步 `defaultModel` 与 1 号身份 | 核对档案、清单、行业包摘要与既有项目绑定。保留历史路径 |
 
 > 声明点（任一入口都能找到这件事）：`docs/character-registry.md`（权威）· `bundles/ai-video/library/README.md` ·
-> `bundles/ai-video/library/characters/README.md` · `README.md`（能力速览自动生成块）· `docs/SYSTEM-OVERVIEW.md` ·
+> `bundles/ai-video/library/characters/README.md` · `README.md`（内置角色与默认选角）· `docs/SYSTEM-OVERVIEW.md` ·
 > `.ai-prompt` · `AGENTS.repo.md`。
 
 ## L5 技能资产层 · skills/official/

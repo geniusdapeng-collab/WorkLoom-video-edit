@@ -24,9 +24,9 @@ export PROMPT_CONTRACT_V2=enforce PIPELINE_SYSTEM_AUTO_APPROVAL=enforce
 
 ## 单人定妆照随任务授权
 
-这条路径适用于通用叙事、明确选用的一位实名内置角色及本人已授权的本次 HappyWan 用途。先核对本人声明、有效期、平台准入和本次预算。登记角色、提交图片和对外发布分别核实。不能使用演示授权、其他项目的清单或自行填造声明。
+这条路径适用于通用叙事中一位实名内置角色的 HappyWan 参考图。项目可以点名，也可以采用[系统默认人物](character-registry.md)李大鹏（Genius，`li-dapeng`）。本人已授权人设和定妆照用于任何主题的短片。仍须按本次任务核对本人声明、有效期、平台准入和预算。使用本人声音和对外发布另需授权。不能套用其他项目的清单、使用演示授权或代填虚假声明。
 
-1. 在仓外个人独占的目录准备一份普通 JSON 文件，目录权限 0700，文件权限 0600。严格填写九个字段。用 `tenantId`、`workspaceId`、`taskId` 标识本次范围，`characterId` 明确角色 ID，`version` 为生效的正整数版本，`ownerStatement` 保存真实授权依据，`rawIntent` 与实际输入逐字一致，`modelId` 为 `happywan`，`purpose` 为 `video-reference-only`。不要把凭据或私有联系方式放进声明。
+1. 在仓外个人独占的目录准备一份普通 JSON 文件，目录权限 0700，文件权限 0600。严格填写九个字段。用 `tenantId`、`workspaceId`、`taskId` 标识本次范围。即使用户未点名，授权文件也必须写明 `characterId` 和生效的 `version`，当前默认人物对应 `li-dapeng` 和整数 `2`。`ownerStatement` 保存真实授权依据，`rawIntent` 与实际输入逐字一致，`modelId` 为 `happywan`，`purpose` 为 `video-reference-only`。不要把凭据或私有联系方式放进声明。
 2. 用下面的离线命令生成只属于本次任务的文件。两个路径变量均为真实绝对路径。输出只给出写进 Brief 的角色和摘要，不生成图片，不取得新权限，已存在的文件不会覆盖。
 
 ```sh
@@ -34,7 +34,9 @@ node --import tsx scripts/tools/happywan-portrait-manifest.mts \
   --decision "$PORTRAIT_DECISION" --out "$PORTRAIT_MANIFEST"
 ```
 
-3. 将返回的 `character` 和 `constraints.portraitReuseSha256` 放进 Brief。受信服务设置 `HR_PORTRAIT_ENABLED=1`、`HR_DEFER_RENDER=1`、`HR_PORTRAIT_REUSE_MANIFEST` 指向输出文件，`HR_REAL_PORTRAIT_MANIFEST_SHA256` 使用返回的摘要，`HR_REAL_PORTRAIT_TASK_ID` 使用同一 taskId。服务按工作区和首次项目独占绑定。只复用已核实的真人原图，不能切换到出图模型。原任务续办保留清单与项目绑定。
+3. 真人参考必须在 Brief 中提供返回的 `constraints.portraitReuseSha256`。用户点名时将返回的角色 ID 写入 `character`。用户未点名时可省略 `character`，保留原话，由服务按原始需求和 `registry.json#defaultModel` 解析，再与本次清单核对。全片无人时跳过真人清单流程，设置 `character=none`，不得携带清单摘要。
+
+   受信服务设置 `HR_PORTRAIT_ENABLED=1`、`HR_DEFER_RENDER=1`、`HR_PORTRAIT_REUSE_MANIFEST` 指向输出文件，`HR_REAL_PORTRAIT_MANIFEST_SHA256` 使用返回的摘要，`HR_REAL_PORTRAIT_TASK_ID` 使用同一 taskId。服务按工作区和首次项目独占绑定。只复用已核实的真人原图，不能切换到出图模型。原任务续办保留清单与项目绑定。
 4. 核对 G5 项目副本和 G6 逐镜出镜表。实名角色在当前版本用 `happyWanAngles` 选择 4–50 张 JPEG。前四张依次为 front、threeQuarter、closeup、side，缺省只选这四张。其余按档案声明顺序传入，同一人、同一版本、同一服装，不自动补图。当前李大鹏 v2 每次出镜绑定十张，避免传入带特定道具或姿势的其他四张。Edit 另有单图 25 MiB 和生产资格请求 24,000,000 字节限制。逐张核对 `video.production.shots` 的 `happyWanReferenceImages` 长度、字节数和 SHA-256。明确空镜的 `fields.portraits` 是 `NONE`，不得携图。漏图、重复、重排、改图、角色版本变化或关联不明均停止，回到对应源记录排查。
 5. G7 后在同一服务环境签发任务配置，沿用 `HR_WORK_DIR`、授权清单和业务空间。签发、正式编译和提交分别核对每镜请求。实际发送的 `input.media` 按本次选图清单逐项包含 `type=reference_image`、`url=data:image/jpeg;base64,…` 的条目，`parameters.reference_task_type=reference`。调用方不得自行拼 URL、传文件路径或补首帧。核对[北京 HappyWan API 文档](https://help.aliyun.com/zh/model-studio/happywan-video-generation-api-reference)。审核只展示摘要，完整请求和图片限定在本地受控服务路径。成功后回查镜头与供应商任务、原片、用量，逐镜检查人物连续性。字节匹配不能代替成片检查。
 

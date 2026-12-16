@@ -56,10 +56,40 @@ describe("video服务实际消费受控默认角色", () => {
     expect(() => resolve("1号模特出镜", { characterName: "陈卓" })).toThrow("冲突");
     expect(resolve("不要陈卓，用1号模特").builtinIds).toEqual(["young-rider-01"]);
   });
+  it.each(["不要李英子出镜", "不用英子", "不要用 young-rider-01", "不使用第 1 号演员", "不要一号模特",
+    "不出现英子", "不要再使用英子了", "不用英子的形象", "不要李英子做演员", "不想让英子出演", "禁用李英子",
+    "排除默认角色", "别用默认模特", "李英子不要出镜", "不要用1号"])("明确排除当前默认人选时拒绝回落或由 Brief 强加人选：%s", intent => {
+    expect(() => resolve(intent)).toThrow("排除");
+    expect(() => resolve(intent, { brief: { character: fixture.registry.defaultModel } })).toThrow("排除");
+  });
+  it("新默认档案按注册表的姓名、英文别名和编号识别排除，不用人设内容猜测", () => {
+    const actor = { name: "李大鹏", id: "li-dapeng" };
+    Object.assign(fixture.registry.models[0]!, actor, { aliases: ["Genius"] });
+    Object.assign(fixture.profiles[0]!, actor, { kind: "authorized-real", authorization: { status: "real-authorized" } });
+    fixture.registry.defaultModel = actor.id;
+    fixture.save();
+    for (const intent of ["不要用李大鹏", "不要让 genius 出镜", "不用 1 号模特", "不用 li-dapeng", "Do not use Genius", "不要用真人", "不要在片中使用李大鹏"]) {
+      expect(() => resolve(intent)).toThrow("排除");
+    }
+    expect(resolve("李大鹏出镜，不要有其他人").builtinIds).toEqual([actor.id]);
+    expect(resolve("Genius 出镜，不要让李大鹏说话").builtinIds).toEqual([actor.id]);
+    expect(resolve("李大鹏出镜，不要让李大鹏用手机").builtinIds).toEqual([actor.id]);
+    expect(resolve("不要真人，使用林予安").builtinIds).toEqual(["lin-yu-an"]);
+  });
+  it.each(["不要英子用陈卓", "不用英子只让陈卓出镜", "不用1号，改用2号", "英子不出镜，陈卓出演", "不要用默认角色，选陈卓"])("排除默认后尊重明确替代人选：%s", intent => {
+    expect(resolve(intent).builtinIds).toEqual(["chen-zhuo"]);
+  });
+  it("排除只约束被排除的人选，支持另选、无人和非选角限制", () => {
+    expect(resolve("不要英子", { characterId: "chen-zhuo" }).builtinIds).toEqual(["chen-zhuo"]);
+    expect(() => resolve("不要陈卓", { characters: [{ id: "chen-zhuo" }, { id: "lin-yu-an" }] })).toThrow("排除");
+    expect(resolve("不要英子，全片无人").mode).toBe("none");
+    expect(resolve("英子出镜，不要有任何人声，不要用1号机位").builtinIds).toEqual(["young-rider-01"]);
+  });
   it.each(["陈卓在山顶看风景", "陈卓走过山间，穿插风景空镜", "用2号拍一条风景短片"])("明确人名或编号在%s中不被风景启发式覆盖", intent => {
     expect(resolve(intent).builtinIds).toEqual(["chen-zhuo"]);
   });
-  it.each(["纯产品镜头，不要人物", "全片无人，只拍机车", "赛道空镜", "no people, product-only"])("明确无人%j不注入默认人物", intent => {
+  it.each(["纯产品镜头，不要人物", "全片无人，只拍机车", "赛道空镜", "no people, product-only",
+    "只拍面包，不要有人", "不要出现任何人", "不需要任何人出镜", "别让任何人出镜"])("明确无人%j不注入默认人物", intent => {
     const result = resolve(intent);
     expect(result.mode).toBe("none"); expect(applyBuiltinCharacters({}, result)).toMatchObject({ characters: [], hasPerson: false, noCharacters: true });
   });
@@ -67,7 +97,9 @@ describe("video服务实际消费受控默认角色", () => {
     expect(() => resolve("纯产品镜头", { character: "英子" })).toThrow("冲突");
     expect(() => resolve("陈卓出镜，纯产品片")).toThrow("冲突");
     expect(() => resolve("短片", { subject: { hasPerson: false }, characterOrdinal: 1 })).toThrow("冲突");
+    expect(() => resolve("空镜。", { character: "英子" })).toThrow("冲突");
     expect(resolve("无人机跟拍模特").mode).toBe("builtin");
+    expect(resolve("全片无人机跟拍英子出镜").builtinIds).toEqual(["young-rider-01"]);
   });
   it("完整自定义剧情角色保持原路径，不悄悄加内置人物；未知仅ID仍拒绝", () => {
     const custom = { id: "original-story-hero", name: "小岚", description: "原创剧情里的成年女主，短发、绿色风衣，语气克制。", persona: { tone: "克制" } };

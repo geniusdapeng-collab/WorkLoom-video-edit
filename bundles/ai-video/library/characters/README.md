@@ -1,19 +1,19 @@
 # 内置角色档案库
 
-本仓默认1号模特是 **李英子（`young-rider-01`）**：本任务新生成的原创虚构AI成年女性，约20岁、鹅蛋脸、黑色高马尾、朝气蓬勃，穿黑色机车夹克、白T、深色长裤与黑靴。没有显式指定出镜模特时，角色库消费方读取 [`registry.json`](registry.json) 的 `defaultModel`。
+**Edit 系统默认人物为 1 号李大鹏（Genius，`li-dapeng`）。** 本人授权人设和定妆照用于任何主题的短片。需要人物且未指定人选时，系统读取 [`registry.json`](registry.json) 的 `defaultModel`。
 
 | 当前编号 | 人物与身份 | 档案路径 | 定妆照 |
 |---|---|---|---|
-| 1（默认） | 李英子 `young-rider-01`；原创虚构AI | [`model-01-young-rider/profile.json`](model-01-young-rider/profile.json) | `model-01-young-rider/portraits/v2/*.png`（唯一版本），8角度 |
+| 1（默认） | 李大鹏 `li-dapeng`，Genius，本人提供的定妆图 | [`model-04-li-dapeng/profile.json`](model-04-li-dapeng/profile.json) | [科技 CEO 风十四张](model-04-li-dapeng/portraits/v2) |
 | 2 | 陈卓 `chen-zhuo`；原旗袍人物，授权真人历史档案 | [`model-01-chen-zhuo/profile.json`](model-01-chen-zhuo/profile.json) | `model-01-chen-zhuo/portraits/v3/*.png`，8角度 |
 | 3 | 林予安 `lin-yu-an`；原2号原创虚构AI | [`model-02-lin-yu-an/profile.json`](model-02-lin-yu-an/profile.json) | `model-02-lin-yu-an/portraits/v1/*.jpg`，8角度 |
-| 4 | 李大鹏 `li-dapeng`，Genius，本人提供的定妆图 | [`model-04-li-dapeng/profile.json`](model-04-li-dapeng/profile.json) | [科技 CEO 风十四张](model-04-li-dapeng/portraits/v2) |
+| 4 | 李英子 `young-rider-01`，原创虚构 AI | [`model-01-young-rider/profile.json`](model-01-young-rider/profile.json) | `model-01-young-rider/portraits/v2/*.png`（唯一版本），8 角度 |
 
-编号以 `registry.json#models[].ordinal` 和档案 `ordinal` 为准。陈卓与林予安的目录前缀是历史路径，保留它们可使已有项目继续按原ID与路径绑定。显式指定陈卓或林予安时仍使用各自身份，不因默认变更而换人。
+编号以 `registry.json#models[].ordinal` 和档案的 `ordinal` 为准。四个目录均保留历史前缀。已有项目继续按原 ID、版本和路径绑定。
 
 ## 李大鹏的定妆图
 
-按李大鹏、Genius、ID 或「4号模特」选用。本人指定仅保留科技 CEO 风 v2，绑定 w2 深炭灰圆领针织衫、黑色牛仔裤和白色低帮鞋。本人授权公开存档并制作《我的家乡沂蒙山》，其他用途另需授权。参见[人物小传](../../../../docs/li-dapeng.md)。
+可用李大鹏、Genius、`li-dapeng` 或「1号模特」点名。本人指定仅保留科技 CEO 风 v2，绑定 w2 深炭灰圆领针织衫、黑色牛仔裤和白色低帮鞋。表演可参考[人物小传](../../../../docs/li-dapeng.md)，按当前主题选择细节。提交真人参考图仍须遵守[任务授权流程](../../../../docs/video-task-authorization.md)，本人声音与对外发布另需授权。
 
 | 用途 | [角度及顺序](model-04-li-dapeng/portrait-sets/v2.json) |
 |---|---|
@@ -37,14 +37,14 @@
 ## 选角与使用
 
 1. 显式写 `character` / `characters` / `cast` 或角色引用时，先解析指定身份。
-2. 姓名和别名按registry解析；未显式指定出镜模特时，默认指向李英子。
+2. 姓名和别名按角色清单解析。需要人物且未指定人选时选用李大鹏。
 3. 明确无人、产品或环境空镜不应从库中补入人物；指定但未建档的身份不得用默认模特顶替。
 
 ```json
-{ "shotId": "S01", "character": "李英子", "costume": "黑色机车夹克、白T与深色长裤" }
+{ "shotId": "S01", "character": "li-dapeng", "portraitVersion": 2, "wardrobeId": "w2" }
 ```
 
-陈卓写 `"character": "陈卓"`；林予安写 `"character": "林予安"`。历史项目的角色ID、版本与路径引用保持原身份。
+指定其他角色时，将 `character` 设为 `chen-zhuo`、`lin-yu-an` 或 `young-rider-01`，并改用相应档案的版本和服装。
 
 ## 完整性与维护
 

@@ -140,7 +140,7 @@ test("HappyWan hints in user requirements veto implicit Ark, but unrelated produ
   assert.throws(() => buildStudioInput(intent, { specialRequirements: "用 ＨａｐｐｙＷａｎ 生成" }), { code: "HAPPYWAN_EXPLICIT_MODEL_REQUIRED" });
 });
 
-test("HappyWan rejects default casting, unpinned portraits and attached media before text admission", () => {
+test("HappyWan rejects unpinned default or explicit casting and attached media before text admission", () => {
   const { character, ...implicitCast } = wanBrief;
   assert.throws(() => buildStudioInput(intent, implicitCast), { code: "HAPPYWAN_TEXT_ONLY_REQUIRED" });
   for (const fields of [{ character: "actor-1" }, { characters: [{ id: "actor" }] }, { references: ["image.jpg"] },
@@ -148,6 +148,22 @@ test("HappyWan rejects default casting, unpinned portraits and attached media be
     { sound: { reference_audio_urls: ["song.wav"] } }, { description: "image://portrait" }]) {
     assert.throws(() => buildStudioInput(intent, { ...wanBrief, ...fields }), { code: "HAPPYWAN_TEXT_ONLY_REQUIRED" });
   }
+});
+
+test("HappyWan preserves omitted casting for Studio only with a single manifest digest", () => {
+  const { character, ...implicitCast } = wanBrief;
+  const constraints = { portraitReuseSha256: "b".repeat(64) };
+  const brief = { ...implicitCast, constraints };
+  const rawIntent = "拍一条17秒的烘焙短片。";
+  assert.deepEqual(buildStudioInput(rawIntent, brief), {
+    intent: rawIntent, route: "auto", metadata: { brief: { ...brief, audio: true } },
+  });
+  for (const fields of [{ character: null }, { character: " " }, { characters: ["actor-2"] },
+    { constraints: { portraitReuseSha256: "b".repeat(63) } }, { constraints: { portraitReuseSha256: [constraints.portraitReuseSha256] } },
+    { references: ["extra.jpg"] }, { assets: ["data:image/jpeg;base64,Zm9v"] }]) {
+    assert.throws(() => buildStudioInput(rawIntent, { ...brief, ...fields }), { code: "HAPPYWAN_TEXT_ONLY_REQUIRED" });
+  }
+  assert.throws(() => buildStudioInput("全片无人。", { ...brief, character }), { code: "HAPPYWAN_PORTRAIT_CONFLICT" });
 });
 
 test("HappyWan accepts one manifest pin, never inline or contradictory sources", () => {
