@@ -127,6 +127,10 @@ test('five real clips, native audio, poem sidecars, burn and mix yield exactly 7
   assert.equal(hook.hookSfxEnabled, false);
   assert.equal(hook.hard + hook.soft, 0);
   assert.equal(rows.find(row => row.stage === 'bgm').evidence.trackSha256, digest(track));
+  assert.equal(manifest.bgm.postSelection.role, 'bgm-composer');
+  assert.equal(manifest.bgm.postSelection.selectedBy, 'user-pinned-file');
+  assert.equal(manifest.bgm.postSelection.track.sha256, digest(track));
+  assert.deepEqual(manifest.bgm.postSelection.cutTimes, [5,12,22,27]);
   // A later metadata rewrite cannot legitimize a different clock.
   contract.programmeFrames += 1;
   const rejected = await inspectGenerationManifest({ root: pointer.releaseDir, manifest, bins: { ffmpeg, ffprobe } });
@@ -208,4 +212,14 @@ esac
   assert.equal(row.evidence.failure.subprocess.status, kind === 'exit' ? 43 : null);
   assert.equal(row.evidence.failure.subprocess.signal, kind === 'signal' ? 'SIGTERM' : null);
   assert.equal(existsSync(join(f.out, 'current.json')), false);
+});
+
+test('Film refuses retired recipe and composition flags before touching media', t => {
+  const f = fixture(t, [4]);
+  for (const flags of [['--bgm-source-policy', 'compose-only'], ['--bgm', 'best'], ['--bgm=compose']]) {
+    const run = f.invoke('compose,bgm,master', ...flags);
+    assert.notEqual(run.status, 0);
+    assert.match(run.log, /BGM_POST_AGENT_REQUIRED/);
+    assert.equal(existsSync(join(f.work, 'post', project, 'master-raw.mp4')), false);
+  }
 });

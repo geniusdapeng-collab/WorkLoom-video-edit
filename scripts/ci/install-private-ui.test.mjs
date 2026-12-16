@@ -196,7 +196,11 @@ for (const name of ['ci.yml', 'workloom-ui-contract.yml']) test(name + ' keeps t
 });
 test('ci-gate retains real PostgreSQL, DB test opt-in and its existing downstream gates', async () => {
   const text = await readFile(join(source, '.github/workflows/ci.yml'), 'utf8');
-  for (const fragment of ['services:\n      postgres:', 'image: pgvector/pgvector:pg17', 'DATABASE_URL: postgres://', 'DATABASE_APP_URL: postgres://', 'DATABASE_GATEWAY_URL: postgres://', 'RUN_DB_TESTS: "1"', 'pnpm -r --if-present typecheck', 'pnpm db:migrate', 'pnpm db:seed', 'pnpm db:verify-chain', 'pnpm -C packages/shared test', 'pnpm -C packages/base test', 'pnpm -C packages/runtime test', 'pnpm suite', 'pnpm -C apps/web build', 'bash scripts/dsh-gate.sh']) assert.ok(text.includes(fragment), fragment);
+  // Keep a single digest-pinned PostgreSQL image across both registry hosts.
+  const images = text.split('\n').filter(line => /^\s*image:/u.test(line));
+  assert.equal(images.length, 1);
+  assert.match(images[0], /^        image: \$\{\{ github\.run_attempt == '2' && 'docker\.io' \|\| 'mirror\.gcr\.io' \}\}\/pgvector\/pgvector:pg17@sha256:[0-9a-f]{64}$/u);
+  for (const fragment of ['services:\n      postgres:', 'DATABASE_URL: postgres://', 'DATABASE_APP_URL: postgres://', 'DATABASE_GATEWAY_URL: postgres://', 'RUN_DB_TESTS: "1"', 'pnpm -r --if-present typecheck', 'pnpm db:migrate', 'pnpm db:seed', 'pnpm db:verify-chain', 'pnpm -C packages/shared test', 'pnpm -C packages/base test', 'pnpm -C packages/runtime test', 'pnpm suite', 'pnpm -C apps/web build', 'bash scripts/dsh-gate.sh']) assert.ok(text.includes(fragment), fragment);
   assert.equal(text.split('pnpm db:seed').length - 1, 2); assert.doesNotMatch(text, /RUN_DB_TESTS: ["']?0|pnpm install --no-frozen-lockfile/);
 });
 test('UI contract retains governance, all three builds and browser smoke gates', async () => {

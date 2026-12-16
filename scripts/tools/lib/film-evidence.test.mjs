@@ -45,3 +45,14 @@ test('cut pairs skip blended frames, include a prepended intro and handle a sing
   frameContract.shots[1].startFrame=-30;
   assert.throws(()=>cutPairs(contract),/CUT_INVALID/);
 });
+
+test('BGM is assigned to the post composer and old audio-designer receipts remain read-only', () => {
+  const receipt = result();
+  const d = receipt.document;
+  d.stage = d.id = 'bgm';
+  d.execution.assignment = assignedProcessor('bgm');
+  assert.equal(processingLedger([receipt])[0].role, 'bgm-composer');
+  d.execution.assignment.role = 'audio-designer';
+  assert.throws(() => processingLedger([receipt]), /EVIDENCE_INVALID/);
+  assert.equal(processingLedger([receipt], { readArchive: true })[0].role, 'audio-designer');
+});

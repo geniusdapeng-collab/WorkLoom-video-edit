@@ -195,7 +195,7 @@ describe("岗位 / 技能 / 管线 / 对象四层引用", () => {
     coverage: Array<{ eventPrefix: string }>; write_back: string[];
   };
 
-  it("岗位卡：5 技能 / 14 工具 / 10 围栏 / 事件域 bgm.", () => {
+  it("配乐师绑定 5 项技能和 10 条围栏，仅授予 7 个读工具和 5 个写工具，只回写混音", () => {
     expect(preset.preset_key).toBe("bgm-composer");
     expect(preset.name).toBe("BGM配乐师");
     expect(preset.kind).toBe("operator");
@@ -205,12 +205,28 @@ describe("岗位 / 技能 / 管线 / 对象四层引用", () => {
     expect(preset.skills).toEqual([
       "bgm-score-design", "bgm-audio-layering", "bgm-vocal-separation", "bgm-library-license", "bgm-delivery-spec",
     ]);
-    expect(preset.tools.map((tool) => tool.name)).toEqual([...BGM_TOOLS]);
-    expect(preset.tools.some((tool) => tool.access === "write")).toBe(true);
-    expect(preset.tools.filter((tool) => tool.access === "write").map((tool) => tool.name)).toEqual([
-      "bgmwrite.compose", "bgmwrite.fetch", "bgmwrite.mix", "bgmwrite.separate", "bgmwrite.best", "bgmwrite.tag", "bgmwrite.library",
+    // 桥接层保留历史工具，岗位权限独立列出，避免连接器扩展时自动扩大授权。
+    const names = preset.tools.map((tool) => tool.name);
+    for (const forbidden of ["bgmwrite.compose", "bgmwrite.best"]) {
+      expect(names).not.toContain(forbidden);
+      expect(preset.write_back).not.toContain(forbidden);
+    }
+    expect(preset.tools.map(({ name, access }) => [name, access])).toEqual([
+      ["bgmread.health", "read"],
+      ["bgmread.probe", "read"],
+      ["bgmread.analyze", "read"],
+      ["bgmread.structure", "read"],
+      ["bgmread.brief", "read"],
+      ["bgmread.recipes", "read"],
+      ["bgmread.library", "read"],
+      ["bgmwrite.fetch", "write"],
+      ["bgmwrite.mix", "write"],
+      ["bgmwrite.separate", "write"],
+      ["bgmwrite.tag", "write"],
+      ["bgmwrite.library", "write"],
     ]);
-    expect(preset.write_back).toEqual(["bgmwrite.compose", "bgmwrite.mix"]);
+    for (const name of names) expect(BGM_TOOLS).toContain(name);
+    expect(preset.write_back).toEqual(["bgmwrite.mix"]);
     expect(preset.coverage.map((coverage) => coverage.eventPrefix)).toEqual(["bgm."]);
   });
 

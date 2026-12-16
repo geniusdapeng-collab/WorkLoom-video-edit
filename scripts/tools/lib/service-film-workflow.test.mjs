@@ -8,7 +8,7 @@ import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import { renderSigningReadiness, signCinematography, signServiceSources } from "../../../apps/server/src/video/render-signing.ts";
 import { noMusic } from "../../../packages/video-studio/src/narrative-prd-contract.ts";
-import { invokeEditWorkflow } from "./edit-agent-workflow.mjs";
+import { invokeEditWorkflow, selectEditAgentEnvironment } from "./edit-agent-workflow.mjs";
 import { latestProjectRun, preproductionMetrics, readServiceProgress, requireRenderSigning, serviceFilmContinuation } from "./service-film-workflow.mjs";
 import { copyServiceSources, verifyServiceSources } from "./service-film-receipt.mts";
 import { continueNativeFilm } from "./codex-video-film.mjs";
@@ -259,6 +259,7 @@ test("music opt-out is scoped to the whole film, not to scene or raw sound only"
 
 test("local-only continuation rechecks original evidence and passes no credential or generation stage to Film", async t => {
   const f = fixture(t);
+  Object.assign(f.input.env, { WORKLOOM_BGM_LIBRARY_DIR: join(f.folder, "no-music"), WORKLOOM_BGM_DISCOVER: "0" });
   const input = { ...f.input, admission: () => assert.fail("must not perform budget admission"),
     film: async ({ args, env }) => {
       assert.equal(env.WORKLOOM_ACCESS_TOKEN, undefined);
@@ -266,7 +267,9 @@ test("local-only continuation rechecks original evidence and passes no credentia
       assert.equal(env.WORKLOOM_RENDER_RECEIPT_PUBLIC_KEY, f.publicKey);
       assert.equal(args[args.indexOf("--assembly-mode") + 1], "post-only");
       assert.ok(args.includes("--no-bgm"));
-      assert.ok(!args.includes("--bgm-genre") && !args.includes("--bgm-mood"));
+      assert.ok(!args.some(arg => arg === "--bgm" || arg.startsWith("--bgm-")));
+      assert.equal(env.WORKLOOM_BGM_LIBRARY_DIR, undefined);
+      assert.equal(env.WORKLOOM_BGM_DISCOVER, undefined);
       assert.equal(env.WORKLOOM_BGM_KEEP_COMPOSITION, undefined);
       assert.doesNotMatch(args[args.indexOf("--stages") + 1], /videos|material-gen|plates|bgm/u);
       return { code: 1 };
@@ -277,6 +280,33 @@ test("local-only continuation rechecks original evidence and passes no credentia
   const result = await continueNativeFilm(input);
   assert.equal(result.state, "film_interrupted"); assert.equal(result.delivered, false);
   assert.equal(result.serviceReceiptSha256, hash(digest(f.proof)));
+});
+
+test("signed post asks Film to score the brief and passes only local library settings through both worker filters", async t => {
+  const f = fixture(t, false, { ...profile, requirements: "原片无配乐，后期加音乐" });
+  const library = join(f.folder, "曲库 A");
+  const settings = { WORKLOOM_BGM_LIBRARY_DIR: library, WORKLOOM_BGM_DISCOVER: "0" };
+  const ambient = { ...f.input.env, ...settings, WORKLOOM_BGM_KEEP_COMPOSITION: "1", WORKLOOM_BGM_ALLOWED_ROOTS: "/",
+    WORKLOOM_BGM_ONLINE_ENDPOINT: "https://example.invalid", WORKLOOM_BGM_API_KEY: "fixture-only" };
+  for (const phase of ["plan", "start", "native", "repair"]) {
+    const filtered = selectEditAgentEnvironment(ambient, phase);
+    for (const key of Object.keys(settings)) assert.equal(filtered[key], undefined);
+  }
+  const worker = selectEditAgentEnvironment(ambient, "cover");
+  const env = selectEditAgentEnvironment(worker, "continue");
+  const librarySettings = values => Object.fromEntries(Object.entries(values).filter(([key]) => key.startsWith("WORKLOOM_BGM_")));
+  for (const source of [worker, env]) assert.deepEqual(librarySettings(source), settings);
+  const result = await continueNativeFilm({ ...f.input, env, admission: () => assert.fail("local post only"),
+    film: async ({ args, env: childEnv }) => {
+      assert.equal(childEnv.WORKLOOM_ACCESS_TOKEN, undefined);
+      assert.deepEqual(librarySettings(childEnv), settings);
+      assert.deepEqual(args.filter(arg => arg.startsWith("--bgm") || arg === "--no-bgm"), ["--bgm"]);
+      assert.equal(args[args.indexOf("--bgm") + 1], "agent");
+      assert.ok(args[args.indexOf("--stages") + 1].split(",").includes("bgm"));
+      return { code: 1 };
+    } });
+  assert.equal(result.delivered, false);
+  assert.equal(result.state, "film_interrupted");
 });
 
 test("the real Agent job follows run 3 and missing signing stops a new paid Studio request", async t => {
@@ -358,10 +388,21 @@ test("the real Agent job follows run 3 and missing signing stops a new paid Stud
   assert.equal(calls.length, 1);
 });
 
-test("signed service post with no music instruction mixes the built-in travel recipe locally", { timeout: 120_000 }, async t => {
+test("signed service post scores a local library, mixes the selected bytes once and rechecks the frozen audio", { timeout: 120_000 }, async t => {
   const brief = structuredClone(profile);
   delete brief.requirements;
   const f = fixture(t, true, brief);
+  const library = join(f.folder, "Music", "配乐 测试");
+  mkdirSync(library, { recursive: true });
+  const track = join(library, "帆船.wav");
+  execFileSync(process.env.WL_FFMPEG || "ffmpeg", ["-hide_banner", "-loglevel", "error", "-f", "lavfi",
+    "-i", "sine=frequency=520:duration=12:sample_rate=48000", "-ac", "2", "-c:a", "pcm_s16le", track]);
+  const trackSha256 = hash(readFileSync(track));
+  writeFileSync(join(library, "tracks.json"), digest({ tracks: [
+    { id: "sailing", file: "帆船.wav", title: "日出海面", genre: "风景", mood: "宁静", bpm: 96,
+      durationSec: 12, sha256: trackSha256, license: "workloom-self-generated" },
+  ] }));
+  Object.assign(f.input.env, { WORKLOOM_BGM_LIBRARY_DIR: library, WORKLOOM_BGM_DISCOVER: "0", WORKLOOM_BGM_HOME: join(f.folder, "bgm") });
   const call = async name => name.endsWith("serviceFilm") ? f.projected : f.input.production;
   const progress = await readServiceProgress({ ...f.input, call, source: f.stage });
   const job = join(f.input.env.WORKLOOM_EDIT_STUDIO_ROOT, "workspaces", scope.workspaceId, "service-film", projectId, "attempt-3");
@@ -378,15 +419,28 @@ test("signed service post with no music instruction mixes the built-in travel re
   assert.equal(manifest.bgm.layer, "on");
   const mixes = manifest.generationQuality.processing.filter(row => row.stage === "bgm");
   assert.equal(mixes.length, 1);
-  const { execution } = JSON.parse(readFileSync(join(dirname(manifestFile), mixes[0].path)));
-  assert.equal(execution.processorReport.winner, "travel");
-  assert.equal(execution.processorReport.sourceResolution.layer, "compose");
-  assert.match(execution.trackSha256, /^[a-f0-9]{64}$/u);
-  const { composed, report } = execution.processorReport;
-  assert.equal(composed.output, report.bgm.path);
-  assert.equal(hash(readFileSync(composed.output)), execution.trackSha256);
-  assert.equal(composed.sha256, execution.trackSha256);
-  assert.ok(report.beforeInputs.some(row => row.path === composed.output && row.sha256 === execution.trackSha256));
+  const { execution, inputs } = JSON.parse(readFileSync(join(dirname(manifestFile), mixes[0].path)));
+  const report = execution.processorReport;
+  const selection = manifest.bgm.postSelection;
+  assert.equal(selection.role, "bgm-composer");
+  assert.equal(selection.selectedBy, "bgm-agent-scored");
+  assert.equal(selection.libraryKind, "local-custom");
+  assert.equal(selection.licenseInfo.commercial, true);
+  assert.equal(selection.track.id, "sailing");
+  assert.equal(selection.track.sha256, trackSha256);
+  assert.equal(selection.scoring.pinned, false);
+  assert.equal(execution.argv[0], "mix");
+  assert.equal(execution.trackSha256, trackSha256);
+  assert.equal(report.bgm.sha256, trackSha256);
+  assert.ok(report.beforeInputs.some(row => row.path === report.bgm.path && row.sha256 === trackSha256));
+  assert.equal(hash(readFileSync(track)), trackSha256);
+  const audio = inputs.find(row => row.sha256 === trackSha256);
+  const snapshot = join(dirname(manifestFile), audio.path);
+  assert.equal(hash(readFileSync(snapshot)), trackSha256);
+  writeFileSync(snapshot, "tampered input");
+  const readback = await serviceFilmContinuation({ ...f.input, call, progress, source: f.stage, recheck: f.input.refreshSource, execute: false });
+  assert.equal(readback.delivered, false);
+  assert.equal(readback.state, "delivery_unverified");
 });
 
 test("real local Film produces a current signed master, links a second job, and refuses changed originals", { timeout: 120_000 }, async t => {

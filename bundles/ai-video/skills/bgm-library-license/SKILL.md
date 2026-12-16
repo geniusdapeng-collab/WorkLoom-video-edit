@@ -1,23 +1,27 @@
 ---
 name: bgm-library-license
-description: 曲库与许可合规官方套件（随 bundles/ai-video 分发）：无版权曲库怎么接、许可白名单与商用红线、TASL 署名怎么出、AI 生成音乐的许可陷阱（MusicGen 权重 CC-BY-NC）、自算作曲为什么是默认路径。安装后被 BGM 配乐师调用；绑定围栏 G-BGM0..G-BGM5，卸载即撤销。
+description: BGM 配乐师的只读选曲与许可合规指南，覆盖本地曲库、随包授权精选库、用户指定文件、许可白名单、TASL 署名和证据留存。
 ---
 
 # 曲库与许可（能不能商用，取决于许可，不取决于"是不是 AI 生成的"）
 
-## 一、两条供给路线
+## 一、正式后期如何取曲
 
-| 路线 | 工具 | 许可性质 | 何时用 |
-|---|---|---|---|
-| **在线曲源**（优先） | `bgmwrite.fetch`（Jamendo / Freesound / Mubert / 客户自建索引） | 逐曲判定：CC0/CC BY/CC BY-SA/免版税；NC/ND/未知一律拒收 | 联网可用、需要成品编曲质感时 |
-| **本地曲库**（兜底） | `bgmread.library`（客户自建曲库 → **随仓兜底曲库 50 首** → 工位本地实测打标曲库） | 同白名单；随仓兜底曲库为所有者提供的可商用曲包选段（`royalty-free`，来源见 `licenseSource`） | 在线不可用/不想联网时的默认来源 |
-| **自算作曲**（最后兜底） | `bgmwrite.compose` | 本仓合成，无第三方权利，可商用、无署名义务 | 时长要贴合片子、要卡点、要可复现；前两级都没有合适曲目时 |
+Film、服务自动后期和素材剪辑都通过 `bgm-composer` 的 `selectBgmForPost` 选曲。正式后期不联网取曲，原曲库和已有索引只读。
 
-**取曲顺序固定为「在线 → 本地 → 自算作曲」**，每次降级都要在回执里写清原因（网络/未配置/许可不合规/无匹配）。
+| 来源 | 如何使用 | 证据 |
+|---|---|---|
+| 客户或工位的本地曲库 | 读取 `WORKLOOM_BGM_LIBRARY_DIR` 所指目录及工位曲库的 `tracks.json`，同 ID 优先取显式索引。过滤许可、文件、路径和简报禁忌，按本片需求排名。 | `local-custom` 或 `local-workbench` |
+| 机主已声明可商用的纯音乐包 | 未配置客户索引、原包也没有索引覆盖时，可递归读取机主原包的子目录。先按目录提示筛选，再实测候选。完整打标索引优先。 | `owner-pack`，注明依据来自机主声明，逐曲上游许可文件未随包提供 |
+| 随包授权精选库 | 自动选曲没有可用本地候选时检查，仍须通过许可、实际文件与哈希检查。 | `local-curated`，回执记录使用原因 |
+| 用户明确指定的曲库 ID | 只匹配指定曲目，仍要核对许可及当前字节。 | `scoring.pinned=true` |
+| 用户指定的作业内文件 | Film 先校验允许路径、读取权限、音频流及 SHA-256。专岗再次核对哈希并分析选段，不把该文件登记到商用曲库。 | `user-provided`、`user-provided-unverified`、`licenseInfo.commercial=null`，不作商用授权保证 |
 
-## 一·四、曲库打标（把"手上这批音乐"变成可检索曲库）
+候选均不可用或指定曲目不能使用时，明确报告失败，禁止自动作曲或用别的文件顶替。选中后须用同一份音频完成混音并核对 SHA-256。低层历史工具 `bgmwrite.fetch`、`bgmwrite.best` 和 `bgmwrite.compose` 保留于桥接工具目录，正式制作及失败处理均不调用这些工具。
 
-客户/工位手上的素材包（动辄上千首）用 `bgmwrite.tag` / `bgm-cli tag` 入库，纪律三条：
+### 一·一、曲库打标（把"手上这批音乐"变成可检索曲库）
+
+客户或工位可在制作前用 `bgmwrite.tag` 或 `bgm-cli tag` 将原包打标到独立索引目录，保持原曲库只读。打标遵循下列要求。
 
 1. **许可必须先声明**（`license` 必填且落在可商用白名单）：来源不明的音频不许入册（围栏 G-BGM8）；
    覆盖既有曲库索引必须显式 `allow_overwrite=true`，避免一次误调用冲掉客户积累的曲库；
@@ -25,47 +29,25 @@ description: 曲库与许可合规官方套件（随 bundles/ai-video 分发）�
    静音逐首都写进 `tag-evidence.json`；内嵌 ID3 元数据优先于文件名（文件名常是简写），两者都缺就留空；
 3. **低置信要人审**：`confidence.style=low` 的曲目允许入册兜底，但用于客户交付前须人耳复核（围栏 G-BGM9）。
 
-### 一·五、素材搬家与"客户单独下载文件夹"（自动关联纪律）
+### 一·二、曲库搬迁与索引
 
-- **随文件夹分发的必须是相对路径索引**：用 `bgmwrite.library action=pack`（`bgm-cli library --pack`）把 `tracks.json`
-  写进素材目录并转成 `relative` —— 用户解压到任何位置（下载目录/外接盘/共享盘）都能被自动发现直接可用；
-- **绝对路径索引搬走后必须 rebind**：按文件名+大小（`verify=size`，默认）或内容哈希（`verify=sha256`）重新绑定，
-  三态如实回报 `matched / missing / ambiguous`，**不许**在找不到文件时假装可用；
-- **自动发现是"便利"不是"隐式"**：发现到的曲库以 `local-discovered` 身份排在显式配置（客户自建/随仓兜底/工位本地）之后，
-  同 id 先到先得；`WORKLOOM_BGM_SCAN_ROOTS` 决定扫描根，`WORKLOOM_BGM_DISCOVER=0` 可关。抽样核验通过才算"可用"。
+- 相对路径索引随经授权的分发副本一起迁移，避免把旧机器的绝对路径带给用户。禁止向只读原包写入副本、索引或缓存。
+- 绝对路径索引迁移时，通过独立维护工具重新绑定并核对文件大小或 SHA-256。逐项记录 `matched / missing / ambiguous`，保留原索引。
+- 后期专岗将 `WORKLOOM_BGM_DISCOVER` 设为 `0`，不会遍历其他用户目录寻找曲库。客户配置的索引与机主原包分开使用。
 
+### 一·三、外部曲源与历史工具
 
-顺带提一句"AI 生成音乐的许可陷阱"：外部模型权重常带 NC/ND（如 MusicGen 权重 CC-BY-NC），
-**权重许可与产出物许可不是一回事**——这也是本仓默认走"自算合成 + 已声明可商用曲包"的原因。
+低层工具支持检索、下载和缓存已配置的外部曲源。目录标签只能描述风格，不能授予录音的使用权。另行授权的曲库维护应先核对录音、使用范围、订单、来源和署名要求，登记后再供专岗读取。未经授权不抓取音乐，不绕过平台鉴权，不将凭据写进索引或回执。
 
-## 一·二、在线取源的纪律（新增）
+桥接层的 `sources.mjs` 保留三种 `catalog` 目录预设，供独立维护时查阅。
 
-### 一·三、目录预设与"我想听欧美流行 / 中国古典"这件事（2026-09-23）
-
-`bgmwrite.fetch` / `bgmwrite.best` 支持 `catalog` 参数，把"要什么风格"翻译成各曲源的检索条件：
-
-| catalog | 含义 | Jamendo 标签 | Freesound 检索词 |
+| catalog | 风格 | Jamendo 标签 | Freesound 检索词 |
 |---|---|---|---|
-| `western-pop` | **欧美流行风格**（现代流行/电子/舞曲），不是"某几首最新商业热单" | pop / dance / electronic | pop music loop upbeat |
-| `chinese-classical` | **中国古典/国风**（古筝·二胡·琵琶·笛箫·民乐） | traditional / chinese / world | guzheng erhu pipa dizi chinese traditional |
-| `cinematic-score` | 影视配乐（管弦/氛围/推进） | soundtrack / classical / cinematic | cinematic orchestral score |
+| `western-pop` | 欧美流行、电子和舞曲 | pop / dance / electronic | pop music loop upbeat |
+| `chinese-classical` | 中国古典和国风器乐 | traditional / chinese / world | guzheng erhu pipa dizi chinese traditional |
+| `cinematic-score` | 管弦、氛围与影视配乐 | soundtrack / classical / cinematic | cinematic orchestral score |
 
-**版权边界（必须对客户讲清，不能含糊）**：
-
-1. **"最新的欧美流行乐"（如当下榜单热单）不能抓、也不能进仓**：它们是受版权保护的商业录音，
-   随开源仓分发或用于客户交付都属侵权。合法路径只有两条：
-   - 接**已授权的商业曲库**（自有订阅账号 / 客户自有曲库 → 用 `generic-http` 指过去，或把已购曲目放进 `WORKLOOM_BGM_LIBRARY_DIR`）；
-   - 用 CC0/CC BY/免版税的**同风格**曲目（`catalog=western-pop` 就是这条）。
-2. **中国古典音乐**：传统曲目（《春江花月夜》《高山流水》这类）的**曲谱**多为公有领域，
-   但**录音**带表演者与录音制作者权——所以要走 CC0/CC BY 或已授权曲源，不能随手抓一个录音就用。
-3. 工位只做三件事：检索（登记 provider）、许可闸、下载缓存；**不爬取、不绕过鉴权、不伪造许可**。
-
-1. **只对接公开 API 或客户自建索引**，不做网页爬取、不绕过鉴权、不使用未授权源（围栏 G-BGM7 一票否决）；
-2. 首次启用某 provider 或更换 provider 走人审（围栏 G-BGM6）；凭据只从环境变量/受控秘密存储读，**不回显、不落文件**；
-3. 下载前先判许可（`license_ccurl` / Freesound `license` / Mubert 免版税声明）：不可商用一律拒收，绝不"先下后审"；
-4. 下载落工位缓存（`WORKLOOM_BGM_CACHE_DIR`，缺省 `~/.workloom-bgm/cache`），带 sha256；重复取曲命中缓存不再下载；
-5. 体积上限与协议校验（只允许 http(s)，`WORKLOOM_BGM_MAX_DOWNLOAD_BYTES` 缺省 80MB）；
-6. 需署名的曲目随交付产出 TASL 署名文件；在线取源失败时**回退本地曲库**，并在回执的 `attempts` 里如实列出每一步失败原因。
+独立维护时首次启用或更换外部来源需遵守 G-BGM6。仅使用已授权 API 或客户自建索引（G-BGM7）。下载前核实许可，缓存留存 SHA-256。桥接层由 `WORKLOOM_BGM_CACHE_DIR` 指定缓存，缺省为 `~/.workloom-bgm/cache`。`WORKLOOM_BGM_MAX_DOWNLOAD_BYTES` 指定单次下载上限，缺省 80 MiB。上述选项均不改变正式后期的离线选曲流程。
 
 ## 二、许可白名单（可执行口径，围栏 G-BGM5）
 
@@ -122,7 +104,7 @@ CC BY / CC BY-SA 系许可要求署名，格式用 **TASL**：
 ## 七、留证（出问题能自证）
 
 每次交付必须能回答：**这首曲子的许可文件/订单号在哪、署名有没有随片交付、谁在什么时候核验的**。
-对应落点：`bgm_report` 的 `license` 字段 + TASL 署名文件 + 审批记录（G-BGM1）+ 五元事件。
+Film 的 `bgm.postSelection` 与素材剪辑的 `bgmAgent.picks[]` 记录 `license`、`licenseInfo`、`licenseNote`、`attribution` 和 `track.sha256`。审批记录、订单与 TASL 署名文件按适用要求独立保存。
 
 ## 八、失败模式（症状 → 检测器 → 处置）
 
@@ -135,7 +117,7 @@ CC BY / CC BY-SA 系许可要求署名，格式用 **TASL**：
 | 平台凭据进了文件/日志/事件 | 秘密扫描 + 凭据只从环境变量读的纪律 | 立即轮换凭据；按事故处理并清污 | — |
 | 新曲库首次入片未经人审 | `G-BGM1` 审批记录检查 | 阻断入片，补审批后再用 | — |
 | 低置信（style=low）曲目直接用于客户交付 | `G-BGM9` 人耳复核记录 | 补人耳复核；无记录不得交付 | — |
-| 在线取源失败被当成"无曲可用" | 取曲顺序（在线→本地→自算作曲）+ `attempts` 回执 | 逐级降级并写清每一步失败原因，不得跳级或静默换曲 | FC-BGM-005 |
+| 自动选曲没有合格音源 | `sources`、`rejected`、`notes` 与 `BGM_NO_AUTHORIZED_TRACK` | 核实本地和随包曲库许可与文件，不合成替代曲 | FC-BGM-005 |
 
 ## 知识库引用
 

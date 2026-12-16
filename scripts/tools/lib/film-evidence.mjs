@@ -8,7 +8,7 @@ import { isDeepStrictEqual } from 'node:util';
 
 const sha = data => createHash('sha256').update(data).digest('hex');
 const roles = Object.freeze({ transitions: 'post-editor', resolution: 'post-editor',
-  subtitles: 'subtitle-stylist', danmaku: 'subtitle-stylist', bgm: 'audio-designer', color: 'colorist', cover: 'cover-designer' });
+  subtitles: 'subtitle-stylist', danmaku: 'subtitle-stylist', bgm: 'bgm-composer', color: 'colorist', cover: 'cover-designer' });
 
 export function assignedProcessor(stage) {
   if (!Object.hasOwn(roles, stage)) throw new Error('FILM_STAGE_NOT_REGISTERED');
@@ -20,14 +20,17 @@ export function assignedProcessor(stage) {
 
 // An already released package is independently readable even if its source
 // preset is later revised. Current hashes are captured before the original call.
-export function processingLedger(documents) {
+export function processingLedger(documents, { readArchive = false } = {}) {
   const used = new Set();
   return documents.map(({ document: d, proof }) => {
     const x = d.execution, a = x?.assignment;
+    // Issued v1 packages used the audio designer for music. Only independent
+    // readback may accept those existing receipts. New assignments cannot.
+    const historic = readArchive && d.stage === 'bgm' && a?.role === 'audio-designer';
     if (!x?.beginToken || used.has(x.beginToken) || x.exitCode !== 0 || d.status !== 'completed'
         || d.sourcePreserved !== true || !d.inputs?.length || !d.outputs?.length
         || !(Date.parse(x.completedAt) >= Date.parse(x.startedAt))
-        || a?.role !== roles[d.stage] || !/^[a-f0-9]{64}$/.test(a?.presetSha256)
+        || (!historic && a?.role !== roles[d.stage]) || !/^[a-f0-9]{64}$/.test(a?.presetSha256)
         || a.executor !== 'workloom.local-post' || a.executor !== d.engine || a.employeeIdentity !== 'unverified'
         || !isDeepStrictEqual(x.actualSourceRechecks, d.inputs.map(i => ({ sha256: i.sha256, unchanged: true })))) {
       throw new Error('FILM_PROCESSOR_EVIDENCE_INVALID');

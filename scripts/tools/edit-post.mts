@@ -16,7 +16,7 @@
  *   pnpm edit:post -- --timeline <film.timeline.json> --out-dir <交付目录>
  *     [--variants warm-story,clean-tech,bold-promo] [--subtitle <字幕.srt>]
  *     [--analysis <probe.json>]…（封面自动取帧与分段调色投票用）
- *     [--bgm-section auto|climax|calm|full] [--bgm-cut-driven]
+ *     [--bgm agent|pack] [--bgm-pack <只读曲库>] [--bgm-section auto|climax|calm|full] [--bgm-cut-driven]
  *     [--title "标题"] [--hook "一句话钩子"] [--platform "微信视频号"]
  *     [--width <显式宽> --height <显式高>] [--allow-downscale] [--fps 30] [--crf 16] [--no-burn-subtitles] [--json]
  *     [--transitions hard|pack|declared|auto] [--transitions-easing native|smooth]
@@ -38,7 +38,7 @@
  */
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import {
@@ -47,6 +47,7 @@ import {
 } from "../../packages/video-studio/src/edit/index.js";
 import { writeEditReviews, type PostInspection } from "./lib/edit-film-review.mts";
 import { measureClipClarity } from "./lib/clarity-measure.mts";
+import { postMusicTiming, selectBgmForPost, type PostMusicRequest } from "./lib/bgm-post-selection.mts";
 import { scanBestFrame } from "./lib/frame-scan.mts";
 import { DANMAKU_PUBLISH_NOTE, resolveBurnSubtitles } from "./lib/delivery-forms.mts";
 import { inspectEditedRhythm, assertEditedSourcesPreserved } from "./lib/edit-rhythm.mts";
@@ -289,13 +290,10 @@ async function main(): Promise<void> {
    * 掩膜来自 macOS Vision（scripts/tools/vision-entity.swift），非 macOS / 无证据时如实降级。
    */
   const entityColor = flag("--entity-color");
-  /**
-   * 配乐 agent（`--bgm agent`）：把"选曲"交给配乐岗，而不是让变体配方按风格名随手取一首。
-   * 流程：① 给本地大曲库（`--bgm-pack`，默认 ~/Downloads/1200可商用纯音乐，按情绪/题材文件夹打标）
-   * 生成 tracks.json 索引 → ② 用 bgm-bridge 的 findTracks 按变体风格匹配候选（许可必须可商用）
-   * → ③ 选定曲目写进变体覆盖配方（bgm.trackId），后续混音仍由配乐工位执行与复检。
-   */
-  const bgmAgent = timeline.audioDesign.bgm?.needed !== false && !direction?.music && arg("--bgm", "pack") === "agent";
+  // 旧调用传入的 pack 与默认 agent 共用配乐专岗。节奏导演已锁曲或要求原声时跳过选曲。
+  if (!["agent", "pack"].includes(arg("--bgm", "agent"))) throw new Error("--bgm 只接受 agent / pack");
+  const musicIntent = timeline.audioDesign.bgm;
+  const bgmAgent = musicIntent?.needed !== false && !direction?.music;
   const bgmAgentReceipt: Array<Record<string, unknown>> = [];
   const subtitlePath = arg("--subtitle") ? abs(arg("--subtitle")) : null;
   if (subtitlePath && !existsSync(subtitlePath)) throw new Error(`字幕文件不存在：${subtitlePath}`);
@@ -688,20 +686,11 @@ async function main(): Promise<void> {
    *   · 主轨切点（cutTimes）随交付传下去，配乐工位用节拍网格对齐真实切点（鼓点跟剪辑走）；
    *   · `--bgm-cut-driven` 才允许按切点反推 BPM（默认保留配方 BPM，只做相位对齐，避免改速度）。
    */
-  const bgmSection = direction?.music ? "full" : arg("--bgm-section", "auto");
+  const bgmSection = (direction?.music ? "full" : arg("--bgm-section", "auto")) as NonNullable<PostMusicRequest["section"]>;
   if (!["full", "auto", "climax", "calm"].includes(bgmSection)) throw new Error("--bgm-section 只接受 full / auto / climax / calm");
   const bgmCutDriven = flag("--bgm-cut-driven");
-  const cutTimes: number[] = (() => {
-    const times: number[] = [];
-    let cursor = 0;
-    const segments = timeline.segments ?? [];
-    for (const [index, segment] of segments.entries()) {
-      cursor = Number((cursor + segment.durationSeconds).toFixed(3));
-      if (index < segments.length - 1) times.push(cursor);
-    }
-    return times;
-  })();
-  if (bgmSection !== "full" || bgmCutDriven) {
+  const { durationSec: filmSeconds, cutTimes } = postMusicTiming(timeline.segments, transitionPlan?.cuts, direction);
+  if (bgmAgent || bgmSection !== "full" || bgmCutDriven) {
     const baseVariantDir = join(REPO_ROOT, "bundles/ai-video/library/style-variants");
     const overrideDir = process.env.WORKLOOM_POST_VARIANT_DIR ?? join(outDir, "work", "variant-overrides");
     mkdirSync(overrideDir, { recursive: true });
@@ -726,129 +715,54 @@ async function main(): Promise<void> {
   }
 
   if (bgmAgent) {
-    const overrideDir = process.env.WORKLOOM_POST_VARIANT_DIR ?? join(outDir, "work", "variant-overrides");
-    mkdirSync(overrideDir, { recursive: true });
-    const libraryDir = join(homedir(), ".workloom-bgm", "library");
-    mkdirSync(libraryDir, { recursive: true });
-    for (const key of ["WORKLOOM_POST_ALLOWED_ROOTS", "WORKLOOM_COLOR_ALLOWED_ROOTS", "WORKLOOM_SUBTITLE_ALLOWED_ROOTS", "WORKLOOM_BGM_ALLOWED_ROOTS"]) {
-      process.env[key] = [process.env[key], libraryDir].filter(Boolean).join(":");
-    }
-    const indexFile = join(libraryDir, "tracks.json");
-    const packFolders = existsSync(bgmPack)
-      ? readdirSync(bgmPack, { withFileTypes: true }).filter((entry) => entry.isDirectory()).map((entry) => entry.name)
-      : [];
-    // 已有打标索引（工位本地 1034 首）一律不覆盖：只在缺失时从素材包快速建一份
-    if (packFolders.length > 0 && !existsSync(indexFile)) {
-      const tracks: Array<Record<string, unknown>> = [];
-      for (const folder of packFolders) {
-        const dir = join(bgmPack, folder);
-        for (const file of readdirSync(dir)) {
-          if (!/\.(m4a|mp3|wav|flac|aac)$/iu.test(file)) continue;
-          const id = `${folder.replace(/[^\p{Script=Han}A-Za-z0-9]+/gu, "-").toLowerCase()}-${file.replace(/\.[^.]+$/u, "").replace(/[^\p{Script=Han}A-Za-z0-9]+/gu, "-").toLowerCase()}`.slice(0, 120);
-          tracks.push({
-            id, title: file.replace(/\.[^.]+$/u, ""), file: join(dir, file),
-            style: folder, mood: folder, genre: folder, tags: [folder],
-            license: "royalty-free",
-            licenseNote: "产品所有者提供的可商用曲库包（按情绪/题材文件夹打标；逐曲上游许可文件未随包，按所有者声明登记）",
-            source: "owner-provided-pack:~/Downloads/1200可商用纯音乐",
-          });
-        }
-      }
-      writeFileSync(indexFile, `${JSON.stringify({ schemaVersion: "workloom.bgm-library/v1", updatedAt: new Date().toISOString(), note: "由 edit:post --bgm agent 从本地打标曲库包生成", tracks }, null, 1)}\n`, "utf8");
-    }
-    process.env.WORKLOOM_BGM_LIBRARY_DIR = libraryDir;
-    // 选曲器来自后期链路（本地优先/随仓兜底的排序已在那里实现）；此处按需导入，避免与后面的主 import 顺序耦合
-    const bgmSelector = await import("../../bundles/ai-video/connectors/post-bridge/core.mjs") as unknown as {
-      selectTrackForVariant: (pack: Record<string, unknown>, options?: Record<string, unknown>) => {
-        picked: Record<string, unknown>;
-        candidates: Array<Record<string, unknown>>;
-        notes: string[];
-      };
+    const overrideDir = process.env.WORKLOOM_POST_VARIANT_DIR!;
+    const index = JSON.parse(readFileSync(join(overrideDir, "index.json"), "utf8")) as {
+      variants: Array<{ id: string; file: string }>;
     };
-    /**
-     * 成片剪辑网格 → 目标 BPM（配乐 agent 的打分依据，2026-10-11）：
-     * 取相邻切点间隔的众数，把它读作 1/2/4/8 拍中落在 [90,180] 且最接近 60/120/240 家族的 BPM。
-     * 本片切点间隔 4.0s/3.0s → 120 BPM（8/6 拍）。
-     */
-    const cutTimes: number[] = [];
-    {
-      let cursor = 0;
-      for (const segment of timeline.segments.slice(0, -1)) {
-        cursor += Number(segment.durationSeconds ?? 0);
-        cutTimes.push(cursor);
-      }
-    }
-    const filmSeconds = timeline.segments.reduce((total, segment) => total + Number(segment.durationSeconds ?? 0), 0);
-    const deriveTargetBpm = (cuts: number[]): number => {
-      if (cuts.length < 2) return 120;
-      const intervals: number[] = [];
-      for (let index = 1; index < cuts.length; index += 1) intervals.push(Number((cuts[index]! - cuts[index - 1]!).toFixed(2)));
-      const counts = new Map<number, number>();
-      for (const value of intervals) counts.set(value, (counts.get(value) ?? 0) + 1);
-      const modal = [...counts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? 4;
-      const scored = [1, 2, 4, 8].map((beats) => (60 * beats) / modal)
-        .filter((bpm) => bpm >= 90 && bpm <= 180)
-        .map((bpm) => ({ bpm, family: [60, 120, 240].reduce((best, value) => (Math.abs(bpm - value) < Math.abs(bpm - best) ? value : best), 60) }))
-        .sort((a, b) => Math.abs(a.bpm - a.family) - Math.abs(b.bpm - b.family));
-      return Math.round(scored[0]?.bpm ?? 120);
-    };
-    const targetBpm = deriveTargetBpm(cutTimes);
-    const bgmCore = await import(`file://${abs("bundles/ai-video/connectors/bgm-bridge/core.mjs")}`) as {
-      loadAllLocalTracks: (env?: NodeJS.ProcessEnv) => { total: number; sources: Array<{ kind: string; tracks: number; present: boolean }> };
-      findTracks: (query: Record<string, unknown>, env?: NodeJS.ProcessEnv) => { track?: Record<string, unknown>; items?: Array<Record<string, unknown>> };
-      licenseInfo: (license: unknown) => { key: string; commercialOk?: boolean; label?: string };
-    };
-    const inventory = bgmCore.loadAllLocalTracks(process.env);
-    const styleToFolderKeyword: Record<string, string> = {
-      "acoustic-warm": "Vlog-旅拍", "corporate-clean": "企业-宣传", "sports-hype": "卡点-节奏",
-      "cinematic-build": "史诗-震撼", "festive-bright": "欢快-轻松", "ambient-calm": "安静-舒缓",
-      "documentary-bed": "自然-特效", "tension-dark": "悲伤-负面", "lo-fi-chill": "安静-舒缓",
-      "modern-pop": "欢快-轻松", "electronic-pulse": "卡点-节奏",
-    };
-    if (!existsSync(overrideDir)) {
-      const baseVariantDir = join(REPO_ROOT, "bundles/ai-video/library/style-variants");
-      const baseIndex = JSON.parse(readFileSync(join(baseVariantDir, "index.json"), "utf8")) as { variants: Array<{ id: string; file: string }> };
-      for (const item of baseIndex.variants) copyFileSync(join(baseVariantDir, item.file), join(overrideDir, item.file));
-      writeFileSync(join(overrideDir, "index.json"), `${JSON.stringify({ ...baseIndex, updatedAt: new Date().toISOString() }, null, 2)}\n`, "utf8");
-      process.env.WORKLOOM_POST_VARIANT_DIR = overrideDir;
-    }
-    const variantIndexFile = join(overrideDir, "index.json");
-    const variantIndex = JSON.parse(readFileSync(variantIndexFile, "utf8")) as { variants: Array<{ id: string; file: string }> };
+    const tracks = new Map<string, Record<string, unknown>>();
+    const text = (value: unknown) => typeof value === "string" ? value.trim() : "";
+    const promptText = [title, hook, text(musicIntent?.note), text(musicIntent?.style), timeline.pacing?.profile]
+      .filter(Boolean).join("\n");
     for (const variantId of variants) {
-      const entry = variantIndex.variants.find((item) => item.id === variantId);
-      if (!entry) continue;
+      const entry = index.variants.find(item => item.id === variantId);
+      if (!entry) throw new Error(`未找到变体配方：${variantId}`);
       const packFile = join(overrideDir, entry.file);
       const pack = JSON.parse(readFileSync(packFile, "utf8")) as Record<string, unknown>;
       const bgm = (pack.bgm ?? {}) as Record<string, unknown>;
-      const style = String(bgm.style ?? "");
-      const keyword = styleToFolderKeyword[style] ?? style;
-      // 配乐 agent：全量库风格匹配 + 许可复检 + **打分式最佳匹配**（BPM 网格/能量/情绪/时长/响度/本地优先）+ 跨变体去重
-      const selection = bgmSelector.selectTrackForVariant(pack, {
-        env: process.env,
-        hints: {
-          filmSeconds: Number(filmSeconds.toFixed(2)),
-          targetBpm,
-          themeTokens: [title, hook, String(timeline.target?.platform ?? ""), "旅行", "回家", "家庭"].filter(Boolean),
-          excludeIds: bgmAgentReceipt.map((entry) => entry.picked).filter((value): value is string => typeof value === "string"),
-          topN: 5,
-        },
+      if (bgm.enabled === false) continue;
+      const selected = await selectBgmForPost({
+        promptText, platform, durationSec: filmSeconds, cutTimes, section: bgmSection, packDir: bgmPack,
+        genre: text(musicIntent?.genre) || text(bgm.genre), mood: text(musicIntent?.mood) || text(bgm.mood),
+        style: text(musicIntent?.style) || text(bgm.style),
+        trackId: text(musicIntent?.libraryTrackId) || text(musicIntent?.trackId) || text(bgm.trackId),
+        excludeIds: [...tracks.keys()],
       });
-      const picked = selection.picked;
-      if (!picked) {
-        bgmAgentReceipt.push({ variantId, style, picked: null, reason: `曲库中未找到「${style}」可用候选（保持配方默认选曲）` });
-        continue;
-      }
-      pack.bgm = { ...bgm, trackId: picked.id, selectionBy: "bgm-agent-scored", selectionNote: `按风格「${style}」在本地打标大库打分选曲（BPM 网格 ${targetBpm}×能量档×情绪/题材×时长×响度×本地优先，跨变体去重；score=${String(picked.selectionScore ?? "?")}）` };
+      const prior = tracks.get(selected.trackId);
+      if (prior && prior.sha256 !== selected.sha256) throw new Error("BGM_TRACK_CHANGED: " + selected.trackId);
+      tracks.set(selected.trackId, selected.libraryTrack);
+      // 专岗锁定曲目。混音工位根据最终画面能量弧精确选段，实际起止时间随 audio.json 回填。
+      pack.bgm = {
+        ...bgm, trackId: selected.trackId, mood: undefined, genre: undefined,
+        selectionBy: selected.receipt.selectedBy, selectionRole: selected.receipt.role,
+        selectionSha256: selected.sha256, selectionScore: selected.receipt.score,
+        musicLevelDb: bgm.musicLevelDb ?? selected.musicLevelDb, policy: bgm.policy ?? selected.policy,
+      };
       writeFileSync(packFile, `${JSON.stringify(pack, null, 2)}\n`, "utf8");
-      bgmAgentReceipt.push({
-        variantId, style, picked: picked.id, title: picked.title, license: picked.license,
-        libraryKind: picked.libraryKind, libraryTotal: inventory.total,
-        score: picked.selectionScore ?? null, reasons: picked.selectionReasons ?? [],
-        candidates: selection.candidates, notes: selection.notes,
-        targetBpm, filmSeconds: Number(filmSeconds.toFixed(2)),
-      });
+      bgmAgentReceipt.push({ variantId, ...selected.receipt });
     }
-    process.env.WORKLOOM_BGM_LIBRARY_DIR = libraryDir;
+    if (tracks.size) {
+      // 作业内索引只登记这次选中的曲目，绝不回写原曲库或在用户主目录下建库。
+      const libraryDir = join(outDir, "work", "bgm-selection");
+      mkdirSync(libraryDir, { recursive: true });
+      writeFileSync(join(libraryDir, "tracks.json"), JSON.stringify({
+        schemaVersion: "workloom.bgm-library/v1", tracks: [...tracks.values()],
+      }, null, 2) + "\n", { flag: "wx", mode: 0o600 });
+      process.env.WORKLOOM_BGM_LIBRARY_DIR = libraryDir;
+      process.env.WORKLOOM_BGM_DISCOVER = "0";
+      process.env.WORKLOOM_BGM_ALLOWED_ROOTS = [
+        process.env.WORKLOOM_BGM_ALLOWED_ROOTS, ...new Set([...tracks.values()].map(track => dirname(String(track.file)))),
+      ].filter(Boolean).join(":");
+    }
   }
 
   installRhythmPostOverrides({ timeline, repoRoot: REPO_ROOT, outDir });
@@ -920,6 +834,22 @@ async function main(): Promise<void> {
     softSubtitles: true,
     ...(danmakuRequest ? { danmaku: danmakuRequest } : {}),
   });
+
+  for (const pick of bgmAgentReceipt) {
+    const audioPath = join(outDir, "variants", String(pick.variantId), "audio.json");
+    const audio = JSON.parse(readFileSync(audioPath, "utf8"));
+    const expected = pick.track as { id: string; sha256: string };
+    if (audio.track?.id !== expected.id || audio.track.sourceSha256 !== expected.sha256 || audio.track.license !== pick.license) {
+      throw new Error("BGM_AGENT_MIX_MISMATCH: " + pick.variantId);
+    }
+    pick.actualMix = {
+      receipt: relative(outDir, audioPath), section: audio.section, policy: audio.policy,
+      musicLevelDb: audio.mixing?.appliedMusicLevelDb, alignment: audio.alignment, sourceSha256: audio.track.sourceSha256,
+    };
+  }
+  const bgmAgentReport = bgmAgentReceipt.length
+    ? { libraryTotal: bgmAgentReceipt[0]!.libraryTotal, picks: bgmAgentReceipt }
+    : null;
 
   /**
    * 封面取帧：变体配方里的 `cover.at` 是"成片比例"，默认值未必落在最好看的那一帧
@@ -1055,6 +985,10 @@ const autoCoverPlan = explicitCoverAt
       outputSha256: entry.outputSha256,
     })),
   };
+  if (bgmAgentReport) {
+    manifest.bgmAgent = bgmAgentReport;
+    filmProject.bgmAgent = bgmAgentReport;
+  }
   manifest.clarity = clarityReceipt;
   const combinedTextVariants = ((manifest.variants ?? []) as Array<{ id: string; burned?: { combinedWithDanmaku?: boolean } }>)
     .filter((variant) => variant.burned?.combinedWithDanmaku === true)
@@ -1195,7 +1129,7 @@ perVariant: coverMoments.map((moment, index) => ({
     colorMap: colorMap ? { applied: colorMapNotes.length, plan: colorMapNotes } : null,
     danmaku: danmakuReceipts.length ? { applied: danmakuReceipts.length, forms: danmakuReceipts } : null,
     entityGrade: (manifest?.variants as Array<{ id: string; entityReceipt?: unknown }> | undefined)?.map((variant) => ({ id: variant.id, receipt: variant.entityReceipt ?? null })) ?? null,
-    bgmAgent: bgmAgent ? { libraryTotal: null, picks: bgmAgentReceipt } : null,
+    bgmAgent: bgmAgentReport,
     manifest: manifestPath,
     files: (manifest?.files ?? manifest?.artifacts ?? null),
     resultKeys: Object.keys(result ?? {}),

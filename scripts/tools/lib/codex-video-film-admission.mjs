@@ -88,8 +88,10 @@ export async function admitFilmBudget({ env, shotDurations, aspect, resolution, 
   };
 }
 
-export function filmRuntimeEnv(env) {
-  return Object.fromEntries(Object.entries(env).filter(([key]) =>
+/** Both the Edit worker and Film must keep the same local-only runtime allowlist. */
+export function filmRuntimeEnv(env, { includeBgmLibrary = false } = {}) {
+  return Object.fromEntries(Object.entries(env).filter(([key, value]) => typeof value === "string" && (
     /^(?:PATH|HOME|USERPROFILE|TMPDIR|TMP|TEMP|LANG|LC_[A-Z_]+|SYSTEMROOT|COMSPEC|WL_FFMPEG|WL_FFPROBE|FFMPEG_PATH|FFPROBE_PATH|WORKLOOM_(?:COLOR|BGM)_HOME)$/u.test(key)
-    || /^WORKLOOM_(?:BGM|SUBTITLE|POST|ENHANCE)_FF(?:MPEG|PROBE)_PATH$/u.test(key)));
+    || /^WORKLOOM_(?:BGM|SUBTITLE|POST|ENHANCE)_FF(?:MPEG|PROBE)_PATH$/u.test(key)
+    || includeBgmLibrary && (key === "WORKLOOM_BGM_LIBRARY_DIR" || key === "WORKLOOM_BGM_DISCOVER"))));
 }

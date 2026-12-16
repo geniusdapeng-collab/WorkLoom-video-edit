@@ -54,6 +54,7 @@ import { homedir } from "node:os";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import YAML from "yaml";
+import { selectBgmForPost, type PostMusicRequest, type PostMusicSelection } from "./lib/bgm-post-selection.mts";
 import { filmCoverProof } from "./lib/film-cover-proof.mjs";
 import { filmReviewContracts, loadOrCreateFilmAuthorContext, reviewFilmStage, isPostRenderFilmStage, postRenderFilmStageVerdict } from "../../packages/video-studio/src/film-contracts.js";
 import { acceptRenderedShot, findRenderedShotAcceptance, RENDERED_SHOT_ACCEPTANCE_POLICY, type RenderedShotAcceptance } from "../../packages/video-studio/src/rendered-shot-acceptance.js";
@@ -430,25 +431,6 @@ const MATERIAL_POST_CAMERA_MOVE = flag("--material-post-camera-move");
 const MATERIAL_PHOTO_TAIL_TRIM = !flag("--no-material-photo-tail-trim");
 
 /**
- * 曲库音乐床（2026-09-26，产品所有者："严格遵守配乐挑选评分逻辑，并去掉最早那批垃圾曲"）。
- *
- * 场景：`best` 按严格阈值判"人声太满、无需配乐"，但产品口径要求成片必须有配乐轨。
- * 早先的实现是**现场自算作曲**兜底——那正是"最早那批纯音乐质量太差"的来源，本次删除。
- *
- * 现在的口径（硬约束 + 打分，全部可复核）：
- *   ① **硬过滤**：BPM 必须落在剪辑网格族（60/120/240 ±5）——监制 2026-09-26 打回过 94.7BPM 的音乐床
- *      （"与 120BPM/0.5s 剪辑网格不相容、卡点与让位都无法验证"）；
- *   ② **硬过滤**：授权可商用、时长 ≥ 成片时长 + 8s、文件在盘；
- *   ③ 打分：本地曲库优先（产品所有者自己的库）> 随仓兜底；题材/用例贴合（旅行/城市/Vlog/卡点）加分；
- *   ④ 只选**纯器乐**音乐床：混音时用更低电平（-28dB）与更深让位（16dB），保证不抢人声。
- */
-/**
- * 曲库音乐床选曲（**按实测 BPM**，2026-09-26 产品所有者口径）：
- * 早先按曲库标签 BPM 挑"落在 60/120/240 网格族"的曲子，真机实测卡点平均误差 123ms——
- * 标签 BPM 是人工/批量打标，与音频真实节拍经常差一截（半速错标、变速混音）。
- * 现在：标签只做粗筛，**入选必须实测 BPM 与剪辑网格的卡点误差达标**（见 beat-verify.ts）。
- */
-/**
  * 从镜头卡解析**角色 id**（角色一致性判据用）：
  * 优先显式 `characterId`；否则用 `character` 字段的名字（主角按 cast.lead 归并，临时角色按名字）。
  * 为什么不猜：名字不同但其实是同一人的情况由上游 `characterId` 显式声明解决，
@@ -462,84 +444,6 @@ function characterIdOf(shot: Record<string, unknown>): string | null {
   return name.slice(0, 32);
 }
 
-async function pickRequestedBed(
-  masterSeconds: number,
-  hints: { genre?: string; mood?: string } = {},
-): Promise<{
-  id: string; title: string; path: string; bpm: number; measuredBpm: null; gridErrorMs: null;
-  score: number; reasons: string[];
-} | null> {
-  /**
-   * 直接读**全库**再排序（2026-09-26 真机发现）：
-   * `findTracks` 的返回是 `items.slice(0, 20)`——切片发生在排序**之前**，
-   * 于是"1034 首的曲库"在选曲侧只能看到库里前 20 首（真机现状），再好的曲子也进不了候选池。
-   * 这里改用 `loadAllLocalTracks(ENV)` 拿全量，按"标签粗筛 + 曲风线索 + 本地库优先 + 时长富余"排序后再实测。
-   */
-  const core = (await import(join(REPO_ROOT, "bundles/ai-video/connectors/bgm-bridge/core.mjs"))) as {
-    loadAllLocalTracks: (env?: NodeJS.ProcessEnv) => {
-      tracks?: Array<{
-        id?: string; title?: string; genre?: string; mood?: string; bpm?: number;
-        durationSec?: number; localPath?: string | null; file?: string; license?: string;
-      }>;
-    };
-    licenseInfo: (license: unknown) => { commercial: boolean | null };
-  };
-  const library = core.loadAllLocalTracks(ENV);
-  const allTracks = (library.tracks ?? []).filter((track) => {
-    const file = String(track.localPath ?? "");
-    return core.licenseInfo(track.license).commercial === true
-      && Boolean(file) && existsSync(file) && statSync(file).isFile() && statSync(file).size > 0;
-  });
-  const grid = [60, 120, 240];
-  const coarse = allTracks.map((item) => {
-    const bpm = Number(item.bpm ?? 0);
-    const path = String(item.localPath ?? "");
-    const delta = Math.min(...grid.map((value) => Math.abs(bpm - value)));
-    const reasons: string[] = [];
-    let score = 0;
-    if (delta <= 2) {
-      /**
-       * 网格族内部再排序：本片剪辑网格就是 120BPM（0.5s/拍），60BPM 的曲子虽然"同族"，
-       * 但 13 个切点里能落上的拍点少一半（真机监制：13 个切点仅 2 个落点、平均误差 123ms）。
-       * 因此 120 最高分、240 次之、60 最低。
-       */
-      score += bpm >= 117 && bpm <= 123 ? 50 : (bpm >= 235 ? 40 : 25);
-      reasons.push(`BPM ${bpm} 落在剪辑网格族（Δ${delta}）`);
-    } else if (delta <= 5) {
-      score += 25;
-      reasons.push(`BPM ${bpm} 贴近剪辑网格（Δ${delta}，混音可 ±2% 微调）`);
-    }
-    /**
-     * 标签只是**粗筛**：不达标的不再直接丢（真机教训是标签本身会错），
-     * 只把分数压低，让它排到后面——真正的判据是下面逐首实测的卡点误差。
-     * 变体选曲（hints）时优先匹配该变体的曲风线索。
-     */
-    const label = [item.genre, item.mood, item.title].join(" ");
-    const genreHit = (hints.genre ?? "").split("|").map((v) => v.trim()).filter(Boolean).filter((value) => label.includes(value));
-    const moodHit = (hints.mood ?? "").split("|").map((v) => v.trim()).filter(Boolean).filter((value) => label.includes(value));
-    if (genreHit.length > 0) { score += 24; reasons.push(`曲风线索命中「${genreHit.join("/")}」`); }
-    if (moodHit.length > 0) { score += 18; reasons.push(`情绪线索命中「${moodHit.join("/")}」`); }
-    if (/\.workloom-bgm\/library\//.test(path) || String(item.localPath ?? "").includes("/.workloom-bgm/")) {
-      score += 20;
-      reasons.push("来自产品所有者本地曲库");
-    }
-    if (Number(item.durationSec ?? 0) >= masterSeconds + 20) {
-      score += 6;
-      reasons.push(`时长 ${Math.round(Number(item.durationSec ?? 0))}s 富余`);
-    }
-    if (!hints.genre && !hints.mood && /旅行|城市|Vlog|旅拍|卡点|游记/.test(label)) {
-      score += 8;
-      reasons.push("题材贴合城市漫游");
-    }
-    return { id: String(item.id), title: String(item.title ?? ""), path, bpm, score, reasons };
-  }).filter((value): value is { id: string; title: string; path: string; bpm: number; score: number; reasons: string[] } => value !== null);
-  coarse.sort((a, b) => b.score - a.score);
-  const best = coarse[0];
-  if (!best) return null;
-  return { ...best, measuredBpm: null, gridErrorMs: null,
-    reasons: [...best.reasons, "按请求曲风与曲库元数据选择；未解码音乐打分或复核源片声音"] };
-
-}
 const COLOR_MODE = arg("--color-mode", "preserve");
 if (!["preserve", "grade", "best"].includes(COLOR_MODE)) throw new Error("COLOR_MODE_INVALID: preserve|grade|best");
 if (COLOR_MODE === "preserve" && ["--color-profile", "--color-intensity", "--color-recipe"].some(key => process.argv.includes(key)))
@@ -651,33 +555,34 @@ const CLI_ALLOWED_ROOTS = [REPO_ROOT, WORK_DIR, OUT_DIR, tmpdir()].join(":");
  * 混音会被 `path_not_allowed` 拦下（真机：变体三支全部缺配乐 → G-DLV1 三轴判据误红）。
  * 这里只给**配乐工位**加这两个曲库根；其它工位白名单不变。
  */
-const BGM_LIBRARY_ROOTS = [join(homedir(), ".workloom-bgm"), join(homedir(), "Downloads"), join(homedir(), "Music")]
+const BGM_LIBRARY_ROOTS = [join(homedir(), ".workloom-bgm"), join(homedir(), "Downloads", "1200可商用纯音乐"), join(homedir(), "Music"),
+  ...[process.env.WORKLOOM_BGM_LIBRARY_DIR, process.env.WORKLOOM_BGM_HOME].filter((dir): dir is string => Boolean(dir && isAbsolute(dir) && !dir.includes(":") && dir !== "/"))]
   .filter((dir) => existsSync(dir));
 const BGM_ALLOWED_ROOTS = [CLI_ALLOWED_ROOTS, ...BGM_LIBRARY_ROOTS].join(":");
 // 先验证实际参与混音的同一条路径与字节，不开放兄弟项目或把任意输入目录加入白名单。
 const chosenTrack = STAGES.has("bgm") ? arg("--bgm-track", "").trim() : "";
-let trackPath = "", trackBpm: number | null = null, trackSha256: string | null = null;
+let pinnedFile: PostMusicRequest["pinnedFile"];
+if (process.argv.some(value => /^--bgm-source-policy(?:=|$)/u.test(value))
+  || flag("--bgm") && arg("--bgm") !== "agent" || process.argv.some(value => value.startsWith("--bgm="))) {
+  throw new Error("BGM_POST_AGENT_REQUIRED: Film 配乐仅支持后期配乐师，关闭请用 --no-bgm");
+}
 if (STAGES.has("bgm") && flag("--bgm-track")) {
   if (!chosenTrack || chosenTrack.startsWith("--")) throw new Error("BGM_TRACK_REQUIRED");
-  const core = await import(join(REPO_ROOT, "bundles/ai-video/connectors/bgm-bridge/core.mjs"));
-  const roots = core.allowedRoots({ WORKLOOM_BGM_ALLOWED_ROOTS: BGM_ALLOWED_ROOTS });
-  let candidate = chosenTrack;
-  if (!existsSync(candidate) && !candidate.includes("/") && !candidate.includes("\\")) {
-    const { track } = core.findTracks({ trackId: chosenTrack, commercialUse: true });
-    if (!track?.path) throw new Error(`BGM_TRACK_NOT_FOUND: ${chosenTrack}`);
-    candidate = track.path;
-    trackBpm = Number.isFinite(track.bpm) ? Number(track.bpm) : null;
+  if (existsSync(chosenTrack) || /[\\/]/u.test(chosenTrack)) {
+    const core = await import(join(REPO_ROOT, "bundles/ai-video/connectors/bgm-bridge/core.mjs"));
+    const roots = core.allowedRoots({ WORKLOOM_BGM_ALLOWED_ROOTS: BGM_ALLOWED_ROOTS });
+    let path: string;
+    try {
+      path = core.assertPathAllowed(chosenTrack, roots, "bgmPath");
+    } catch (error) {
+      throw new Error(`BGM_PATH_NOT_ALLOWED: ${error instanceof Error ? error.message : String(error)}。请使用当前作业内素材或已授权曲库。`);
+    }
+    if (!existsSync(path) || !statSync(path).isFile()) throw new Error(`BGM_TRACK_NOT_FOUND: ${path}`);
+    accessSync(path, fsConstants.R_OK);
+    const checkedTrack = probe(path);
+    if (!checkedTrack.hasAudio || !(Number(checkedTrack.duration) > 0)) throw new Error("BGM_TRACK_NO_AUDIO");
+    pinnedFile = { path, sha256: sha256FileSync(path) };
   }
-  try {
-    trackPath = core.assertPathAllowed(candidate, roots, "bgmPath");
-  } catch (error) {
-    throw new Error(`BGM_PATH_NOT_ALLOWED: ${error instanceof Error ? error.message : String(error)}。请使用当前作业内素材或已授权曲库。`);
-  }
-  if (!existsSync(trackPath) || !statSync(trackPath).isFile()) throw new Error(`BGM_TRACK_NOT_FOUND: ${candidate}`);
-  accessSync(trackPath, fsConstants.R_OK);
-  const checkedTrack = probe(trackPath);
-  if (!checkedTrack.hasAudio || !(Number(checkedTrack.duration) > 0)) throw new Error("BGM_TRACK_NO_AUDIO");
-  trackSha256 = sha256FileSync(trackPath);
 }
 
 type PoemCue = { start: number; end: number; text: string };
@@ -6396,24 +6301,57 @@ if (STAGES.has("color") && COLOR_MODE !== "preserve" && existsSync(master)) {
   }
   danmakuOut = colored;
 }
+const usedMusic: string[] = [];
+async function choosePostMusic(input: string, variant?: { bgmGenre: string; bgmMood: string }) {
+  const durationSec = Number(probe(input).duration);
+  const section = arg("--bgm-section") || undefined;
+  if (section && !["auto", "calm", "climax", "full"].includes(section)) throw new Error("BGM_SECTION_INVALID");
+  const promptText = [filmIntentText, frozenBrief?.purpose, ...shots.map(shot => {
+    const item = shot as unknown as Record<string, unknown>;
+    return [item.scene, item.action, item.emotion, item.music].filter(x => typeof x === "string").join(" ");
+  })].filter(x => typeof x === "string" && x.trim()).join("\n");
+  const choice = await selectBgmForPost({
+    promptText, durationSec, cutTimes: CUT_GRID, platform: PLATFORM,
+    env: { ...process.env, WORKLOOM_BGM_FFMPEG_PATH: FFMPEG, WORKLOOM_BGM_FFPROBE_PATH: FFPROBE },
+    genre: variant?.bgmGenre || arg("--bgm-genre"), mood: variant?.bgmMood || arg("--bgm-mood"),
+    section: section as PostMusicRequest["section"], excludeIds: usedMusic,
+    ...(!variant && pinnedFile ? { pinnedFile } : !variant && chosenTrack ? { trackId: chosenTrack } : {}),
+  });
+  usedMusic.push(choice.trackId);
+  return choice;
+}
+
+function mixPostMusic(choice: PostMusicSelection, input: string, pending: string, deltaDb = 0) {
+  if (sha256FileSync(choice.path) !== choice.sha256) throw new Error("BGM_TRACK_CHANGED");
+  const policy = arg("--bgm-policy", choice.policy);
+  const level = arg("--bgm-level", String(choice.musicLevelDb + deltaDb));
+  const ducking = arg("--bgm-ducking", String(choice.duckingDb));
+  const command = ["mix", "--in", input, "--out", pending, "--bgm", choice.path, "--policy", policy,
+    "--music-level", level, "--ducking", ducking, "--lufs", "-14", "--true-peak", arg("--bgm-true-peak", "-1.5"),
+    "--section-start", String(choice.sectionStartSec), "--section-end", String(choice.sectionEndSec),
+    ...(choice.bpm ? ["--bgm-bpm", String(choice.bpm)] : []),
+    ...(CUT_GRID.length ? ["--bpm-strategy", "cut-driven", "--cut-times", CUT_GRID.join(",")] : []),
+    ...(choice.trackLicense === "user-provided-unverified" ? ["--license-unverified"] : []),
+    ...(BGM_DECLARED_PROGRAM_MIX ? ["--declared-program-mix"] : [])];
+  const result = runCli(BGM_CLI, command);
+  if (result.ok) {
+    const mix = result.reportFile && JSON.parse(readFileSync(result.reportFile, "utf8"));
+    if (!mix || mix.bgm?.sha256 !== choice.sha256 || sha256FileSync(choice.path) !== choice.sha256
+        || !mix.beforeInputs?.some((item: { path: string; sha256: string }) =>
+          item.path === mix.bgm.path && item.sha256 === choice.sha256)) throw new Error("BGM_MIX_SOURCE_MISMATCH");
+  }
+  return { ...result, policy, selection: { ...choice.receipt, mix: { policy, musicLevelDb: Number(level), duckingDb: Number(ducking) } } };
+}
+
 let scored = musicDisabled || STAGES.has("bgm") ? danmakuOut : preferDownstream(join(POST_DIR, "master-scored.mp4"), danmakuOut, "bgm");
 if (STAGES.has("bgm") && existsSync(danmakuOut)) {
-  if (trackPath && sha256FileSync(trackPath) !== trackSha256) throw new Error("BGM_TRACK_CHANGED");
-  rememberInputs("bgm", [danmakuOut, ...(trackPath ? [trackPath] : [])]);
   const started = Date.now();
   const out = join(POST_DIR, "master-scored.mp4");
   const pending = join(POST_DIR, `master-scored-${RUN_ID}.pending.mp4`);
-  const genre = arg("--bgm-genre", "旅行");
-  const mood = arg("--bgm-mood", "温润治愈");
-  const policy = arg("--bgm-policy", "keep-dialogue");
-  const command = chosenTrack
-    ? ["mix", "--in", danmakuOut, "--out", pending, "--bgm", trackPath, "--policy", policy,
-      "--music-level", arg("--bgm-level", "-26"), "--ducking", arg("--bgm-ducking", "14"), "--lufs", "-14",
-      "--true-peak", arg("--bgm-true-peak", "-1.5"), "--section", arg("--bgm-section", "full"),
-      ...(trackBpm ? ["--bgm-bpm", String(trackBpm)] : []), "--cut-times", CUT_GRID.join(",")]
-    : ["best", "--in", danmakuOut, "--out", pending, "--genre", genre, "--mood", mood, "--policy", policy,
-      "--source-policy", arg("--bgm-source-policy", "compose-only")];
-  const result = runCli(BGM_CLI, [...command, ...(BGM_DECLARED_PROGRAM_MIX ? ["--declared-program-mix"] : [])]);
+  const choice = await choosePostMusic(danmakuOut);
+  const trackSha256 = choice.sha256;
+  rememberInputs("bgm", [danmakuOut, choice.path]);
+  const result = mixPostMusic(choice, danmakuOut, pending);
   const info = result.ok && existsSync(pending) ? probe(pending) : {};
   const completed = result.ok && existsSync(pending) && Boolean(info.hasAudio) && Number(info.duration) > 0;
   if (!completed) {
@@ -6427,12 +6365,12 @@ if (STAGES.has("bgm") && existsSync(danmakuOut)) {
   execFileSync("mv", [pending, out]);
   if (sha256FileSync(out) !== sha256) throw new Error("BGM_OUTPUT_CHANGED_DURING_PUBLICATION");
   scored = out;
-  bgmManifestInfo = { layer: "on", via: chosenTrack ? "requested-track" : "requested-recipe", declaredOff: false,
+  bgmManifestInfo = { layer: "on", via: "post-bgm-composer", postSelection: result.selection, declaredOff: false,
     sourceAuthority: BGM_DECLARED_PROGRAM_MIX ? "declared-unverified" : "original-media-bytes", stemsVerified: false,
     output: basename(out), qualityReviewed: false };
   record({ stage: "bgm", shotId: null, invoked: true, ok: true, cached: false, degraded: false,
     attempt: 1, ms: Date.now() - started, artifact: out,
-    evidence: { genre, mood, policy, tool: "bgm-bridge single-pass", sourceAuthority: bgmManifestInfo.sourceAuthority,
+    evidence: { postSelection: result.selection, policy: result.policy, tool: "bgm-composer / bgm-bridge mix", sourceAuthority: bgmManifestInfo.sourceAuthority,
       stemsVerified: false, qualityReviewed: false, qualityScore: null, outputSha256: sha256, trackSha256,
       checks: { toolExited: result.ok, outputHasAudio: Boolean(info.hasAudio), outputReadable: Number(info.duration) > 0 },
       toolOutput: result.out.slice(-800) }, verdict: null });
@@ -7356,7 +7294,7 @@ if (STAGES.has("deliver") && !DRY_RUN && (QUALITY !== "uhd" || masterApprovedFor
     id: string; label: string; path: string; sha256: string; note: string; gradeProfile: string | null; gradeIntensity?: number; gradeLut?: string | null; colorSourceSha256?: string; colorDecision?: ContentColorDecision;
     width: number; height: number;
     cover?: { path: string; sha256: string } | null;
-    bgm?: { track: string; sha256: string; measuredBpm?: number; gridErrorMs?: number } | null;
+    bgm?: { track: string; sha256: string; postSelection: Record<string, unknown> } | null;
     complete?: {
       path: string; sha256: string; durationSec: number; introSeconds: number; introAudio: "silent" | "original";
       coverPath: string; coverSha256: string; sourcePath: string; sourceSha256: string;
@@ -7415,43 +7353,15 @@ if (STAGES.has("deliver") && !DRY_RUN && (QUALITY !== "uhd" || masterApprovedFor
         if (!grade.ok) throw new Error(`VARIANT_COLOR_FAILED: ${plan.variant.id}: ${grade.out.slice(-300)}`);
       }
       if (!existsSync(plan.output)) throw new Error(`VARIANT_OUTPUT_MISSING: ${plan.variant.id}`);
-      /**
-       * 变体配乐（三轴之一）：按该变体的曲风线索从**曲库**里选，且必须**实测 BPM 命中剪辑网格**；
-       * 选不到就留空（三轴判据随后会拦下，而不是静默用同一条曲子糊过去）。
-       */
-      let variantBgm: { track: string; sha256: string; measuredBpm?: number; gridErrorMs?: number } | null = null;
-      if (bgmLayerOff) {
-        log(`  变体 ${plan.variant.id} 配乐：按声明关闭（无签章分轨引用 → bgm_layer=false），跳过混音`);
-      } else {
-        const variantDuration = Number(probe(plan.output).duration ?? 0);
-        const bed = await pickRequestedBed(variantDuration, {
-          genre: plan.variant.bgmGenre, mood: plan.variant.bgmMood,
-        });
-        if (bed) {
-          const mixed = plan.output.replace(/\.mp4$/i, "-bgm.mp4");
-          const mix = runCli(BGM_CLI, [
-            "mix", "--in", plan.output, "--out", mixed, "--bgm", bed.path, "--policy", "keep-dialogue",
-            "--music-level", String(-26 + plan.variant.musicLevelDeltaDb),
-            "--ducking", "14", "--lufs", "-14", "--section", "full",
-            ...(BGM_DECLARED_PROGRAM_MIX ? ["--declared-program-mix"] : []),
-            "--bpm-strategy", "cut-driven", "--cut-times", CUT_GRID.join(","),
-            "--evidence-dir", join(POST_DIR, "bgm-evidence"),
-          ]);
-          if (mix.ok && existsSync(mixed)) {
-            execFileSync("mv", [mixed, plan.output]);
-            variantBgm = {
-              track: bed.id,
-              sha256: createHash("sha256").update(readFileSync(bed.path)).digest("hex"),
-              measuredBpm: bed.measuredBpm ?? undefined,
-              gridErrorMs: bed.gridErrorMs ?? undefined,
-            };
-            log(`  变体 ${plan.variant.id} 配乐：${bed.id}（曲库标签 ${bed.bpm}BPM；未做声音品质评分）`);
-          } else {
-            throw new Error(`VARIANT_BGM_FAILED: ${plan.variant.id}: ${mix.out.slice(-300)}`);
-          }
-        } else {
-          log(`  变体 ${plan.variant.id} 无本地授权曲库候选；保留当前母版原声音轨，不做声音品质裁决`);
-        }
+      let variantBgm: { track: string; sha256: string; postSelection: Record<string, unknown> } | null = null;
+      if (!bgmLayerOff) {
+        const bed = await choosePostMusic(plan.output, plan.variant);
+        const mixed = plan.output.replace(/\.mp4$/i, "-bgm.mp4");
+        const mix = mixPostMusic(bed, plan.output, mixed, plan.variant.musicLevelDeltaDb);
+        if (!mix.ok || !existsSync(mixed)) throw new Error(`VARIANT_BGM_FAILED: ${plan.variant.id}: ${mix.out.slice(-300)}`);
+        execFileSync("mv", [mixed, plan.output]);
+        variantBgm = { track: bed.trackId, sha256: bed.sha256, postSelection: mix.selection };
+        log(`  变体 ${plan.variant.id} 配乐：${bed.trackId}（未做声音品质评分）`);
       }
       const variantCover = renderVariantCover(plan.variant.id, plan.variant.coverAccent, `${plan.variant.label}${plan.variant.copySuffix}`);
       const info = probe(plan.output);
@@ -7563,7 +7473,7 @@ if (STAGES.has("deliver") && !DRY_RUN && (QUALITY !== "uhd" || masterApprovedFor
         cover: v.cover ? { path: v.cover.path, sha256: v.cover.sha256.slice(0, 16) } : null,
         complete: v.complete ? { path: v.complete.path, sha256: v.complete.sha256.slice(0, 16),
           durationSec: v.complete.durationSec, introSeconds: v.complete.introSeconds } : null,
-        bgm: v.bgm ? { track: v.bgm.track, sha256: v.bgm.sha256.slice(0, 16), measuredBpm: v.bgm.measuredBpm, gridErrorMs: v.bgm.gridErrorMs } : null,
+        bgm: v.bgm ? { track: v.bgm.track, sha256: v.bgm.sha256.slice(0, 16), postSelection: v.bgm.postSelection } : null,
       })),
       qualityReviewed: false, qualityScore: null,
     }
