@@ -11,6 +11,9 @@ import {copyRuntimeSources, registerWorkspaceModules} from './pack-workspace-mod
 const root=path.resolve(import.meta.dirname,'..'),product=JSON.parse(readFileSync(path.join(root,'product.manifest.json')));
 const shared=['scripts/live2d-runtime.mjs', 'scripts/tools/lib/cover-delivery-policy.mjs', 'scripts/tools/lib/film-cover-burn.mts', 'scripts/tools/lib/film-cover-proof.mjs', 'scripts/tools/lib/film-cover-subtitles.mjs', 'scripts/tools/lib/film-evidence.mjs', 'scripts/tools/lib/film-review.mts', 'scripts/tools/lib/service-film-receipt.mts','scripts/tools/generation-quality.mjs','scripts/tools/lib/ai-production-defaults.ts','scripts/tools/rhythm-edit.mts','scripts/tools/rhythm-post.mts','scripts/tools/edit-entity.mts','scripts/tools/vision-entity.swift'];
 const handoff = [
+ 'scripts/tools/edit-character-root.mjs', 'scripts/tools/lib/bgm-post-selection.mts',
+ 'bundles/ai-video/presets/bgm-composer.yml', 'bundles/ai-video/library/bgm-recipes/recipes.json',
+ 'scripts/tools/lib/clarity-measure.mts', 'scripts/tools/lib/edit-film-review.mts',
  'scripts/tools/lib/service-film-workflow.mjs', 'scripts/tools/lib/edit-service-session.mjs',
  'scripts/tools/lib/codex-video-film.mjs', 'scripts/tools/lib/codex-video-film-admission.mjs',
  'scripts/tools/lib/codex-video-route.mjs', 'scripts/tools/lib/provider-budget-policy.ts',
@@ -76,6 +79,7 @@ test('installed runtime preserves the actual quality, entity and rhythm dependen
   const clock=filmClock([5,7,10,5,3],24);
   assert.equal(clock.programmeFrames,720);
   assert.equal(assignedProcessor('color').role,'colorist');
+  assert.equal(assignedProcessor('bgm').role,'bgm-composer');
   assert.equal(typeof inspectGenerationManifest,'function');
   assert.equal(cutPairs({artifacts:[{id:'master',expectedFrames:720}],frameContract:clock,
    sources:clock.shots.map((_,i)=>({id:String(i)}))}).length,4);
@@ -92,13 +96,22 @@ test('installed runtime preserves the actual quality, entity and rhythm dependen
  const studio=run(['--import','tsx','--input-type=module','-e',String.raw`
   import assert from 'node:assert/strict';
   import {randomBytes} from 'node:crypto';
+  import {readFileSync} from 'node:fs';
   import {resolve} from 'node:path';
+  import YAML from 'yaml';
+  import {selectBgmForPost} from './scripts/tools/lib/bgm-post-selection.mts';
   import {verifiedCinematicRegistry,planCinematicSkills,installVendorPhase3FusionBridge} from '@hyperreality/video-studio';
   import {acquireVendorRequirementEntry} from './packages/video-studio/src/vendor-requirement-entry.ts';
   import {readProjectDelivery} from './scripts/tools/lib/service-film-workflow.mjs';
   import {verifyServiceSignature,hasCinematographyProof} from './scripts/tools/lib/service-film-receipt.mts';
   import {renderSigningReadiness,signServiceSources,signCinematography} from './apps/server/src/video/render-signing.ts';
   await import('./scripts/tools/lib/provider-budget-policy.ts');
+  const composer=YAML.parse(readFileSync('bundles/ai-video/presets/bgm-composer.yml','utf8'));
+  assert.equal(composer.preset_key,'bgm-composer');
+  for(const name of ['bgmread.brief','bgmread.library','bgmwrite.mix'])assert.ok(composer.tools.some(tool=>tool.name===name),name);
+  assert.ok(composer.tools.every(tool=>!['bgmwrite.compose','bgmwrite.best'].includes(tool.name)));
+  assert.deepEqual(composer.write_back,['bgmwrite.mix']);
+  await assert.rejects(selectBgmForPost({promptText:'日出海面，配乐轻快',durationSec:5,trackId:'missing-track'}),/BGM_NO_AUTHORIZED_TRACK/u);
   const secret={WORKLOOM_RENDER_SIGNING_SECRET:randomBytes(32).toString('hex')};
   const {publicKey}=renderSigningReadiness(secret);
   const receipt=signServiceSources(secret,{schemaVersion:'workloom.service-film-sources/v1',projectId:'pack'});
@@ -143,7 +156,7 @@ test('installed runtime preserves the actual quality, entity and rhythm dependen
  const imported=run(['--import','tsx','--input-type=module','-e',code]);assert.equal(imported.status,0,imported.stderr||imported.stdout);
  for(const ref of assets)assert.equal(hash(path.join(destination,ref)),hash(path.join(root,ref)),ref);
  if(product.repository.endsWith('/WorkLoom-video-edit')){
-  for(const cli of ['edit-rhythm.mts','edit-auto.mts','edit-subtitle.mts']){
+  for(const cli of ['edit-rhythm.mts','edit-auto.mts','edit-subtitle.mts','edit-post.mts']){
    const ran=run(['--import','tsx',path.join(destination,'scripts/tools',cli)]);
    assert.equal(ran.status,1,ran.stderr);assert.match(ran.stderr,/用法/);assert.doesNotMatch(ran.stderr,/ERR_MODULE_NOT_FOUND/);
   }

@@ -175,7 +175,7 @@ export function verifyStudioHandoff({ archive, production, studio, studioRoot, r
 // Only a signed service receipt may select post-only mode. Unreceipted
 // imports cannot enter this workflow. Cover recovery uses the same sources.
 const LOCAL_STAGES = new Set(["voice", "compose", "color", "subtitle", "bgm", "cover", "mux", "master"]);
-function filmOptions(handoff, { local, servicePost }) {
+function filmOptions(handoff, { local }) {
   const profile = normalizePrdProductionProfile({ brief: handoff.brief });
   const aspect = profile.aspectRatio ?? handoff.aspect;
   requireMatch(["16:9", "9:16", "1:1", "4:3"].includes(aspect) && (safeId(handoff.platform) || ["通用", "抖音", "视频号", "B站", "小红书"].includes(handoff.platform)), "SYSTEM_DELIVERY_PROFILE_INVALID");
@@ -197,17 +197,15 @@ function filmOptions(handoff, { local, servicePost }) {
     && (stage !== "cover" || profile.coverDelivery !== "none" || profile.openWithCover === true));
   const persistent = profile.persistentSubtitleText;
   requireMatch(!persistent?.startsWith("--"), "SYSTEM_DELIVERY_PROFILE_INVALID");
-  const serviceBgm = servicePost && stages.includes("bgm");
+  const withBgm = stages.includes("bgm");
   return {
-    profile, resolution, aspect, serviceBgm, frameRate: profile.frameRate ?? 30, durationToleranceFrames: profile.durationToleranceFrames ?? null,
+    profile, resolution, aspect, withBgm, frameRate: profile.frameRate ?? 30, durationToleranceFrames: profile.durationToleranceFrames ?? null,
     options: ["--stages", stages.join(","), "--aspect", aspect, "--resolution", resolution,
       ...(profile.frameRate ? ["--fps", String(profile.frameRate)] : []),
       ...(subtitleMode !== "none" ? ["--subtitle-mode", subtitleMode] : []),
       ...(persistent ? ["--subtitle-persistent-text", persistent] : []),
       ...(musicDisabled ? ["--no-bgm"] : []),
-      // The local BGM bridge matches both catalog labels, not the legacy Film aliases.
-      // Keep the travel default confined to signed service post and leave the frozen brief intact.
-      ...(serviceBgm ? ["--bgm-genre", "户外 / 旅拍", "--bgm-mood", "开阔通透"] : []),
+      ...(withBgm ? ["--bgm", "agent"] : []),
       ...(profile.titleCard === false ? ["--no-title-card"] : []),
       ...(profile.openWithCover === false ? ["--no-open-with-cover"] : []),
       ...(profile.coverIntroSeconds === undefined ? [] : ["--cover-intro-seconds", String(profile.coverIntroSeconds)]),
@@ -298,8 +296,8 @@ function paths(receiptPath, resolution) {
     outDir: resolution === "2160p" ? "delivery/uhd" : "delivery" };
 }
 
-function childEnv(env, job) {
-  return { ...filmRuntimeEnv(env), WORKLOOM_VIDEO_ARTIFACT_ROOT: job };
+function childEnv(env, job, includeBgmLibrary = false) {
+  return { ...filmRuntimeEnv(env, { includeBgmLibrary }), WORKLOOM_VIDEO_ARTIFACT_ROOT: job };
 }
 
 function currentManifest(job, journal, file, digest) {
@@ -432,8 +430,8 @@ export async function continueNativeFilm({ receipt, receiptPath, archiveReceipt,
     requestedDuration: receipt.durationSeconds, archiveReceipt, serviceOnly: Boolean(serviceProof) });
   requireMatch(Number.isFinite(receipt.durationSeconds) && receipt.durationSeconds >= 5 && receipt.durationSeconds <= 180
     && Number(handoff.brief.duration) === receipt.durationSeconds, "STUDIO_DURATION_CONTRACT_MISMATCH");
-  const { options, profile, resolution, aspect, serviceBgm, frameRate, durationToleranceFrames } = filmOptions(handoff, {
-    local: Boolean(prior || serviceProof), servicePost: Boolean(serviceProof),
+  const { options, profile, resolution, aspect, withBgm, frameRate, durationToleranceFrames } = filmOptions(handoff, {
+    local: Boolean(prior || serviceProof),
   });
   const run = paths(receiptPath, resolution);
   const lock = join(run.job, ".film-continuation.lock");
@@ -501,10 +499,9 @@ export async function continueNativeFilm({ receipt, receiptPath, archiveReceipt,
         "--service-receipt", signed] : [])];
     // The relay flag prevents Film loading ambient .env files. A cover-only
     // continuation receives neither provider credentials nor a budget relay.
-    const environment = serviceProof ? { WORKLOOM_FILM_BUDGET_RELAY: "1", WORKLOOM_RENDER_RECEIPT_PUBLIC_KEY: serviceProof.publicKey,
-      ...(serviceBgm ? { WORKLOOM_BGM_KEEP_COMPOSITION: "1" } : {}) }
+    const environment = serviceProof ? { WORKLOOM_FILM_BUDGET_RELAY: "1", WORKLOOM_RENDER_RECEIPT_PUBLIC_KEY: serviceProof.publicKey }
       : prior ? { WORKLOOM_FILM_BUDGET_RELAY: "1" } : budget.environment;
-    const result = await film({ args, root, env: { ...childEnv(env, run.job), ...environment }, logFile: run.logFile });
+    const result = await film({ args, root, env: { ...childEnv(env, run.job, withBgm), ...environment }, logFile: run.logFile });
     if (!prior) freezeFile(join(run.job, "film-process-result.json"), bytesOf({ exitCode: result.code, signal: result.signal ?? null }));
     else requireMatch(result.code === 0 && !result.signal, "FILM_COVER_POST_FAILED");
     return readFilmContinuation({ receipt, receiptPath, root, env, quality, serviceProof });

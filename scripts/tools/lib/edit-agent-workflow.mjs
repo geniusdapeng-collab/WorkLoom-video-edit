@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { parseEditLoopbackApi, withVerifiedEditService } from './edit-service-session.mjs';
+import { filmRuntimeEnv } from './codex-video-film-admission.mjs';
 import { HAPPY_WAN_NEXT, HAPPY_WAN_REQUIRED, requiresHappyWanService } from './codex-video-route.mjs';
 
 const ROOT = resolve(import.meta.dirname, '../../..');
@@ -42,11 +43,11 @@ function authPresent(env) {
 }
 /** Workers inherit only the configuration needed for their phase, never the office client's ambient credentials. */
 export function selectEditAgentEnvironment(env, phase) {
-  const runtime = /^(?:PATH|HOME|USERPROFILE|TMPDIR|TMP|TEMP|LANG|LC_[A-Z_]+|SYSTEMROOT|COMSPEC|WL_FFMPEG|WL_FFPROBE|FFMPEG_PATH|FFPROBE_PATH|WORKLOOM_(?:COLOR|BGM)_HOME|WORKLOOM_(?:BGM|SUBTITLE|POST|ENHANCE)_FF(?:MPEG|PROBE)_PATH)$/u;
+  const runtime = filmRuntimeEnv(env, { includeBgmLibrary: mediaAction(phase) });
   const shared = new Set(['WORKLOOM_ACCESS_TOKEN', 'WORKLOOM_DESKTOP_LOGIN_KEY', 'WORKLOOM_BASE_URL', 'WORKLOOM_EDIT_JOBS_ROOT', 'WORKLOOM_EDIT_STUDIO_ROOT', 'WORKLOOM_MEDIA_DIR']);
   const budget = new Set(['WORKLOOM_BUDGET_GATEWAY_TOKEN', 'WORKLOOM_BUDGET_TASK_ID', 'WORKLOOM_BUDGET_APPROVED_MICRO_CNY', 'LLM_BASE_URL', 'ARK_BASE_URL']);
-  return { ...Object.fromEntries(Object.entries(env).filter(([name, value]) => typeof value === 'string'
-    && (runtime.test(name) || phase !== 'plan' && shared.has(name) || phase === 'continue' && budget.has(name)))), WORKLOOM_DEV_AUTO_LOGIN: '0' };
+  return { ...runtime, ...Object.fromEntries(Object.entries(env).filter(([name, value]) => typeof value === 'string'
+    && (phase !== 'plan' && shared.has(name) || phase === 'continue' && budget.has(name)))), WORKLOOM_DEV_AUTO_LOGIN: '0' };
 }
 function apiFor(env) { check(typeof env.WORKLOOM_BASE_URL === 'string', 'EDIT_API_CONFIGURATION_REQUIRED'); return parseEditLoopbackApi(env.WORKLOOM_BASE_URL); }
 function privateDirectory(file, sourceRoot, code) {

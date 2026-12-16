@@ -91,6 +91,10 @@ done
 POST_RUNTIME_ASSET_PATHS=(
   scripts/tools/generation-quality.mjs
   scripts/live2d-runtime.mjs
+  scripts/tools/edit-character-root.mjs
+  scripts/tools/lib/bgm-post-selection.mts
+  bundles/ai-video/presets/bgm-composer.yml
+  bundles/ai-video/library/bgm-recipes/recipes.json
   scripts/tools/lib/cover-delivery-policy.mjs
   scripts/tools/lib/film-cover-burn.mts
   scripts/tools/lib/film-cover-proof.mjs
@@ -111,6 +115,8 @@ POST_RUNTIME_ASSET_PATHS=(
   scripts/tools/edit-entity.mts
   scripts/tools/vision-entity.swift
   scripts/tools/edit-post.mts
+  scripts/tools/lib/clarity-measure.mts
+  scripts/tools/lib/edit-film-review.mts
   scripts/tools/edit-rhythm.mts
   scripts/tools/edit-auto.mts
   scripts/tools/edit-probe.mts

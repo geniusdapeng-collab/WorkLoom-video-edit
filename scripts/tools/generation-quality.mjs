@@ -168,7 +168,10 @@ export function createGenerationQuality({ root, bins, enabled = true } = {}) {
     if (/compose-film\.mts$/.test(name)) stage = 'transitions';
     else if (/color-bridge\/cli\.mjs$/.test(name) && ['grade', 'best'].includes(command)) stage = 'color';
     else if (/subtitle-bridge\/cli\.mjs$/.test(name) && ['sidecar', 'burn', 'best', 'title', 'karaoke', 'softmux', 'danmaku', 'sticker'].includes(command)) stage = command === 'danmaku' ? 'danmaku' : 'subtitles';
-    else if (/bgm-bridge\/cli\.mjs$/.test(name) && ['mix', 'best'].includes(command)) stage = 'bgm';
+    else if (/bgm-bridge\/cli\.mjs$/.test(name)) {
+      if (command !== 'mix' || !cliFlag(args, '--bgm')) throw new GenerationQualityError('BGM_POST_AGENT_REQUIRED');
+      stage = 'bgm';
+    }
     if (!stage) return null;
     const files = [];
     for (const option of ['--in', '--bgm', '--srt', '--srt-en', '--items', '--brief', '--audio-stems', '--lut']) {
@@ -342,7 +345,7 @@ export async function inspectGenerationManifest({ root, manifest, bins, phase = 
   }
   if (contract.processingLedger || documents.some(row => row.document.execution?.assignment)) {
     try {
-      const expected = processingLedger(documents);
+      const expected = processingLedger(documents, { readArchive: true });
       extra.push({ kind: 'processor-execution-ledger', hard: true, ok: isDeepStrictEqual(contract.processingLedger, expected) });
     } catch (error) {
       extra.push({ kind: 'processor-execution-ledger', hard: true, ok: false, detail: errorMessage(error) });

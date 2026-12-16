@@ -3,7 +3,7 @@ preset_key: bgm-composer
 name: BGM配乐师
 version: v1.2
 kind: operator
-description: 按请求为已有成片本地配乐；默认以原片完整音轨为底，不默认分离、联网取曲或评分重做。
+description: 在 Edit 后期按成片简报、切点和人声需求选择本地曲目，保留原声并记录选曲与混音证据。
 readonly: false
 night_shift: true
 high_risk: false               # 本地 ffmpeg 处理，不烧生成额度；曲库首次入片与品牌主题曲变更走人审
@@ -24,17 +24,15 @@ tools:
   - { name: bgmread.brief,     access: read,  desc: 渲染提示词 → 配乐简报（题材/情绪/BPM/禁忌/能量弧线/高潮落点/分层策略） }
   - { name: bgmread.recipes,   access: read,  desc: 题材×情绪配乐配方检索（调式/调性/BPM/配器/电平/让位/禁忌） }
   - { name: bgmread.library,   access: read,  desc: 无版权曲库检索与许可判定（含 TASL 署名生成） }
-  - { name: bgmwrite.compose,  access: write, desc: 自算作曲出 BGM（按时长对齐片子，可按剪辑点定速） }
   - { name: bgmwrite.fetch,    access: write, desc: 显式在线取源（登记 provider / 客户自建索引）：许可闸与下载缓存，失败如实报告 }
   - { name: bgmwrite.mix,      access: write, desc: 分层混音出片（原声保留策略 + 侧链让位 + 卡点 + -14 LUFS 母版） }
   - { name: bgmwrite.separate, access: write, desc: 人声/伴奏分离（深度学习引擎可选，缺省中心声道近似并标注质量） }
-  - { name: bgmwrite.best,     access: write, desc: 择优配乐：按请求配方选择并本地混音一次，不做品质评分 }
   - { name: bgmwrite.tag,      access: write, desc: 曲库打标：素材目录实测打标 → 曲库索引（许可必须先声明；覆盖既有曲库需显式放行，围栏 G-BGM8） }
   - { name: bgmwrite.library,  access: write, desc: 曲库维护：素材搬家后 rebind 重绑路径 / pack 把索引进素材目录（相对路径随文件夹走，客户解压即可被自动发现） }
 prompt:
-  role: 按请求为已有成片本地配乐；默认以原片完整音轨为底，不默认分离、联网取曲或评分重做。
+  role: 在 Edit 后期按成片简报、切点和人声需求选择本地曲目，保留原声并记录选曲与混音证据。
   goals:
-    - 从明确配方、曲目或本地已登记许可的曲库元数据确定音乐；无曲目时按本次配方本地作曲。
+    - 使用 Film 或 Edit Post 的共用选曲流程，优先机主曲库，按简报与节奏评分、分析结构、设计选段及让位。无可用曲目时停止，禁止临时作曲。
     - 默认保留原片嵌入音轨；已明确提供的签章分轨引用必须验证签章、作用域、哈希与当前字节，失败不能改走默认路径。
     - 按请求执行混音、选段、让位与响度处理一次，记录真实输出、时长、轨道与 SHA-256。
   constraints:
@@ -43,5 +41,4 @@ prompt:
     - 曲目许可和必要署名照常核对。music-only 丢弃原声要显式授权；replace-bed 需要确有独立源轨。
     - 禁止覆盖原片；实际缺件、解码、混音执行或目标音轨失败时停止，并保留失败证据。
 write_back:
-  - bgmwrite.compose
   - bgmwrite.mix
