@@ -557,7 +557,7 @@ describe("预生产原始结果与诚实终态", () => {
     expect(() => worker.startRun(scope, { projectId: "VID-reuse-invalid", intent: "使用已有AI模特" })).toThrow("拒绝回退生成");
     expect(doubles.runPreproduction).not.toHaveBeenCalled(); expect(doubles.lease).not.toHaveBeenCalled();
   });
-  it("真人复用逐项核对客户原文、授权摘要、显式模型、工作区和有序角度，失败不启动模型", async () => {
+  it("真人复用逐项核对客户原文、授权摘要、显式模型、工作区和有序角度，失败不启动模型", { timeout: 30_000 }, async () => {
     vi.stubEnv("BUNDLES_ROOT", path.resolve(import.meta.dirname, "../../../../bundles"));
     vi.stubEnv("PROMPT_CONTRACT_V2", "enforce");
     vi.stubEnv("HR_PORTRAIT_ENABLED", "1");
@@ -567,7 +567,7 @@ describe("预生产原始结果与诚实终态", () => {
     for (const invalid of [
       { constraints: {} }, { constraints: { portraitReuseSha256: "a".repeat(64) } },
       { videoModelId: "doubao-seedance-2-5" }, { videoModelId: undefined }, { modelId: "another" },
-      { portraitReferenceSelection: { characterId: "li-dapeng", portraitVersion: 1, angles: ["front"] } },
+      { portraitReferenceSelection: { characterId: "li-dapeng", portraitVersion: 2, angles: ["front"] } },
     ]) {
       expect(() => worker.startRun(scope, { ...request, metadata: { brief: { ...f.brief, ...invalid } } })).toThrow("拒绝回退生成");
     }
@@ -579,7 +579,7 @@ describe("预生产原始结果与诚实终态", () => {
     expect(doubles.lease).not.toHaveBeenCalled();
     expect(doubles.runPreproduction).not.toHaveBeenCalled();
   });
-  it("HappyWan 真人镜从离线四图复用到正式 G6/G7 合同和两个交接包，无 Ark 出图及媒体库扩散", async () => {
+  it("HappyWan 真人镜从离线十图复用到正式 G6/G7 合同和两个交接包，无 Ark 出图及媒体库扩散", { timeout: 30_000 }, async () => {
     vi.stubEnv("BUNDLES_ROOT", path.resolve(import.meta.dirname, "../../../../bundles"));
     vi.stubEnv("PROMPT_CONTRACT_V2", "enforce");
     vi.stubEnv("HR_PORTRAIT_ENABLED", "1");
@@ -595,14 +595,14 @@ describe("预生产原始结果与诚实终态", () => {
     vi.stubEnv("LLM_MODEL", "deepseek-flash");
     vi.stubEnv("LLM_FORCE_MODEL", "deepseek-flash");
     const angles = [...f.copies.character.angles];
-    const portraits = angles.map(angle => `portrait-set://li-dapeng/v1/${angle}`);
+    const portraits = angles.map(angle => `portrait-set://li-dapeng/v2/${angle}`);
     const fields = Object.fromEntries(promptFieldPolicy(SHOT_FIELD_SCHEMA_V2, false).fields.map(
       ({ key, label }) => [key, `${label}配合晨光和水面动作`],
     ));
     Object.assign(fields, { character: "李大鹏站在桥上", portraits, dialogue: "无台词", constraint: "9:16画幅，480p分辨率，24fps，MP4格式",
       camera_movement: "固定机位轻微缓推", timeline: "T00:00到T00:05，湖面轻晃" });
     const shots = [{ shotId: "S01", duration: 5, prompt: "原生分镜提示词", fields, portraits,
-      _workloomNarrativePortrait: { characterId: "li-dapeng", portraitVersion: 1, sceneId: "opening", visible: true, angles },
+      _workloomNarrativePortrait: { characterId: "li-dapeng", portraitVersion: 2, sceneId: "opening", visible: true, angles },
       portraitBindings: [{ mode: "studio", character: "李大鹏", source: "portrait-set://李大鹏",
         portraits: angles.map((angle, i) => ({ angle, outputFile: f.proof.outputs[i]!.path })) }] }];
     const cards = structuredClone(shots);

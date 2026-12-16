@@ -10,14 +10,15 @@ const profile = JSON.parse(profileBytes.toString("utf8"));
 const intent = "《我的家乡沂蒙山》";
 
 describe("李大鹏人设随真实内置档案传入 Studio", () => {
-  it.each(["li-dapeng", "李大鹏", "4号模特", "四号模特"])("按 %s 显式选择时保持原题、人物、造型和表达边界", character => {
+  it.each(["li-dapeng", "李大鹏", "4号模特", "四号模特", "Genius", "genius"])("按 %s 显式选择时保持原题、人物、造型和表达边界", character => {
     const selection = resolveBuiltinCharacters(intent, { brief: { character } }, { bundleRoot });
     expect(selection.builtinIds).toEqual(["li-dapeng"]);
     expect(selection.decision.characters[0]?.profileSha256).toBe(createHash("sha256").update(profileBytes).digest("hex"));
     const actor = selection.characters[0]!;
     expect(actor).toMatchObject({
-      id: "li-dapeng", role: "protagonist", wardrobeId: "w1", kind: "authorized-real",
-      identity: { origin: "沂蒙山", occupation: "千问 AI 产品经理", publicPositioning: "用 AI 搞经营的产品经理" },
+      id: "li-dapeng", role: "protagonist", wardrobeId: "w2", kind: "authorized-real",
+      identity: { origin: "沂蒙山", englishName: "Genius", nameOrigin: expect.stringContaining("天生我材必有用"),
+        vocation: expect.stringMatching(/乔布斯.*毕业.*产品经理.*让世界变得美好一点点/), occupation: "千问 AI 产品经理", publicPositioning: "用 AI 搞经营的产品经理" },
       biography: expect.arrayContaining([expect.stringContaining("2017")]),
       persona: { name: "李大鹏人设", sceneBehavior: { personal: expect.stringContaining("生活场景") } },
       speakingStyle: profile.persona.speakingStyle, behavioralRules: profile.persona.behavioralRules,

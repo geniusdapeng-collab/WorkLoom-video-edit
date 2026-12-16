@@ -31,7 +31,7 @@ import { renderSigningKey as signingKey } from "./render-signing.js";
 import { productionReviewPin, reuseProductionReview } from "./production-review-reuse.js";
 import { G8_APPROVAL_SCHEMA, g8ApprovalBinding, g8ApprovalBindingHash } from "./g8-approval.js";
 import { canonicalRenderJson, compileRenderRequest, previousSeedanceCameraFixedPayloadHash, renderSha256, supportsCompiledRequest, type CompiledProviderRequest } from "./gen/compiled-request.js";
-import { verifyPortraitArchiveReuseAcceptance } from "./portrait-reuse-acceptance.js";
+import { verifyPortraitArchiveReuseAcceptance, type PortraitArchiveReuseAcceptance } from "./portrait-reuse-acceptance.js";
 import { assertSystemAutoApprovalReceipt, loadPipelineFeatureFlags } from "@workloom/pipeline-control";
 import { VIDEO_SYSTEM_AUTO_APPROVAL_POLICY } from "@hyperreality/video-pipeline";
 
@@ -397,7 +397,14 @@ function happyWanPortraitBinding(contract: PromptContract, shot: JsonRecord, g5:
   const declaration = shot._workloomNarrativePortrait === undefined ? undefined
     : record(shot._workloomNarrativePortrait, "镜头角色声明无效");
   const archive = g5.via === "archive-reuse-acceptance";
-  const angles = ["front", "threeQuarter", "closeup", "side"];
+  // The G5 acceptance above re-reads the signed selection and project copies.
+  // Legacy four-view receipts do not carry an extended selection.
+  const proofCharacter = archive ? (g5.archiveReuse as PortraitArchiveReuseAcceptance).selectedCharacter : undefined;
+  const angles = proofCharacter?.angles ?? ["front", "threeQuarter", "closeup", "side"];
+  if (proofCharacter && (declaration?.characterId !== proofCharacter.id
+    || declaration?.portraitVersion !== (g5.archiveReuse as PortraitArchiveReuseAcceptance).selectionReceipt.selectedVersion)) {
+    fail("PROMPT_CONTRACT_ASSET_INVALID", "出镜角色或版本与本次已验收的选图不一致");
+  }
   const visible = assets.length > 0;
   if ((archive && !declaration) || (declaration && (declaration.visible !== visible
     || !Array.isArray(declaration.angles) || canonicalRenderJson(declaration.angles) !== canonicalRenderJson(visible ? angles : [])))) {
@@ -415,7 +422,7 @@ function happyWanPortraitBinding(contract: PromptContract, shot: JsonRecord, g5:
   const proof = (g5.evidence as JsonRecord[] | undefined)?.filter(row => row.scope === (archive ? "archive-reuse-image" : "image"));
   if (empty || !character || g5.status !== "passed" || !Array.isArray(proof) || proof.length !== assets.length
     || contract.request.inputMode !== "reference-image" || binding?.assetApplicability !== "required"
-    || assets.length > 4 || new Set(assets.map(item => item.sha256)).size !== assets.length
+    || assets.length > angles.length || new Set(assets.map(item => item.sha256)).size !== assets.length
     || !Array.isArray(fields.portraits) || fields.portraits.length !== assets.length
     || (shot.portraits !== undefined && canonicalRenderJson(shot.portraits) !== canonicalRenderJson(fields.portraits))) {
     fail("PROMPT_CONTRACT_ASSET_INVALID", "角色镜头须完整绑定已审 G5、G6 参考图");

@@ -34,7 +34,11 @@ function fixture() {
       workspaceId: "test", modelId: "happywan", purpose: "video-reference-only", ownerStatement: "仅离线单元测试" },
     approvedSelection: { schemaVersion: "workloom.portrait-reuse-selection/v1", rawIntent: "单人叙事",
       selectedVersion: 1, expectedPortraits: 4, selectedAt: "2026-12-16T00:00:00Z" },
-    characters: [{ ...actor, version: 1, authorization: { status: "real-authorized" }, profile, files: {} }],
+    characters: [{ ...actor, version: 1, authorization: { status: "real-authorized" }, profile,
+      files: Object.fromEntries(["front", "threeQuarter", "closeup", "side"].map((angle, i) => {
+        const path = "/fixture/" + angle + ".jpg";
+        return [angle, { path, realPath: path, sha256: String(i + 2).repeat(64), bytes: 2048 }];
+      })) }],
   });
   timing.link(contract.scenes.map(({ id }, index) => ({ scene_id: "S" + index, source_scene_id: id })), ["S0", "S1"]);
   // Keep the native fusion, field checker and prompt assembler. No model transport is used.

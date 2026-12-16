@@ -149,12 +149,13 @@ describe("G4 HappyWan real-person scene contract", () => {
     expect(generator.agent3._buildPrompt(upstream, {})).toContain("角色数量根据场景推断");
     expect(data).toEqual(before);
   });
-  it("exposes the four-image requirement and empty shots to the real G4 reviewer without fabricating G5 receipts", () => {
+  it("requires the ordered selection and empty shots at G4 without fabricating G5 receipts", () => {
     const data = context(), input = source();
     const result = normalizeNarrativePrdContract(input, data);
     const report = new PRDGenerator().generateMarkdown(result.prd);
     expect(report).toContain("策略 hybrid");
-    expect(report).toContain("reference_image");
+    expect(report).toContain("按本次授权清单顺序选定的整组 JPEG reference_image");
+    expect(report).not.toMatch(/四张 reference_image|四角度复用回执/u);
     expect(report).toContain("scene-1、ending");
     expect(report).toContain("opening、scene-2");
     expect(report).toContain("G5");

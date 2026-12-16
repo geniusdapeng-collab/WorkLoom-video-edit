@@ -11,9 +11,9 @@
 | 1 | 李英子 / `young-rider-01` | 默认原创虚构AI模特 | `model-01-young-rider/profile.json`；唯一版本`portraits/v2` |
 | 2 | 陈卓 / `chen-zhuo` | 原旗袍人物，显式点名时使用 | 历史路径 `model-01-chen-zhuo/profile.json`；`portraits/v3` |
 | 3 | 林予安 / `lin-yu-an` | 原2号原创虚构AI，显式点名时使用 | 历史路径 `model-02-lin-yu-an/profile.json`；`portraits/v1` |
-| 4 | 李大鹏 / `li-dapeng` | 本人提供的真人定妆照，显式点名时使用 | [档案](../bundles/ai-video/library/characters/model-04-li-dapeng/profile.json) · [九张定妆照](../bundles/ai-video/library/characters/model-04-li-dapeng/portraits/v1) |
+| 4 | 李大鹏 / `li-dapeng` | 本人提供的真人定妆照，显式点名时使用 | [档案](../bundles/ai-video/library/characters/model-04-li-dapeng/profile.json) · [十四张定妆照](../bundles/ai-video/library/characters/model-04-li-dapeng/portraits/v2) |
 
-1 至 3 号角色各有八张标准定妆照。4 号保留本人提供的四张全身照和五张近照。当前编号以 registry 与 profile 为准，目录名保留历史编号。更换默认角色时，已有项目仍按原 ID、路径、版本绑定人物。
+1 至 3 号角色各有八张标准定妆照。4 号保留本人提供的十四张科技 CEO 风定妆图。当前编号以 registry 与 profile 为准，目录名保留历史编号。更换默认角色时，已有项目仍按原 ID、路径、版本绑定人物。
 
 ## 默认与显式人物
 
@@ -26,11 +26,13 @@
 { "shotId": "S02", "character": "陈卓", "costume": "月白色苏式改良旗袍（w1）" }
 // 林予安现在是3号
 { "shotId": "S03", "character": "林予安" }
-// 指定李大鹏的第一版定妆照和对应服装
-{ "shotId": "S04", "character": "李大鹏", "portraitVersion": 1, "wardrobeId": "w1" }
+// 指定李大鹏的第二版定妆照和对应服装
+{ "shotId": "S04", "character": "李大鹏", "portraitVersion": 2, "wardrobeId": "w2" }
 ```
 
 ## 李大鹏人设
+
+[阅读人物小传与表演建议](li-dapeng.md)。英文名 Genius 取意“天生我材必有用”。受乔布斯影响，他毕业后选择了产品经理这份工作，希望让世界变得美好一点点。
 
 李大鹏是千问 AI 产品经理，平时用“用 AI 搞经营的产品经理”介绍自己。他说自己既严谨，又有文人的浪漫。想知道两杯手冲有什么差别，他会专门做实验。到了野外，他喜欢和朋友坐下来喝咖啡，慢慢感受一个地方。
 
@@ -44,7 +46,7 @@
 
 ## 李大鹏的定妆照与用途
 
-用姓名、`li-dapeng` 或「4号模特」选人。全身照用于核对服装和身形，近照用于核对五官、发型和眼镜。左右按人物朝向画面的方向标记。可在[来源清单](../bundles/ai-video/library/characters/model-04-li-dapeng/provenance/v1.json)核对每张 JPEG 的视角、尺寸、字节数和 SHA-256。
+用姓名、Genius、`li-dapeng` 或「4号模特」选人。当前仅保留科技 CEO 风 v2，与 w2 服装对应。全身照用于核对服装和身形，近照用于核对五官、发型和眼镜。左右按人物朝向画面的方向标记。可在[来源清单](../bundles/ai-video/library/characters/model-04-li-dapeng/provenance/v2.json)核对每张 JPEG 的视角、尺寸、字节数和 SHA-256。
 
 本人授权在 Edit 公开仓库中保存实名档案与这组照片，并用于《我的家乡沂蒙山》。其他用途需另获本人授权。选角时读取档案，实际提交真人素材时还要核验本次用途、平台要求和实际请求。档案没有代填供应商认证 ID，也不授予影片外发权限。
 

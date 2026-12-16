@@ -7,7 +7,8 @@ import { parseArgs } from "node:util";
 import { getModel } from "../../apps/server/src/video/gen/catalog.js";
 import { estimateCost } from "../../apps/server/src/video/gen/cost.js";
 import { canonicalRenderJson, compileProviderRequest, renderSha256 } from "../../apps/server/src/video/gen/compiled-request.js";
-import { happyWanReferences, verifyHappyWanMedia, type HappyWanReference } from "../../apps/server/src/video/gen/happywan-reference.js";
+import { HAPPY_WAN_MAX_REFERENCE_IMAGES, happyWanReferences, verifyHappyWanMedia, type HappyWanReference } from "../../apps/server/src/video/gen/happywan-reference.js";
+import { REQUIRED_PORTRAIT_ANGLES } from "../../packages/video-studio/src/character-archive.js";
 import { renderTaskSchema } from "../../apps/server/src/video/g8-task.js";
 
 const { values } = parseArgs({ options: {
@@ -45,18 +46,31 @@ function createGrant() {
     const current = readCurrentPortraitArchiveCopies({ projectId: scope.projectId,
       workDir: join(realpathSync(archiveWorkDir()), "workspaces", scope.workspaceId), manifest: { path, sha256 } });
     const consent = current.realPersonConsent;
+    const angles = current.character.angles;
     if (!consent || consent.tenantId !== scope.tenantId || consent.workspaceId !== scope.workspaceId
-      || consent.modelId !== scope.modelId || consent.purpose !== "video-reference-only" || current.outputs.length !== 4) {
+      || consent.modelId !== scope.modelId || consent.purpose !== "video-reference-only"
+      || angles.length < REQUIRED_PORTRAIT_ANGLES.length || angles.length > HAPPY_WAN_MAX_REFERENCE_IMAGES
+      || REQUIRED_PORTRAIT_ANGLES.some((angle, i) => angle !== angles[i]) || new Set(angles).size !== angles.length
+      || current.selectionReceipt.expectedPortraits !== angles.length
+      || current.outputs.length !== angles.length || current.sources.length !== angles.length) {
       throw new Error("本项目肖像授权与镜头作用域不符");
     }
-    portraitIds = current.character.angles.map(angle =>
+    portraitIds = angles.map(angle =>
       `portrait-set://${current.character.id}/v${current.selectionReceipt.selectedVersion}/${angle}`);
-    referenceUrls = current.sources.map(file => {
-      const bytes = readFileSync(file.path);
-      if (renderSha256(bytes) !== file.sha256 || bytes.length !== file.bytes) throw new Error("读取时肖像档案已改变");
+    referenceUrls = angles.map((_, i) => {
+      const source = current.sources[i], copy = current.outputs[i];
+      if (!source || !copy || source.sha256 !== copy.sha256 || source.bytes !== copy.bytes
+        || source.path === copy.path || realpathSync(copy.path) !== copy.realPath || copy.path !== copy.realPath) {
+        throw new Error("肖像原图与项目副本不一致");
+      }
+      const bytes = readFileSync(copy.path);
+      if (renderSha256(bytes) !== source.sha256 || bytes.length !== source.bytes || realpathSync(copy.path) !== copy.realPath) {
+        throw new Error("读取时肖像档案已改变");
+      }
       return "data:image/jpeg;base64," + bytes.toString("base64");
     });
   }
+  const references = withPortraits ? happyWanReferences(referenceUrls) : [];
   const shots = source.shots.map((row: { shotId: string; prompt: string; durationSec: number; promptSha256: string;
     fields?: { portraits?: unknown; negative?: unknown }; happyWanReferenceImages?: HappyWanReference[] }, i: number) => {
     const { shotId, prompt, durationSec: seconds, promptSha256 } = row;
@@ -71,11 +85,14 @@ function createGrant() {
       const referenceImageUrls = hasImages ? referenceUrls : [];
       const approved = row.happyWanReferenceImages ?? [];
       const declared = row.fields?.portraits;
+      // The provider replaces these identifiers with ordinals. Check the original line before that translation.
+      const listed = hasImages ? /^09\.【定妆照】([^\n]+)$/mu.exec(prompt)?.[1]?.split(/[,，；;]/u).map(id => id.trim()) : undefined;
       if (!Array.isArray(approved) || hasImages !== (approved.length > 0)
         || (hasImages && (!Array.isArray(declared) || canonicalRenderJson(declared) !== canonicalRenderJson(portraitIds)))
+        || (hasImages && (!listed || listed.length !== portraitIds.length || listed.some((id, i) => id !== portraitIds[i])))
         || (Array.isArray(declared) && declared.length !== approved.length)
         || (typeof declared === "string" && declared !== "NONE" && !hasImages)
-        || (hasImages && canonicalRenderJson(happyWanReferences(referenceImageUrls)) !== canonicalRenderJson(approved))) {
+        || (hasImages && canonicalRenderJson(references) !== canonicalRenderJson(approved))) {
         throw new Error("参考图的数量、角色、顺序或字节与 G6 不匹配");
       }
       const compiled = compileProviderRequest("happywan", {

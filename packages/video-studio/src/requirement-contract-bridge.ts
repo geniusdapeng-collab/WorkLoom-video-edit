@@ -10,10 +10,11 @@ import {
   verifiedRequirementContract, type FrozenSegmentContract, type RequirementCast, type RequirementRecord
 } from "./requirement-contract.js";
 import {
+  WorkloomLLMEngine, nativeChatJsonObjectRouteCurrent, nativeChatJsonSyntaxRouteCurrent, nativeChatJsonSyntaxCorrected,
   nativeReasonCompleted, nativeReasonFailure, nativeSceneResponseRouteCurrent, nativeSceneResponseSource,
   sameNativeSceneResponseRoute, nativeRiskResponseRouteCurrent, nativeRiskResponseSource, sameNativeRiskResponseRoute, type LLMReasonResult,
 } from "./llm-adapter.js";
-import { parseStrictSceneJsonObject, recoverSceneJsonMissingSeparators } from "./scene-json-comma-recovery.js";
+import { parseStrictSceneJsonObject, recoverSceneJsonMissingComma, recoverSceneJsonMissingSeparators } from "./scene-json-comma-recovery.js";
 import { acquireVendorRequirementEntry } from "./vendor-requirement-entry.js";
 import { deriveProductionIntentContract } from "./intent-continuity.js";
 import {
@@ -28,7 +29,16 @@ interface SceneWireEvidence {
   responseSha256: string;
   schemaSha256: string;
 }
-type SceneSyntaxRecovery = SceneWireEvidence & (
+// Chat exposes the complete trimmed adapter content, not the HTTP body's bytes.
+// Keep this evidence separate from the original Responses wire receipts.
+type SceneSyntaxRecovery = {
+  schemaVersion: "workloom.scene-chat-single-comma/v1";
+  source: "adapter-content";
+  schemaSha256: string;
+  originalSha256: string;
+  repairedSha256: string;
+  insertionByteOffset: number;
+} | SceneWireEvidence & (
   { schemaVersion: "workloom.scene-json-single-comma/v1"; originalSha256: string; repairedSha256: string; insertionByteOffset: number }
   | { schemaVersion: "workloom.scene-json-bounded-commas/v2"; originalSha256: string; repairedSha256: string; insertionByteOffsets: readonly number[] }
   | { schemaVersion: "workloom.scene-json-format-reissue/v1"; acceptedRawSha256: string;
@@ -441,7 +451,8 @@ export function installRequirementContractBridge(
       if (evidence.discovery !== discovery || evidence.receipt.sceneHash !== requirementHash(evidence.discovery.sceneStructure)) {
         throw new RequirementContractError("REQUIREMENT_DISCOVERY_CHANGED", "G3 未绑定本次语法校正场景");
       }
-      const title = evidence.receipt.schemaVersion === "workloom.scene-json-single-comma/v1" ? "单分隔符校正"
+      const title = evidence.receipt.schemaVersion === "workloom.scene-chat-single-comma/v1" ? "Chat 单分隔符校正"
+        : evidence.receipt.schemaVersion === "workloom.scene-json-single-comma/v1" ? "单分隔符校正"
         : evidence.receipt.schemaVersion === "workloom.scene-json-bounded-commas/v2" ? "多分隔符校正" : "格式重生成";
       return report + `\n\n## 原生场景${title}证据\n${JSON.stringify(evidence.receipt)}\n`;
     });
@@ -626,7 +637,8 @@ export function installRequirementContractBridge(
                     + "businessConstraints 只写真实约束。缓解建议须指明作用的原场景，保留其时长、动作起止和结果，"
                     + "不另拆段、补拍、改变事件或引入额外角色。无法消除的冲突如实列为风险，交独立 G3 审核。"
                     + original.slice(format)
-                    + "\n本次 SceneArchitect 已通过结构校验的场景草案，仍待 G3 审核。摘要 " + sceneDraft.hash + "\n" + sceneDraft.body;
+                    + "\n本次 SceneArchitect 已通过结构校验的场景草案，仍待 G3 审核。摘要 " + sceneDraft.hash + "\n" + sceneDraft.body
+                    + (sceneDraft.recovery ? "\n语法校正证据 " + JSON.stringify(sceneDraft.recovery) : "");
                 } else prompt = original.slice(0, boundary)
                   + "\n\n【本次评估】逐段指出最可能影响交付的具体风险、影响与严重级别。"
                   + "businessConstraints 使用本次 Brief 的真实约束，mitigationSuggestions 只写符合精确分段合同且可执行的措施。"
@@ -725,7 +737,9 @@ export function installRequirementContractBridge(
         let completedSyntaxFailure = false;
         let nativeSceneBody: string | undefined;
         let syntaxRecovery: Readonly<SceneSyntaxRecovery> | undefined;
-        if (segments) {
+        const portraitChat = portrait && this.llmEngine instanceof WorkloomLLMEngine ? this.llmEngine : undefined;
+        let priorChatSyntax: LLMReasonResult | undefined;
+        if (segments || portrait) {
           const model = requirementRecord(this.llmEngine, "SceneArchitect 已守护模型");
           const reason = model.reason;
           const schemaSha256 = createHash("sha256").update(JSON.stringify(effectiveSchema)).digest("hex");
@@ -734,6 +748,44 @@ export function installRequirementContractBridge(
             reason: { value: async (...args: unknown[]) => {
               const slot = activeSlot;
               if (!slot) throw unverifiedScene();
+              if (portraitChat) {
+                // The native structured Chat adapter binds the measured completion
+                // to the current engine, schema and usage. No Responses route switch.
+                const options = requirementRecord(args[1], "SceneArchitect 原生选项");
+                if (typeof args[0] !== "string" || options.forceJson !== true || options.responsesJsonSchema !== undefined
+                  || !WorkloomLLMEngine.supportsStructuredReviewProof(portraitChat)
+                  || (priorChatSyntax && !nativeChatJsonSyntaxRouteCurrent(portraitChat, priorChatSyntax))) {
+                  throw unverifiedScene();
+                }
+                const result = await portraitChat.reasonStructured(args[0], effectiveSchema, options);
+                requireActiveScope();
+                if (activeSlot !== slot || !nativeReasonCompleted(result)) throw unverifiedScene();
+                if (result.success) {
+                  if (!nativeChatJsonObjectRouteCurrent(portraitChat, result)
+                    || (priorChatSyntax && !nativeChatJsonSyntaxCorrected(priorChatSyntax, result))) throw unverifiedScene();
+                  return result;
+                }
+                if (!nativeChatJsonSyntaxRouteCurrent(portraitChat, result) || typeof result.content !== "string") {
+                  throw unverifiedScene();
+                }
+                // One unambiguous separator only. Never replace quotes, alter a
+                // value, salvage a substring or fabricate a model success receipt.
+                const fixed = Buffer.byteLength(result.content) <= 1_048_576
+                  ? recoverSceneJsonMissingComma(result.content) : undefined;
+                if (!fixed) {
+                  completedSyntaxFailure = true;
+                  priorChatSyntax = result;
+                  throw unverifiedScene();
+                }
+                syntaxRecovery = Object.freeze({
+                  schemaVersion: "workloom.scene-chat-single-comma/v1", source: "adapter-content", schemaSha256,
+                  originalSha256: fixed.originalSha256, repairedSha256: fixed.repairedSha256,
+                  insertionByteOffset: fixed.insertionByteOffset,
+                });
+                // The native parser and unchanged scene/performer/timing checks
+                // below must still accept the complete object before risk or G3.
+                return { success: true, content: fixed.content, data: fixed.data, usage: result.usage };
+              }
               const dispatchArgs = scope.sceneResponsesSchema
                 ? [args[0], { ...requirementRecord(args[1], "SceneArchitect 原生选项"),
                   responsesJsonSchema: { name: "workloom_scene_architect", schema: structuredClone(effectiveSchema) } }, ...args.slice(2)]
@@ -767,7 +819,7 @@ export function installRequirementContractBridge(
                 return { ...result, content: exactSource.rawText, data };
               }
               completedSyntaxFailure = nativeReasonFailure(result) === "json-syntax" && nativeReasonCompleted(result);
-              if (completedSyntaxFailure && exactSource) {
+              if (segments && completedSyntaxFailure && exactSource) {
                 if (nativeSceneResponseRouteCurrent(result)) currentNativeSyntax = result;
                 const repaired = recoverSceneJsonMissingSeparators(exactSource.rawText);
                 if (repaired) {
@@ -802,6 +854,7 @@ export function installRequirementContractBridge(
             // valid full-window response. Send only the whole body to that parser.
             _extractJsonObject: { value: (value: unknown) => {
               if (typeof value !== "string" || !value.trim()) return null;
+              if (portrait && !parseStrictSceneJsonObject(value)) throw unverifiedScene();
               nativeSceneBody = value;
               return value.trim();
             } },
@@ -811,7 +864,7 @@ export function installRequirementContractBridge(
           requireActiveScope();
           if (jsonCorrectionExhausted && !formatReissueScheduled) throw currentSceneFailure;
           const slot = { formatReissue: formatReissueScheduled };
-          if (segments) {
+          if (segments || portrait) {
             if (started && (!pendingFeedback || (correctionUsed && !slot.formatReissue))) throw currentSceneFailure ?? unverifiedScene();
             if (slot.formatReissue && (sceneCalls !== 2 || !firstNativeSyntax || !secondNativeSyntax
               || !sameNativeSceneResponseRoute(firstNativeSyntax, secondNativeSyntax))) throw currentSceneFailure ?? unverifiedScene();
@@ -835,7 +888,7 @@ export function installRequirementContractBridge(
             // The adapter strictly parses returned content; the pinned vendor
             // promotes its parse result to Error.message or parses content itself.
             // Never put response bytes or transport errors into a new prompt.
-            const correctable = segments ? completedSyntaxFailure
+            const correctable = segments || portrait ? completedSyntaxFailure
               : error instanceof SyntaxError || (error instanceof Error && error.message.startsWith("JSON 解析失败: "));
             if (correctable) {
               currentSceneFailure = new RequirementContractError("REQUIREMENT_SCENE_UNVERIFIED", "SceneArchitect 模型正文不是有效 JSON");
@@ -852,7 +905,7 @@ export function installRequirementContractBridge(
               }
               // V8 may include an excerpt of a malformed private response in
               // its error message. The vendor logs what we throw here.
-              if (segments) throw currentSceneFailure;
+              if (segments || portrait) throw currentSceneFailure;
             }
             if (slot.formatReissue && error instanceof RequirementContractError) currentSceneFailure = error;
             throw error;
@@ -873,7 +926,7 @@ export function installRequirementContractBridge(
           const prompt = structuredScenePrompt(original, input, effectiveSchema, segments, intentContract);
           return (portrait ? portraitScenePrompt(prompt, original) + portrait : prompt)
             + structuredSceneInstructions(cast, audience(scope), segments)
-            + (segments && scope.sceneResponsesSchema ? strictSceneJsonPresentation : "") + attemptFeedback;
+            + (portrait || segments && scope.sceneResponsesSchema ? strictSceneJsonPresentation : "") + attemptFeedback;
         };
         runView._validateAndFill = function (this: RequirementRecord, response: unknown, responseSchema: unknown) {
           requireActiveScope();
@@ -882,12 +935,8 @@ export function installRequirementContractBridge(
           try {
             validateRequirementSchema(response, responseSchema);
             requirementScenes(response, cast, upstream.duration_sec, scope.metadata.brief ?? {});
-            if (portrait) {
-              if (sceneDraft) requirementAuthorityFailure("REQUIREMENT_DISCOVERY_CHANGED", "本轮叙事场景已有校验原件");
-              sceneDraft = Object.freeze({ body: JSON.stringify(response), hash: requirementHash(response) });
-            }
-            if (segments) {
-              validateFrozenSceneTiming(response, segments);
+            if (segments || portrait) {
+              if (segments) validateFrozenSceneTiming(response, segments);
               if (!nativeSceneBody || sceneDraft) {
                 throw new RequirementContractError("REQUIREMENT_DISCOVERY_CHANGED", "本次严格校验场景缺少唯一原始正文");
               }

@@ -4,12 +4,14 @@ import { SubmissionError } from "./submission-ledger.js";
 
 const JPEG = "data:image/jpeg;base64,";
 const MAX_BYTES = 25 * 1024 * 1024; // The stricter existing G6 asset limit.
+export const HAPPY_WAN_MAX_REFERENCE_IMAGES = 50;
 export interface HappyWanReference {
   role: "reference_image"; mediaType: "image/jpeg"; sha256: string; bytes: number;
 }
 
 function reject(): never {
-  throw new SubmissionError("HAPPYWAN_REFERENCE_INVALID", "须按 G6 顺序传入 1–4 张不同的已审 JPEG 原图，不能改用地址、替换或漏图");
+  throw new SubmissionError("HAPPYWAN_REFERENCE_INVALID",
+    `须按 G6 顺序传入 1–${HAPPY_WAN_MAX_REFERENCE_IMAGES} 张不同的已审 JPEG 原图，不能改用地址、替换或漏图`);
 }
 
 /** Check the encoded frame dimensions without decoding a large bitmap or changing any image bytes. */
@@ -41,7 +43,7 @@ function checkJpeg(bytes: Buffer): void {
 }
 
 export function happyWanReferences(urls: unknown): HappyWanReference[] {
-  if (!Array.isArray(urls) || urls.length < 1 || urls.length > 4) reject();
+  if (!Array.isArray(urls) || urls.length < 1 || urls.length > HAPPY_WAN_MAX_REFERENCE_IMAGES) reject();
   const seen = new Set<string>();
   return Array.from(urls, url => {
     if (typeof url !== "string" || !url.startsWith(JPEG)

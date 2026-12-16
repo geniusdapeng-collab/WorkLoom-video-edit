@@ -7,22 +7,22 @@
 | 1（默认） | 李英子 `young-rider-01`；原创虚构AI | [`model-01-young-rider/profile.json`](model-01-young-rider/profile.json) | `model-01-young-rider/portraits/v2/*.png`（唯一版本），8角度 |
 | 2 | 陈卓 `chen-zhuo`；原旗袍人物，授权真人历史档案 | [`model-01-chen-zhuo/profile.json`](model-01-chen-zhuo/profile.json) | `model-01-chen-zhuo/portraits/v3/*.png`，8角度 |
 | 3 | 林予安 `lin-yu-an`；原2号原创虚构AI | [`model-02-lin-yu-an/profile.json`](model-02-lin-yu-an/profile.json) | `model-02-lin-yu-an/portraits/v1/*.jpg`，8角度 |
-| 4 | 李大鹏 `li-dapeng`，本人提供的真人照片 | [`model-04-li-dapeng/profile.json`](model-04-li-dapeng/profile.json) | [四张全身照、五张近照](model-04-li-dapeng/portraits/v1) |
+| 4 | 李大鹏 `li-dapeng`，Genius，本人提供的定妆图 | [`model-04-li-dapeng/profile.json`](model-04-li-dapeng/profile.json) | [科技 CEO 风十四张](model-04-li-dapeng/portraits/v2) |
 
 编号以 `registry.json#models[].ordinal` 和档案 `ordinal` 为准。陈卓与林予安的目录前缀是历史路径，保留它们可使已有项目继续按原ID与路径绑定。显式指定陈卓或林予安时仍使用各自身份，不因默认变更而换人。
 
-## 李大鹏的九张定妆照
+## 李大鹏的定妆图
 
-按姓名、ID 或「4号模特」显式选择。第一版绑定 `w1` 白色卫衣、卡其长裤与米色运动鞋。本人授权公开存档并制作《我的家乡沂蒙山》，其他用途另需授权。实际出片仍须核验本次使用权限与供应商要求。
+按李大鹏、Genius、ID 或「4号模特」选用。本人指定仅保留科技 CEO 风 v2，绑定 w2 深炭灰圆领针织衫、黑色牛仔裤和白色低帮鞋。本人授权公开存档并制作《我的家乡沂蒙山》，其他用途另需授权。参见[人物小传](../../../../docs/li-dapeng.md)。
 
-| 取景 | [版本内的角度名](model-04-li-dapeng/portrait-sets/v1.json) |
+| 用途 | [角度及顺序](model-04-li-dapeng/portrait-sets/v2.json) |
 |---|---|
-| 全身正面、四分之三侧身、侧面、背面 | `front`、`threeQuarter`、`side`、`back` |
-| 正面近照 | `closeup` |
-| 朝画面左、右的四分之三近照 | `threeQuarterLeft`、`threeQuarterRight` |
-| 朝画面左、右的侧面近照 | `sideLeft`、`sideRight` |
+| 身形与面部 | `front`、`threeQuarter`、`closeup`、`side` |
+| 补充斜侧面和左右侧脸 | `threeQuarterLeft`、`sideLeft`、`sideRight` |
+| 微笑、说话、大笑 | `smile`、`speaking`、`laughing` |
+| 专用动作，通用出镜不选用 | `thinking`、`seated`、`presenting`、`laptop` |
 
-[来源清单](model-04-li-dapeng/provenance/v1.json)记录九张图的尺寸与摘要。入库时移除 JPEG 元数据，保留原压缩图像数据，不用特写替代未提供的手部特写、动作或表情照。
+前三行构成 HappyWan 出镜的有序十图，空镜不传图。[来源清单](model-04-li-dapeng/provenance/v2.json)记录源 PNG 与入库 JPEG 摘要，保留原始尺寸。显式选择 v1 或 w1 会失败。
 
 ## 李英子的生成证据
 

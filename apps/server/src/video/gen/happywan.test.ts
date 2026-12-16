@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { happyWanReferences, verifyHappyWanMedia } from "./happywan-reference.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { promptFieldPolicy, SHOT_FIELD_SCHEMA_V2 } from "@hyperreality/video-studio";
+import { compilePromptShot, promptFieldPolicy, SHOT_FIELD_SCHEMA_V2 } from "@hyperreality/video-studio";
 import { buildVideoGenPool, compiledEndpointOfProvider, submitHappyWanReference, videoGenPool } from "./providers.js";
 import { getModel, providerConfigured, findFallbackModels } from "./catalog.js";
 import { compileProviderRequest, compileRenderRequest, renderSha256, supportsCompiledRequest } from "./compiled-request.js";
@@ -102,7 +102,7 @@ describe("HappyWan G6-bound reference image transport", () => {
   it("retains all original bytes, role and order at fetch and uses the image-only quote", async () => {
     const model = getModel("happywan")!;
     expect(model.modes).toEqual(["t2v", "r2v"]);
-    expect(model.limits?.maxReferenceImages).toBe(4);
+    expect(model.limits?.maxReferenceImages).toBe(50);
     const original = compileProviderRequest("happywan", input(urls), options);
     const sent = vi.fn(async (_url: string, _init: RequestInit) => Response.json({ output: { task_id: "test-photos" } }));
     vi.stubGlobal("fetch", sent);
@@ -155,6 +155,119 @@ describe("HappyWan G6-bound reference image transport", () => {
       send.mockResolvedValueOnce(Response.json({ output: { task_id: "test-photos", task_status: "SUCCEEDED",
         video_url: "https://example.oss-cn-beijing.aliyuncs.com/v.mp4" }, usage: { ...usage, ...patch } }));
       await expect(provider().poll("test-photos")).rejects.toThrow("待对账");
+    }
+  });
+});
+
+// A 240 x 240 grayscale baseline JPEG. A single varying DC coefficient gives
+// 51 distinct test images without a decoder, private photographs or large buffers.
+function grayJpeg(index: number): Buffer {
+  const dc = 64 + index;
+  return Buffer.from([
+    0xff, 0xd8, 0xff, 0xdb, 0, 67, 0, ...Array(64).fill(8),
+    0xff, 0xc0, 0, 11, 8, 0, 240, 0, 240, 1, 1, 0x11, 0,
+    0xff, 0xc4, 0, 21, 0, 1, 1, ...Array(14).fill(0), 0, 7,
+    0xff, 0xc4, 0, 20, 0x10, 1, ...Array(15).fill(0), 0,
+    0xff, 0xda, 0, 8, 1, 1, 0, 0, 63, 0,
+    0x80 | (dc >> 1), (dc & 1) << 7, ...Array(224).fill(0), 0xff, 0xd9,
+  ]);
+}
+
+describe("HappyWan ordered portrait sets", () => {
+  const photos = Array.from({ length: 51 }, (_, i) => grayJpeg(i));
+  const urls = photos.map(bytes => "data:image/jpeg;base64," + bytes.toString("base64"));
+  const angles = ["front", "threeQuarter", "closeup", "side", "threeQuarterLeft", "sideLeft", "sideRight", "smile",
+    "speaking", "laughing", ...photos.slice(10).map((_, i) => "view" + (i + 11))];
+  const refs = angles.map(angle => "portrait-set://actor/v2/" + angle);
+  const prompt = (values: string[]) => "08.【动作】推开木门。\n09.【定妆照】" + values.join("；") + "\n10.【台词】无台词";
+  const input = (count: number) => ({ ...req, prompt: prompt(refs.slice(0, count)),
+    params: { ...req.params, referenceImageUrls: urls.slice(0, count) } });
+  const ordinals = (count: number) => Array.from({ length: count }, (_, i) => "图" + (i + 1)).join("、");
+
+  it.each([1, 2, 3, 4])("preserves the exact reviewed wire text for %i images", count => {
+    const compiled = compileProviderRequest("happywan", input(count), options);
+    const suffix = count === 4 ? "（同一角色，依次为正面、四分之三侧面、近景、侧面）" : "";
+    expect(compiled.body.input).toMatchObject({ prompt: prompt([ordinals(count) + suffix]) });
+  });
+
+  it("binds the complete ten-view G6 card and signs the original reference order", () => {
+    const model = getModel("happywan")!;
+    const request = input(10);
+    const fields = Object.fromEntries(promptFieldPolicy(SHOT_FIELD_SCHEMA_V2, false).fields.map(field => [field.key, field.label]));
+    Object.assign(fields, { character: "演员", portraits: refs.slice(0, 10), constraint: "16:9画幅，480p分辨率，24fps，MP4格式",
+      dialogue: "无台词", action: "推开木门。", negative: "无水印" });
+    const card = compilePromptShot({ shotId: "S1", duration: 30, fields }, {
+      delivery: { aspectRatio: "16:9", resolution: "480p", fps: 24, format: "mp4", generateAudio: true },
+      model: { modelId: model.id, provider: model.provider, providerModel: model.providerModel, version: "fixture",
+        modes: model.modes, durationSec: model.limits!.durationSec!, aspectRatios: model.limits!.aspectRatios!,
+        resolutions: model.limits!.resolutions!, maxReferenceImages: model.limits!.maxReferenceImages!,
+        maxPromptChars: model.limits!.maxPromptChars!, cameraFixedSupported: false },
+      assets: happyWanReferences(request.params.referenceImageUrls).map(asset => ({ ...asset, field: "portraits" })),
+    });
+    expect(card.hardErrors).toEqual([]);
+    expect(card.prompt).toContain("09.【定妆照】" + refs.slice(0, 10).join("；"));
+    const compile = (md: string) => compileRenderRequest({ model, env, params: request.params, mode: "manual",
+      scope: { tenantId: "t", workspaceId: "w" },
+      script: { id: "s", project_id: "p", shot_id: "S1", script_key: "k", version: 1, status: "draft", md, fields } });
+    const normal = compile(card.prompt);
+    expect(normal.compiled.body.input).toMatchObject({ prompt: expect.stringContaining("【定妆照】" + ordinals(10)) });
+    expect(compile(card.prompt.replace(refs.slice(8, 10).join("；"), refs.slice(8, 10).reverse().join("；"))).requestHash)
+      .not.toBe(normal.requestHash);
+  });
+
+  it.each([5, 8, 10, 14, 50])("dispatches all %i ordered images with one consistent identity", async count => {
+    const request = input(count);
+    const approved = compileProviderRequest("happywan", request, options);
+    const send = vi.fn(async (_url: string, _init: RequestInit) => Response.json({ output: { task_id: "test-set" } }));
+    vi.stubGlobal("fetch", send);
+    await expect(submitHappyWanReference(provider(), request, approved)).resolves.toEqual({ taskId: "test-set" });
+    expect(send).toHaveBeenCalledTimes(1);
+    const body = String(send.mock.calls[0]![1].body);
+    expect(body).toBe(approved.bodyJson);
+    const parsed = JSON.parse(body);
+    expect(parsed.parameters.reference_task_type).toBe("reference");
+    expect(parsed.input.prompt).toContain("08.【动作】推开木门。\n09.【定妆照】" + ordinals(count) + "（同一人");
+    expect(parsed.input.prompt).toContain("正面全身、斜侧面、正脸近照、侧面全身");
+    expect(parsed.input.prompt).toContain("其他角度和表情");
+    expect(parsed.input.prompt).toContain("动作和道具以本镜场景为准");
+    expect(parsed.input.prompt).toContain("不带入参考图背景");
+    expect(parsed.input.prompt).toMatch(/\n10\.【台词】无台词$/u);
+    expect(parsed.input.prompt).not.toContain("portrait-set://");
+    expect(parsed.input.media).toEqual(urls.slice(0, count).map(url => ({ type: "reference_image", url })));
+    expect(happyWanReferences(request.params.referenceImageUrls)).toEqual(photos.slice(0, count).map(bytes =>
+      ({ role: "reference_image", mediaType: "image/jpeg", bytes: bytes.length, sha256: renderSha256(bytes) })));
+  });
+
+  it("blocks excess images, missing approval and any change to the extended set before fetch", async () => {
+    const request = input(50);
+    const approved = compileProviderRequest("happywan", request, options);
+    const expected = happyWanReferences(request.params.referenceImageUrls);
+    const original = request.params.referenceImageUrls;
+    const send = vi.fn();
+    vi.stubGlobal("fetch", send);
+    await expect(provider().submit(request)).rejects.toThrow("HappyWan");
+    expect(() => happyWanReferences(urls)).toThrow("HAPPYWAN_REFERENCE_INVALID");
+    await expect(submitHappyWanReference(provider(), input(51), approved)).rejects.toThrow("HAPPYWAN_REFERENCE_INVALID");
+    for (const altered of [original.slice(0, 49), [...original.slice(0, 48), original[49]!, original[48]!],
+      [...original.slice(0, 49), urls[50]!], [...original.slice(0, 49), original[0]!], []]) {
+      const changed = { ...request, params: { ...request.params, referenceImageUrls: altered } };
+      await expect(submitHappyWanReference(provider(), changed, approved)).rejects.toThrow();
+      const body = JSON.parse(approved.bodyJson);
+      body.input.media = altered.map(url => ({ type: "reference_image", url }));
+      expect(() => verifyHappyWanMedia(body, expected)).toThrow("HAPPYWAN_REFERENCE_INVALID");
+    }
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("refuses missing, duplicate, mixed or misordered portrait declarations in extended sets", () => {
+    const request = input(8);
+    const eight = refs.slice(0, 8);
+    for (const invalid of [req.prompt, request.prompt + "\n" + request.prompt, prompt(eight.slice(0, 7)),
+      prompt([...eight.slice(0, 7), eight[0]!]), prompt([eight[1]!, eight[0]!, ...eight.slice(2)]),
+      request.prompt.replace("actor/v2/smile", "other/v2/smile"), request.prompt.replace("actor/v2/smile", "actor/v3/smile"),
+      ...["constructor", "prototype", "toString", "bad_angle", "0smile", "smile.jpg", "a".repeat(65)]
+        .map(value => request.prompt.replace("smile", value))]) {
+      expect(() => compileProviderRequest("happywan", { ...request, prompt: invalid }, options)).toThrow("HAPPYWAN_REFERENCE_INVALID");
     }
   });
 });

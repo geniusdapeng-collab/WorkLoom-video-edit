@@ -1,6 +1,6 @@
 /** Beijing standard text or G6-bound reference images. No generic endpoint, automatic duration or implicit resolution. */
-import { promptFieldPolicy, SHOT_FIELD_SCHEMA_V2 } from "@hyperreality/video-studio";
-import { happyWanReferences } from "./happywan-reference.js";
+import { promptFieldPolicy, REQUIRED_PORTRAIT_ANGLES, SHOT_FIELD_SCHEMA_V2 } from "@hyperreality/video-studio";
+import { HAPPY_WAN_MAX_REFERENCE_IMAGES, happyWanReferences } from "./happywan-reference.js";
 import type { VideoGenParams } from "./types.js";
 import { SubmissionError } from "./submission-ledger.js";
 
@@ -49,9 +49,33 @@ export function compactHappyWanPrompt(prompt: string): string {
   return [...groups.map(group => group.labels.join("") + group.text), ...lines.slice(count)].join("\n");
 }
 
+/** Keep the original wire wording for existing approvals. Extra views must belong to the same portrait version. */
+function portraitDescription(values: string[]): string {
+  if (values.length < 4) return "";
+  if (values.length === 4) return "（同一角色，依次为正面、四分之三侧面、近景、侧面）";
+  let portraitSet: string | undefined;
+  const views = new Set<string>();
+  for (const [index, value] of values.entries()) {
+    const match = /^(portrait-set:\/\/[^/\s]+\/v[1-9]\d*\/)([A-Za-z][A-Za-z0-9]{0,63})$/u.exec(value.trim());
+    const set = match?.[1], angle = match?.[2];
+    if (!set || !angle || angle === "prototype" || Object.hasOwn(Object.prototype, angle)
+      || (portraitSet !== undefined && portraitSet !== set) || views.has(angle)
+      || (index < REQUIRED_PORTRAIT_ANGLES.length && angle !== REQUIRED_PORTRAIT_ANGLES[index])) {
+      throw new SubmissionError("HAPPYWAN_REFERENCE_INVALID", "多图须来自同一角色同一版本，前四张按规定顺序排列且不得重复视角");
+    }
+    portraitSet = set;
+    views.add(angle);
+  }
+  return "（同一人，前四张依次为正面全身、斜侧面、正脸近照、侧面全身，其余为本人的其他角度和表情。动作和道具以本镜场景为准，不带入参考图背景。）";
+}
+
 /** Use provider ordinals only for the reviewed metadata field. Never send local file paths to the renderer. */
 export function happyWanWirePrompt(source: string, count: number): string {
   const portrait = /^09\.【定妆照】([^\n]+)$/mu.exec(source);
+  if (!Number.isSafeInteger(count) || count < 0 || count > HAPPY_WAN_MAX_REFERENCE_IMAGES
+    || (count > 4 && (!portrait || source.match(/^09\.【定妆照】/gmu)?.length !== 1))) {
+    throw new SubmissionError("HAPPYWAN_REFERENCE_INVALID", "参考图数量无效或多图缺少唯一的定妆照字段");
+  }
   if (portrait) {
     const value = portrait[1]!.trim();
     const none = /^(?:NONE(?:（本镜明确无人物，不绑定参考图）)?|N\/?A|NOT_APPLICABLE|不适用|无|全片无人|无角色)$/iu.test(value);
@@ -62,7 +86,7 @@ export function happyWanWirePrompt(source: string, count: number): string {
         throw new SubmissionError("HAPPYWAN_REFERENCE_INVALID", "定妆照声明数量与参考图不一致");
       }
       const ordinals = values.map((_, index) => "图" + (index + 1)).join("、");
-      const description = count === 4 ? "（同一角色，依次为正面、四分之三侧面、近景、侧面）" : "";
+      const description = portraitDescription(values);
       source = source.replace(portrait[0], "09.【定妆照】" + ordinals + description);
     }
   }

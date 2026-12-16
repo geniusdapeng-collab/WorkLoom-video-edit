@@ -746,7 +746,7 @@ describe("HappyWan private G5 → G6 → review → G8 images", () => {
       delivery: { aspectRatio: "16:9", resolution: "480p", fps: 24, format: "mp4", generateAudio: true },
       model: { modelId: "happywan", provider: "happywan", providerModel: "happywan", version: "test",
         modes: ["t2v", "r2v"], durationSec: { min: 2, max: 45 }, aspectRatios: ["16:9"], resolutions: ["480p"],
-        maxReferenceImages: 4, maxPromptChars: 25000, cameraFixedSupported: false },
+        maxReferenceImages: 50, maxPromptChars: 25000, cameraFixedSupported: false },
       assets: outputs.map(file => ({ field: "portraits", role: "reference_image", sha256: file.sha256, bytes: file.bytes,
         mediaType: "image/jpeg", sourceRef: path.relative(workDir, file.path) })),
     });
@@ -781,7 +781,7 @@ describe("HappyWan private G5 → G6 → review → G8 images", () => {
     if (run.status !== 0) throw new Error(run.stderr);
     return JSON.parse(run.stdout);
   }
-  it("binds the grant hash to all four G5 JPEGs, withholds bytes in review and on both public responses", async () => {
+  it("binds the grant hash to all ten G5 JPEGs, withholds bytes in review and on both public responses", async () => {
     const { outputs } = await portraitShot();
     const listed = await listProductionShots({ app: pool.asPool(), scope, projectId: "P1", workDir: dir, env: enforced });
     const expected = outputs.map(file => file.sha256);
@@ -818,13 +818,13 @@ describe("HappyWan private G5 → G6 → review → G8 images", () => {
     } finally { await approved.release(); }
     const stored = pool.qualifications[0]!.compiled_request;
     const payload = JSON.parse(stored.bodyJson);
-    expect(payload.input.prompt).toContain("图1、图2、图3、图4");
+    expect(payload.input.prompt).toContain("图1、图2、图3、图4、图5、图6、图7、图8、图9、图10");
     expect(payload.input.prompt).not.toContain("portrait-set://");
     expect(payload.input.media.map((item: Row) => renderSha256(Buffer.from(item.url.split(",")[1], "base64")))).toEqual(expected);
     const review = JSON.parse(await readFile(path.join(root, "qualifications", first.qualificationId + ".review.json"), "utf8"));
     expect(review.compiledRequest.body.input.media.map((item: Row) => item.url.sha256)).toEqual(expected);
     expect(JSON.parse(review.compiledRequest.bodyJson).input.media.map((item: Row) => item.url.sha256)).toEqual(expected);
-    expect(review.referenceImages.count).toBe(4);
+    expect(review.referenceImages.count).toBe(10);
     expect(review.wireRequest.bodyJsonSha256).toBe(renderSha256(stored.bodyJson));
     expect(JSON.stringify([review, task, first, second, listed, calls]).includes("data:image/")).toBe(false);
     expect(calls).toHaveLength(1);

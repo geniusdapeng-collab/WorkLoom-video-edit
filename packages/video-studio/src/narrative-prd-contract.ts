@@ -100,7 +100,7 @@ export function noMusic(requirements: unknown): boolean {
 const productionId = (index: number) => "SC" + String(index + 1).padStart(2, "0");
 
 /** G4 describes the G3 cast. Only the worker can grant access to the photos,
- * and G5 still has to verify the four copies before any reference is used. */
+ * and G5 still has to verify each selected copy before any reference is used. */
 function realPortraitPlan(metadata: RecordValue, scenes: RecordValue[]) {
   const brief = metadata.brief;
   if (!isRecord(brief) || brief.videoModelId !== "happywan" || !isRecord(brief.constraints)
@@ -129,9 +129,9 @@ function realPortraitPlan(metadata: RecordValue, scenes: RecordValue[]) {
   if (!present.length) throw fail();
   const { characterId, name, appearance, costume } = exactCharacters(metadata)[0]!;
   const rule = "HappyWan 真人出镜场次（" + present.join("、") + "）的每个镜头必须绑定" + name
-    + "同一档案的四张 reference_image，禁止退回纯文字。"
+    + "同一档案中按本次授权清单顺序选定的整组 JPEG reference_image，不增减、不调序，禁止退回纯文字。"
     + (absent.length ? "无人场次（" + absent.join("、") + "）不挂人像。" : "")
-    + "G5 仍须核验本次四角度复用回执。";
+    + "G5 仍须逐张核验本次选图的复用回执。";
   const directions = [
     "本次 G3 已审场景是创作依据。受众假设和通用示例不能新增情节、台词、人物、片名或导演。",
     "客户原文 " + JSON.stringify(text(metadata.customerOriginalIntent)),
@@ -503,7 +503,7 @@ export function normalizeNarrativePrdContract(
   if (portrait) {
     const bounds = productionConstraints.modelCapabilityBounds;
     if (!isRecord(bounds) || !["textual-description", "hybrid"].includes(text(bounds.consistencyStrategy))) {
-      throw new Error("NARRATIVE_PORTRAIT_UNVERIFIED: 原生人物一致性策略无法匹配四图参考");
+      throw new Error("NARRATIVE_PORTRAIT_UNVERIFIED: 原生人物一致性策略无法匹配整组参考图");
     }
     bounds.consistencyStrategy = "hybrid";
     const rules = list(productionConstraints.technicalConstraints);

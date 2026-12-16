@@ -9,13 +9,14 @@ import { loadCharacterEntry, loadCharacterLibrary, resolveShotCast, resolveShotC
  * 随仓内置角色库的门禁（T-2026-0928-0002）：
  *   ① 1 号李英子是唯一默认；2 号陈卓、3 号林予安保留独立身份和原路径；
  *   ② 原创虚构 AI 角色档案可装载、8 角度齐备、按名字可解析；
- *   ③ 清单里每个内置模特都要有可解析档案，4 号李大鹏按本人提供的九个视角核验。
+ *   ③ 清单里每个内置模特都要有可解析档案，4 号李大鹏按本人提供的十四张定妆照核验。
  */
 const REPO_ROOT = resolve(fileURLToPath(new URL(".", import.meta.url)), "../../..");
 const CHARACTERS_ROOT = resolve(REPO_ROOT, "bundles/ai-video/library/characters");
 const CORE_VIEWS = ["front", "threeQuarter", "closeup", "side", "back"];
 const STANDARD_VIEWS = [...CORE_VIEWS, "actionPose", "emotionCloseup", "handDetail"];
-const LI_DAPENG_VIEWS = [...CORE_VIEWS, "threeQuarterLeft", "threeQuarterRight", "sideLeft", "sideRight"];
+const LI_DAPENG_VIEWS = ["front", "threeQuarter", "closeup", "side", "threeQuarterLeft", "sideLeft", "sideRight",
+  "smile", "speaking", "laughing", "thinking", "seated", "presenting", "laptop"];
 
 describe("随仓内置角色库", () => {
   const registry = JSON.parse(readFileSync(resolve(CHARACTERS_ROOT, "registry.json"), "utf8")) as {
@@ -41,37 +42,43 @@ describe("随仓内置角色库", () => {
     }
   });
 
-  it("李大鹏的来源、版本、服装和九张不同照片逐项对应", () => {
-    const entry = loadCharacterEntry(resolve(CHARACTERS_ROOT, "model-04-li-dapeng"), { pinnedVersion: 1, wardrobeId: "w1" })!;
+  it("李大鹏的来源、版本、服装和十四张不同定妆图逐项对应", () => {
+    const entry = loadCharacterEntry(resolve(CHARACTERS_ROOT, "model-04-li-dapeng"), { pinnedVersion: 2, wardrobeId: "w2" })!;
     expect(entry).toMatchObject({
       id: "li-dapeng", name: "李大鹏", kind: "authorized-real", authorization: { status: "real-authorized" },
-      activeSet: { active: true, version: 1, source: "real-authorized", provenanceFile: "provenance/v1.json" },
+      activeSet: { active: true, version: 2, source: "real-authorized", provenanceFile: "provenance/v2.json" },
       verification: { status: "passed", scope: "legacy-current-bytes-only" },
     });
-    expect(entry.activeSet).toEqual(JSON.parse(readFileSync(resolve(entry.dir, "portrait-sets/v1.json"), "utf8")));
+    expect(entry.activeSet).toEqual(JSON.parse(readFileSync(resolve(entry.dir, "portrait-sets/v2.json"), "utf8")));
+    expect(entry.portraitSets.map(set => set.version)).toEqual([2]);
+    expect(entry.activeSet).toMatchObject({ happyWanAngles: LI_DAPENG_VIEWS.slice(0, 10) });
+    expect(() => loadCharacterEntry(entry.dir, { wardrobeId: "w1" })).toThrow("PORTRAIT_WARDROBE_INVALID");
+    for (const name of ["portraits/v1", "portrait-sets/v1.json", "provenance/v1.json"]) {
+      expect(() => readFileSync(resolve(entry.dir, name))).toThrow(/ENOENT/);
+    }
     expect(entry.activeSet!.wardrobe).toEqual(selectPortraitWardrobe(entry));
-    const source = JSON.parse(readFileSync(resolve(entry.dir, "provenance/v1.json"), "utf8")) as {
+    const source = JSON.parse(readFileSync(resolve(entry.dir, "provenance/v2.json"), "utf8")) as {
       angles: Array<{ angle: string; file: string; sha256: string; bytes: number }>;
     };
-    expect(source).toMatchObject({ characterId: entry.id, portraitVersion: 1, source: "owner-supplied" });
+    expect(source).toMatchObject({ characterId: entry.id, portraitVersion: 2, source: "owner-supplied" });
     expect(source.angles.map(item => item.angle).sort()).toEqual([...LI_DAPENG_VIEWS].sort());
     expect(new Set(source.angles.map(item => item.sha256)).size).toBe(LI_DAPENG_VIEWS.length);
     for (const { angle, file, sha256, bytes } of source.angles) {
-      expect(file).toBe(`portraits/v1/li-dapeng-${angle}.jpg`);
+      expect(file).toBe(`portraits/v2/li-dapeng-${angle}.jpg`);
       expect(bytes).toBeGreaterThan(50_000);
       expect(entry.verification.assets[angle]).toMatchObject({ path: resolve(entry.dir, file), sha256, bytes });
     }
-    expect(loadCharacterEntry(entry.dir, { pinnedVersion: 2 })?.verification.status).toBe("unverified");
+    expect(loadCharacterEntry(entry.dir, { pinnedVersion: 1 })?.verification.status).toBe("unverified");
   });
 
   it("显式点名李大鹏只绑定本人，空镜与未封存版本不会回退到其他人物", () => {
     const library = loadCharacterLibrary(CHARACTERS_ROOT);
-    for (const character of ["李大鹏", "li-dapeng", "4号模特", "四号模特"]) {
-      const cast = resolveShotCharacters({ shotId: "S1", character, portraitVersion: 1, wardrobeId: "w1" }, library);
-      expect(cast).toMatchObject({ status: "passed", characters: [{ id: "li-dapeng", activeSet: { version: 1 } }] });
+    for (const character of ["李大鹏", "li-dapeng", "4号模特", "四号模特", "Genius"]) {
+      const cast = resolveShotCharacters({ shotId: "S1", character, portraitVersion: 2, wardrobeId: "w2" }, library);
+      expect(cast).toMatchObject({ status: "passed", characters: [{ id: "li-dapeng", activeSet: { version: 2 } }] });
     }
     expect(resolveShotCharacters({ shotId: "S2", scene: "群山空镜" }, library).characters).toEqual([]);
-    expect(resolveShotCharacters({ shotId: "S3", character: "李大鹏", portraitVersion: 2 }, library))
+    expect(resolveShotCharacters({ shotId: "S3", character: "李大鹏", portraitVersion: 1 }, library))
       .toMatchObject({ status: "unverified", characters: [] });
   });
 

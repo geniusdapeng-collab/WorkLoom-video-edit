@@ -1,5 +1,8 @@
+import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { OpenAiCompatibleProvider, resetCircuit } from "@workloom/base/model-router";
+import { WorkloomLLMEngine } from "./llm-adapter.js";
 import { installRequirementContractBridge, withRequirementContractScope } from "./requirement-contract-bridge.js";
 import { requirementHash, type RequirementRecord as Row } from "./requirement-contract.js";
 
@@ -56,14 +59,18 @@ function fixture(tag = "A") {
   return { metadata, input, scene, prompts, references, engine, run };
 }
 
+const target = {
+  _convertDiscoveryToRequirementList: vi.fn(async (..._args: unknown[]) => ({ keyPoints: [] })),
+  _renderRequirementContract: vi.fn((..._args: unknown[]) => "native report"),
+};
 let dispose: () => void;
 beforeEach(() => {
   vi.stubEnv("HR_REAL_PORTRAIT_MANIFEST_SHA256", pin);
-  const target = { _convertDiscoveryToRequirementList: vi.fn(), _renderRequirementContract: vi.fn() };
   dispose = installRequirementContractBridge(target, RequirementDiscoveryEngine.prototype);
 });
 afterEach(() => {
   dispose();
+  resetCircuit("preproduction");
   vi.unstubAllEnvs();
 });
 
@@ -155,5 +162,123 @@ describe("G3 portrait narrative discovery", () => {
     f.scene.opening.productionContract.actions[0]!.actorId = "unselected";
     await expect(f.run()).rejects.toThrow(/REQUIREMENT_SCENE_UNVERIFIED/u);
     expect(f.prompts.some(prompt => prompt.includes("技术制片人"))).toBe(false);
+  });
+});
+
+type Reply = { text: string; id?: string; status?: number; finish?: string; refusal?: string; total?: number };
+function nativeScene(f: ReturnType<typeof fixture>, ...replies: Reply[]) {
+  // Exercise the real adapter, parser, accounting and JSON Chat request with
+  // an in-memory fetch implementation. No server, service account or sockets.
+  const fetchImpl = vi.fn<typeof fetch>(async () => {
+    const reply = replies.shift();
+    if (!reply) throw new Error("Unexpected scene call");
+    return new Response(JSON.stringify({
+      id: reply.id ?? "scene-" + replies.length, object: "chat.completion", model: "deepseek-flash",
+      choices: [{ index: 0, finish_reason: reply.finish ?? "stop",
+        message: { role: "assistant", content: reply.text, refusal: reply.refusal } }],
+      usage: { prompt_tokens: 120, completion_tokens: 80, total_tokens: reply.total ?? 200 },
+    }), { status: reply.status ?? 200 });
+  });
+  const cfg = { baseUrl: "https://fixture.invalid", apiKey: "", fetchImpl };
+  const provider = new OpenAiCompatibleProvider("deepseek-flash", cfg);
+  const sink = { recordModelTrace: vi.fn(async () => undefined), recordDegradation: vi.fn(async () => undefined),
+    recordCircuitBreak: vi.fn(async () => undefined) };
+  const model = new WorkloomLLMEngine({ ...cfg, model: provider.modelId, router: {
+    scene: "preproduction", forceModel: provider.modelId, providers: new Map([[provider.modelId, provider]]), sink,
+  } });
+  const agent = f.engine.agents.scene!;
+  agent.llmEngine = model;
+  agent.maxRetries = 2;
+  const body = (i: number) => JSON.parse(String(fetchImpl.mock.calls[i]?.[1]?.body));
+  return { fetchImpl, body, sink, model };
+}
+
+const sha256 = (v: string) => createHash("sha256").update(v).digest("hex");
+describe("G3 portrait native Chat JSON", () => {
+  it("binds a single measured missing separator to the original UTF-8 content, risk and G3", async () => {
+    const f = fixture();
+    f.scene.opening.purpose += ' 保持作者的 "原句" 及转义符 \\ 和换行\n。';
+    const valid = JSON.stringify(f.scene, null, 2);
+    const broken = valid.replace(',\n  "scenes"', '\n  "scenes"');
+    expect(() => JSON.parse(broken)).toThrow(SyntaxError);
+    const raw = nativeScene(f, { text: broken });
+    await withRequirementContractScope(f.metadata, async () => {
+      const discovery = await f.engine.discover(f.input);
+      expect(discovery.sceneStructure).toEqual(f.scene);
+      const list = await target._convertDiscoveryToRequirementList(discovery, f.input, f.metadata);
+      const report = target._renderRequirementContract(f.metadata.customerOriginalIntent, f.metadata, list, discovery);
+      const receipt = JSON.parse(report.trim().split("\n").at(-1)!);
+      expect(receipt).toMatchObject({
+        schemaVersion: "workloom.scene-chat-single-comma/v1", originalSha256: sha256(broken),
+        insertionByteOffset: Buffer.byteLength(broken.slice(0, broken.indexOf('"scenes"'))),
+        sceneHash: requirementHash(f.scene),
+      });
+      const restored = Buffer.from(broken);
+      const pos = receipt.insertionByteOffset;
+      const fixed = Buffer.concat([restored.subarray(0, pos), Buffer.from(","), restored.subarray(pos)]).toString();
+      expect(receipt.repairedSha256).toBe(sha256(fixed));
+      expect(f.prompts[1]).toContain(fixed);
+      expect(f.prompts[1]).toContain(receipt.originalSha256);
+      expect(() => target._renderRequirementContract("", f.metadata, list, structuredClone(discovery)))
+        .toThrow("REQUIREMENT_DISCOVERY_CHANGED");
+    });
+    expect(raw.fetchImpl).toHaveBeenCalledTimes(1);
+    expect(raw.sink.recordModelTrace).toHaveBeenCalledTimes(1);
+    expect(raw.model.getStats()).toMatchObject({ totalCalls: 1, totalFailures: 1 });
+    expect(raw.fetchImpl.mock.calls[0]?.[0]).toBe("https://fixture.invalid/chat/completions");
+    expect(raw.body(0)).toMatchObject({ response_format: { type: "json_object" }, model: "deepseek-flash" });
+    const prompt = raw.body(0).messages[1].content;
+    expect(prompt).toContain("原生场景 JSON 排版自检");
+    expect(prompt).toContain(f.input._originalStoryText);
+    expect(prompt).toContain(f.input.dialogue_requirement);
+  });
+
+  it("keeps the entire valid scene beyond the legacy extractor limit", async () => {
+    const f = fixture();
+    f.scene.opening.purpose += "长".repeat(201_000);
+    const raw = nativeScene(f, { text: JSON.stringify(f.scene) });
+    const result = await f.run();
+    expect(result.sceneStructure).toEqual(f.scene);
+    expect(raw.fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it("uses only one new complete measured request for invalid quotes and never echoes malformed text", async () => {
+    const f = fixture();
+    const invalid = '{"purpose":"不可回显的"原句""}';
+    const raw = nativeScene(f, { text: invalid }, { text: JSON.stringify(f.scene) });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      const result = await f.run();
+      expect(result.sceneStructure).toEqual(f.scene);
+      expect(raw.fetchImpl).toHaveBeenCalledTimes(2);
+      expect(raw.body(1).messages[1].content).toContain("上一次原生场景 JSON 语法纠正");
+      expect(raw.body(1).messages[1].content).not.toContain("不可回显");
+      expect(JSON.stringify(warn.mock.calls)).not.toContain("不可回显");
+    } finally { warn.mockRestore(); }
+  });
+
+  it.each(["duplicate", "tampered-cast", "malformed-twice", "two-missing", "trailing"])(
+    "does not salvage partial or unverified output for %s", async kind => {
+      const f = fixture();
+      if (kind === "tampered-cast") f.scene.opening.productionContract.actions[0]!.actorId = "wrong";
+      const exact = JSON.stringify(f.scene);
+      const invalid = kind === "duplicate" ? exact.replace('"sceneCount":2', '"sceneCount":1,"sceneCount":2')
+        : kind === "tampered-cast" ? exact.replace(',"scenes"', '"scenes"')
+        : kind === "two-missing" ? exact.replace(',"scenes"', '"scenes"').replace(',"ending"', '"ending"')
+        : kind === "trailing" ? exact + "{}" : '{"opening":';
+      const raw = nativeScene(f, { text: invalid }, { text: invalid });
+      await expect(f.run()).rejects.toThrow("REQUIREMENT_SCENE_UNVERIFIED");
+      expect(raw.fetchImpl.mock.calls.length).toBeLessThanOrEqual(2);
+      expect(f.prompts).toHaveLength(1);
+    });
+  it.each([
+    { status: 500 }, { status: 201 }, { id: "" }, { total: 199 }, { refusal: "拒绝" }, { finish: "length" },
+  ])("never repairs or retries an incomplete, unknown or unmeasured response %j", async patch => {
+    const f = fixture();
+    const valid = JSON.stringify(f.scene);
+    const raw = nativeScene(f, { text: valid.replace(',"scenes"', '"scenes"'), ...patch }, { text: valid });
+    await expect(f.run()).rejects.toThrow("REQUIREMENT_SCENE_UNVERIFIED");
+    expect(raw.fetchImpl).toHaveBeenCalledTimes(1);
+    expect(f.prompts).toHaveLength(1);
   });
 });
