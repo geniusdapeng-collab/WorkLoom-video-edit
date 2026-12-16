@@ -141,6 +141,18 @@ describe("G3 portrait narrative discovery", () => {
       expect(f.prompts[3]).toContain("【推荐心法】");
     });
 
+  it("propagates only the activated outfit through the four discovery agents", async () => {
+    const f = fixture();
+    Object.assign(f.metadata.characters[0]!, { activeWardrobeId: "w2",
+      wardrobe: [{ id: "w1", detail: "旧造型样例" }, { id: "w2", detail: "本次唯一造型样例" }] });
+    await f.run();
+    expect(f.prompts).toHaveLength(4);
+    for (const prompt of f.prompts) {
+      expect(prompt).toContain("本次唯一造型样例");
+      expect(prompt).not.toContain("旧造型样例");
+    }
+  });
+
   it("does not route concurrent risk assessments to another run's scene", async () => {
     const left = fixture("甲"), right = fixture("乙");
     await Promise.all([left.run(), right.run()]);

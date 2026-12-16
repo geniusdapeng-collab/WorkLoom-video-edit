@@ -267,6 +267,7 @@ export function appendBuiltinCharacterGuidance(intent: string, resolution: Built
     && resolution.characters[0]?.kind === "authorized-real";
   const boundary = singleRealActor
     ? "\n[单人授权范围] 创意、需求、分镜和声音设计只使用这位已授权角色。不得自行增加其他人物、画外应答、背景人声或依赖他人的动作。"
+      + "造型以 activeWardrobeId 对应的服装与 appearance 为准。不得按职业、头衔或背景另配服装。全程核对衣物材质、袖口、鞋裤与配饰的连续性。"
       + "人物简介中的亲友和经历仅用于理解性格，不是本片演员或情节。原文未给台词时，不凭空添加旁白或对白。环境音只采用非人声声源。"
       + "如客户明确要求超出授权范围的角色或声音，应报告冲突并暂停。"
     : "";

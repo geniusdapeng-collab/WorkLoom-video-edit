@@ -131,6 +131,12 @@ function portraitDiscoveryContext(scope: Scope, cast: RequirementCast, input: un
   const pin = brief.constraints.portraitReuseSha256;
   if (typeof pin !== "string" || !/^[a-f0-9]{64}$/u.test(pin)
     || pin !== process.env.HR_REAL_PORTRAIT_MANIFEST_SHA256?.trim()) return;
+  const wardrobe = Array.isArray(actor.wardrobe)
+    ? actor.wardrobe.filter(row).filter(item => typeof actor.activeWardrobeId === "string" && item.id === actor.activeWardrobeId)
+    : [];
+  if (actor.activeWardrobeId !== undefined && wardrobe.length !== 1) {
+    requirementAuthorityFailure("REQUIREMENT_CAST_CONFLICT", "本次叙事人物服装未唯一匹配当前档案");
+  }
   const upstream = requirementRecord(input, "本次叙事主题");
   const fields = ["type", "theme", "duration_sec", "tone", "description", "visual_style", "dialogue_requirement",
     "special_notes", "target_audience", "creative_style", "difficulty"];
@@ -140,7 +146,11 @@ function portraitDiscoveryContext(scope: Scope, cast: RequirementCast, input: un
     + "\n唯一出镜角色 " + JSON.stringify({ id: actor.id, name: actor.name, role: actor.role })
     + "。出镜照片仅供视觉参考，不代表声音授权。对白、画外音与旁白依原文、已审创意及实际说话人资格决定。"
     + "如有发声，明确说话人、声音来源和对应的场景，核对原句、时点和次数，不能自行增加说话人或冒认授权。"
-    + "授权缺口应交独立审核，不得编造已获许可。\n";
+    + "授权缺口应交独立审核，不得编造已获许可。"
+    + (wardrobe.length ? "\n本次唯一生效造型 " + JSON.stringify({ appearance: actor.appearance, wardrobe: wardrobe[0] })
+      + "。在每个场景的目的、道具、动作、风险和视听手法中逐项核对造型、朝向与可见范围。"
+      + "动作描述只引用当前造型中实际存在的物件，不能按职业另配服装。以动作契约为准，不能依靠后续建议更正矛盾。" : "")
+    + "\n";
 }
 
 function portraitScenePrompt(prompt: string, original: unknown): string {
