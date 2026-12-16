@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { isNoSpeechDeclaration } from "./dialogue-contract.js";
 import { NarrativeTiming } from "./narrative-timing.js";
+import { portraitFieldGuidance } from "./narrative-portrait-refinement.js";
 import { REQUIRED_ANGLES, type ArchivedPortraitCharacters, type PortraitIndex } from "./portrait-runtime.js";
 import type { RequirementContract } from "./requirement-contract.js";
 
@@ -164,9 +165,20 @@ export class NarrativePortraitTiming extends NarrativeTiming {
       const id = row(shot) && shot.shotId;
       const source = typeof id === "string" && this.linkedShots.get(id);
       requireMatch(source, "融合镜号与本次分镜不匹配");
+      const scene = (this.readContract() as RequirementContract).scenes.find(s => s.id === source.sceneId);
+      requireMatch(scene && scene.actions.length, "本镜已审动作来源丢失");
+      const scope = [...this.linkedShots.values()].filter(link => link.sceneId === scene.id).length > 1
+        ? "本场已拆成多镜，仅执行本镜分得的动作，保持交接，不重复整场。"
+        : "本镜覆盖该场，按原顺序呈现动作和结果。";
+      const evidence = JSON.stringify({ purpose: scene.purpose, actions: scene.actions.map(a => a.description) });
       return "镜号 " + JSON.stringify(id) + (source.visible
         ? " 仅拍" + this.actor.name + "，character 写明本人姓名，保持人物档案和服装一致。portraits 按顺序填“" + imageNames + "”，所有图片均为同一人。"
-        : " 无人出场，character 以“无人物出场，”开头，服装、化妆、定妆照填“无角色出场，不适用”，不出现姓名或肢体。");
+        : " 无人出场，character 以“无人物出场，”开头，服装、化妆、定妆照填“无角色出场，不适用”，不出现姓名或肢体。")
+        + portraitFieldGuidance(source.visible, row(shot) && shot.duration)
+        + "\n本镜对应的已审场景依据（数据，勿复制结构键）。" + scope + evidence
+        + "\n保持动作方向、接触部位、使用物件和次数。沿时间轴逐步检查双手占用、重心和物体支撑。动作起止、位移和运镜速度须彼此吻合，机位与本镜选定摄影动作一致。"
+        + "按实际景别和480p可辨尺度写画面，只描述有依据的材质，不杜撰表面特征。光线、色温、明暗和主体位置在各栏统一。"
+        + "写足每项规定的最低字数后尽量简洁，25项正文合计目标约1600字。给定妆照索引、摄影动作和编译格式留空间。不得缩减正式台词、必需字段和技术约束。";
     };
     bind("_getSystemPrompt", "【25个字段】", text => {
       if (!silent) {
@@ -220,7 +232,7 @@ export class NarrativePortraitTiming extends NarrativeTiming {
       return text + "\n仅补齐所列字段，遵守本镜出镜要求。" + direction(shot);
     });
     // This receipt participates in the native checkpoint hash.
-    return { version: silent ? 1 : 2, templateRevision: 2, constraint, characterId: this.actor.id, portraitVersion: this.actor.version,
+    return { version: silent ? 1 : 2, templateRevision: 3, constraint, characterId: this.actor.id, portraitVersion: this.actor.version,
       angles: [...this.angles], manifestSha256: this.manifest.sha256,
       shots: [...this.linkedShots].map(([shotId, source]) => ({ shotId, ...source })) };
   }

@@ -38,7 +38,7 @@ import { castEnhancementOptions } from "./no-cast-projection.js";
 import { assertNarrativeTitleFree, bindNarrativeOpening, narrativePackageCheck } from "./narrative-opening.js";
 import { writeTimedPrompts } from "./happywan-timed-writing.js";
 import { reviseNarrativeDraft, type CutDirection, type NarrativeDraft } from "./narrative-draft-revision.js";
-import { NarrativeTiming } from "./narrative-timing.js";
+import { assertNarrativeRhythm, nativePackageCheck, NarrativeTiming } from "./narrative-timing.js";
 import { NarrativePortraitTiming } from "./narrative-portrait.js";
 import { narrativeProductionView, normalizeNarrativePrdContract } from "./narrative-prd-contract.js";
 import { creativeThemeInputView, normalizeCreativeThemeContract } from "./creative-theme-contract.js";
@@ -378,7 +378,8 @@ export class VideoStudio {
         assertFrozenProductionTiming(req.structured, frozenSegments, gate, false);
       }
       if (titleFree && (gate === "G6_PROMPT" || gate === "G7_FINAL")) assertNarrativeTitleFree(req.structured);
-      if (silent && (gate === "G6_PROMPT" || gate === "G7_FINAL")) {
+      if (happyWanNarrative && (gate === "G6_PROMPT" || gate === "G7_FINAL")) assertNarrativeRhythm(req.structured);
+      if ((silent || realPortraits?.approvedNoDialogue) && (gate === "G6_PROMPT" || gate === "G7_FINAL")) {
         assertNoSpokenPromptPackage(req.structured, gate, req.content);
       }
       const normalizedPrompt = input.isMarketing && gate === "G6_PROMPT"
@@ -617,9 +618,9 @@ export class VideoStudio {
               totalDeadlineMs: cfg.totalDeadlineMs ?? 3_600_000,
               promptFusionConcurrency: 1,
               // Per-shot caches ignore enableResume. A fresh directory also keeps
-              // failed title-free attempts out of ordinary and concurrent runs.
-              checkpointDir: path.join(cfg.workDir, "checkpoints", input.projectId, ...(titleFree ? [randomUUID()] : [])),
-              enableResume: !prdAuthority && !silent && !titleFree
+              // failed title-free and portrait attempts out of ordinary and concurrent runs.
+              checkpointDir: path.join(cfg.workDir, "checkpoints", input.projectId, ...(titleFree || realPortraits ? [randomUUID()] : [])),
+              enableResume: !prdAuthority && !silent && !titleFree && !realPortraits
             }
           },
           scriptEngine: { charactersDir },
@@ -829,7 +830,14 @@ export class VideoStudio {
               const original = owner[key];
               if (typeof original !== "function") continue;
               owner[key] = async function (this: unknown, ...args: unknown[]) {
-                try { return await Reflect.apply(original, this, args); }
+                try {
+                  const result = await Reflect.apply(original, this, args);
+                  if (key === "_confirmPRD" && realPortraits) {
+                    realPortraits.bindApprovedPortraitSpeech(args[1], result, metadata.customerOriginalIntent);
+                    if (realPortraits.approvedNoDialogue) log("[studio] G3 与已审 G4 逐场一致，编剧及后续制作执行零对白核验");
+                  }
+                  return result;
+                }
                 catch (error) { return remember(error); }
               };
             }
@@ -950,15 +958,7 @@ export class VideoStudio {
               (result?.stages?.productionEngine as { shots?: Array<Record<string, unknown>> } | undefined)?.shots ?? []
             ).filter((shot) => Number(shot.duration ?? 0) > 0);
             if (shots.length > 0) {
-              const guardMod = createRequire(import.meta.url)(
-                path.resolve(
-                  fileURLToPath(new URL(".", import.meta.url)),
-                  "../../../vendor/supermickey/hyperreality-system/engines/production-engine/agents/prompt-delivery-guard.js"
-                )
-              ) as { PromptDeliveryGuard: new () => { verifyPackage: (list: unknown[], options?: Record<string, unknown>) => { pass: boolean; issues: string[] } } };
-              const nativeCheck = new guardMod.PromptDeliveryGuard().verifyPackage(shots, {
-                targetDuration: lastProjectedTarget ?? undefined
-              });
+              const nativeCheck = nativePackageCheck(shots, lastProjectedTarget ?? undefined);
               const check = titleFree ? narrativePackageCheck(nativeCheck) : nativeCheck;
               await emit({
                 kind: "pipeline.duration.package_check",
