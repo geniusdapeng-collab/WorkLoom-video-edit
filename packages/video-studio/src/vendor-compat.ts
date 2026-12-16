@@ -45,6 +45,7 @@ import { bindSilentScreenplayPrompt, bindSilentScreenplaySystemPrompt, hasExplic
 import { bindSilentNarrativeFusion } from "./silent-fusion.js";
 import { runSilentAudioPhase } from "./silent-audio-design.js";
 import type { SpeechDirection } from "./speech-direction.js";
+import { isNoSpeechDeclaration } from "./dialogue-contract.js";
 import { assertNoSpokenPromptPackage, FROZEN_NO_SPEECH_AUDIO_DISCIPLINE } from "./frozen-speech-policy.js";
 import type { FrozenSegmentContract } from "./requirement-contract.js";
 import { REQUIRED_ANGLES, type PortraitIndex, type PortraitIndexEntry } from "./portrait-runtime.js";
@@ -2375,6 +2376,12 @@ function scopedFusionAgent(agent: FusionAgent, remaining: () => number, deadline
   return scoped;
 }
 
+// Do not resume prior spoken checkpoints whose native audio repair could
+// mistake a no-dialogue declaration for an actual line.
+function speechFusionHash(speech: SpeechDirection): string {
+  return cinematicSkillHash({ version: 2, speech });
+}
+
 /** Only the writer may design lines. Fusion, missing-field completion and
  * refinement receive the actual lines, never a request to invent more. */
 function bindSpokenFusion(scoped: FusionAgent, direction: SpeechDirection, portrait: boolean) {
@@ -2393,6 +2400,20 @@ function bindSpokenFusion(scoped: FusionAgent, direction: SpeechDirection, portr
       return value;
     };
   };
+  if (!portrait) {
+    // Portrait timing already scopes this check. On ordinary films keep
+    // silent intervals intact without suppressing checks on adjacent speech.
+    const native = fusionRecord(scoped.consistencyChecker, "台词与音频检查器");
+    const check = native._checkDialogueAudio;
+    if (typeof check !== "function") throw new Error("SPEECH_TEMPLATE_CHANGED: 缺少原生方法 _checkDialogueAudio");
+    const checker = Object.create(native) as FusionRecord;
+    checker._checkDialogueAudio = (input: unknown, ...args: unknown[]) => {
+      const fields = fusionRecord(input, "台词与音频字段");
+      const view = isNoSpeechDeclaration(fields.dialogue) ? { ...fields, dialogue: "" } : fields;
+      return Reflect.apply(check, checker, [view, ...args]);
+    };
+    scoped.consistencyChecker = checker;
+  }
   const system = requireMethod(scoped, "_getSystemPrompt");
   const batch = requireMethod(scoped, "_buildBatchPrompt");
   const fill = requireMethod(scoped, "_buildFillPrompt");
@@ -2584,7 +2605,7 @@ export function installVendorPhase3FusionBridge(options: { log?: (line: string) 
         const speech = spokenDirection(policy);
         if (speech) {
           bindSpokenFusion(scoped, speech, Boolean(evidence.portraitFusion));
-          evidence.speechDirectionHash = cinematicSkillHash({ version: 1, speech });
+          evidence.speechDirectionHash = speechFusionHash(speech);
         }
         if (this.healthMonitor) {
           this.healthMonitor.setLongTaskMode("ProductionEngine", true, remaining());
@@ -2740,7 +2761,7 @@ export function installVendorPhase3FusionBridge(options: { log?: (line: string) 
         const shots = Array.isArray(result.shots) ? result.shots as FusionRecord[] : [];
         const blueprintHash = cinematicSkillHash(blueprint);
         const speech = spokenDirection(durationProjectionOptions({}));
-        const expectedSpeech = speech ? cinematicSkillHash({ version: 1, speech }) : undefined;
+        const expectedSpeech = speech ? speechFusionHash(speech) : undefined;
         const verifiedResume = result.resumed === true && shots.length > 0 && shots.every((shot) => {
           const stamp = shot._workloomFusion as FusionRecord | undefined;
           return stamp?.schemaVersion === PHASE3_FUSION_POLICY_VERSION && stamp.status === "passed"

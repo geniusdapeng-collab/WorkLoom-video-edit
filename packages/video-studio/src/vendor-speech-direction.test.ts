@@ -73,6 +73,7 @@ describe("current Studio speech directions on the native screenplay and fusion p
     restores.push(installVendorPhase3FusionBridge());
     const agent = new PromptFusionAgent({});
     const originalSemantic = agent._semanticPass;
+    const originalChecker = agent.consistencyChecker;
     const originalRule = agent._getSystemPrompt();
     const words = speechDirection.language === "zh" ? "接着走。" : line;
     const shot = { shotId: "S1", duration: 8, scene: story, dialogue: words,
@@ -82,6 +83,17 @@ describe("current Studio speech directions on the native screenplay and fusion p
     agent._callLLM = async () => ({ result: { picks: [] } });
     const captured: Record<string, string> = {};
     agent.process = async function(this: typeof agent) {
+      const audio = "雨水打在树叶上。";
+      const checked = (dialogue: unknown) => this.consistencyChecker.autoFix({
+        shotId: "S1", fields: Object.freeze({ dialogue, audio }),
+      }).fields;
+      for (const dialogue of ["无台词", "本镜无对白。", "无台词，仅保留现场风声"]) {
+        expect(checked(dialogue)).toMatchObject({ dialogue, audio });
+      }
+      for (const dialogue of [words, "无台词，随后喊了一声。", [{ speaker: "小林", text: "无台词" }]]) {
+        expect(checked(dialogue)).toMatchObject({ dialogue, audio: "人声对话清晰可辨，" + audio });
+      }
+      expect(this.consistencyChecker).not.toBe(originalChecker);
       captured.system = this._getSystemPrompt();
       captured.batch = this._buildBatchPrompt([shot], "16:9", [], {});
       captured.fill = this._buildFillPrompt(shot, ["dialogue", "audio"], {}, "16:9", []);
@@ -111,5 +123,7 @@ describe("current Studio speech directions on the native screenplay and fusion p
     expect(captured.system).toContain(speechDirection.narration ? "画外旁白" : "禁止旁白");
     expect(agent._getSystemPrompt()).toBe(originalRule);
     expect(agent._semanticPass).toBe(originalSemantic);
+    expect(agent.consistencyChecker).toBe(originalChecker);
+    expect(originalChecker._checkDialogueAudio({ dialogue: "无台词", audio: "雨水" })).toHaveLength(1);
   });
 });
