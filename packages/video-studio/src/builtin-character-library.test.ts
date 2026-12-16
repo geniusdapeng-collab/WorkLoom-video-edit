@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { loadCharacterEntry, loadCharacterLibrary, resolveShotCast, resolveShotCharacters, selectPortraitWardrobe } from "./character-archive.js";
+import { loadCharacterEntry, loadCharacterLibrary, REQUIRED_PORTRAIT_ANGLES, resolveShotCast, resolveShotCharacters, selectPortraitWardrobe } from "./character-archive.js";
 
 /**
  * 随仓内置角色库的门禁（T-2026-0928-0002）：
@@ -26,19 +26,35 @@ describe("随仓内置角色库", () => {
 
   it("李大鹏为默认1号，陈卓、林予安、李英子分别为2、3、4号", () => {
     expect(registry.defaultModel).toBe("li-dapeng");
-    expect(registry.models.map((model) => [model.ordinal, model.id]))
+    expect(registry.models.slice(0, 4).map((model) => [model.ordinal, model.id]))
       .toEqual([[1, "li-dapeng"], [2, "chen-zhuo"], [3, "lin-yu-an"], [4, "young-rider-01"]]);
+    expect(new Set(registry.models.map(model => model.id)).size).toBe(registry.models.length);
+    expect(new Set(registry.models.map(model => model.ordinal)).size).toBe(registry.models.length);
   });
 
   it("在册角色具有可装载档案，按各自约定核对完整角度", () => {
+    const root = resolve(REPO_ROOT, "bundles/ai-video");
+    const manifest = JSON.parse(readFileSync(resolve(root, "bundle.json"), "utf8")) as {
+      workloom: { provides: { library: string[] } }; integrity: { assets: Record<string, string> };
+    };
+    const indexed = (file: string) => {
+      const key = relative(root, file).split(sep).join("/");
+      expect(manifest.workloom.provides.library).toContain(key);
+      expect(manifest.integrity.assets[key]).toBe(createHash("sha256").update(readFileSync(file)).digest("hex"));
+    };
+    indexed(resolve(CHARACTERS_ROOT, "registry.json"));
     for (const model of registry.models) {
       const entry = loadCharacterEntry(resolve(REPO_ROOT, model.archive));
       expect(entry, model.id).not.toBeNull();
       expect(entry!.id).toBe(model.id);
       expect((entry as unknown as { ordinal: number }).ordinal).toBe(model.ordinal);
       expect(entry!.verification.status, `${model.id}: ${entry!.verification.issues.join("；")}`).toBe("passed");
-      const views = model.id === "li-dapeng" ? LI_DAPENG_VIEWS : STANDARD_VIEWS;
+      const views = model.id === "li-dapeng" ? LI_DAPENG_VIEWS
+        : ["chen-zhuo", "lin-yu-an", "young-rider-01"].includes(model.id) ? STANDARD_VIEWS : entry!.activeSet!.angles;
+      expect(views).toEqual(expect.arrayContaining([...REQUIRED_PORTRAIT_ANGLES]));
       expect(Object.keys(entry!.files).sort(), model.id).toEqual([...views].sort());
+      indexed(resolve(entry!.dir, "profile.json"));
+      for (const file of Object.values(entry!.files)) indexed(file);
     }
   });
 

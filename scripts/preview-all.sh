@@ -11,6 +11,8 @@
 set -u
 cd "$(dirname "$0")/.."
 
+node scripts/tools/edit-character-start.mjs --first-run || exit 1
+
 PC_PORT=3000; MB_PORT=3001; MC_PORT=3002; SERVER_PORT=8787
 # C 端服务前台挂载到本仓实际存在的主演示工作区（ai-pm 包不在本仓，ws-aipm-demo 会 500/401）
 export SERVICE_C_DEMO_AUTH=true SERVICE_C_WORKSPACE_ID=ws-yunqi TOOL_UNVERIFIED_RATE=0

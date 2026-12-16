@@ -3,6 +3,8 @@
  * dev 启动提示（E：默认启动行为调整）
  * pnpm dev 仅起 PC 端（保持开发习惯）；首次接触本仓的开发者/AI Agent 必须先跑 preview:all 看三端全貌。
  */
+import { characterStart } from "./tools/edit-character-start.mjs";
+await characterStart(["--first-run"]);
 const C = { mag: "\x1b[1;35m", cyn: "\x1b[1;36m", yel: "\x1b[1;33m", rst: "\x1b[0m" };
 console.log(`
 ${C.mag}╔══════════════════════════════════════════════════════════════════╗

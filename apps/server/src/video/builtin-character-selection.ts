@@ -1,4 +1,5 @@
 /** Video-domain casting: the verified industry registry supplies defaults, never a remembered name. */
+import { activeCharacterRoot } from "../../../../scripts/tools/edit-character-root.mjs";
 import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
@@ -164,7 +165,7 @@ export function resolveBuiltinCharacters(rawIntent: string, metadata?: Json, opt
   }
   const preliminary = positiveIntent(rawIntent);
   let catalogCache: Catalog | undefined;
-  const catalogFor = () => catalogCache ??= loadCatalog(options.bundleRoot ?? bundlesRoot());
+  const catalogFor = () => catalogCache ??= loadCatalog(options.bundleRoot ?? activeCharacterRoot(bundlesRoot()));
   const hasNamedActor = () => singles.length > 0 || rosters.length > 0
     || /(?:使用|采用|选用|选择|用|选)\s*(?:第\s*)?[0-9一二两三四五六七八九十]+\s*号/.test(preliminary)
     || catalogFor().models.some(model => mentionsBuiltin(model, preliminary));
@@ -295,7 +296,7 @@ export function applyBuiltinCharacters(metadata: Json | undefined, resolution: B
   return next;
 }
 
-/** Vendor reads both the text and metadata; both receive the same complete stable contract. */
+/** Keep archive paths in local metadata while carrying the same identities and digests into the prompt. */
 export function appendBuiltinCharacterGuidance(intent: string, resolution: BuiltinCharacterResolution): string {
   if (resolution.mode === "none") return `${intent}\n[出镜角色合同] 本片明确无人；不新增、猜测或替换任何出镜人物。`;
   const singleRealActor = resolution.mode === "builtin" && resolution.characters.length === 1
@@ -306,20 +307,16 @@ export function appendBuiltinCharacterGuidance(intent: string, resolution: Built
       + "人物简介中的亲友和经历仅用于理解性格，不是本片演员或情节。原文未给台词时，不凭空添加旁白或对白。环境音只采用非人声声源。"
       + "如客户明确要求超出授权范围的角色或声音，应报告冲突并暂停。"
     : "";
-  // The generated description serializes the same profile a second time. Keep
-  // the original fields and digests in the prompt, disk paths in metadata only.
-  const contract = singleRealActor ? {
-    selection: {
-      ...resolution.decision, registryPath: undefined,
-      characters: resolution.decision.characters.map(person => ({ ...person, profilePath: undefined })),
-    },
-    characters: resolution.characters.map(person => ({
-      ...person, description: undefined,
-      builtinCharacterSource: plain(person.builtinCharacterSource)
-        ? { ...person.builtinCharacterSource, profilePath: undefined } : undefined,
-    })),
-  } : { selection: resolution.decision, characters: resolution.characters };
-  return `${intent}\n[出镜角色合同 ${resolution.decision.schemaVersion}] ${JSON.stringify(contract)}`
+  // The generated description repeats the built-in profile. A custom actor may
+  // have only a description, so keep it even in a mixed cast.
+  const contract = {
+    selection: resolution.decision,
+    characters: resolution.characters.map((person, index) =>
+      resolution.decision.characters[index]?.source === "builtin" ? { ...person, description: undefined } : person),
+  };
+  const prompt = JSON.stringify(contract, (field, value) =>
+    field === "registryPath" || field === "profilePath" ? undefined : value);
+  return `${intent}\n[出镜角色合同 ${resolution.decision.schemaVersion}] ${prompt}`
     + "\n剧本、角色系统、镜头卡、对白说话人及定妆照任务必须保持上述唯一人物ID和姓名，不能改为示例人物或凭旧提示猜测人脸。"
     + "人物的identity/persona/biography/speakingStyle/behavioralRules用于角色语气、偏好和行为表达；虚构人物设定不得当成真人履历、品牌实测、产品性能证据或赛事成绩，营销事实只取本次通过审核的商品事实包。"
     + boundary;
