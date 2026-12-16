@@ -4,7 +4,8 @@ import { Agent, request as requestHttp } from "node:http";
 const PRODUCT = "workloom-ai-video-edit";
 const REPOSITORY = "workloom-ai/WorkLoom-video-edit";
 const START = "video.studio.start";
-const WRITE_PROCEDURES = new Set([START, "video.studio.repairPrompts"]);
+const CHECKPOINT_WRITES = new Set(["video.studio.continuePrompts", "video.studio.resume"]);
+const WRITE_PROCEDURES = new Set([START, "video.studio.repairPrompts", ...CHECKPOINT_WRITES]);
 const READ_PROCEDURES = new Set(["video.gen.catalog", "video.studio.status", "video.studio.archive", "video.production.serviceFilm", "video.production.shots", "video.studio.promptRepairPlan"]);
 const HTTP_TIMEOUT_MS = 30_000;
 const MAX_RESPONSE = 8 * 1024 * 1024;
@@ -104,6 +105,8 @@ export async function withVerifiedEditService(api, token, work, { env = process.
     };
     return await work((procedure, input) => {
       check(WRITE_PROCEDURES.has(procedure) || READ_PROCEDURES.has(procedure) || readProcedures.includes(procedure), "STUDIO_PROCEDURE_INVALID");
+      // Older resume handlers may discard the binding and restart an unrelated attempt.
+      if (CHECKPOINT_WRITES.has(procedure)) check(body.videoStudio?.preproductionCheckpoint === 1, "PREPRODUCTION_CHECKPOINT_UNSUPPORTED");
       return ensureMember().then(async value => {
         const result = await requestStudio(origin, agent, procedure, input, { token: value, socket });
         const serialized = JSON.stringify(result);

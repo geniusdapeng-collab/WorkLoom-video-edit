@@ -18,6 +18,38 @@ node --import tsx scripts/tools/codex-video-workflow.mjs --continue --service-po
 
 `--service-post` 仅允许与 `--continue` 同用。即使服务缺少原片凭据，也不会回退到生成模式。该路径只开放本机后期阶段，不向 Film 传供应商凭证、签发私钥或预算网关令牌。全片无配乐时停用 BGM，原声无配乐但后期需加音乐时保留配乐阶段。
 
+## 前期失败后如何使用原工作单
+
+先用上面的 `--status` 查询。核对 `projectId`、当前 `runId` 和 `currentAttempt`，再查同一任务的文字生成授权、已用金额、预占和结果不明的费用。普通 `--continue` 遇到失败前期只返回提示，不重新创作。前期已通过时它仍可能进入原有 Film 流程。只查进度应使用 `--status`。
+
+下列两个操作互斥，均要求原生工作单、当前工作区写权限和相应的制作授权。操作前先选定一种。禁止把两条命令串联或自动降级到重开。两个选项均不能与 `--service-post` 或封面参数混用。
+
+**沿用本轮镜头卡继续 G6**。仅当状态为 `preproduction_failed` 且最新前期记录为 `failed` 时使用。当前路径针对已绑定真人参考的叙事片。服务核验原始输入、项目与轮次、人物清单、已审档案、G6 原始拒绝决定及可恢复的同轮镜头卡。缺件、已有接续记录、审核依据变化或上次模型调用结果不明时停止。新审核仍须通过 G6 和 G7。
+
+```sh
+node --import tsx scripts/tools/codex-video-workflow.mjs --continue --resume-preproduction --receipt "$RECEIPT"
+```
+
+**明确从头重做前期**。仅在获准重新创作并核过剩余额度后使用。按原项目的已核验输入快照启动新运行，可能再次计费。已完成的前期还须回读同轮逐镜状态，每镜均为 `unsubmitted` 且授权、提交和入库计数为零。项目已有资格记录、在途提交、受理回执或渲染任务时保留原记录，继续核对原任务。
+
+```sh
+node --import tsx scripts/tools/codex-video-workflow.mjs --continue --restart-preproduction --receipt "$RECEIPT"
+```
+
+两个操作都保留原始 `studio-start.json`。客户端在发请求前独占创建 `<原工作单路径>.preproduction-<轮次>.json`，先记结果未知，再写入应答摘要。同一工作单的同一轮次共用这条防重记录。查询继续使用原工作单。不可删除标记、换工作单或重置预算来重试。G8、逐镜真实请求、原片签名、媒体生成授权和成片验收仍独立核验。前期受理时 `delivered=false`。
+
+| 返回状态或错误码 | 处理 |
+|---|---|
+| `preproduction_resumed` | 原运行、原轮次已受理接续。查原工作单直至看到实际审核和归档结果。 |
+| `preproduction_restarted` | 保存返回的新 `runId`，用 `sourceRunId` 和 `sourceAttempt` 核对来源。等待新轮次出现在原项目档案。 |
+| `preproduction_not_started` | 查看 `kind`。执行者忙、审批待办、来源已变或没有可执行动作时，查原项目和审批，勿自动重试。 |
+| `preproduction_dispatch_unknown`、`preproduction_dispatch_exists`、`receipt_persistence_failed` | 保留工作单及接续记录。核对服务台账、归档、审批和扣费。断线、拒绝、应答不匹配或本地落盘失败都不能授权再次请求。 |
+| `PREPRODUCTION_CHECKPOINT_UNSUPPORTED` | 服务未声明新版绑定能力或未启用延迟渲染。用原单查状态，核对服务版本和配置，勿直调旧版重开。 |
+| `PREPRODUCTION_CHECKPOINT_UNVERIFIED`、`PREPRODUCTION_FAILED_REQUIRED` | 核对连续轮次、运行编号、未决事项与前期状态。G2 失败见[真人创意说明](narrative-speech-policy.md#真人创意的输入与失败处理)。 |
+| `PREPRODUCTION_RENDER_ACTIVITY_UNVERIFIED`、`PREPRODUCTION_HAS_FILM` | 回读原片、提交及后期记录，已有操作或证据不足时停止重开。 |
+
+服务端路由、绑定参数及接续证据位置见[制片档案手册](PRODUCTION-ARCHIVE.md#33-恢复)。
+
 ## 如何看状态
 
 | 读数 | 含义和处理 |

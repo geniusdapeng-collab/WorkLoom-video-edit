@@ -18,6 +18,7 @@ beforeEach(() => {
   vi.resetAllMocks();
   vi.spyOn(console, "error").mockImplementation(() => undefined);
   vi.spyOn(ArchiveStore.prototype, "readJson").mockResolvedValue(null);
+  vi.spyOn(ArchiveStore.prototype, "readBytes").mockResolvedValue(null);
   db.connect.mockResolvedValue({ query: db.query, release: db.release });
   db.ownerQuery.mockResolvedValue({ rows: [stale()] });
   db.query.mockImplementation(async (sql: string) => {
@@ -126,6 +127,7 @@ describe("人工恢复共用运行锁", () => {
       if (rel.endsWith(`.${evidence}.json`)) return (evidence === "meta" ? { errorClass: "RECEIPT_UNVERIFIED" } : { success: true }) as T;
       return null;
     });
+    if (evidence === "output") vi.mocked(ArchiveStore.prototype.readBytes).mockResolvedValue(Buffer.from("{"));
     const startRun = vi.fn();
     const result = await resumeProject(scope, { projectId: "VID-1", startRun, actor: { id: "MEM-1", type: "human" } });
     expect(result).toMatchObject({ kind: "noaction", stage: "preproduction" });

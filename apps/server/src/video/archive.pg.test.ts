@@ -162,7 +162,7 @@ describe.runIf(RUN_DB)("制片档案活库契约", () => {
     });
     const started: unknown[] = [];
     const result = await resumeProject(scope, {
-      projectId,
+      projectId, restartPreproduction: true, expectedAttempt: 1, expectedRunId: originRunId,
       startRun: (runInput) => {
         started.push(runInput);
         return { kind: "started", runId: "RUN-RESUMED" };
@@ -208,6 +208,7 @@ describe.runIf(RUN_DB)("制片档案活库契约", () => {
       try {
         const result = await resumeProject(scope, {
           projectId: resumeProjectId, actor: { id: "MEM-T", type: "human" },
+          restartPreproduction: true, expectedAttempt: 1, expectedRunId: runId,
           startRun: async (request, source) => {
             const competing = await acquireProjectLease(scope, resumeProjectId);
             if (!competing) throw new Error("synthetic competing lease missing");
@@ -254,6 +255,77 @@ describe.runIf(RUN_DB)("制片档案活库契约", () => {
       await lease?.release();
     }
   });
+
+  it.each(["reserved", "submitting", "accepted", "unknown", "render", "qualification"] as const)(
+    "显式重启在工作租约内再次检查后续生产记录 %s", async state => {
+      const { prepareProjectStart, verifyPreproductionResumeSource } = await import("./archive-resume.js");
+      const id = projectId + "-restart-" + state;
+      const runId = "RUN-" + id;
+      const stageId = "SR-" + id;
+      const archive = new ArchiveStore(workDir, workspaceId, id);
+      const ref = "stages/preproduction/attempt-1.output.json";
+      const { sha256: hash } = await archive.writeJsonAtomic(ref, { success: true });
+      await owner.query(
+        "INSERT INTO video_projects (id,workspace_id,title,kind,created_by) VALUES ($1,$2,'重启保护','narrative','MEM-T')",
+        [id, workspaceId],
+      );
+      await owner.query(
+        `INSERT INTO production_stage_runs (id,workspace_id,project_id,stage_id,attempt,status,output_sha256,run_id,output_ref)
+         VALUES ($1,$2,$3,'preproduction',1,'done',$4,$5,$6)`, [stageId, workspaceId, id, hash, runId, ref],
+      );
+      const denied = await prepareProjectStart(scope, id, {});
+      expect(denied).toMatchObject({ kind: "blocked", message: expect.stringContaining("PREPRODUCTION_CHECKPOINT_REQUIRED") });
+      const ready = await prepareProjectStart(scope, id, { restartPreproduction: true, expectedAttempt: 1, expectedRunId: runId });
+      if (ready.kind !== "ready") throw new Error("expected clean fixture before hand-off");
+      const lease = await acquireProjectLease(scope, id);
+      if (!lease) throw new Error("missing fixture project lease");
+      try {
+        expect(await verifyPreproductionResumeSource(scope, lease, ready.source)).toBe(true);
+        const rollback = new Error("rollback fixture-only production records");
+        await expect(lease.withScopedTransaction(async client => {
+          const script = "script-" + id;
+          await client.query(
+            `INSERT INTO render_scripts (id,workspace_id,project_id,shot_id,script_key,md,created_by)
+             VALUES ($1,$2,$3,'S1',$1,'fixture','MEM-T')`, [script, workspaceId, id],
+          );
+          if (state === "render") {
+            await client.query(
+              "INSERT INTO render_jobs (id,workspace_id,project_id,script_id,script_version) VALUES ($1,$2,$3,$4,1)",
+              ["job-" + id, workspaceId, id, script],
+            );
+          } else if (state === "qualification") {
+            await client.query(
+              `INSERT INTO production_qualifications (id,tenant_id,workspace_id,project_id,shot_id,source_stage_run_id,
+                 source_attempt,source_output_sha256,prompts_sha256,model_id,provider,provider_model,request_hash,
+                 payload_hash,compiled_request,params,mode,status,producer_verdict,issuer,key_id,issued_at,expires_at,created_by)
+               VALUES ($1,$2,$3,$4,'S1',$5,1,$6,$6,'test','test','test',$6,$6,'{}','{}','manual','unverified','{}',
+                       'workloom.production-authority','test',now(),now()+interval '1 hour','MEM-T')`,
+              ["qualification-" + id, tenantId, workspaceId, id, stageId, hash],
+            );
+          } else {
+            const submission = "submission-" + id;
+            await client.query(
+              `INSERT INTO generation_submissions (id,tenant_id,workspace_id,project_id,script_id,script_version,
+                 idempotency_key,request_hash,job_id) VALUES ($1,$2,$3,$4,$5,1,$1,$6,$1)`,
+              [submission, tenantId, workspaceId, id, script, hash],
+            );
+            if (state !== "reserved") await client.query(
+              "UPDATE generation_submissions SET state='submitting',owner_token='fixture' WHERE id=$1", [submission],
+            );
+            if (state === "accepted" || state === "unknown") await client.query(
+              "UPDATE generation_submissions SET state=$2,provider='test',task_id='fixture',receipt='{}' WHERE id=$1",
+              [submission, state],
+            );
+          }
+          // Use the current transaction to see the fixture rows. Roll them back even for append-only records.
+          expect(await verifyPreproductionResumeSource(scope, {
+            ...lease, withScopedTransaction: fn => fn(client),
+          }, ready.source)).toBe(false);
+          throw rollback;
+        })).rejects.toBe(rollback);
+      } finally { await lease.release(); }
+    },
+  );
 
   it("resume：渲染段断点 → noaction（轮询驱动，无需重拉）", async () => {
     await owner.query(`DELETE FROM production_stage_runs WHERE workspace_id=$1 AND project_id=$2`, [workspaceId, projectId]);
@@ -316,6 +388,12 @@ describe.runIf(RUN_DB)("制片档案活库契约", () => {
       actor: { id: "MEM-T", type: "human" },
     });
     expect(result.kind).toBe("awaiting_approval");
+    const forced = await resumeProject(scope, {
+      projectId, fromStage: "preproduction", restartPreproduction: true, expectedRunId: "RUN-prior", expectedAttempt: 1,
+      actor: { id: "MEM-T", type: "human" },
+      startRun: () => { throw new Error("pending approval must prevent launch"); },
+    });
+    expect(forced).toMatchObject({ kind: "awaiting_approval", approvalId: "apr-" + eventId });
     expect(started).toHaveLength(0);
     const approvals = await owner.query<{ n: string }>(
       `SELECT count(*)::text AS n FROM approvals WHERE workspace_id=$1 AND status='pending'`,

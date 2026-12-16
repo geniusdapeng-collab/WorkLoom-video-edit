@@ -76,7 +76,8 @@ app.get("/health/product", async (c) => {
     if (typeof manifest?.productId === "string" && manifest.productId.trim()
       && typeof manifest.repository === "string" && manifest.repository.trim()) {
       const studioRoot = await realpath(archiveWorkDir()).catch(() => null);
-      const videoStudio = { serviceFilm: 1, renderSigning: renderSigningReadiness(), deferRender: (process.env.HR_DEFER_RENDER ?? "1") !== "0",
+      const videoStudio = { serviceFilm: 1, preproductionCheckpoint: 1,
+        renderSigning: renderSigningReadiness(), deferRender: (process.env.HR_DEFER_RENDER ?? "1") !== "0",
         workDirSha256: studioRoot === null ? null : createHash("sha256").update(studioRoot).digest("hex") };
       let videoPolicy;
       try { videoPolicy = effectiveVideoPolicy(process.env); }

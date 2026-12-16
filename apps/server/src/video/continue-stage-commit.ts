@@ -1,0 +1,236 @@
+/**
+ * Commit a trusted worker's continuation of the same failed preproduction
+ * attempt. The worker owns the project lease until this call returns. Prior
+ * failure bytes and decisions must survive even when the transaction aborts.
+ * No generation, dispatch, credential access or approval is performed here.
+ */
+import { createHash, randomUUID } from "node:crypto";
+import { constants } from "node:fs";
+import { open, realpath, rename, rm } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { gatewayAppendOnClient } from "@workloom/base/workdata";
+import { ArchiveStore } from "@hyperreality/video-studio";
+import { memberAccessGrants } from "../service/access-authority.js";
+import { archiveWorkDir, projectRunLockKey, type ProjectLease } from "./archive-host.js";
+
+export interface ContinuedStageCommit {
+  scope: { tenantId: string; workspaceId: string };
+  projectId: string;
+  runId: string;
+  attempt: number;
+  stageRunId: string;
+  expectedOutputSha256: string;
+  operatorId: string;
+  lease: ProjectLease;
+  output: unknown;
+}
+
+const sha = (data: Buffer) => createHash("sha256").update(data).digest("hex");
+const json = (value: unknown) => Buffer.from(JSON.stringify(value, null, 2));
+function check(ok: unknown, code: string): asserts ok {
+  if (!ok) throw new Error("STAGE_CONTINUATION_" + code);
+}
+
+async function read(file: string): Promise<Buffer> {
+  check(await realpath(file) === file, "UNSAFE_PATH");
+  const f = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const info = await f.stat();
+    check(info.isFile() && info.nlink === 1 && info.size > 0 && info.size <= 8_000_000, "UNSAFE_FILE");
+    return await f.readFile();
+  } finally { await f.close(); }
+}
+
+async function durableWrite(file: string, bytes: Buffer, backup = false) {
+  const target = backup ? file : file + "." + randomUUID() + ".tmp";
+  const handle = await open(target, "wx", backup ? 0o400 : 0o600);
+  try {
+    try { await handle.writeFile(bytes); await handle.sync(); }
+    finally { await handle.close(); }
+    if (!backup) await rename(target, file);
+    const directory = await open(dirname(file), "r");
+    try { await directory.sync(); } finally { await directory.close(); }
+  } finally { if (!backup) await rm(target, { force: true }); }
+}
+
+async function preserve(file: string, bytes: Buffer) {
+  try { await durableWrite(file, bytes, true); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+  }
+  check((await read(file)).equals(bytes), "BACKUP_CONFLICT");
+}
+
+/** Only this lease's own backend can complete the attempt. Check the lock
+ * rather than acquiring a new one after a lease was released. */
+type StageIdentity = Pick<ContinuedStageCommit, "scope" | "projectId" | "runId" | "attempt" | "operatorId" | "lease">;
+
+async function guardLease(client: import("pg").PoolClient, input: StageIdentity) {
+  const { scope, projectId } = input;
+  const lease = await client.query(`
+    SELECT 1 FROM pg_locks WHERE pid=pg_backend_pid() AND locktype='advisory'
+      AND granted AND mode='ExclusiveLock' AND objsubid=1
+      AND ((classid::bigint << 32) | objid::bigint)=hashtext($1)::bigint
+      AND current_setting('app.workspace_id',true)=$2 AND current_setting('app.tenant_id',true)=$3`,
+    [projectRunLockKey(scope, projectId), scope.workspaceId, scope.tenantId]);
+  check(lease.rowCount === 1, "LEASE_REQUIRED");
+  const key = [scope.tenantId, scope.workspaceId, projectId];
+  await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [
+    JSON.stringify(["archive-stage", ...key, "preproduction"]),
+  ]);
+  await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", [
+    JSON.stringify(["archive-manifest", ...key]),
+  ]);
+}
+
+async function guardOperator(client: import("pg").PoolClient, input: StageIdentity) {
+  const { scope, operatorId } = input;
+  const permissions = await client.query<Parameters<typeof memberAccessGrants>[0]>(`
+    SELECT m.role, m.permissions, t.plan FROM members m
+      JOIN workspaces w ON w.id=m.workspace_id JOIN tenants t ON t.id=w.tenant_id
+     WHERE t.id=$1 AND w.id=$2 AND m.member_no=$3 AND m.status='active' AND t.status='active'
+       AND m.role='owner' FOR SHARE OF m`, [scope.tenantId, scope.workspaceId, operatorId]);
+  const current = permissions.rows[0];
+  check(permissions.rowCount === 1 && current?.role === "owner"
+    && memberAccessGrants({ ...current, guest: operatorId === "GUEST" }).actionPermissions.includes("workspace.write"),
+    "FORBIDDEN");
+}
+
+const candidate = `
+  r.workspace_id=$2 AND r.project_id=$3 AND r.attempt=$5 AND r.run_id=$6
+  AND r.stage_id='preproduction' AND r.pipeline_run_id IS NULL AND r.status='failed'
+  AND r.finished_at IS NOT NULL
+  AND r.error_class IS DISTINCT FROM 'RECEIPT_UNVERIFIED'
+  AND EXISTS (SELECT 1 FROM workspaces w WHERE w.id=$2 AND w.tenant_id=$1)
+  AND NOT EXISTS (SELECT 1 FROM production_stage_runs s WHERE s.workspace_id=$2 AND s.project_id=$3
+    AND (s.status='running' OR s.error_class='RECEIPT_UNVERIFIED'
+      OR (s.status='interrupted' AND s.output_ref IS NOT NULL)
+      OR (s.stage_id='preproduction' AND s.attempt>=$5 AND s.id<>r.id)))
+  AND NOT EXISTS (SELECT 1 FROM production_qualifications q WHERE q.workspace_id=$2 AND q.project_id=$3)
+  AND NOT EXISTS (SELECT 1 FROM generation_submissions s WHERE s.workspace_id=$2 AND s.project_id=$3)
+  AND NOT EXISTS (SELECT 1 FROM render_jobs j WHERE j.workspace_id=$2 AND j.project_id=$3)
+  AND NOT EXISTS (SELECT 1 FROM approvals a JOIN biz_events e ON e.event_id=a.event_id
+    AND e.workspace_id=a.workspace_id AND e.tenant_id=a.tenant_id
+    WHERE a.workspace_id=$2 AND a.tenant_id=$1 AND a.status='pending'
+      AND (e.payload->'object'->>'id'=$3 OR starts_with(e.payload->'object'->>'id',$3 || ':')
+        OR e.payload->'decision'->'after'->>'projectId'=$3))`;
+
+const unchanged = candidate + " AND r.id=$4 AND r.output_ref=$7 AND r.output_sha256=$8";
+
+/** Use the same locks, operator permissions and exclusions at launch and final CAS. */
+export async function readContinuationCandidate(input: StageIdentity) {
+  const { lease, projectId, runId, attempt, scope } = input;
+  check(lease.projectId === projectId, "LEASE_REQUIRED");
+  return lease.withScopedTransaction(async client => {
+    await guardLease(client, input);
+    await guardOperator(client, input);
+    const result = await client.query<{
+      id: string; input_ref: string; output_ref: string; output_sha256: string;
+      error_class: string | null; error_msg: string | null; created_at: Date | string;
+    }>(`SELECT r.id,r.input_ref,r.output_ref,r.output_sha256,r.error_class,r.error_msg,p.created_at
+        FROM production_stage_runs r JOIN video_projects p ON p.workspace_id=r.workspace_id AND p.id=r.project_id
+       WHERE p.kind='narrative' AND p.status='preproduction' AND r.input_ref=$4 AND ${candidate}
+       FOR SHARE OF p,r`, [scope.tenantId, scope.workspaceId, projectId,
+        `stages/preproduction/attempt-${attempt}.input.json`, attempt, runId]);
+    check(result.rowCount === 1 && result.rows[0], "STALE_OR_BUSY");
+    return result.rows[0];
+  });
+}
+
+async function validateOutput(store: ArchiveStore, input: ContinuedStageCommit, bytes: Buffer, kind: string) {
+  const result = JSON.parse(bytes.toString("utf8"));
+  const evidence = result?.productionEvidence;
+  check(bytes.length <= 8_000_000 && result?.success === true && result.degraded !== true
+    && evidence?.issuer === "workloom.studio-worker" && evidence.schemaVersion === "workloom.preproduction-authority/v1"
+    && evidence.tenantId === input.scope.tenantId && evidence.workspaceId === input.scope.workspaceId
+    && evidence.projectId === input.projectId && evidence.runId === input.runId && evidence.attempt === input.attempt
+    && evidence.pipelineKind === kind && Array.isArray(evidence.gates), "OUTPUT_UNVERIFIED");
+  for (const gate of ["G6_PROMPT", "G7_FINAL"]) {
+    const matches = evidence.gates.filter((row: { gate: string }) => row.gate === gate);
+    check(matches.length === 1 && matches[0].approved === true && matches[0].status === "passed"
+      && matches[0].degraded !== true && Array.isArray(matches[0].evidence) && matches[0].evidence.length > 0,
+      "GATE_UNVERIFIED");
+  }
+  for (const [file, ref, hash] of [["prompts", result.promptsRef, result.promptsSha256],
+    ["shotlist", result.cliShotlistRef, result.cliShotlistSha256]]) {
+    check(ref === `stages/preproduction/attempt-${input.attempt}.${file}.json`
+      && sha(await read(join(store.root, ref))) === hash, "ARTIFACT_MISMATCH");
+  }
+}
+
+export async function commitContinuedStage(input: ContinuedStageCommit) {
+  const { scope, projectId, runId, attempt, stageRunId, operatorId, expectedOutputSha256, lease } = input;
+  check(lease?.projectId === projectId && Number.isSafeInteger(attempt) && attempt > 0
+    && /^[a-f0-9]{64}$/u.test(expectedOutputSha256)
+    && [scope.tenantId, scope.workspaceId, projectId, runId, stageRunId, operatorId].every(value =>
+      typeof value === "string" && /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,199}$/u.test(value)), "INVALID_INPUT");
+  const store = new ArchiveStore(await realpath(archiveWorkDir()), scope.workspaceId, projectId);
+  const stem = `stages/preproduction/attempt-${attempt}`;
+  const outputRef = stem + ".output.json", outputFile = join(store.root, outputRef);
+  const backupRef = stem + ".failed-" + expectedOutputSha256 + ".output.json";
+  const next = json(input.output), outputSha256 = sha(next);
+  const params = [scope.tenantId, scope.workspaceId, projectId, stageRunId, attempt, runId, outputRef, expectedOutputSha256];
+  const identity = { projectId, stageRunId, runId, attempt, stageId: "preproduction", operatorId };
+  const receipt = { outputRef, outputSha256, backupRef };
+  const event = await lease.withScopedTransaction(async client => {
+    await guardLease(client, input);
+    await guardOperator(client, input);
+    const project = await client.query(`SELECT p.kind, p.created_at FROM video_projects p JOIN workspaces w ON w.id=p.workspace_id
+      WHERE w.tenant_id=$1 AND p.workspace_id=$2 AND p.id=$3 AND p.status='preproduction' FOR UPDATE OF p`, params.slice(0,3));
+    check(project.rowCount === 1, "PROJECT_MISMATCH");
+    const prior = await client.query(`SELECT r.error_class,r.error_msg,r.finished_at,r.duration_ms,r.cost
+      FROM production_stage_runs r WHERE ${unchanged} FOR UPDATE OF r`, params);
+    check(prior.rowCount === 1, "STALE_OR_BUSY");
+    const failed = await read(outputFile);
+    check(sha(failed) === expectedOutputSha256 && JSON.parse(failed.toString("utf8"))?.success === false, "FAILURE_MISMATCH");
+    const manifest = await store.readManifest();
+    check(manifest && manifest.ledger.preproduction?.attempt === attempt && manifest.ledger.preproduction.status === "failed"
+      && manifest.pipelineKind === project.rows[0].kind
+      && (!manifest.projectIdentity?.createdAt || manifest.projectIdentity.createdAt === new Date(project.rows[0].created_at).toISOString()),
+      "ARCHIVE_MISMATCH");
+    await validateOutput(store, input, next, project.rows[0].kind);
+    await preserve(join(store.root, backupRef), failed);
+    const evidenceRef = stem + ".failed-" + expectedOutputSha256 + ".receipt.json";
+    const evidence = json({ ...identity, outputRef, backupRef, expectedOutputSha256, row: prior.rows[0] });
+    await preserve(join(store.root, evidenceRef), evidence);
+    const actor = { type: "system" as const, id: "video-studio" };
+    const append = (action: string, after: Record<string, unknown>) => gatewayAppendOnClient(client, { ...scope, actor }, {
+      who: actor, context: { tenant_id: scope.tenantId, workspace_id: scope.workspaceId, channel: "inapp", time: new Date().toISOString() },
+      object: { type: "video_project", id: projectId },
+      decision: { action, after: { ...identity, ...after }, basis: ["同一运行接续，保留旧失败回执和已核验的本次档案"] },
+      rule_impact: [],
+    });
+    const previous = await append("video.preproduction.failure_preserved", { outputRef, backupRef, expectedOutputSha256,
+      evidenceRef, evidenceSha256: sha(evidence) });
+    try {
+      check((await read(outputFile)).equals(failed), "SOURCE_CHANGED");
+      await durableWrite(outputFile, next);
+      check((await read(outputFile)).equals(next), "OUTPUT_CHANGED");
+      const row = await client.query(`UPDATE production_stage_runs r SET status='done', output_sha256=$9,
+          error_class=NULL,error_msg=NULL,finished_at=clock_timestamp()
+        WHERE ${unchanged} RETURNING finished_at`, [...params, outputSha256]);
+      check(row.rowCount === 1, "CAS_FAILED");
+      const finishedAt = new Date(row.rows[0].finished_at).toISOString();
+      const after = { ...receipt, previousEventId: previous.eventId, expectedOutputSha256, finishedAt };
+      const completed = await append("video.preproduction.continuation_completed", after);
+      return { ...identity, ...after, eventId: completed.eventId };
+    } catch (error) {
+      try {
+        const current = await read(outputFile);
+        if (current.equals(next)) await durableWrite(outputFile, failed);
+        else check(current.equals(failed), "ROLLBACK_CONFLICT");
+      } catch (restore) { throw new AggregateError([error, restore], "STAGE_CONTINUATION_ROLLBACK_FAILED"); }
+      throw error;
+    }
+  });
+  // Never roll back committed output on failure to write an archive projection.
+  const archive = new ArchiveStore(archiveWorkDir(), scope.workspaceId, projectId, "narrative", undefined,
+    async fn => lease.withScopedTransaction(async client => { await guardLease(client, input); return fn(); }));
+  try {
+    await archive.updateLedger("preproduction", { status: "done", attempt, finishedAt: event.finishedAt });
+    await archive.appendJsonl("events.jsonl", { kind: "stage.done", continued: true, ...event });
+  } catch (error) {
+    throw new Error("STAGE_CONTINUATION_COMMITTED_ARCHIVE_UNVERIFIED", { cause: error });
+  }
+  return receipt;
+}

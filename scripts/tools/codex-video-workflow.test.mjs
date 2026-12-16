@@ -400,6 +400,149 @@ test("the existing CLI continues only from the original receipt and preserves pe
   assert.equal(existsSync(join(f.root, "film-continuation.json")), false);
 });
 
+async function checkpointFixture(t, handlers = {}) {
+  const f = await fixture(t, {
+    product: () => ({ ...editProduct, videoStudio: { serviceFilm: 1, preproductionCheckpoint: 1, deferRender: true } }),
+    start: () => normalStart, status: () => state("failed"), archive: () => archive([stage({ status: "failed" })]),
+    ...handlers,
+  });
+  assert.equal((await cli(f.start)).body.state, "studio_started");
+  const original = readFileSync(f.receipt);
+  const continueArgs = ["--continue", "--receipt", f.receipt];
+  return { ...f, continueArgs, original, resume: [...continueArgs, "--resume-preproduction"],
+    restart: [...continueArgs, "--restart-preproduction"], sidecar: f.receipt + ".preproduction-1.json",
+    mutations: () => f.requests.filter(req => req.method === "POST").slice(1) };
+}
+
+const sameAttemptAck = { kind: "resumed", stage: "preproduction", runId: "RUN-001", attempt: 1 };
+const restartAck = { kind: "resumed", stage: "preproduction", mode: "restart", runId: "RUN-002",
+  sourceRunId: "RUN-001", sourceAttempt: 1 };
+
+test("checkpoint flags require --continue and cannot mix authorization scopes or take caller bindings", async t => {
+  const f = await fixture(t);
+  const flag = "--resume-preproduction", resume = ["--continue", "--receipt", f.receipt, flag];
+  for (const args of [[...f.start, flag], [...f.status, "--restart-preproduction"], ["--continue", flag],
+    [...resume, flag], [...resume, "--restart-preproduction"], [...resume, "--service-post"],
+    [...resume, "--cover-plan", join(f.root, "plan.json")], [...resume, "--expected-attempt", "2"]]) {
+    assert.equal((await cli(args)).body.code, "ARGUMENTS_INVALID");
+  }
+  assert.deepEqual(f.productRequests, []);
+});
+
+test("checkpoint ordinary continue is read-only, concurrent explicit G6 requests persist a single same-attempt POST", async t => {
+  let f;
+  f = await checkpointFixture(t, { continuePrompts: () => {
+    assert.equal(JSON.parse(readFileSync(f.sidecar)).state, "preproduction_dispatch_unknown");
+    return { ...sameAttemptAck, message: "not a public receipt" };
+  } });
+  for (const args of [f.status, f.continueArgs]) {
+    const { body } = await cli(args);
+    assert.equal(body.state, "preproduction_failed");
+    assert.match(body.next.join(" "), /--resume-preproduction/u);
+    assert.match(body.next.join(" "), /--restart-preproduction/u);
+  }
+  assert.equal(existsSync(f.sidecar), false);
+  assert.deepEqual(f.mutations(), []);
+  const results = await Promise.all([cli(f.resume), cli(f.resume)]);
+  assert.deepEqual(results.map(x => x.code).sort(), [0, 1]);
+  const accepted = results.find(x => x.code === 0).body;
+  assert.equal(accepted.state, "preproduction_resumed"); assert.equal(accepted.delivered, false);
+  assert.equal(accepted.runId, "RUN-001"); assert.equal(accepted.attempt, 1);
+  assert.deepEqual(JSON.parse(readFileSync(f.sidecar)), accepted);
+  assert.equal(statSync(f.sidecar).mode & 0o777, 0o600);
+  assert.equal(JSON.stringify(accepted).includes("not a public receipt"), false);
+  assert.equal((await cli(f.restart)).body.state, "preproduction_dispatch_exists");
+  assert.doesNotMatch((await cli(f.continueArgs)).body.next.join(" "), /--(?:resume|restart)-preproduction/u);
+  assert.deepEqual(f.mutations(), [{ path: "/trpc/video.studio.continuePrompts", method: "POST", auth: true,
+    input: { projectId: "VID-001", expectedRunId: "RUN-001", expectedAttempt: 1 } }]);
+  assert.deepEqual(readFileSync(f.receipt), f.original);
+});
+
+test("checkpoint explicit restart uses the linked current attempt and preserves the first work order", async t => {
+  const f = await checkpointFixture(t, {
+    status: req => state("failed", JSON.parse(new URL(req.url, "http://127.0.0.1").searchParams.get("input"))),
+    archive: () => archive([stage({ runId: "RUN-002", attempt: 2, status: "failed" }), stage({ status: "failed" })]),
+    resume: () => ({ ...restartAck, sourceRunId: "RUN-002", sourceAttempt: 2, runId: "RUN-003" }),
+  });
+  const { body } = await cli(f.restart);
+  assert.equal(body.state, "preproduction_restarted"); assert.equal(body.runId, "RUN-003");
+  assert.equal(body.sourceAttempt, 2); assert.equal(body.sourceRunId, "RUN-002"); assert.equal(body.delivered, false);
+  assert.deepEqual(f.mutations(), [{ path: "/trpc/video.studio.resume", method: "POST", auth: true,
+    input: { projectId: "VID-001", expectedRunId: "RUN-002", expectedAttempt: 2, restartPreproduction: true } }]);
+  assert.deepEqual(readFileSync(f.receipt), f.original);
+  assert.deepEqual(JSON.parse(readFileSync(f.receipt + ".preproduction-2.json")), body);
+});
+
+test("checkpoint uncertain, rejected, busy or mismatched results persist and neither action can replay", async t => {
+  for (const [mode, handle, expected] of [
+    ["resume", req => { req.socket.destroy(); }, "preproduction_dispatch_unknown"],
+    ["restart", (_req, res) => res.writeHead(403).end(), "preproduction_dispatch_unknown"],
+    ["resume", () => ({ ...sameAttemptAck, attempt: 2 }), "preproduction_dispatch_unknown"],
+    ["resume", () => ({ ...sameAttemptAck, runId: token }), "preproduction_dispatch_unknown"],
+    ["restart", () => ({ ...restartAck, sourceAttempt: 2 }), "preproduction_dispatch_unknown"],
+    ["restart", () => ({ kind: "busy", message: "internal-only" }), "preproduction_not_started"],
+    ["resume", () => ({ kind: "noaction" }), "preproduction_not_started"],
+  ]) {
+    const f = await checkpointFixture(t, { continuePrompts: handle, resume: handle });
+    const result = await cli(f[mode]);
+    assert.equal(result.code, 1); assert.equal(result.body.state, expected); assert.equal(result.body.delivered, false);
+    assert.deepEqual(JSON.parse(readFileSync(f.sidecar)), result.body);
+    assert.doesNotMatch(JSON.stringify(result.body), /internal-only/u);
+    assert.equal((await cli(f[mode])).body.state, "preproduction_dispatch_exists");
+    assert.equal(f.mutations().length, 1);
+    assert.deepEqual(readFileSync(f.receipt), f.original);
+  }
+});
+
+test("checkpoint older services, pending approvals, stale attempts, unverified results and unsafe sidecars cannot dispatch", async t => {
+  const old = await checkpointFixture(t, { product: () => ({ ...editProduct, videoStudio: { serviceFilm: 1, deferRender: true } }) });
+  for (const args of [old.resume, old.restart]) assert.equal((await cli(args)).body.code, "PREPRODUCTION_CHECKPOINT_UNSUPPORTED");
+  assert.deepEqual(old.mutations(), []); assert.equal(existsSync(old.sidecar), false);
+  let actual, current;
+  const f = await checkpointFixture(t, { status: () => actual, archive: () => current });
+  const failed = stage({ status: "failed" }), rows = archive([failed]);
+  for (const pair of [[state("running"), rows], [state("failed", { pendingApprovalId: "A" }), rows],
+    [state("failed"), { ...rows, pendingApprovalId: "A" }], [state("failed"), archive([failed, failed])],
+    [state("failed"), archive([])], [state("failed"), archive([stage()])], [state("failed"), archive([stage({ status: "running" })])],
+    [state("failed", { resultSummary: { attempt: 2 } }), rows], [state("failed"), archive([{ ...failed, attempt: 2147483648 }])],
+    [state("failed"), archive([{ ...failed, errorClass: "RECEIPT_UNVERIFIED" }])],
+    [state("failed"), archive([failed, stage({ stageId: "render", status: "running" })])]]) {
+    [actual, current] = pair;
+    for (const args of [f.resume, f.restart]) assert.equal((await cli(args)).body.delivered, false);
+  }
+  assert.equal(existsSync(f.sidecar), false);
+  actual = state("failed"); current = rows;
+  symlinkSync(f.receipt, f.sidecar);
+  assert.equal((await cli(f.resume)).body.state, "preproduction_dispatch_exists");
+  assert.deepEqual(f.mutations(), []); assert.deepEqual(readFileSync(f.receipt), f.original);
+});
+
+test("checkpoint flags never fall through to Film and restart of a completed stage requires zero render activity", async t => {
+  const metrics = { approvalPending: 0, approvalConsumed: 0, approvalExpired: 0, dispatchStarts: 0,
+    additionalDispatches: 0, acceptedTasks: 0, uncertainSubmissions: 0, ingestedShots: 0, firstPass: "unknown" };
+  let shotState = "unsubmitted", renderMetrics;
+  const f = await checkpointFixture(t, { status: () => state("finished"), archive: () => archive([stage()]),
+    serviceFilm: () => ({ projectId: "VID-001", runId: "RUN-001", attempt: 1, stageRunId: "SR-1",
+      outputSha256: stage().outputSha256, progress: [{ shotId: "S-1", state: shotState }], renderMetrics, receipt: null }),
+    resume: () => restartAck });
+  assert.equal((await cli(f.resume)).body.code, "PREPRODUCTION_FAILED_REQUIRED");
+  for (const value of [undefined, { ...metrics, acceptedTasks: 1 }, { ...metrics, uncertainSubmissions: 1 }, { ...metrics, dispatchStarts: 1 }]) {
+    renderMetrics = value;
+    assert.equal((await cli(f.restart)).body.code, "PREPRODUCTION_RENDER_ACTIVITY_UNVERIFIED");
+  }
+  renderMetrics = metrics;
+  for (shotState of ["qualified", "rendering", "ingested", "approval_pending", "reconciliation_required"]) {
+    assert.equal((await cli(f.restart)).body.code, "PREPRODUCTION_RENDER_ACTIVITY_UNVERIFIED");
+  }
+  assert.deepEqual(f.mutations(), []);
+  shotState = "unsubmitted";
+  assert.equal((await cli(f.restart)).body.state, "preproduction_restarted");
+  assert.equal(f.mutations().length, 1);
+  assert.ok(f.requests.every(req => !req.path.endsWith(".shots")));
+  assert.equal(existsSync(join(f.root, "film-continuation.json")), false);
+  assert.deepEqual(readFileSync(f.receipt), f.original);
+});
+
 test("cover files are accepted only on the same authorized continuation and cannot bypass approval", async t => {
   const f = await fixture(t, { start: () => normalStart, status: () => state("awaiting_approval", { pendingApprovalId: "APR-1" }) });
   const plan = ["--cover-plan", join(f.root, "cover-plan.json")];

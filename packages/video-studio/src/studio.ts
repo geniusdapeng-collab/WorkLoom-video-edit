@@ -41,7 +41,7 @@ import { reviseNarrativeDraft, type CutDirection, type NarrativeDraft } from "./
 import { assertNarrativeRhythm, nativePackageCheck, NarrativeTiming } from "./narrative-timing.js";
 import { NarrativePortraitTiming } from "./narrative-portrait.js";
 import { narrativeProductionView, normalizeNarrativePrdContract } from "./narrative-prd-contract.js";
-import { creativeThemeInputView, normalizeCreativeThemeContract } from "./creative-theme-contract.js";
+import { creativeThemeInputView, normalizeCreativeThemeContract, portraitNarrative } from "./creative-theme-contract.js";
 import {
   buildMarketingPreproductionReport,
   isAbstractMarketingIntent,
@@ -774,6 +774,20 @@ export class VideoStudio {
         if (!creativeThemeGenerator || typeof creativeThemeGenerator.generate !== "function") {
           throw new Error("CREATIVE_THEME_CONTRACT_BRIDGE_UNAVAILABLE: vendor 缺少 CreativeThemeGenerator.generate");
         }
+        // The native create loop catches generator errors and then enters
+        // the truth gate before discovery. Stop there with the original cause,
+        // without manufacturing any approval, rejection or replacement draft.
+        const requirePortraitTheme = !prdAuthority && portraitNarrative(metadata);
+        let blockedTheme: { error: unknown } | undefined;
+        if (requirePortraitTheme) {
+          const instance = system as unknown as Record<string, unknown>;
+          const truthGate = instance._runProductTruthCheckGate;
+          if (typeof truthGate !== "function") throw new Error("CREATIVE_THEME_CONTRACT_BRIDGE_UNAVAILABLE: 缺少下游入口");
+          instance._runProductTruthCheckGate = function (this: unknown, ...args: unknown[]) {
+            if (blockedTheme) throw blockedTheme.error;
+            return Reflect.apply(truthGate, this, args);
+          };
+        }
         const originalThemeGenerate = creativeThemeGenerator.generate as (
           this: Record<string, unknown>,
           themeInput: string,
@@ -782,14 +796,20 @@ export class VideoStudio {
           this: Record<string, unknown>,
           themeInput: string,
         ): Promise<Record<string, unknown>> {
-          const receiver = prdAuthority ? this : creativeThemeInputView(this, metadata);
-          const generated = await Reflect.apply(originalThemeGenerate, receiver, [themeInput]);
-          validateRequirementAuthority?.();
-          const normalized = normalizeCreativeThemeContract(generated, metadata, prdAuthority ? requirementThemeUsageBoundary(prdAuthority) : "");
-          if (normalized.changes.length > 0) {
-            log(`[studio] 创意主题合同归一：${normalized.changes.join("、")}`);
+          if (blockedTheme) throw blockedTheme.error;
+          try {
+            const receiver = prdAuthority ? this : creativeThemeInputView(this, metadata);
+            const generated = await Reflect.apply(originalThemeGenerate, receiver, [themeInput]);
+            validateRequirementAuthority?.();
+            const normalized = normalizeCreativeThemeContract(generated, metadata, prdAuthority ? requirementThemeUsageBoundary(prdAuthority) : "");
+            if (normalized.changes.length > 0) {
+              log(`[studio] 创意主题合同归一：${normalized.changes.join("、")}`);
+            }
+            return normalized.result;
+          } catch (error) {
+            if (requirePortraitTheme) blockedTheme = { error };
+            throw error;
           }
-          return normalized.result;
         };
         // Vendor catches G4 twice. Its inner catch would fabricate a PRD and
         // enter paid script work. Its outer catch returns a plain failed result.
@@ -913,6 +933,7 @@ export class VideoStudio {
         ), prdAuthority ? { authority: prdAuthority, validateAuthority: validateRequirementAuthority!,
           approvedTheme: () => approvedRequirementTheme && structuredClone(approvedRequirementTheme) } : undefined), validateRequirementAuthority,
           prdAuthority ? () => approvedRequirementTheme && structuredClone(approvedRequirementTheme) : undefined));
+        if (blockedTheme) throw blockedTheme.error;
         if (blockedPrd) throw blockedPrd.error;
         checkOpening?.();
         const normalizedResult = input.isMarketing
