@@ -6,7 +6,7 @@
 
 1. 保留实际授权依据。先扣除同一制作任务的其他使用、在途和未核实费用，确定可用渲染上限。服务端既有项目、日、月和套餐上限继续独立执行。任务配置中的金额单位为人民币分，不能把总制作费再次全部分配给渲染。
 2. 从同一正式项目获取当前 `video.production.shots` 回执，支持直接对象或 `result` 包装。核对 G6、G7、需求、镜头、源稿、报价和账户。指定受信任的作用域 JSON 文件，必填字段为 `tenantId`、`workspaceId`、`memberNo`、`projectId`、`modelId`、`capFen`、`expiresAt`。成员须为当前有效所有者，且为本次资格签发请求人。时间使用 UTC 的 ISO 格式，剩余有效期至多 24 小时。一个配置只覆盖一个项目，最多 256 镜。原渲染工具仍按每批最多 100 镜执行。
-3. 北京 HappyWan 标准版须额外写出 `aspectRatio`、`resolution`、`generateAudio`。当前入口支持标准纯文生视频 480p、MP4。服务准备进程使用相同业务空间及正式编译器计算各镜供应商请求摘要。若已按具体请求批准，必须在作用域文件中提供 `payloads` 按顺序逐镜绑定原有的 `shotId` 和 `payloadHash`。其他模型须提供固定载荷摘要，依旧受对应供应商、资格和报价限制。更改模型或规格需重新核对需求与实际权限。
+3. 北京 HappyWan 标准版须额外写出 `aspectRatio`、`resolution`、`generateAudio`。当前入口支持标准文生视频和经授权的单人四图参考视频，均为 480p、MP4。服务准备进程使用相同业务空间及正式编译器计算各镜供应商请求摘要。若已按具体请求批准，必须在作用域文件中提供 `payloads` 按顺序逐镜绑定原有的 `shotId` 和 `payloadHash`。其他模型须提供固定载荷摘要，依旧受对应供应商、资格和报价限制。更改模型或规格需重新核对需求与实际权限。
 4. 在受信任的服务启动环境生成配置。以下变量指向本任务的只读回执、作用域和授权依据。不要输出环境配置，不把配置写进仓库。工具不联网、不发单，授权依据的真实性由服务操作者负责，摘要用于审计关联，不能代替身份验证。
 
 ```sh
@@ -21,6 +21,22 @@ export PROMPT_CONTRACT_V2=enforce PIPELINE_SYSTEM_AUTO_APPROVAL=enforce
 
 5. 按既有方式启动服务，保持原数据库、归档、签名配置、账户和账本。用原生 `render-project.mts` 提交本批，显式给出 `--max-estimated-cny` 和新的 `--summary-out`。不得向 RPC 提交任务配置或同时传人工单。用 `video.production.g8Status`、`video.gen.jobs` 回读原单。提交结果不明时只查同一幂等键与供应商回执，不换键或重复提交。渲染已受理但下载失败时只处理入库。
 6. 任务结束移除服务进程中的配置。撤销时停发新请求，核查在途任务与账本，清除该变量后重新启动。保留原记录。已发出的付费请求不会因配置清除而取消。无需关闭提示词合同或系统策略。
+
+## 单人定妆照随任务授权
+
+这条路径适用于通用叙事、明确选用的一位实名内置角色及本人已授权的本次 HappyWan 用途。先核对本人声明、有效期、平台准入和本次预算。登记角色、提交图片和对外发布分别核实。不能使用演示授权、其他项目的清单或自行填造声明。
+
+1. 在仓外个人独占的目录准备一份普通 JSON 文件，目录权限 0700，文件权限 0600。严格填写九个字段。用 `tenantId`、`workspaceId`、`taskId` 标识本次范围，`characterId` 明确角色 ID，`version` 为生效的正整数版本，`ownerStatement` 保存真实授权依据，`rawIntent` 与实际输入逐字一致，`modelId` 为 `happywan`，`purpose` 为 `video-reference-only`。不要把凭据或私有联系方式放进声明。
+2. 用下面的离线命令生成只属于本次任务的文件。两个路径变量均为真实绝对路径。输出只给出写进 Brief 的角色和摘要，不生成图片，不取得新权限，已存在的文件不会覆盖。
+
+```sh
+node --import tsx scripts/tools/happywan-portrait-manifest.mts \
+  --decision "$PORTRAIT_DECISION" --out "$PORTRAIT_MANIFEST"
+```
+
+3. 将返回的 `character` 和 `constraints.portraitReuseSha256` 放进 Brief。受信服务设置 `HR_PORTRAIT_ENABLED=1`、`HR_DEFER_RENDER=1`、`HR_PORTRAIT_REUSE_MANIFEST` 指向输出文件，`HR_REAL_PORTRAIT_MANIFEST_SHA256` 使用返回的摘要，`HR_REAL_PORTRAIT_TASK_ID` 使用同一 taskId。服务按工作区和首次项目独占绑定。只复用已核实的真人原图，不能切换到出图模型。原任务续办保留清单与项目绑定。
+4. 核对 G5 项目副本和 G6 逐镜出镜表。出镜镜头按 front、threeQuarter、closeup、side 排序，逐张核对 `video.production.shots` 的 `happyWanReferenceImages` 长度、字节数和 SHA-256。明确空镜的 `fields.portraits` 是 `NONE`，不得携图。漏图、重复、重排、改图、角色版本变化或关联不明均停止，回到对应源记录排查。
+5. G7 后在同一服务环境签发任务配置，沿用 `HR_WORK_DIR`、授权清单和业务空间。签发、正式编译和提交分别核对每镜请求。实际发送的 `input.media` 包含四个 `type=reference_image`、`url=data:image/jpeg;base64,…` 的条目，`parameters.reference_task_type=reference`。调用方不得自行拼 URL、传文件路径或补首帧。核对[北京 HappyWan API 文档](https://help.aliyun.com/zh/model-studio/happywan-video-generation-api-reference)。审核只展示摘要，完整请求和图片限定在本地受控服务路径。成功后回查镜头与供应商任务、原片、用量，逐镜检查人物连续性。字节匹配不能代替成片检查。
 
 ## 验证和恢复
 

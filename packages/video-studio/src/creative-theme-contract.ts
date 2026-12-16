@@ -14,9 +14,46 @@ const isRecord = (value: unknown): value is RecordValue =>
 const text = (value: unknown): string => typeof value === "string" ? value.trim() : "";
 const list = (value: unknown): unknown[] => Array.isArray(value) ? value : [];
 
+function portraitNarrative(metadata: RecordValue): boolean {
+  const brief = metadata.brief, selection = metadata.builtinCharacterSelection;
+  const cast = list(metadata.characters);
+  return isRecord(metadata.pipelineRoute) && metadata.pipelineRoute.kind === "narrative"
+    && isRecord(brief) && brief.videoModelId === "happywan" && isRecord(brief.constraints)
+    && /^[a-f0-9]{64}$/u.test(text(brief.constraints.portraitReuseSha256))
+    && isRecord(selection) && selection.mode === "builtin" && cast.length === 1 && isRecord(cast[0])
+    && cast[0].kind === "authorized-real" && cast[0].id === brief.character;
+}
+
+const portraitContinuity = "按选角与声音授权核对出镜人和说话人，画外音也须有对应的说话人资格。"
+  + "只在已授权范围内创作。保持同一人物造型、时空、道具、声源、动作起止和事件次数一致。"
+  + "受众分析只说明动机和感受，不另编情节、道具、台词、时间点或镜头指标。风险缓解须保留已审事件及结果。";
+
+/** Keep the native creative generator and the complete user input. Its default
+ * instructions to rename the work and cite another film conflict with G2. */
+function portraitThemeView<T extends RecordValue>(generator: T, metadata: RecordValue): T {
+  const engine = generator.llmEngine;
+  if (!isRecord(engine) || typeof engine.generate !== "function") return generator;
+  const generate = engine.generate;
+  const view = Object.create(generator);
+  view.llmEngine = Object.create(engine);
+  view.llmEngine.generate = (prompt: string, ...args: unknown[]) => {
+    const boundary = prompt.indexOf("\n用户输入：\n");
+    if (boundary < 0) return Reflect.apply(generate, engine, [prompt, ...args]);
+    const title = text((metadata.brief as RecordValue).title);
+    const rules = prompt.slice(0, boundary)
+      .replace(/^5\. visual_style 必须点名可参考的影片.*$/mu,
+        "5. visual_style 写明机位、光线、色彩和材质，未指名的导演或作品不得添加。");
+    const bound = title ? rules.replace(/^1\. theme.*$/mu, () => "1. theme 使用原题 " + JSON.stringify(title)
+      + "，由你在 description 里原创构思，主角沿用出镜角色合同。") : rules;
+    return Reflect.apply(generate, engine, [bound + "\n" + portraitContinuity + prompt.slice(boundary), ...args]);
+  };
+  return view;
+}
+
 /** The native parser sees the same unabridged story. Only keyword classification
  * and generated defaults receive invocation-local views of the cast and Brief. */
 export function creativeThemeInputView<T extends RecordValue>(generator: T, metadata: RecordValue): T {
+  if (portraitNarrative(metadata)) return portraitThemeView(generator, metadata);
   if (!noCastNarrative(metadata)) return generator;
   const parser = generator.inputParser, fields = generator.fieldCompleter;
   const extract = generator._extractFields;
@@ -199,6 +236,11 @@ export function normalizeCreativeThemeContract(
       changes.push("brief-platform-authority-normalized");
     }
 
+    if (portraitNarrative(metadata) && text(brief.title) && task.theme !== text(brief.title)) {
+      task.theme = text(brief.title);
+      changes.push("portrait-narrative-title-bound");
+    }
+
     if (route === "marketing" && noPerson) {
       const product = text(brief.product)
         || (isRecord(metadata.dataMining) ? text(metadata.dataMining.name) : "")
@@ -284,6 +326,7 @@ export function normalizeCreativeThemeContract(
     const contract = [
       noPerson ? "本片明确无人，不出现人物、人体局部或人物动作" : "",
       builtinWardrobeBoundary(metadata),
+      portraitNarrative(metadata) ? portraitContinuity : "",
       "不得新增客户原文未提供的导演、影片或作品名",
       narrative ? visualDirection : "不得把未经 G1 核验的用户痛点、操作命令、使用效果或收益承诺写成既有事实",
       claims.length ? `本次 G1 核验官方主张（以“官方仓库/官方主张”归属）：${claims.join("；")}` : "",

@@ -309,3 +309,24 @@ describe("G2 无人物叙事输入", () => {
     }
   });
 });
+
+it("preserves the supplied portrait film title while retaining the native creative proposal and verdict", async () => {
+  const metadata = { pipelineRoute: { kind: "narrative" }, builtinCharacterSelection: { mode: "builtin" },
+    characters: [{ id: "actor-1", kind: "authorized-real" }], brief: { videoModelId: "happywan", character: "actor-1",
+      constraints: { portraitReuseSha256: "a".repeat(64) }, title: "山海" } };
+  const original = "1. theme（≤10字）提炼\n5. visual_style 必须点名可参考的影片/导演美学+光线策略。\n用户输入：\n《山海》";
+  const generator = { llmEngine: { generate: async (p: string) => p } };
+  const view = creativeThemeInputView(generator, metadata);
+  const prompt = await view.llmEngine.generate(original);
+  expect(prompt).toContain('theme 使用原题 "山海"');
+  expect(prompt).not.toContain("必须点名");
+  expect(prompt).toContain("画外音也须有对应的说话人资格");
+  expect(prompt.endsWith("用户输入：\n《山海》")).toBe(true);
+  expect(await generator.llmEngine.generate(original)).toBe(original);
+  const draft = { tasks: [{ theme: "其他名称", description: "保留模型自己的创意" }], quality: { passed: false } };
+  const result = normalizeCreativeThemeContract(draft, metadata);
+  expect(result.result).toMatchObject({ tasks: [{ theme: "山海", description: "保留模型自己的创意" }], quality: { passed: false } });
+  expect(result.result.tasks).toMatchObject([{ special_notes: expect.stringContaining("受众分析只说明动机和感受") }]);
+  expect(draft.tasks[0]?.theme).toBe("其他名称");
+  expect(creativeThemeInputView(generator, { ...metadata, characters: [] })).toBe(generator);
+});

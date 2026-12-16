@@ -1,3 +1,4 @@
+import { createRequire } from "node:module";
 import { describe, expect, it } from "vitest";
 import { narrativeProductionView, normalizeNarrativePrdContract } from "./narrative-prd-contract.js";
 
@@ -106,6 +107,72 @@ function prd() {
     },
   };
 }
+
+describe("G4 HappyWan real-person scene contract", () => {
+  const native = createRequire(import.meta.url);
+  const root = "../../../vendor/supermickey/hyperreality-system/engines/prd-generator/";
+  const { PRDGenerator } = native(root + "prd-generator.js");
+  const context = () => {
+    const person = { ...metadata.characters[0]!, kind: "authorized-real", id: "fixture", character_id: "fixture", name: "示例甲",
+      authorization: { status: "real-authorized" }, builtinCharacterSource: { profileSha256: "1".repeat(64) } };
+    const scenes = structuredClone(metadata._workloomRequirementContract.scenes);
+    for (const scene of scenes) for (const action of scene.actions) {
+      if (action.actorId === "young-rider-01") action.actorId = person.id;
+    }
+    return { ...metadata, characters: [person], customerOriginalIntent: "示例甲",
+      brief: { ...metadata.brief, videoModelId: "happywan", constraints: { portraitReuseSha256: "a".repeat(64) },
+        productionRequirements: { resolution: "480p", frameRate: 24, subtitleMode: "burned", nativeAudio: true,
+          openWithCover: false, titleCard: false, durationToleranceFrames: 1 } },
+      _workloomRequirementContract: { scenes, cast: { mode: "builtin", characters: [structuredClone(person)] } } };
+  };
+  const source = () => {
+    const value = prd();
+    return { ...value, productionConstraints: { ...value.productionConstraints, modelCapabilityBounds: { consistencyStrategy: "textual-description" } },
+      deliveryStandard: { ...value.deliveryStandard, deliverables: [{ item: "video_master", spec: "MP4/H.264, 1080p", priority: "required" }] },
+      scenePlan: { scenes: value.scenePlan.scenes.slice(0, 4), shotMapping: value.scenePlan.shotMapping.slice(0, 4) } };
+  };
+  it("keeps the actual director and production prompts on the same approved cast and sound policy", () => {
+    const generator = new PRDGenerator();
+    const data = context(), before = structuredClone(data);
+    const upstream = { upstreamFields: { duration_sec: 20 }, _originalStoryText: "原话中的8K与台词" };
+    const view = narrativeProductionView(generator, data) as typeof generator;
+    for (const prompt of [view.agent2._buildPrompt(upstream), view.agent3._buildPrompt(upstream, {})]) {
+      expect(prompt).toContain("原话中的8K与台词");
+      expect(prompt).toContain("示例甲");
+      expect(prompt).toContain('"sceneId":"SC01","visible":false');
+      expect(prompt).toContain('"sceneId":"SC04","visible":true');
+      expect(prompt).toContain("说话人");
+      expect(prompt).not.toMatch(/P0 必须能用一句钉子台词|角色数量根据场景推断|超写实8K|无可辨识人声/u);
+      expect(prompt).not.toContain("a".repeat(64));
+    }
+    expect(generator.agent2._buildPrompt(upstream)).toContain("P0 必须能用一句钉子台词");
+    expect(generator.agent3._buildPrompt(upstream, {})).toContain("角色数量根据场景推断");
+    expect(data).toEqual(before);
+  });
+  it("exposes the four-image requirement and empty shots to the real G4 reviewer without fabricating G5 receipts", () => {
+    const data = context(), input = source();
+    const result = normalizeNarrativePrdContract(input, data);
+    const report = new PRDGenerator().generateMarkdown(result.prd);
+    expect(report).toContain("策略 hybrid");
+    expect(report).toContain("reference_image");
+    expect(report).toContain("scene-1、ending");
+    expect(report).toContain("opening、scene-2");
+    expect(report).toContain("G5");
+    expect(normalizeNarrativePrdContract(result.prd, data).prd.productionConstraints).toEqual(result.prd.productionConstraints);
+    expect(input.productionConstraints.modelCapabilityBounds.consistencyStrategy).toBe("textual-description");
+    expect(result.prd.audioSpecification).not.toHaveProperty("voicePolicy");
+    const plain = { ...metadata, brief: { ...data.brief, constraints: {} } };
+    expect(normalizeNarrativePrdContract(input, plain).prd.productionConstraints).toEqual(input.productionConstraints);
+  });
+  it("rejects a changed cast or an unauthorized participant before any generation", () => {
+    const data = context();
+    data._workloomRequirementContract.cast.characters[0]!.id = "other";
+    expect(() => narrativeProductionView(new PRDGenerator(), data)).toThrow("NARRATIVE_PORTRAIT_UNVERIFIED");
+    const wrong = context();
+    wrong._workloomRequirementContract.scenes[1]!.actions[0]!.actorId = "unselected";
+    expect(() => normalizeNarrativePrdContract(source(), wrong)).toThrow("NARRATIVE_PORTRAIT_UNVERIFIED");
+  });
+});
 
 describe("narrative PRD contract", () => {
   it("uses the approved cast and scene contract as the only production authority", () => {

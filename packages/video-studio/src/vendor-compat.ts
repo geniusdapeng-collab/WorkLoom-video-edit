@@ -37,6 +37,7 @@ import {
   resolveRateKey,
 } from "./duration-projection.js";
 import type { NarrativeShotOrigin, NarrativeTiming } from "./narrative-timing.js";
+import { NarrativePortraitTiming } from "./narrative-portrait.js";
 import { assertFrozenProductionTiming, bindFrozenScreenplayPrompt } from "./frozen-production-duration.js";
 import { bindSilentScreenplayPrompt, bindSilentScreenplaySystemPrompt, hasExplicitSilentScreenplay,
   negatedNarrationScanView, SilentScreenplayError } from "./silent-screenplay.js";
@@ -2407,6 +2408,9 @@ export function installVendorPhase3FusionBridge(options: { log?: (line: string) 
             evidence.actorRefinement = "not_applicable";
           }
         }
+        if (policy.narrativeTiming instanceof NarrativePortraitTiming) {
+          evidence.portraitFusion = policy.narrativeTiming.bindFusion(scoped, metadata);
+        }
         if (this.healthMonitor) {
           this.healthMonitor.setLongTaskMode("ProductionEngine", true, remaining());
           healthEnabled = true;
@@ -2427,6 +2431,7 @@ export function installVendorPhase3FusionBridge(options: { log?: (line: string) 
         requireBudget();
         const blueprintHash = cinematicSkillHash({ policy: PHASE3_FUSION_POLICY_VERSION, blueprint, registryHash, shots,
           ...(silentNarrative ? { speechPolicy: "none" } : {}),
+          ...(evidence.portraitFusion ? { portraitFusion: evidence.portraitFusion } : {}),
           ...(evidence.actorRefinement ? { noCastFusion: "v3" } : {}) });
         const pfResult = await scoped.process(this.cloneShots(shots), blueprint, { checkpointManager: this.checkpointManager, blueprintHash });
         if (remaining() <= 0) throw new CinematicSkillError("PHASE3_BUDGET_EXHAUSTED", "融合返回时阶段预算已耗尽");

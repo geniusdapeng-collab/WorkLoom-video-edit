@@ -1886,6 +1886,7 @@ export async function best({
   const work = await fsp.mkdtemp(path.join(parent, ".bgm-best-"));
   let bgmPath = resolution?.track?.localPath ?? path.join(work, "bgm.wav");
   let composed = null;
+  let keepComposition = false;
   try {
     if (!resolution?.track?.localPath) {
       if (resolution?.failed) throw new BgmError(`配乐取源失败：${resolution.reason}`, "not_found", false);
@@ -1894,6 +1895,9 @@ export async function best({
     const mixed = await mix({ audioStems, declaredProgramMix, env, input, output, bgmPath, policy,
       bgmBpm: recipe.bpm, musicLevelDb: fx.musicLevelDb + (brief?.musicLevelDeltaDb ?? 0), duckingDb: fx.duckingDb,
       targetLufs: fx.lufsTarget ?? targetLufs, truePeak, evidenceDir, bins, section: "full" });
+    // Service Film reopens beforeInputs after the CLI exits to independently
+    // hash the original WAV. Keep that exact file only on successful synthesis and mix.
+    keepComposition = composed !== null && env.WORKLOOM_BGM_KEEP_COMPOSITION === "1";
     return { verdict: "processed", winner: recipe.id, winnerLabel: `${recipe.genre} · ${recipe.mood}`,
       score: null, qualityReviewed: false, recipe: { id: recipe.id, genre: recipe.genre, mood: recipe.mood, bpm: recipe.bpm },
       brief, energyCurve, track: resolution?.track ?? null, composed,
@@ -1901,7 +1905,9 @@ export async function best({
         : { requested: "compose-only", layer: "compose", degraded: false, attempts: [] },
       source: { speechLevelDb: null, roomToneDb: null, activeRatio: null }, candidates: [{ id: recipe.id, score: null, basis: "requested-music-recipe" }],
       report: mixed, sha256: mixed.output.hash };
-  } finally { await fsp.rm(work, { recursive: true, force: true }); }
+  } finally {
+    if (!keepComposition) await fsp.rm(work, { recursive: true, force: true });
+  }
 }
 
 /* ============================ 自算作曲入口 ============================ */
