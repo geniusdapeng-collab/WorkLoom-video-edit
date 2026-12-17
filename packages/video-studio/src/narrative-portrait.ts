@@ -106,6 +106,18 @@ export class NarrativePortraitTiming extends NarrativeTiming {
     }
   }
 
+  /** Marketing prompts use the G4 scene ids as shot ids but the narrative duration
+   * bridge is not installed to populate source_scene_id. Link that identical contract. */
+  linkMarketingShots(records: Row[]): void {
+    const shotIds = records.map(shot => String(shot.shotId ?? shot.shot_id ?? ""));
+    requireMatch(shotIds.every(Boolean) && new Set(shotIds).size === shotIds.length, "营销镜头缺少唯一可绑定的镜号");
+    for (const [i, record] of records.entries()) {
+      record.scene_id ??= shotIds[i]!;
+      record.source_scene_id ??= shotIds[i]!;
+    }
+    this.link(records, shotIds);
+  }
+
   /** Change only pinned native instructions before the model call.
    * Story, wardrobe and actor refinement stay intact. */
   bindFusion(scoped: Row, metadata: unknown) {

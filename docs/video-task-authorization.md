@@ -24,7 +24,7 @@ export PROMPT_CONTRACT_V2=enforce PIPELINE_SYSTEM_AUTO_APPROVAL=enforce
 
 ## 单人定妆照随任务授权
 
-这条路径适用于通用叙事中一位实名内置角色的 HappyWan 参考图。项目可以点名，也可以采用[系统默认人物](character-registry.md)李大鹏（Genius，`li-dapeng`）。本人已授权人设和定妆照用于任何主题的短片。仍须按本次任务核对本人声明、有效期、平台准入和预算。使用本人声音和对外发布另需授权。不能套用其他项目的清单、使用演示授权或代填虚假声明。
+这条路径适用于通用叙事或营销片中一位实名内置角色的 HappyWan 参考图。营销片仍先通过本次商品事实、需求、分镜和提示词审批，肖像清单不替代商品证据。项目可以点名，也可以采用[系统默认人物](character-registry.md)李大鹏（Genius，`li-dapeng`）。本人已授权人设和定妆照用于任何主题的短片。仍须按本次任务核对本人声明、有效期、平台准入和预算。使用本人声音和对外发布另需授权。不能套用其他项目的清单、使用演示授权或代填虚假声明。
 
 1. 在仓外个人独占的目录准备一份普通 JSON 文件，目录权限 0700，文件权限 0600。严格填写九个字段。用 `tenantId`、`workspaceId`、`taskId` 标识本次范围。即使用户未点名，授权文件也必须写明 `characterId` 和生效的 `version`，当前默认人物对应 `li-dapeng` 和整数 `2`。`ownerStatement` 保存真实授权依据，`rawIntent` 与实际输入逐字一致，`modelId` 为 `happywan`，`purpose` 为 `video-reference-only`。不要把凭据或私有联系方式放进声明。
 2. 用下面的离线命令生成只属于本次任务的文件。两个路径变量均为真实绝对路径。输出只给出写进 Brief 的角色和摘要，不生成图片，不取得新权限，已存在的文件不会覆盖。
