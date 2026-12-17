@@ -344,6 +344,19 @@ export class VideoStudio {
       const preparedHash = requirementHash(prepared);
       const rawHash = verified.sha256, queryHash = requirementHash(verified.productQuery);
       if (cfg.marketingResume) {
+        if (portraitArchive?.realPersonConsent) {
+          // The host verifies the signed G4. A portrait continuation must
+          // still run the ordinary copy, G5 acceptance and G6/G7 bindings.
+          const { previousOutput: previous, resumeGate } = cfg.marketingResume;
+          const gates = (previous.productionEvidence as Record<string, unknown> | undefined)?.gates;
+          const interruption = previous.insightInterruption as Record<string, unknown> | undefined;
+          if (resumeGate !== "G6_PROMPT" || interruption?.gate !== resumeGate || interruption.dispatchOutcome !== "not-dispatched"
+            || !Array.isArray(gates) || gates.length !== 4 || typeof previous.g4ApprovalSha256 !== "string"
+            || !/^[a-f0-9]{64}$/u.test(previous.g4ApprovalSha256) || portraitSources.length !== 1
+            || portraitSources[0]?.ownerAuthorization.basis !== "task-bound-real-person-consent") {
+            throw new Error("MARKETING_G3_RESUME_INVALID: 实名续办仅限本次 G4 签收后且 G5、G6 仍待验收");
+          }
+        }
         resume = prepareMarketingG3Resume(cfg.marketingResume, prdAuthority);
         prdAuthority.marketingReviewSupplement = resume.supplement;
         if (cfg.marketingResume.researchProfiles?.length) {
@@ -1052,7 +1065,7 @@ export class VideoStudio {
         const archiveDirectory = resume?.directory ?? cfg.marketingArchiveDirectory;
         if (archiveDirectory !== undefined) {
           const replay = cfg.marketingResume?.resumeGate === "G6_PROMPT" || cfg.marketingResume?.resumeGate === "G7_FINAL";
-          nativeArchive = installMarketingResumeArchive(system, archiveDirectory, replay ? undefined : cfg.onMarketingG4Archived);
+          nativeArchive = installMarketingResumeArchive(system, archiveDirectory, replay ? undefined : cfg.onMarketingG4Archived, archive);
         }
         const create = () => withVendorDurationProjectionScope(projectionOptions, () => withPrdAuthorityScope(prdAuthority, () => withRequirementContractScope(metadata, () => withPortraitArchivePlan(portraitRuntime, () =>
           cfg.narrativeDraft

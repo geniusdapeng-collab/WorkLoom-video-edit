@@ -35,10 +35,10 @@ export type VendorRequirementEntryPolicy = Readonly<{
 }>;
 
 const PRODUCTION_POLICY: VendorRequirementEntryPolicy = Object.freeze({
-  sourceSha256: "c1b2b536f463b4bfe524e5557c09e1283d9efb67355a88e04a5e448e5e46ea47",
-  sourceBytes: 199929,
-  transformedSha256: "8cf1ce9fb16983fbb79081a472fe6683c2a18f484bcc3703049a1ae48c96b08f",
-  transformedBytes: 200085,
+  sourceSha256: "9f3bf2942267f3bd861a5db783eca3f2101abd0e208a74a8a73a3a92cff9ce07",
+  sourceBytes: 200848,
+  transformedSha256: "ded5037d36a5e2babf076a68e5bf4d679f348e601c45308c58d5e63825f844f4",
+  transformedBytes: 201004,
   anchor: "const requirementList = this._convertDiscoveryToRequirementList(discoveryResult, upstreamFields);",
   replacement: "const requirementList = await this._convertDiscoveryToRequirementList(discoveryResult, upstreamFields, metadata);",
   // The host method consults private run authority. Its absence preserves the

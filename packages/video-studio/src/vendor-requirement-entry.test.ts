@@ -485,15 +485,15 @@ function pinnedProductionSources(): { original: string; transformed: string } {
   const entry = realpathSync(resolve(dirname(fileURLToPath(import.meta.url)),
     "../../../vendor/supermickey/hyperreality-system/index.js"));
   const before = readFileSync(entry);
-  expect(before.byteLength).toBe(199929);
-  expect(digest(before)).toBe("c1b2b536f463b4bfe524e5557c09e1283d9efb67355a88e04a5e448e5e46ea47");
+  expect(before.byteLength).toBe(200848);
+  expect(digest(before)).toBe("9f3bf2942267f3bd861a5db783eca3f2101abd0e208a74a8a73a3a92cff9ce07");
   pinnedCompilation.filename = entry;
   const lease = acquireVendorRequirementEntry(entry);
   expect(pinnedCompilation.calls).toBe(1);
   expect(lease.identity).toEqual({
     entryPath: entry,
-    sourceSha256: "c1b2b536f463b4bfe524e5557c09e1283d9efb67355a88e04a5e448e5e46ea47",
-    transformedSha256: "8cf1ce9fb16983fbb79081a472fe6683c2a18f484bcc3703049a1ae48c96b08f",
+    sourceSha256: "9f3bf2942267f3bd861a5db783eca3f2101abd0e208a74a8a73a3a92cff9ce07",
+    transformedSha256: "ded5037d36a5e2babf076a68e5bf4d679f348e601c45308c58d5e63825f844f4",
     patchId: "workloom.g3-requirement-await-title-policy/v2",
   });
   expect(readFileSync(entry)).toEqual(before);
@@ -504,8 +504,8 @@ function pinnedProductionSources(): { original: string; transformed: string } {
 describe("pinned production entry title guards", () => {
   it("changes exactly the original await and three title selections while preserving all other real source bytes", () => {
     const { original, transformed } = pinnedProductionSources();
-    expect(Buffer.byteLength(transformed)).toBe(200085);
-    expect(digest(transformed)).toBe("8cf1ce9fb16983fbb79081a472fe6683c2a18f484bcc3703049a1ae48c96b08f");
+    expect(Buffer.byteLength(transformed)).toBe(201004);
+    expect(digest(transformed)).toBe("ded5037d36a5e2babf076a68e5bf4d679f348e601c45308c58d5e63825f844f4");
     const patches = [{ anchor, replacement }, ...titlePatches];
     let restored = transformed;
     for (const patch of patches) {

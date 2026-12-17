@@ -1,3 +1,4 @@
+import { isMarketingReportInterruption } from "./marketing-report-interruption.js";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync, realpathSync, statSync } from "node:fs";
@@ -673,25 +674,27 @@ function finalReview(previous: RequirementRecord, gates: RequirementRecord[], au
   if (!Array.isArray(g6.promptContract) || promptContractManifestHash(contracts) !== decision.artifactManifestHash
     || sha256Json(g6.promptContract) !== decision.artifactManifestHash) fail("G6 合同清单已变化");
   const g7 = gates[5];
+  const reportOnly = isMarketingReportInterruption(previous);
   if (g7) {
-    const receipt = requirementRecord(g7.autoApproval, "G7 退修回执");
+    const receipt = requirementRecord(g7.autoApproval, "G7 原始回执");
     const eligibility = requirementRecord(g7.renderEligibility, "G7 渲染资格");
-    if (g7.gate !== "G7_FINAL" || g7.approved !== false || g7.degraded !== false || g7.via !== "deterministic"
-      || !["failed", "blocked"].includes(String(g7.status)) || receipt.authority !== "system_auto_approval"
-      || receipt.gateKey !== g7.gate || receipt.outcome !== (g7.status === "blocked" ? "blocked" : "repair")
+    if (g7.gate !== "G7_FINAL" || g7.approved !== reportOnly || g7.degraded !== false || g7.via !== "deterministic"
+      || !(reportOnly ? g7.status === "passed" : ["failed", "blocked"].includes(String(g7.status))) || receipt.authority !== "system_auto_approval"
+      || receipt.gateKey !== g7.gate || receipt.outcome !== (reportOnly ? "passed" : g7.status === "blocked" ? "blocked" : "repair")
       || receipt.artifactSha256 !== receipt.factHash || receipt.artifactSha256 !== receipt.expectedFactHash
-      || eligibility.path !== path.join(prior, "render-eligibility.json")) fail("G7 拒绝决定不匹配");
+      || eligibility.path !== path.join(prior, "render-eligibility.json")) fail("G7 原决定不匹配");
     pin(path.join(prior, "G7_FINAL.md"), receipt.artifactSha256);
     const report = requirementRecord(JSON.parse(pin(eligibility.path, eligibility.sha256)), "G7 资格报告");
     if (report.schemaVersion !== "workloom.video-render-eligibility/v2" || report.g6DecisionId !== decision.id
       || report.runId !== scope.runId || report.attempt !== scope.attempt || report.projectId !== scope.projectId
+      || reportOnly && (report.current !== true || report.eligible !== true)
       || typeof report.eligible !== "boolean" || eligibility.eligible !== report.eligible
       || sha256Json(report.promptContracts) !== decision.artifactManifestHash) fail("G7 资格报告与原 G6 不符");
   }
   const confirmations = requirementRecord(previous.vendorConfirmations ?? {}, "归档确认记录");
   if (["creativeTheme", "requirementList", "prd", "prompts"].some(key =>
     confirmations[key] != null && requirementRecord(confirmations[key], "前序确认").approved !== true)
-    || confirmations.preproduction != null && (!g7 || requirementRecord(confirmations.preproduction, "G7 原拒绝").approved !== false)) {
+    || confirmations.preproduction != null && (!g7 || requirementRecord(confirmations.preproduction, "G7 原决定").approved !== reportOnly)) {
     fail("原生 G6/G7 记录与断点不符");
   }
   const prd = hasSnapshot(previous, "G4") ? nativeSnapshot(previous, prior, "G4") : undefined;

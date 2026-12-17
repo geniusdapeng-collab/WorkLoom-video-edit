@@ -10,7 +10,7 @@ import { open, realpath, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { gatewayAppendOnClient } from "@workloom/base/workdata";
-import { ArchiveStore } from "@hyperreality/video-studio";
+import { ArchiveStore, isMarketingReportInterruption } from "@hyperreality/video-studio";
 import { memberAccessGrants } from "../service/access-authority.js";
 import { archiveWorkDir, projectRunLockKey, type ProjectLease } from "./archive-host.js";
 
@@ -334,7 +334,9 @@ async function validateOutput(store: ArchiveStore, input: ContinuedStageCommit, 
           && result.modelCallOutcomes.every((call: { dispatchOutcome?: string }) => call?.dispatchOutcome === "verified-complete"))
         && evidence.gates.every((gate: { dispatchEvidence?: { receiptUnverified?: boolean } }) =>
           gate.dispatchEvidence === undefined || gate.dispatchEvidence?.receiptUnverified === false)
-        && (fusion ? rejected.length === 0 && transition.failure.errorClass === "PRODUCTION_FUSION_INVALID"
+        && (marketing && isMarketingReportInterruption(result)
+          ? rejected.length === 0 && transition.failure.errorClass === "BUG" && transition.failure.errorMsg === result.failureMessage
+          : fusion ? rejected.length === 0 && transition.failure.errorClass === "PRODUCTION_FUSION_INVALID"
           && (signed ? result.fusionRecovery?.reportSha256 === evidence.gates[3].autoApproval?.artifactSha256
             && /^[a-f0-9]{64}$/u.test(result.fusionRecovery?.exceptionSha256)
             : result.insightInterruption.gate === "G4_PRD" && evidence.gates.length === 3

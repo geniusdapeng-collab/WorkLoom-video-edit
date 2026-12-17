@@ -4,8 +4,11 @@ import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { evaluateVideoSystemAutoApproval } from "@hyperreality/video-pipeline";
-import { sha256Json, type StageContext } from "@hyperreality/video-studio";
+import { compilePromptShot, preparePrdPortraitSources, promptFieldPolicy, promptFieldsHash, SHOT_FIELD_SCHEMA_V2,
+  sha256Json, type StageContext } from "@hyperreality/video-studio";
 import { approvedSourceFixture, fixtureHash as sha } from "./approved-source-plan.test-support.js";
+import { createPreproductionResumeSnapshot } from "./archive-resume.js";
+import { realPortraitReuseFixture } from "./real-portrait-reuse.test-support.js";
 import { canonicalRenderJson } from "./gen/compiled-request.js";
 import type { ProjectLease } from "./archive-host.js";
 import { nativeArtifacts, prepareG3Resume, recordMarketingProviderRefusal, recordMarketingFusionFailure, reconcileG3Result,
@@ -96,12 +99,65 @@ function decisions(target: string, local = false) {
 const portrait = { gate: "G5_PORTRAIT", approved: true, status: "not_applicable", degraded: false,
   via: "deterministic", evidence: [], basis: "no-characters-or-products" };
 
-async function fixture() {
+async function portraitCase(f: Awaited<ReturnType<typeof approvedSourceFixture>>, badCast: boolean) {
+  await rm(join(f.runDir, "characters", binding.projectId, "portrait-index.json"));
+  const real = await realPortraitReuseFixture(f.runDir, binding.projectId, scope);
+  const { brief, rawIntent, metadata, copies, stage } = real;
+  const request = { ...f.request, rawIntent, metadata: { brief } };
+  const envelope = JSON.parse(f.sourceInputBytes.toString("utf8"));
+  envelope.input.resumeSnapshot = createPreproductionResumeSnapshot({
+    scope: { ...scope, projectId: binding.projectId, runId: binding.runId }, projectCreatedAt: createdAt, request });
+  await f.store.writeJsonAtomic(stem + ".input.json", envelope);
+  f.sourceInputBytes = await readFile(join(f.store.root, stem + ".input.json"));
+  const file = f.gateFiles[0]!;
+  const prior = JSON.parse(await readFile(file.path, "utf8"));
+  file.sha256 = (await save(file.path, JSON.stringify({ ...prior, requestedMetadata: request.metadata }))).sha256;
+  const cast = { mode: "builtin", selection: metadata.builtinCharacterSelection, characters: metadata.characters };
+  const authority = { approvedRequirementContract: { cast,
+    scenes: [{ id: "S1", actions: [{ actorId: badCast ? "someone-else" : brief.character }] }] } };
+  const plan = { status: "plan-only-not-executed", verifiedPortraitSourcesAwaitingG5: preparePrdPortraitSources(real.archive, metadata) };
+  const g4 = "PRD\n\n## 宿主本次权威生产与交付要求\n\n```json\n" + JSON.stringify(authority)
+    + "\n```\n\n## 本次 G4 执行与核验计划原文\n\n原始来源，须在当前项目重新核对。\n\n```json\n" + JSON.stringify(plan) + "\n```\n";
+  const angles = copies.character.angles;
+  const portraits = angles.map(angle => "portrait-set://" + brief.character + "/v2/" + angle);
+  const fields = { ...Object.fromEntries(promptFieldPolicy(SHOT_FIELD_SCHEMA_V2, false).fields.map(
+    field => [field.key, "完整" + field.label + "，仅供离线验证。"])), portraits, character: copies.character.name,
+    dialogue: "无台词。", constraint: "16:9画幅，480p分辨率，24fps，MP4格式" };
+  const compiled = compilePromptShot({ shotId: "S1", duration: 5, fields }, {
+    schemaVersion: SHOT_FIELD_SCHEMA_V2, titleCard: false, createdAt,
+    assets: copies.outputs.map(output => ({ field: "portraits", role: "reference_image", mediaType: "image/jpeg",
+      sourceRef: relative(f.runDir, output.path), bytes: output.bytes, sha256: output.sha256 })),
+    delivery: { aspectRatio: "16:9", resolution: "480p", fps: 24, format: "mp4", generateAudio: true },
+    model: { modelId: "happywan", provider: "happywan", providerModel: "happywan", version: "v1", modes: ["t2v", "r2v"],
+      durationSec: { min: 2, max: 45 }, aspectRatios: ["16:9"], resolutions: ["480p"], maxReferenceImages: 50, maxPromptChars: 25000 },
+  });
+  expect(compiled.hardErrors).toEqual([]);
+  const { shotId, fieldsSha256, promptSha256, fieldSchema, fieldCount, requestSha256, prompt } = compiled.contract;
+  const summaries = [{ shotId, fieldsSha256, promptSha256, fieldSchema, fieldCount, requestSha256 }];
+  const review = { shotId, prompt, fields };
+  const common = { ...review, portraits,
+    _workloomNarrativePortrait: { characterId: brief.character, portraitVersion: 2, visible: true, sceneId: "S1", angles } };
+  const card = { ...common, duration: 5, portraitBindings: [{ mode: "studio", character: copies.character.name,
+    source: "portrait-set://" + copies.character.name,
+    portraits: angles.map((angle, i) => ({ angle, outputFile: copies.outputs[i]!.path })) }] };
+  const handoff = { characters: cast.characters, metadata, character: { id: brief.character, name: copies.character.name,
+    source: { kind: "host-selected-character", selection: cast.selection } },
+    preproduction: { stages: { portraitStudio: stage } }, shots: [card] };
+  const pack = { promptContract: { contracts: summaries }, shots: [{ ...common, durationSec: 5 }],
+    promptQuality: { mode: "enforce", status: "passed", g6Eligible: true, decisionId } };
+  const gate = { gate: "G5_PORTRAIT", approved: true, status: "passed", via: "archive-reuse-acceptance", degraded: false,
+    model: null, evidence: real.evidence, archiveReuse: real.proof };
+  return { real, review, gate, pack, handoff, summaries, contract: compiled.contract, g4 };
+}
+async function fixture(actor?: "valid" | "foreign") {
   const f = await approvedSourceFixture({ workDir: root, scope: binding, createdAt });
+  const person = actor && await portraitCase(f, actor === "foreign");
+  const summaries = person?.summaries ?? contracts;
   const initial = f.gateFiles[0]!;
   const g1 = { path: initial.path, scope: "complete-text", sha256: initial.sha256 };
   const gate = async (key: string, dir: string, passed = true): Promise<Row> => {
-    const file = key === "G1_DOSSIER" ? g1 : await save(join(dir, key + ".md"), key + String(passed) + dir);
+    const file = key === "G1_DOSSIER" ? g1 : await save(join(dir, key + ".md"),
+      person && key === "G4_PRD" ? person.g4 : key + String(passed) + dir);
     const ok = { status: "passed" as const, detail: "offline", evidenceRef: file.path };
     const auto = evaluateVideoSystemAutoApproval(true, { gateKey: key, action: actions[key]!,
       artifactSha256: file.sha256, factHash: file.sha256, expectedFactHash: file.sha256,
@@ -111,13 +167,13 @@ async function fixture() {
     const proof = { gate: key, approved: passed, status: passed ? "passed" : "failed", degraded: false, autoApproval: auto.receipt };
     if (key === "G6_PROMPT") {
       const write = (name: string, data: unknown) => save(join(dir, "prompt-quality", name + ".json"), JSON.stringify(data));
-      const body = { ...contracts[0], prompt: shot.prompt }, status = passed ? "passed" : "rejected";
+      const body = person?.contract ?? { ...contracts[0], prompt: shot.prompt }, status = passed ? "passed" : "rejected";
       const contract = await write("prompt-contract-S1", body);
-      const decision = await write("prompt-quality-decision", { id: decisionId, status, artifactManifestHash: sha256Json(contracts),
+      const decision = await write("prompt-quality-decision", { id: decisionId, status, artifactManifestHash: sha256Json(summaries),
         runId: binding.runId, stageRunId: binding.runId + ":g6", gateId: key });
       const semantic = await write("semantic-quality-report", { shotOutcomes: [{ shotId: "S1",
         status: passed ? "accepted" : "needs_upstream", nextAction: passed ? "continue" : "fix_upstream" }] });
-      return { ...proof, via: "llm", decisionId, promptContract: contracts, evidence: [contract, semantic, decision],
+      return { ...proof, via: "llm", decisionId, promptContract: summaries, evidence: [contract, semantic, decision],
         promptQuality: { mode: "enforce", status, g6Eligible: passed, decisionId, evidence: {
           mode: "enforce", status, contracts: [{ ...contract, shotId: "S1", contract: body }],
           semanticReportPath: semantic.path, decisionPath: decision.path,
@@ -127,8 +183,9 @@ async function fixture() {
     if (key === "G7_FINAL") {
       const eligibility = await save(join(dir, "render-eligibility.json"), JSON.stringify({
         schemaVersion: "workloom.video-render-eligibility/v2", ...binding, g6DecisionId: decisionId,
-        eligible: passed, current: passed, promptContracts: contracts }));
-      return { ...proof, via: "deterministic", evidence: [eligibility], renderEligibility: { ...eligibility, eligible: passed } };
+        eligible: passed, current: passed, promptContracts: summaries }));
+      return { ...proof, via: "deterministic", evidence: [eligibility], promptContract: summaries,
+        renderEligibility: { ...eligibility, eligible: passed } };
     }
     return { ...proof, ...dispatch(file.path), evidence: key === "G1_DOSSIER" ? [file] : [file, g1] };
   };
@@ -202,28 +259,32 @@ async function fixture() {
       ...(local ? { failureMessage: "local validator stopped", insightInterruption: { gate: local, dispatchOutcome: "not-dispatched" } } : {}) },
     outcome: { status: "failed" as const, errorClass: local ? "LOCAL_PREPARATION_FAILED" : "GATE_REJECTED", errorMsg: "rejected" },
   });
-  return { ...f, lease, candidate, stageInput, gate, gates, result, original: await f.store.readBytes(ref), originalSha: receipt.sha256 };
+  return { ...f, person, lease, candidate, stageInput, gate, gates, result, original: await f.store.readBytes(ref), originalSha: receipt.sha256 };
 }
 
-async function success(f: Awaited<ReturnType<typeof fixture>>, saved: G3ResumeContext, ctx: StageContext, gates: Row[]) {
+async function success(f: Pick<Awaited<ReturnType<typeof fixture>>, "person" | "store" | "result">,
+  saved: G3ResumeContext, ctx: StageContext, gates: Row[]) {
   const promptsRef = stem + ".prompts.json", cliShotlistRef = stem + ".shotlist.json";
-  const a = await ctx.writeArtifact(promptsRef, { attempt: 11, pipelineKind: "marketing", shots: [shot] });
+  const a = await ctx.writeArtifact(promptsRef, { attempt: 11, pipelineKind: "marketing", shots: [shot], ...f.person?.pack });
   const b = await ctx.writeArtifact(cliShotlistRef, { schemaVersion: "workloom.preproduction-cli-handoff/v1",
-    source: binding, projectId: input.projectId, characters: [], draft: true, shots: [shot] });
+    source: binding, projectId: input.projectId, characters: [], draft: true, shots: [shot], ...f.person?.handoff });
   const source = saved.marketing.bundle, reviewRef = stem + ".marketing-shot-1.review.json";
+  const review = f.person?.review ?? shot;
   const evidence = await save(join(f.store.root, reviewRef), canonicalRenderJson({ scope: binding,
-    sourceClaims: source.stages.map(s => s.facts), restrictions: source.restrictions, shot }));
+    sourceClaims: source.stages.map(s => s.facts), restrictions: source.restrictions, shot: review }));
   const marketingFactsRef = stem + ".marketing-facts.json";
   const bundle = await save(join(f.store.root, marketingFactsRef), canonicalRenderJson({ ...source, outputReviews: [{
-    shotId: shot.shotId, promptSha256: sha(shot.prompt), fieldsSha256: sha(canonicalRenderJson(shot.fields)),
+    shotId: review.shotId, promptSha256: sha(review.prompt), fieldsSha256: sha(canonicalRenderJson(review.fields)),
     ref: reviewRef, sha256: evidence.sha256, verdict: { approved: true, status: "passed", degraded: false,
       ...dispatch("final"), evidence: [evidence] } }] }));
-  return { output: { ...f.result(saved, [...gates, portrait]).output, success: true, promptsRef, cliShotlistRef,
+  const complete = saved.passedGates.some(g => g.gate === "G5_PORTRAIT") ? gates : [...gates, f.person?.gate ?? portrait];
+  return { output: { ...f.result(saved, complete).output, success: true, promptsRef, cliShotlistRef,
+    ...(f.person ? { g4ApprovalSha256: saved.previousOutput.g4ApprovalSha256 } : {}),
     promptsSha256: a!.sha256, cliShotlistSha256: b!.sha256, marketingFactsRef, marketingFactsSha256: bundle.sha256 } };
 }
 
-async function initialFailure(target: string, local = false) {
-  const f = await fixture(), index = gatesInOrder.indexOf(target);
+async function initialFailure(target: string, local = false, actor?: "valid" | "foreign") {
+  const f = await fixture(actor), index = gatesInOrder.indexOf(target);
   // approvedSourceFixture is a G6 rejection. An interrupted production
   // fixture cannot retain that other scenario's completed prompt review.
   if (index < 4 || index === 4 && local) await rm(join(f.gateDir, "prompt-quality"), { recursive: true, force: true });
@@ -254,6 +315,129 @@ const partial = async (dir: string, position: number, script = "script", bluepri
   await snapshot(dir, "fusion-" + position, { position });
   await snapshot(dir, "fusion-input-" + sha("input-" + position), { position });
 };
+describe("authorized marketing portrait from a signed G4", () => {
+  async function prepare(mode: string) {
+    const f = await initialFailure("G6_PROMPT", true, mode === "foreign" ? "foreign" : "valid");
+    f.output.g4ApprovalSha256 = await saveMarketingG4Approval(identity(f.lease), proofMap(f.gates));
+    f.output.marketingDispatches = dispatched;
+    if (mode !== "no blueprint") await partial(f.gateDir, 1);
+    if (mode === "existing production") await snapshot(f.gateDir, "production-1", { shots: [shot] });
+    if (mode === "existing G5") f.gates.push(f.person!.gate);
+    if (mode === "missing pin") vi.stubEnv("HR_REAL_PORTRAIT_MANIFEST_SHA256", "");
+    if (mode === "wrong task") vi.stubEnv("HR_REAL_PORTRAIT_TASK_ID", "other-task");
+    if (mode === "no project") await rm(f.person!.real.proof.projectBinding!.path);
+    f.output.insightArtifacts = await nativeArtifacts(f.gateDir);
+    await f.update();
+    return f;
+  }
+  it.each(["foreign", "missing pin", "wrong task", "no project", "existing G5", "existing production", "no blueprint"])(
+    "does not reopen a foreign or stale portrait draft (%s)", async mode => {
+      const f = await prepare(mode);
+      await expect(open()).rejects.toThrow();
+      expect(f.candidate.status).toBe("failed");
+      expect(f.person!.real.options.fetchImpl).not.toHaveBeenCalled();
+    });
+  it.each(["current", "waiver", "different consent", "changed image", "missing G5 evidence", "changed angle", "wrong shot",
+    "changed source", "wrong contract", "changed stage", "wrong cast", "wrong grant", "changed decision",
+    "extra actor", "degraded", "changed contract asset"])(
+    "commits the same run only after fresh G5 acceptance and matching G6/G7 shot contracts (%s)", async mode => {
+      const f = await prepare(mode), saved = await open(), person = f.person!;
+      expect(saved).toMatchObject({ resumeGate: "G6_PROMPT", attempt: 11, runId: binding.runId, stageRunId: f.candidate.id });
+      expect(saved.passedGates).toEqual(f.gates);
+      expect(saved.passedGates).toHaveLength(4);
+      const dir = saved.continuationDir;
+      const run = saved.runner.run("preproduction", f.stageInput, async ctx => {
+        if (mode === "changed contract asset") {
+          // Rewriting every contract hash cannot supersede the original G5 receipt.
+          const asset = person.contract.bindings.find(b => b.field === "portraits")!.assets![0]!;
+          asset.sourceRef = "outside/original.jpg";
+          person.contract.fieldsSha256 = person.summaries[0]!.fieldsSha256 = promptFieldsHash(person.contract.bindings, person.contract.fieldSchema);
+        }
+        const gates = [await f.gate("G6_PROMPT", dir), await f.gate("G7_FINAL", dir)];
+        if (mode === "waiver") Object.assign(person.gate, portrait);
+        if (mode === "different consent") person.gate.archiveReuse.realPersonConsent!.taskId = "wrong";
+        if (mode === "missing G5 evidence") person.gate.evidence.pop();
+        if (mode === "changed image") await writeFile(person.real.proof.outputs[0]!.path, "changed");
+        const card = person.handoff.shots[0]!;
+        if (mode === "changed angle") card.portraitBindings[0]!.portraits.reverse();
+        if (mode === "wrong shot") card._workloomNarrativePortrait.sceneId = "other";
+        if (mode === "changed source") card.portraitBindings[0]!.source = "portrait-set://unknown";
+        if (mode === "wrong contract") person.pack.promptContract.contracts = [];
+        if (mode === "changed stage") person.handoff.preproduction.stages.portraitStudio.generatedPortraits = 1;
+        if (mode === "wrong cast") person.handoff.character.id = "other";
+        if (mode === "wrong grant") person.handoff.metadata.brief = { ...person.real.brief, constraints: {} };
+        if (mode === "changed decision") person.pack.promptQuality.decisionId = "PQ-replaced";
+        if (mode === "extra actor") Object.assign(card, { characters: [person.real.brief.character, "someone-else"] });
+        if (mode === "degraded") Object.assign(card, { degraded: true });
+        return success(f, saved, ctx, gates);
+      });
+      if (mode === "current") await expect(run).resolves.toMatchObject({ success: true });
+      else await expect(run).rejects.toThrow(/PORTRAIT/u);
+      expect(f.candidate.status).toBe(mode === "current" ? "done" : "failed");
+      expect(person.real.options.fetchImpl).not.toHaveBeenCalled();
+      await saved.lease.release();
+    });
+});
+describe("report writer interrupted after the verified G6 and G7", () => {
+  it.each(["current", "wrong report", "different frame", "wrong error", "unknown receipt", "changed card",
+    "tampered file", "changed eligibility", "changed after commit"])(
+    "keeps the failure receipt and repeats only the deterministic G7 (%s)", async mode => {
+      const f = await initialFailure("G6_PROMPT"), saved = await open(), dir = saved.continuationDir;
+      const message = "Cannot read properties of undefined (reading 'title')";
+      const first = saved.runner.run("preproduction", f.stageInput, async () => {
+        await recordInputs(dir, "G7_FINAL");
+        const g6 = await f.gate("G6_PROMPT", dir), g7 = await f.gate("G7_FINAL", dir);
+        const result = f.result(saved, [portrait, g6, g7]);
+        const report = await readFile(join(dir, "G7_FINAL.md"), "utf8");
+        const method = mode === "different frame" ? "anotherMethod" : "_generateFinalReport";
+        if (mode === "changed card") await snapshot(dir, "g6-reviewed-1", [{ ...shot, prompt: "replacement" }]);
+        if (mode === "tampered file") await save(join(dir, "G7_FINAL.md"), report + " changed");
+        if (mode === "changed eligibility") await save(join(dir, "render-eligibility.json"), "{}");
+        return {
+          output: { ...result.output, resumed: true, failureMessage: message,
+            modelCallOutcomes: [{ dispatchOutcome: mode === "unknown receipt" ? "unverified" : "verified-complete" }],
+            failures: [{ stage: "HYPERREALITY_SYSTEM", message,
+              stack: "TypeError: " + message + "\n    at HyperrealitySystem." + method
+                + " (/test/vendor/supermickey/hyperreality-system/index.js:3730:41)" }],
+            vendorConfirmations: { creativeTheme, preproduction: { approved: true,
+              report: mode === "wrong report" ? report + " changed" : report } } },
+          outcome: { status: "failed" as const, errorClass: mode === "wrong error" ? "GATE_REJECTED" : "BUG", errorMsg: message },
+        };
+      });
+      if (mode !== "current" && mode !== "changed after commit") {
+        await expect(first).rejects.toThrow(/G3_RESUME_/u);
+        expect(f.candidate.output_sha256).toBe(saved.failure.outputSha256);
+        expect(f.candidate.status).toBe("failed");
+        await saved.lease.release();
+        return;
+      }
+      await expect(first).resolves.toMatchObject({ success: false, failureMessage: message });
+      await saved.lease.release();
+      const original = await f.store.readBytes(ref);
+      expect(f.candidate).toMatchObject({ status: "failed", error_class: "BUG", error_msg: message });
+      expect(await readFile(join(dir, "failure.json"))).toEqual(await readFile(join(dir, "result.json")));
+      if (mode === "changed after commit") {
+        await save(join(dir, "G7_FINAL.md"), "replaced");
+        await expect(open()).rejects.toThrow("GATE_BINDING");
+        return;
+      }
+      const second = await open();
+      expect(second).toMatchObject({ resumeGate: "G7_FINAL", attempt: 11, runId: binding.runId, stageRunId: f.candidate.id,
+        failure: { decisionId: "report-" + f.candidate.output_sha256 } });
+      expect(second.gates.map(g => g.gate)).toEqual([...gatesInOrder.slice(0, 4), portrait.gate, "G6_PROMPT", "G7_FINAL"]);
+      expect(second.passedGates).toEqual(second.gates.slice(0, 6));
+      const run = second.runner.run("preproduction", f.stageInput, async ctx => {
+        const next = await f.gate("G7_FINAL", second.continuationDir);
+        return success(f, second, ctx, [next]);
+      });
+      await expect(run).resolves.toMatchObject({ success: true });
+      expect(f.candidate.status).toBe("done");
+      expect(await f.store.readBytes(stem + ".failed-" + second.failure.outputSha256 + ".output.json")).toEqual(original);
+      await expect(stat(join(second.continuationDir, "G6_PROMPT.md"))).rejects.toMatchObject({ code: "ENOENT" });
+      await second.lease.release();
+    });
+});
+
 describe("independently signed G4 and contiguous fusion history", () => {
   it.each(["current", "edited", "missing event", "duplicate event", "stale input", "wrong report", "wrong hash",
     "changed native", "pending", "unknown", "overwritten gate", "missing file", "review began"] as const)(
