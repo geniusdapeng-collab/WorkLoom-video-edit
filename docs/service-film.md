@@ -62,6 +62,8 @@ node --import tsx scripts/tools/codex-video-workflow.mjs --continue --resume-pre
 node --import tsx scripts/tools/codex-video-workflow.mjs --continue --reconcile-preproduction --receipt "$RECEIPT"
 ```
 
+**字段修复计划不可用时**，先用原回执查询状态。`video.studio.promptRepairPlan` 需要完整的 G6 字段合同和诊断。若尚未送审，查 `recovery.attempts` 中最近 20 次失败或中断记录，`hasEarlierAttempts` 表示还有更早的记录。`indexed` 只代表台账有输入输出索引，`missing-index` 表示索引不完整，`reconcile` 要求核账。以同轮服务复核结果为准，禁止自行指定旧轮次覆盖当前工作单。
+
 **明确从头重做前期**。仅在获准重新创作并核过剩余额度后使用。按原项目的已核验输入快照启动新运行，可能再次计费。已完成的前期还须回读同轮逐镜状态，每镜均为 `unsubmitted` 且授权、提交和入库计数为零。项目已有资格记录、在途提交、受理回执或渲染任务时保留原记录，继续核对原任务。
 
 ```sh

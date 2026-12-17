@@ -9,7 +9,7 @@ import { VIDEO_SYSTEM_AUTO_APPROVAL_POLICY as policy } from "@hyperreality/video
 import { ARCHIVE_SCHEMA_VERSION, ArchiveStore, classifyError, sha256Json, type StageContext, type StageRunner } from "@hyperreality/video-studio";
 import { acquireProjectLease, archiveEnabled, archiveWorkDir, type ProjectLease } from "./archive-host.js";
 import { verifiedResumeRequest, type PreproductionResumeRequest } from "./archive-resume.js";
-import { bindG3Result, readG3ContinuationCandidate, commitG3ContinuedStage } from "./continue-stage-commit.js";
+import { bindG3Result, bindMarketingG4, readG3ContinuationCandidate, commitG3ContinuedStage } from "./continue-stage-commit.js";
 import { restoreApprovedMarketingFactsSource, verifyMarketingFacts, type PreparedMarketingFacts } from "./marketing-authority.js";
 
 type Row = Record<string, unknown>;
@@ -19,6 +19,9 @@ type Runner = Pick<StageRunner, "run" | "currentContext">;
 const nextGates = ["G2_THEME", "G3_INSIGHT", "G4_PRD", "G6_PROMPT", "G7_FINAL"] as const;
 const ordered = ["G1_DOSSIER", ...nextGates];
 type ResumeGate = typeof nextGates[number];
+type GateScope = Pick<Identity, "scope" | "projectId" | "runId" | "attempt">;
+type NativeFiles = Awaited<ReturnType<typeof nativeArtifacts>>;
+type FusionGroup = { priorDirectory: string; priorFiles: NativeFiles };
 
 export interface G3ResumeContext {
   kind: "marketing-g3";
@@ -36,6 +39,7 @@ export interface G3ResumeContext {
   previousOutput: Row;
   failure: { errorClass: string | null; errorMsg: string | null; decisionId: string; outputSha256: string };
   continuationDir: string;
+  fusionHistory?: FusionGroup[];
   runner: Runner;
 }
 export interface G3ResumeInput {
@@ -102,13 +106,15 @@ const actions = new Map([
   ["G6_PROMPT", "prompt.confirm"], ["G7_FINAL", "preproduction.finalize"],
 ]);
 const hash = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9]{64}$/u.test(value);
-const boundScope = ({ scope, projectId, runId, attempt }: Identity) => ({ ...scope, projectId, runId, attempt });
+const boundScope = ({ scope, projectId, runId, attempt }: GateScope) =>
+  ({ tenantId: scope.tenantId, workspaceId: scope.workspaceId, projectId, runId, attempt });
 
 interface Binding {
   identity: Identity;
   workDir: string;
   gateDir: string;
   stageRunId: string;
+  inputSha256: string;
 }
 
 function verifyDispatch(gate: Row) {
@@ -122,7 +128,7 @@ function verifyDispatch(gate: Row) {
 
 /** Never follow paths outside the directory of this exact decision. G1 is the
  * only external input to G2–G4 and stays pinned to the original attempt. */
-async function verifyGate(gate: Row, dir: string, binding: Binding, g6?: Row) {
+async function verifyGate(gate: Row, dir: string, binding: { identity: GateScope; workDir: string; gateDir: string }, g6?: Row) {
   const { identity, workDir, gateDir } = binding;
   const key = gate.gate, passed = gate.approved === true;
   if (key === "G5_PORTRAIT") {
@@ -226,6 +232,7 @@ interface Point {
   resumeGate: ResumeGate;
   decisionId: string;
   outputSha256: string;
+  g4ApprovalSha256?: string;
 }
 
 function lineage(binding: Binding, point: Point) {
@@ -332,6 +339,94 @@ async function verifyNativeInputs(resumeGate: ResumeGate, snapshots: Awaited<Ret
   }
 }
 
+const g4Receipt = "g4-approval.json";
+const g4Inputs = (files: NativeFiles) => files.filter(item =>
+  /^(?:theme|discovery|requirements|G3|prd|G4)-1\.json$/u.test(basename(item.path)));
+
+function reportDirectory(gate: Row, gateDir: string) {
+  check(Array.isArray(gate.evidence), "G4_REPORT");
+  const files = gate.evidence.map(row).filter(item => typeof item.path === "string"
+    && basename(item.path) === gate.gate + ".md");
+  check(files.length === 1 && typeof files[0]?.path === "string", "G4_REPORT");
+  const dir = dirname(files[0].path);
+  check(dir === gateDir || dirname(dir) === join(gateDir, "g3-continuation") && hash(basename(dir)), "G4_REPORT");
+  return dir;
+}
+
+/** Build the signed bytes from the worker's in-memory decisions. An archived
+ * confirmation by itself is never sufficient to reconstruct these decisions. */
+export async function saveMarketingG4Approval(identity: GateScope & { lease: ProjectLease },
+  proofs: ReadonlyMap<string, Row>, resume?: G3ResumeContext) {
+  const { scope, projectId, runId, attempt } = identity;
+  check([scope.tenantId, scope.workspaceId, projectId, runId].every(component) && Number.isSafeInteger(attempt)
+    && attempt > 0 && identity.lease.projectId === projectId, "G4_SCOPE");
+  const gates = JSON.parse(JSON.stringify([...proofs.values()])) as Row[];
+  const retained = resume?.passedGates ?? [];
+  check(gates.length === 4 && gates.every((g, i) => g.gate === ordered[i] && g.approved === true)
+    && retained.length < 4 && equal(gates.slice(0, retained.length), retained), "G4_DECISIONS");
+  const root = await realpath(archiveWorkDir()), workDir = join(root, "workspaces", scope.workspaceId);
+  const gateDir = join(workDir, "gates", projectId, "attempt-" + attempt);
+  const sourceOutputSha256 = resume?.failure.outputSha256 ?? null;
+  check(!resume || hash(sourceOutputSha256) && resume.lease === identity.lease && resume.projectId === projectId
+    && resume.runId === runId && resume.attempt === attempt
+    && resume.continuationDir === join(gateDir, "g3-continuation", sourceOutputSha256), "G4_SCOPE");
+  const dir = resume?.continuationDir ?? gateDir;
+  const inputFile = join(root, "archive", scope.workspaceId, projectId, `stages/preproduction/attempt-${attempt}.input.json`);
+  const inputSha256 = digest(await read(inputFile));
+  let continuation: { operatorId: string; stageRunId: string } | undefined;
+  let claimSha256: string | null = null;
+  if (resume) {
+    const bytes = await read(join(dir, "claim.json")), claim = parse(bytes);
+    check(claim.stageRunId === resume.stageRunId && claim.stageId === "preproduction" && claim.continued === true
+      && component(claim.operatorId) && claim.operatorId !== "GUEST" && claim.inputSha256 === inputSha256
+      && claim.resumeGate === resume.resumeGate && equal(claim.previousFailure, resume.failure)
+      && Object.entries(boundScope(identity)).every(([k,v]) => claim[k] === v), "G4_CLAIM");
+    continuation = { operatorId: claim.operatorId, stageRunId: resume.stageRunId };
+    claimSha256 = digest(bytes);
+  }
+  for (const [i, gate] of gates.entries()) {
+    const owner = reportDirectory(gate, gateDir);
+    check(i === 0 ? owner === gateDir : i < retained.length ? owner !== dir : owner === dir, "G4_REPORT");
+    await verifyGate(gate, owner, { identity, workDir, gateDir });
+  }
+  const artifacts = await nativeArtifacts(dir);
+  check(artifacts.length === 6 && equal(g4Inputs(artifacts), artifacts), "G4_INPUTS");
+  await verifyNativeInputs("G6_PROMPT", artifacts, { insightInterruption: true });
+  const native = parse(await read(join(dir, "native", "G4-1.json"), 32 * 1024 * 1024));
+  check(native.approved === true && Object.keys(row(native.prd)).length && typeof native.reason === "string"
+    && native.reason.trim() && !native.fatal && native.adjustments == null && equal(native.suggestions, [])
+    && typeof native.reviewedAt === "string" && Number.isFinite(Date.parse(native.reviewedAt)), "G4_DECISION");
+  const reportSha256 = digest(await read(join(dir, "G4_PRD.md")));
+  check(reportSha256 === row(gates[3]!.autoApproval).artifactSha256, "G4_REPORT");
+  const source = { inputSha256, sourceOutputSha256, claimSha256, reportSha256, nativeSha256: sha256Json(artifacts) };
+  const bytes = json({ schemaVersion: "workloom.marketing-g4-approval/v1", ...boundScope(identity), ...source, gates, artifacts });
+  check(bytes.length <= 8_000_000, "G4_SIZE");
+  const path = join(dir, g4Receipt), approvalSha256 = digest(bytes);
+  await publish(path, bytes);
+  const stageRunId = await bindMarketingG4(identity, { ...source, approvalSha256 }, { record: true, continuation });
+  await verifyMarketingG4({ identity, gateDir, workDir, stageRunId, inputSha256 }, dir, sourceOutputSha256,
+    await nativeArtifacts(dir), gates, approvalSha256);
+  return approvalSha256;
+}
+
+async function verifyMarketingG4(binding: { identity: GateScope & { lease: ProjectLease }; gateDir: string;
+    workDir: string; stageRunId: string; inputSha256: string },
+  dir: string, sourceOutputSha256: string | null, files: NativeFiles, gates?: Row[], expected?: string) {
+  const { identity, stageRunId, inputSha256 } = binding;
+  const bytes = await read(join(dir, g4Receipt)), approval = parse(bytes), approvalSha256 = digest(bytes);
+  const claimSha256 = sourceOutputSha256 === null ? null : digest(await read(join(dir, "claim.json")));
+  const artifacts = g4Inputs(files), reportSha256 = digest(await read(join(dir, "G4_PRD.md")));
+  const source = { inputSha256, sourceOutputSha256, claimSha256, reportSha256, nativeSha256: sha256Json(artifacts) };
+  check((expected === undefined || expected === approvalSha256) && artifacts.length === 6
+    && Array.isArray(approval.gates) && approval.gates.length === 4
+    && approval.gates.map(row).every((g,i) => g.gate === ordered[i] && g.approved === true)
+    && (!gates || equal(approval.gates, gates))
+    && equal(approval, { schemaVersion: "workloom.marketing-g4-approval/v1", ...boundScope(identity), ...source,
+      gates: approval.gates, artifacts }), "G4_RECEIPT");
+  await bindMarketingG4(identity, { ...source, approvalSha256 }, { record: false, stageRunId });
+  return { gates: approval.gates.map(row), approvalSha256, reportSha256 };
+}
+
 /** Validate each new gate once against its own files. A later rejection may
  * retain accepted gates, never replace them, drop them or reorder reviews. */
 async function verifyStep(output: Row, outputSha256: string, binding: Binding, errorClass: unknown, prior?: Point): Promise<Point | null> {
@@ -359,6 +454,13 @@ async function verifyStep(output: Row, outputSha256: string, binding: Binding, e
   for (const gate of gates) {
     if (!retained.some(old => old.gate === gate.gate)) await verifyGate(gate, dir, binding, reviews[4]);
   }
+  const g4ApprovalSha256 = output.g4ApprovalSha256;
+  if (prior?.g4ApprovalSha256 !== undefined) {
+    check(prior.g4ApprovalSha256 === g4ApprovalSha256, "G4_CHANGED");
+  } else if (g4ApprovalSha256 !== undefined) {
+    check(hash(g4ApprovalSha256) && reviews[3]?.approved === true && retained.length < 4, "G4_RECEIPT");
+    await verifyMarketingG4(binding, dir, prior?.outputSha256 ?? null, snapshots, reviews.slice(0, 4), g4ApprovalSha256);
+  }
   const last = reviews.at(-1)!;
   if (output.success === true) {
     check(prior && !output.insightInterruption && reviews.length === ordered.length && last.approved === true
@@ -373,10 +475,13 @@ async function verifyStep(output: Row, outputSha256: string, binding: Binding, e
   let decisionId: string;
   if (errorClass === "PRODUCTION_FUSION_INVALID") {
     const issue = row(output.insightInterruption), recovery = row(output.fusionRecovery);
-    check(prior?.resumeGate === "G4_PRD" && resumeGate === prior.resumeGate && equal(gates, retained)
-      && !portraits.length && last.approved === true && typeof output.failureMessage === "string" && output.failureMessage.trim()
-      && equal(issue, { gate: resumeGate, dispatchOutcome: "fusion-invalid",
-        reportSha256: digest(await read(join(dir, "G4_PRD.md"))), exceptionSha256: recovery.exceptionSha256 })
+    const signed = hash(g4ApprovalSha256) && resumeGate === "G6_PROMPT" && gates.length === 4;
+    check(prior && !portraits.length && last.approved === true && typeof output.failureMessage === "string" && output.failureMessage.trim()
+      && (signed ? equal(issue, { gate: resumeGate, dispatchOutcome: "not-dispatched" })
+        && recovery.reportSha256 === row(last.autoApproval).artifactSha256
+        : prior.resumeGate === "G4_PRD" && resumeGate === prior.resumeGate && equal(gates, retained)
+          && equal(issue, { gate: resumeGate, dispatchOutcome: "fusion-invalid",
+            reportSha256: digest(await read(join(dir, "G4_PRD.md"))), exceptionSha256: recovery.exceptionSha256 }))
       && hash(recovery.journalSha256) && hash(recovery.diagnosticSha256)
       && Number.isSafeInteger(recovery.settlements) && Number(recovery.settlements) > 0
       && recovery.claimSha256 === digest(await read(join(dir, "claim.json")))
@@ -406,6 +511,13 @@ async function verifyStep(output: Row, outputSha256: string, binding: Binding, e
       && typeof output.failureMessage === "string" && output.failureMessage.trim()
       && equal(output.insightInterruption, { gate: resumeGate, dispatchOutcome: "not-dispatched" }), "INTERRUPTION");
     await absent(join(dir, resumeGate + ".md"));
+    if (resumeGate === "G6_PROMPT" && g4ApprovalSha256 !== undefined) {
+      const calls = row(output.marketingDispatches);
+      check(calls.pending === 0 && calls.unverified === 0 && hash(calls.receiptsSha256)
+        && Number.isSafeInteger(calls.verified) && Number(calls.verified) >= 0
+        && !snapshots.some(file => basename(file.path).startsWith("g6-")), "RECONCILE_REQUIRED");
+      for (const name of ["G7_FINAL.md", "prompt-quality", "render-eligibility.json"]) await absent(join(dir, name));
+    }
     decisionId = "local-" + outputSha256;
   } else {
     check(last.approved === false && last.gate === resumeGate && errorClass !== "LOCAL_PREPARATION_FAILED", "DECISION");
@@ -414,7 +526,37 @@ async function verifyStep(output: Row, outputSha256: string, binding: Binding, e
     decisionId = id;
   }
   await verifyNativeInputs(resumeGate, snapshots, output, reviews[4]);
-  return { gates, passedGates, resumeGate, decisionId, outputSha256 };
+  return { gates, passedGates, resumeGate, decisionId, outputSha256,
+    ...(hash(g4ApprovalSha256) ? { g4ApprovalSha256 } : {}) };
+}
+
+/** Extend the current partial batch only through contiguous, pre-review
+ * interruptions on the exact PRD, script and blueprint. The immediate group
+ * is already supplied by Studio from previousOutput. */
+async function fusionHistory(outputs: Row[]): Promise<FusionGroup[]> {
+  const groups: FusionGroup[] = [];
+  let source: string | undefined;
+  for (const output of outputs) {
+    if (!output.insightInterruption || !Array.isArray(output.insightArtifacts)) break;
+    const interruption = row(output.insightInterruption);
+    if (!(interruption.gate === "G6_PROMPT" && interruption.dispatchOutcome === "not-dispatched"
+      || interruption.gate === "G4_PRD" && ["fusion-invalid", "provider-refused"].includes(String(interruption.dispatchOutcome)))) break;
+    const files = output.insightArtifacts as NativeFiles; // verified by verifyStep, including every byte count
+    if (files.some(item => /^(?:production|g6-)/u.test(basename(item.path)))) break;
+    const inputs = ["G4", "prd", "script", "blueprint"].map(name => files.find(item => basename(item.path) === name + "-1.json"));
+    const [approval, prd, script, blueprint] = inputs;
+    if (!approval || !prd || !script || !blueprint) break;
+    const bytes = await read(approval.path, 32 * 1024 * 1024);
+    check(digest(bytes) === approval.sha256, "NATIVE_ARCHIVE");
+    const decision = parse(bytes);
+    if (decision.approved !== true || !decision.prd) break;
+    const current = sha256Json([decision.prd, prd.sha256, script.sha256, blueprint.sha256]);
+    if (!source) { source = current; continue; }
+    if (source !== current) break;
+    const priorFiles = files.filter(item => basename(item.path).startsWith("fusion-"));
+    if (priorFiles.length) groups.push({ priorDirectory: dirname(dirname(approval.path)), priorFiles });
+  }
+  return groups;
 }
 
 async function recover(identity: Identity, expectedClaim?: Buffer, published?: Map<string, string>) {
@@ -424,7 +566,6 @@ async function recover(identity: Identity, expectedClaim?: Buffer, published?: M
   const store = new ArchiveStore(root, scope.workspaceId, projectId, "marketing");
   const workDir = join(root, "workspaces", scope.workspaceId);
   const gateDir = join(workDir, "gates", projectId, "attempt-" + attempt);
-  const binding: Binding = { identity, workDir, gateDir, stageRunId: prior.id };
   const stem = "stages/preproduction/attempt-" + attempt;
   const main = join(store.root, stem);
   check(component(prior.id) && prior.input_ref === stem + ".input.json" && prior.output_ref === stem + ".output.json"
@@ -435,6 +576,7 @@ async function recover(identity: Identity, expectedClaim?: Buffer, published?: M
     && archive.projectIdentity?.kind === "marketing" && archive.projectIdentity.createdAt === createdAt
     && archive.ledger.preproduction?.status === "failed" && archive.ledger.preproduction.attempt === attempt, "ARCHIVE");
   const inputBytes = await read(main + ".input.json"), inputSha256 = digest(inputBytes), envelope = parse(inputBytes);
+  const binding: Binding = { identity, workDir, gateDir, stageRunId: prior.id, inputSha256 };
   const request = verifiedResumeRequest(envelope, {
     scope: { ...scope, projectId, runId }, isMarketing: true, createdAt, attempt,
   });
@@ -510,7 +652,9 @@ async function recover(identity: Identity, expectedClaim?: Buffer, published?: M
     g1Content: original.toString("utf8"), g1ContentSha256: digest(original), g1ArtifactPath, proof: g1 });
   const failure = { errorClass: prior.error_class, errorMsg: prior.error_msg, decisionId: point.decisionId,
     outputSha256: prior.output_sha256 };
-  return { store, stem, binding, prior, request, marketing, point, previousOutput, failure, continuationDir, stageInput, inputSha256 };
+  const history = await fusionHistory(chain.map(item => item.output).reverse());
+  return { store, stem, binding, prior, request, marketing, point, previousOutput, failure, continuationDir, stageInput, inputSha256,
+    fusionHistory: history };
 }
 type Recovery = Awaited<ReturnType<typeof recover>>;
 
@@ -710,11 +854,15 @@ export async function recordMarketingFusionFailure(scope: Scope, input: G3Resume
     const saved = await recover(identity, claimBytes);
     const start = Date.parse(String(claim.claimedAt)), end = Date.parse(String(error.failedAt));
     const skill = error.message === "SKILL_SELECTION_INVALID: Phase3 未通过，拒绝规则恢复/提示词重建后的出片";
+    const replay = saved.point.resumeGate === "G6_PROMPT";
+    const reportDir = replay ? reportDirectory(saved.point.passedGates[3]!, saved.binding.gateDir) : dir;
     check(equal(saved.prior, old) && old.output_sha256 === source && old.id === input.expectedStageRunId
-      && saved.continuationDir === dir && saved.point.resumeGate === "G4_PRD" && saved.point.passedGates.length === 3
+      && saved.continuationDir === dir && saved.point.resumeGate !== "G7_FINAL"
+      && (!replay || saved.point.g4ApprovalSha256 && saved.point.passedGates.length === 4
+        && saved.point.gates.length === 4 && saved.previousOutput.insightInterruption !== undefined)
       && digest(claimBytes) === input.claimSha256 && digest(exception) === input.exceptionSha256
-      && digest(await read(join(dir, "G4_PRD.md"))) === input.reportSha256
-      && equal(claim.previousFailure, saved.failure) && claim.resumeGate === "G4_PRD" && claim.inputSha256 === saved.inputSha256
+      && digest(await read(join(reportDir, "G4_PRD.md"))) === input.reportSha256
+      && equal(claim.previousFailure, saved.failure) && claim.resumeGate === saved.point.resumeGate && claim.inputSha256 === saved.inputSha256
       && claim.tenantId === scope.tenantId && claim.workspaceId === scope.workspaceId
       && Object.entries({ stageId: "preproduction", stageRunId: old.id, projectId, operatorId, attempt, runId, continued: true })
         .every(([key,value]) => claim[key] === value && error[key] === value)
@@ -729,7 +877,7 @@ export async function recordMarketingFusionFailure(scope: Scope, input: G3Resume
     };
     const match = records(log).filter(e => e.stage === "preproduction" && e.attempt === attempt
       && start <= Date.parse(String(e.ts)) && Date.parse(String(e.ts)) <= end && typeof e.msg === "string"
-      && (skill ? e.msg === "[PROMPT-FUSION-FAIL] [Phase3-PromptFusion] SKILL_SELECTION_INVALID: 技能选择包含未知/重复技能或缺依据"
+      && (skill ? /^\[PROMPT-FUSION-FAIL\] \[Phase3-PromptFusion\] SKILL_SELECTION_INVALID: 技能选择包含未知\/重复技能或缺依据(?: \[shot=[1-9]\d{0,5} pick=[12] candidate=[0-8] ref=[0-9a-f]{12} issue=(?:unknown-file|missing-file|missing-reason|duplicate-file|duplicate-operation)\])?$/u.test(e.msg)
         : /^\[PROMPT-FUSION-FAIL\] \[Phase3-PromptFusion\] PHASE3_FUSION_UNVERIFIED: 融合镜头合同无效：index=\d+ expected=([\w.:-]+) actual=\1 prompt=present degraded=true explicitDegradation=true$/u.test(e.msg)));
     const ledger = records(journal);
     check(digest(journal) === input.journalSha256 && digest(log) === input.diagnosticSha256 && match.length === 1
@@ -755,22 +903,33 @@ export async function recordMarketingFusionFailure(scope: Scope, input: G3Resume
     }
     const snapshots = await nativeArtifacts(dir);
     check(sha256Json(snapshots) === input.nativeSha256 && seen.size > 0, "FUSION_DRAFT");
+    const hasReceipt = (await readdir(dir)).includes(g4Receipt);
+    check(!replay || !hasReceipt, "G4_DUPLICATE");
+    const approval = hasReceipt ? await verifyMarketingG4(saved.binding, dir, source, snapshots) : undefined;
+    const g4ApprovalSha256 = approval?.approvalSha256 ?? saved.point.g4ApprovalSha256;
+    const gates = approval?.gates ?? saved.point.passedGates;
+    check(g4ApprovalSha256 ? gates.length === 4 && row(gates[3]!.autoApproval).artifactSha256 === input.reportSha256
+      : saved.point.resumeGate === "G4_PRD" && gates.length === 3, "FUSION_SCOPE");
     const errorMsg = (skill ? "本次文字调用已结算，融合前的技能选择未通过本地校验。"
       : "本次文字调用已结算，单镜字段缺失导致本地融合校验拒绝降级稿。")
-      + "保留同轮剧本及可核验的单镜草稿，重新独立审核原 G4，缺失镜头必须按原分场生成完整结构。";
+      + (g4ApprovalSha256 ? "保留已签收的 G4，继续准备镜头，仍须通过 G6 和 G7。"
+        : "保留同轮剧本及可核验的单镜草稿，重新独立审核原 G4，缺失镜头必须按原分场生成完整结构。");
     const output = {
       success: false, degraded: false, resumed: true, failureMessage: errorMsg,
-      productionEvidence: { ...row(saved.previousOutput.productionEvidence), gates: saved.point.passedGates },
+      productionEvidence: { ...row(saved.previousOutput.productionEvidence), gates },
       insightContinuation: lineage(saved.binding, saved.point), insightArtifacts: snapshots,
-      insightInterruption: { gate: "G4_PRD", dispatchOutcome: "fusion-invalid",
+      ...(g4ApprovalSha256 ? { g4ApprovalSha256 } : {}),
+      insightInterruption: g4ApprovalSha256 ? { gate: "G6_PROMPT", dispatchOutcome: "not-dispatched" }
+        : { gate: "G4_PRD", dispatchOutcome: "fusion-invalid",
         reportSha256: input.reportSha256, exceptionSha256: input.exceptionSha256 },
       fusionRecovery: { settlements: seen.size, journalSha256: input.journalSha256, diagnosticSha256: input.diagnosticSha256,
+        ...(g4ApprovalSha256 ? { reportSha256: input.reportSha256 } : {}),
         claimSha256: input.claimSha256, exceptionSha256: input.exceptionSha256 },
     };
     const outcome = { status: "failed", errorClass: "PRODUCTION_FUSION_INVALID", errorMsg };
     const bytes = json({ output, outcome, written: {} });
     const next = await verifyStep(output, digest(json(output)), saved.binding, outcome.errorClass, saved.point);
-    check(next?.resumeGate === "G4_PRD" && equal(next.passedGates, saved.point.passedGates), "FUSION_SCOPE");
+    check(next?.resumeGate === (g4ApprovalSha256 ? "G6_PROMPT" : "G4_PRD") && equal(next.passedGates, gates), "FUSION_SCOPE");
     const result = { projectId, runId, attempt, sourceOutputSha256: source, next: next.resumeGate,
       outputSha256: next.outputSha256, previousGates: next.passedGates.map(g => g.gate), settlements: seen.size };
     if (input.commit === false) return { ...result, committed: false };
@@ -907,6 +1066,7 @@ export async function prepareG3Resume(scope: Scope, input: G3ResumeInput): Promi
     const { request, point, marketing, previousOutput, failure, continuationDir } = saved;
     return { kind: "marketing-g3", lease, projectId, runId, attempt, stageRunId: saved.prior.id, request, marketing,
       gates: point.gates, passedGates: point.passedGates, resumeGate: point.resumeGate,
+      ...(saved.fusionHistory.length ? { fusionHistory: saved.fusionHistory } : {}),
       evidence: row(previousOutput.productionEvidence), previousOutput, failure, continuationDir, runner: stageAdapter(identity, saved) };
   } catch (error) {
     try { await lease.release(); }

@@ -6,6 +6,7 @@ import { OpenAiCompatibleProvider } from "@workloom/base/model-router";
 import { WorkloomLLMEngine } from "./llm-adapter.js";
 import { installPrdAuthorityBridge, productionModelInput, withPrdAuthorityScope } from "./prd-authority-bridge.js";
 import { installMarketingResumeArchive } from "./marketing-resume-archive.js";
+import { withMarketingFusionCheckpoint } from "./marketing-fusion-checkpoint.js";
 import { prepareMarketingG3Resume, type MarketingResume } from "./marketing-g3-resume.js";
 import { prdAuthorityPrompt } from "./prd-authority.js";
 import { requirementAuthorityPrompt, requirementThemeApprovalPayload, type RequirementApprovedTheme } from "./requirement-authority.js";
@@ -179,7 +180,7 @@ function prdRecovery(interrupted: boolean, retained = false, cast = 1) {
 
 async function runPrd(f: ReturnType<typeof prdRecovery>, input: MarketingResume = f.input, approve = false,
   expectedDraft?: RequirementRecord[], review?: {
-    check?(): Promise<void>; initialG4?: boolean; concurrent?: boolean;
+    check?(resume: ReturnType<typeof prepareMarketingG3Resume>): Promise<void>; initialG4?: boolean; concurrent?: boolean;
     duringReview?(markdown: string, verdict: RequirementRecord): void;
   }) {
   const resume = prepareMarketingG3Resume(input, f.authority);
@@ -251,7 +252,7 @@ async function runPrd(f: ReturnType<typeof prdRecovery>, input: MarketingResume 
       const verdict = await request;
       if (review?.check) {
         expect(verdict.approved).toBe(true);
-        await review.check();
+        await review.check(resume);
       }
       if (recheck && !verdict.approved) {
         expect(productionModelInput("任务").prompt).toBe("任务");
@@ -311,6 +312,10 @@ describe("marketing G6 semantic dispatch across continuations", () => {
     let digestBefore: string | undefined;
     const saved = await runPrd(f, f.input, true, undefined, { initialG4, async check() {
       const llm = engine();
+      const route = llm.marketingFusionRouteSha256();
+      expect(route).toMatch(/^[0-9a-f]{64}$/u);
+      expect(engine().marketingFusionRouteSha256()).toBe(route);
+      expect(bodies).toHaveLength(0);
       const { proof } = await llm.reasonStructuredWithProof(prompt, schema, options);
       digestBefore = proof?.inputSha256;
       expect(digestBefore).toMatch(/^[0-9a-f]{64}$/u);
@@ -352,9 +357,9 @@ describe("marketing G6 semantic dispatch across continuations", () => {
   });
 });
 
-async function promptRecovery(stage: "script" | "production" | "rejected", cast = 1) {
+async function promptRecovery(stage: "script" | "production" | "rejected", cast = 1, afterApproval?: () => Promise<void>) {
   const f = prdRecovery(true, false, cast);
-  const saved = await runPrd(f, f.input, true);
+  const saved = await runPrd(f, f.input, true, undefined, afterApproval && { check: afterApproval });
   expect(saved.calls).toEqual(["agent2", "agent3", "G4"]);
   const { previousOutput: prior } = f.input;
   const gates = [...f.gates, f.review("G4_PRD", saved.report, true)];
@@ -374,6 +379,31 @@ async function promptRecovery(stage: "script" | "production" | "rejected", cast 
   if (stage === "rejected") addCompletedProduction(f, input);
   return { f, input, saved };
 }
+
+describe("marketing production input on recovery", () => {
+  it.each(["production", "rejected"] as const)("preserves the exact original G4 input only for an interruption (%s)", async stage => {
+    const task = "按核准的制作方案确定镜头与摄影方案";
+    let original = "";
+    const { f, input } = await promptRecovery(stage, 1, async () => {
+      original = productionModelInput(task).prompt;
+    });
+    expect(original).toContain(f.input.note);
+    expect(original).not.toContain(input.note);
+    await runPrd(f, input, false, undefined, { async check(resume) {
+      expect(Boolean(resume.fusionSource)).toBe(stage === "production");
+      const request = withMarketingFusionCheckpoint({
+        directory: resume.directory, scope: f.authority.marketing.scope,
+        ...resume.fusionSource, verify: resume.verify,
+      }, () => productionModelInput(task));
+      request.verify();
+      if (stage === "production") expect(request.prompt).toBe(original);
+      else {
+        expect(request.prompt).not.toBe(original);
+        expect(request.prompt).toContain(input.note);
+      }
+    } });
+  });
+});
 
 async function nativeScriptRecovery(stage: "production" | "rejected", fault = "") {
   const withActor = fault.startsWith("actor");
@@ -699,6 +729,44 @@ describe("first-attempt marketing gate recovery", () => {
     expect(() => truth({ ...creativeTheme, approved: false })).toThrow("MARKETING_G3_RESUME_INVALID");
     expect(() => truth({ ...creativeTheme, theme: structuredClone(theme) })).toThrow("MARKETING_G3_RESUME_INVALID");
     expect(truth(creativeTheme)).toBe("native truth");
+  });
+
+  it.each(["approved", "rejected", "receipt-error"])("persists the original G4 before any downstream step (%s)", async mode => {
+    const f = fixture(), dir = dirname(f.file), order: string[] = [];
+    const unexpected = () => { throw new Error("unexpected"); };
+    const result = { approved: mode !== "rejected", prd: { subject: "合成商品" } };
+    const system = { _runProductTruthCheckGate: unexpected, _confirmRequirementList: unexpected,
+      requirementDiscoveryEngine: { discover: unexpected }, _convertDiscoveryToRequirementList: unexpected,
+      _confirmPRD: async () => result, prdGenerator: { generate: unexpected },
+      scriptEngine: { process: unexpected }, productionEngine: { produce: unexpected } };
+    installMarketingResumeArchive(system, dir, async () => {
+      const file = join(dir, "native", "G4-1.json");
+      expect(JSON.parse(readFileSync(file, "utf8"))).toEqual(result);
+      expect(readFileSync(file + ".sha256", "utf8").trim()).toBe(digest(JSON.stringify(result)));
+      await Promise.resolve();
+      order.push("receipt");
+      if (mode === "receipt-error") throw new Error("receipt unavailable");
+    });
+    const request = system._confirmPRD().then(value => {
+      if (value.approved) order.push("script");
+      return value;
+    });
+    if (mode === "receipt-error") await expect(request).rejects.toThrow("receipt unavailable");
+    else expect(await request).toBe(result);
+    expect(order).toEqual(mode === "approved" ? ["receipt", "script"] : mode === "rejected" ? [] : ["receipt"]);
+  });
+
+  it("refuses foreign and duplicate history directories even for an otherwise valid interruption", async () => {
+    const { f, input } = await promptRecovery("production");
+    const resume = (priorDirectory: string) => prepareMarketingG3Resume({
+      ...input, fusionHistory: [{ priorDirectory, priorFiles: [] }],
+    }, f.authority);
+    for (const dir of [input.directory, dirname(dirname(f.file)), f.input.directory]) {
+      expect(() => resume(dir)).toThrow("MARKETING_G3_RESUME_INVALID");
+    }
+    const previous = join(dirname(f.file), "g3-continuation", digest("older"));
+    mkdirSync(previous);
+    expect(resume(previous).fusionSource?.priorGroups).toEqual([{ priorDirectory: previous, priorFiles: [] }]);
   });
 
   it("recovers a local G3 interruption from an output-bound post-injection theme", async () => {

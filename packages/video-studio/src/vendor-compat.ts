@@ -19,6 +19,7 @@ import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { bindSingleShotFusion } from "./single-shot-fusion.js";
 import { bindMarketingFusionCheckpoint } from "./marketing-fusion-checkpoint.js";
+import { marketingFusionRouteSha256 } from "./prd-authority-bridge.js";
 import { bindNoCastFusion, missingObjectBrightness, noCastFormatView, noCastNarrative, objectLightingIssues } from "./no-cast-projection.js";
 import { bindNarrativeFusionCamera, bindNarrativeVisualPrompt } from "./narrative-camera-plan.js";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -1747,7 +1748,7 @@ export function installVendorDurationProjectionBridge(options: DurationProjectio
   // Fusion expands fields.dialogue into the display string, but its native
   // assembler renders dialogueBlocks instead. Verify the entire numbered
   // section before treating surrounding directions as non-spoken metadata.
-  const renderedEnglish = (record: Recordish, display: string): unknown => {
+  const renderedSpeech = (record: Recordish, display: string, language: string, scene: unknown) => {
     const blocks = record.dialogueBlocks;
     if (!Array.isArray(blocks) || !blocks.length || typeof record.prompt !== "string"
       || !isPlainObject(record.fields) || record.fields.dialogue !== display) return;
@@ -1765,32 +1766,70 @@ export function installVendorDurationProjectionBridge(options: DurationProjectio
       const prefix = rest.slice(0, offset);
       // Cover native time codes and fixed labels only. Additional English
       // words, extra quoted lines or reordered utterances keep the old floor.
-      if (!directionOnly(prefix, row)) return;
+      if (!directionOnly(prefix, row, language)) return;
       rest = rest.slice(offset + row.line.length);
       lines.push({ text: row.line });
     }
-    if (!directionOnly(rest, {})) return;
+    if (!directionOnly(rest, {}, language)) return;
+    const source = isPlainObject(scene) && scene.scene_id === record.shotId ? scene.dialogue : undefined;
+    const verifiedSource = isPlainObject(source) && source.has_dialogue === true
+      && isDeepStrictEqual(source.blocks, blocks) && Array.isArray(source.lines)
+      && source.lines.length === lines.length && source.lines.every((line, index) =>
+        isPlainObject(line) && line.text === lines[index]!.text && line.speaker === blocks[index].speaker)
+      && record.dialogueText === lines.map(line => line.text).join(";");
+    if ((language !== "en" || scene !== undefined) && !verifiedSource) return;
     const { PromptFusionAgent } = vendorRequire(resolvePath(repoRoot,
       "vendor/supermickey/hyperreality-system/engines/production-engine/agents/prompt-fusion-agent.js"));
     const expected = PromptFusionAgent.prototype._renderDialogueBlocks(blocks, durationOf(record));
+    // Native compression can move the protected section and duplicate a
+    // delimiter. Its second refinement then drops the entire quoted line.
+    // Restore only a single, empty, numbered slot from the same screenplay.
+    // Never overwrite partial or different speech, or alter a cached receipt.
+    // A timeline or audio cue can cite the same utterance. Only an exact
+    // quotation in a cue is a reference, never a second spoken block.
+    const outsideCues = record.prompt.split(/\r?\n(?=\d{1,2}\.\s*【)| \| (?=【)/u).map(section => {
+      if (!/^(?:\d{1,2}\.\s*)?【(?:时间轴|音频)】/u.test(section)) return section;
+      for (const { text } of lines) {
+        for (const [left, right] of [["“", "”"], ["「", "」"], ['"', '"']] as const) {
+          section = section.replace(left + text + right, "");
+        }
+      }
+      return section;
+    }).join("\n");
+    if (sections[0] === "【台词】" && verifiedSource
+      && /^\d{1,2}\.\s*【台词】[ \t]*(?=\r?\n\d{1,2}\.\s*【|$)/mu.test(record.prompt)
+      && !lines.some(line => outsideCues.includes(line.text))
+      && blocks.every(row => [row.speaker, row.trigger, row.emotion, row.line].every(value =>
+        typeof value === "string" && value.trim() && !/[\r\n【】|"]/u.test(value)))) {
+      const prompt = record.prompt.replace("【台词】", () => expected);
+      record.prompt = prompt;
+      record.promptCharCount = prompt.length;
+      log("[vendor-compat] 已按本镜剧本原句恢复压缩丢失的空台词栏，保留原融合回执");
+      return { lines, blocks: lines };
+    }
     return sections[0] === expected ? { lines, blocks: lines } : undefined;
   };
-  function directionOnly(text: string, row: Recordish): boolean {
-    let residue = text.replace(/\b\d+(?:\.\d+)?s\b/gu, "")
+  function directionOnly(text: string, row: Recordish, language: string): boolean {
+    let residue = text.replace(/(?<![a-zA-Z\d])T\d{2}:[0-5]\d(?:\.\d{1,3})?(?![a-zA-Z\d])/gu, "")
+      .replace(/(?<![a-zA-Z\d])\d+(?:\.\d+)?s(?![a-zA-Z\d])/gu, "")
       .replace(/\b(?:english|voice[ -]?over|narration|narrator|off[ -]?screen|v\.?o|lip_sync:(?:yes|no))\b/giu, "");
     for (const label of [row.speaker, row.trigger, row.emotion, row.type, row.manner]) {
       if (typeof label === "string" && label) residue = residue.replace(label, "");
     }
-    return !/[a-z]|[“「『"][^”」』"]*[\p{L}\p{N}][^”」』"]*[”」』"]/iu.test(residue);
+    if (/[a-z]|[“「『"][^”」』"]*[\p{L}\p{N}][^”」』"]*[”」』"]/iu.test(residue)) return false;
+    if (language === "en") return true;
+    // Chinese directions and Chinese speech share a script. Only known
+    // non-spoken labels may surround the exact, scene-bound utterance.
+    return !/\p{L}/u.test(residue.replace(/画外旁白|画外音|画外|旁白|中文|普通话|普通合成音色|非仿声|无口型|不对口型|不出镜|无人出镜|无人物对白|角色不开口|声源在画外|时机|逐字|念出|读出|发声|说出|说|秒|保持停顿|保留停顿|不添词|不补句|不跨镜重复/gu, ""));
   }
 
   // ProductionEngine._extractScenes serializes speech together with non-spoken
   // labels. Use its structured source only if it reproduces that entire string.
-  const spokenDialogue = (record: Recordish, index: number, fusedEnglish: boolean): unknown => {
+  const spokenDialogue = (record: Recordish, index: number, fusion?: { language: string; scenes?: unknown[] }): unknown => {
     const stored = record.dialogue;
     if (typeof stored !== "string" || !stored) return stored;
-    if (fusedEnglish) {
-      const verified = renderedEnglish(record, stored);
+    if (fusion) {
+      const verified = renderedSpeech(record, stored, fusion.language, fusion.scenes?.[index]);
       if (verified) return verified;
     }
     let source = record.dialogueBlocks;
@@ -1825,12 +1864,15 @@ export function installVendorDurationProjectionBridge(options: DurationProjectio
     targetSeconds: number | null,
     source: DurationProjectionEvent["source"],
     kindLabel: string,
-    planningMode = false
+    planningMode = false,
+    blueprint?: Recordish,
   ): boolean => {
     const current = durationProjectionOptions(options);
     const silent = current.speechPolicy === "none";
     const speechLanguage = spokenDirection(current)?.language;
-    const fusedEnglish = source === "phase-3" && speechLanguage === "en";
+    const fusion = source === "phase-3" && spokenDirection(current) ? {
+      language: speechLanguage ?? "", scenes: Array.isArray(blueprint?.scenes) ? blueprint.scenes : undefined,
+    } : undefined;
     if (silent) assertNoSpokenPromptPackage(records, source);
     const minShot = current.minShotSeconds ?? 4;
     const maxShot = current.maxShotSeconds ?? 30;
@@ -1848,7 +1890,7 @@ export function installVendorDurationProjectionBridge(options: DurationProjectio
       assertFrozenProductionTiming(records, contract, source, true);
       const shots = records.map((record, index) => {
         const input = { shotId: idOf(record, `${kindLabel}-${index + 1}`), speechLanguage,
-          dialogue: silent ? [] : spokenDialogue(record, index, fusedEnglish), emotion: record.emotion as string | undefined, mood: record.mood as string | undefined };
+          dialogue: silent ? [] : spokenDialogue(record, index, fusion), emotion: record.emotion as string | undefined, mood: record.mood as string | undefined };
         const voiceFloorSeconds = computeVoiceFloor(input).seconds;
         if (!fitsFixedDialogueWindows(input, contract.secondsPerSegment)) return fail(`${input.shotId} 台词无法在冻结区间内完整呈现`);
         return { shotId: input.shotId, planSeconds: contract.secondsPerSegment,
@@ -1888,7 +1930,7 @@ export function installVendorDurationProjectionBridge(options: DurationProjectio
       duration: plans[index]?.planSeconds,
       // The production engine serializes labels on both marketing and narrative shots.
       // Only the exact source-verified serialization can be replaced for timing.
-      dialogue: silent ? [] : timing || speechLanguage === "en" ? spokenDialogue(record, index, fusedEnglish) : record.dialogue,
+      dialogue: silent ? [] : timing || spokenDirection(current) ? spokenDialogue(record, index, fusion) : record.dialogue,
       speechLanguage,
       emotion: (record.emotion as string | undefined) ?? (record.mood as string | undefined),
       mood: record.mood as string | undefined,
@@ -2231,11 +2273,11 @@ export function installVendorDurationProjectionBridge(options: DurationProjectio
       if (durationProjectionOptions(options).speechPolicy === "none") {
         assertNoSpokenPromptPackage(shots, "phase-3.beforeTiming");
       }
-      const after = await original.call(this, shots, blueprint);
+      const after = await original.call(this, shots.map(shot => ({ ...shot })), blueprint);
       const config = (blueprint?.config ?? {}) as Recordish;
       const meta = (blueprint?.meta ?? {}) as Recordish;
       const target = Number(config.target_duration ?? meta.target_duration ?? blueprint?.targetDuration);
-      projectRecords(after, Number.isFinite(target) && target > 0 ? target : null, "phase-3", "S");
+      projectRecords(after, Number.isFinite(target) && target > 0 ? target : null, "phase-3", "S", false, blueprint);
       return after;
     };
     prototype._checkDialogueTiming = patched;
@@ -2683,11 +2725,20 @@ export function installVendorPhase3FusionBridge(options: { log?: (line: string) 
           ...(speech ? { speechDirectionHash: evidence.speechDirectionHash } : {}),
           ...(evidence.portraitFusion ? { portraitFusion: evidence.portraitFusion } : {}),
           ...(evidence.actorRefinement ? { noCastFusion: "v3" } : {}) });
-        bindMarketingFusionCheckpoint(scoped, blueprintHash, shots);
+        bindMarketingFusionCheckpoint(scoped, blueprintHash, shots, {
+          blueprint, registryHash,
+          // The checkpoint re-reads this getter before and after every shot.
+          get model() { return marketingFusionRouteSha256(); },
+          policy: { version: PHASE3_FUSION_POLICY_VERSION,
+            ...(silentNarrative ? { speechPolicy: "none" } : {}),
+            ...(speech ? { speechDirectionHash: evidence.speechDirectionHash } : {}),
+            ...(evidence.portraitFusion ? { portraitFusion: evidence.portraitFusion } : {}),
+            ...(evidence.actorRefinement ? { noCastFusion: "v3" } : {}) },
+        });
         const pfResult = await scoped.process(this.cloneShots(shots), blueprint, { checkpointManager: this.checkpointManager, blueprintHash });
         if (remaining() <= 0) throw new CinematicSkillError("PHASE3_BUDGET_EXHAUSTED", "融合返回时阶段预算已耗尽");
         const updated = pfResult.shots;
-        if (!Array.isArray(updated) || updated.length !== shots.length || pfResult.degraded === true || Number((pfResult.stats as FusionRecord | undefined)?.failed ?? 0) > 0) {
+        if (!Array.isArray(updated) || updated.length !== shots.length) {
           throw new CinematicSkillError("PHASE3_FUSION_UNVERIFIED", "融合返回缺镜头或包含降级/失败，不接受规则兜底", "unverified");
         }
         if (silentNarrative) assertNoSpokenPromptPackage(updated, "phase-3.fusion");
@@ -2707,7 +2758,7 @@ export function installVendorPhase3FusionBridge(options: { log?: (line: string) 
               ? shot.enhanced_prompt
               : "";
           const degradedFields = shot.degradedFields ?? shot.degraded_fields ?? shot._degradedFields;
-          const explicitDegradation = Boolean(shot.degradeReason || shot.degradedReason || shot.degraded_reason || shot.error)
+          const explicitDegradation = shot.degraded === true || Boolean(shot.degradeReason || shot.degradedReason || shot.degraded_reason || shot.error)
             || (Array.isArray(degradedFields) && degradedFields.length > 0)
             || (degradedFields && typeof degradedFields === "object" && Object.keys(degradedFields).length > 0);
           if (!id || !expectedIds.has(id) || outputIds.has(id) || explicitDegradation || !prompt) {
@@ -2726,6 +2777,10 @@ export function installVendorPhase3FusionBridge(options: { log?: (line: string) 
           return { ...shot, shotId: id, prompt, degraded: false,
             ...(typeof finalAudio === "string" && finalAudio.trim() ? { audio: finalAudio } : {}) };
         });
+        // Preserve the offending shot in the diagnostic before checking aggregate-only failures.
+        if (pfResult.degraded === true || Number((pfResult.stats as FusionRecord | undefined)?.failed ?? 0) > 0) {
+          throw new CinematicSkillError("PHASE3_FUSION_UNVERIFIED", "融合返回包含降级/失败，不接受规则兜底", "unverified");
+        }
         const merged = this.mergeShots(shots, normalizedUpdated, FUSION_MERGE_FIELDS);
         const timed = await this._checkDialogueTiming(merged, blueprint);
         if (remaining() <= 0) throw new CinematicSkillError("PHASE3_BUDGET_EXHAUSTED", "台词检查后阶段预算已耗尽");

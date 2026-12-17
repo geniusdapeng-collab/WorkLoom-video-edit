@@ -644,21 +644,21 @@ class ReferenceCurator extends BaseDiscoveryAgent {
 【推荐心法】
 1. filmReferences 的 keyTakeaway 必须写'手法'不写'主题'：坏例子'体现了匠人精神'；好例子'用手部特写与日常细节承载情感重量，全程无配乐煽情'。
 2. filmReferences 用匿名类型参考（如“东方克制系纪录片”“全球情感短片”），不得写具体导演、演员、片名或商标；至少一部同文化语境、至少一部不同语境，并各写可执行手法。
-3. adReferences 选 60-90 秒内完成完整情感弧线的标杆（Apple新春短片级），takeaway 写'弧线结构'。
+3. adReferences 用匿名广告类型，keyTakeaway 写清如何在目标时长内完成情感弧线。
 4. styleReferences 写可执行的视听策略：'冷暖色调区分闪回时空'、'声音先行：号子声承担叙事'。
 
 请输出 JSON 格式：
 {
   "filmReferences": [
     {
-      "title": "影片名称（带《》）",
+      "title": "匿名影片类型",
       "relevance": "high|medium|low",
       "keyTakeaway": "可借鉴要点"
     }
   ],
   "adReferences": [
     {
-      "brand": "品牌名称",
+      "brand": "匿名广告类型",
       "relevance": "high|medium|low",
       "keyTakeaway": "可借鉴要点"
     }
@@ -673,58 +673,21 @@ class ReferenceCurator extends BaseDiscoveryAgent {
 1. filmReferences 2-4 个
 2. adReferences 1-3 个
 3. styleReferences 2-4 个
-4. 影片名称必须带《》
+4. title 和 brand 只写匿名类型，不得填写具体片名、人名或商标
 5. 相关度必须从枚举中选择`;
   }
 
-  _fallback(input) {
-    const typeToFilms = {
-      '硬科幻': [
-        { title: '《星际穿越》', relevance: 'high', keyTakeaway: '科学叙事与视觉震撼的结合' },
-        { title: '《2001太空漫游》', relevance: 'high', keyTakeaway: '极简美学与哲学深度' }
-      ],
-      '赛博朋克': [
-        { title: '《银翼杀手2049》', relevance: 'high', keyTakeaway: '霓虹美学与雨夜氛围' },
-        { title: '《攻壳机动队》', relevance: 'high', keyTakeaway: '赛博朋克视觉标杆' }
-      ],
-      '武侠动作': [
-        { title: '《卧虎藏龙》', relevance: 'high', keyTakeaway: '武侠美学的国际表达' },
-        { title: '《一代宗师》', relevance: 'high', keyTakeaway: '功夫与哲学的融合' }
-      ],
-      '恐怖悬疑': [
-        { title: '《遗传厄运》', relevance: 'high', keyTakeaway: '心理恐怖的渐进营造' }
-      ],
-      '自然纪录片': [
-        { title: '《蓝色星球》', relevance: 'high', keyTakeaway: '自然美学的极致呈现' }
-      ],
-      '商业广告': [
-        { title: '《她》', relevance: 'medium', keyTakeaway: '科技美学的情感表达' }
-      ],
-      '音乐MV': [
-        { title: '《爱乐之城》', relevance: 'high', keyTakeaway: '音乐与视觉的完美结合' }
-      ],
-      '家庭温情': [
-        { title: '《海街日记》', relevance: 'high', keyTakeaway: '日常温情的细腻表达' }
-      ],
-      '浪漫爱情': [
-        { title: '《爱》', relevance: 'high', keyTakeaway: '爱情叙事的克制表达' }
-      ],
-      '艺术实验': [
-        { title: '《镜子》', relevance: 'high', keyTakeaway: '诗意影像的语言探索' }
-      ]
-    };
-
-    const defaultFilms = [
-      { title: '《星际穿越》', relevance: 'medium', keyTakeaway: '电影级质感参考' },
-      { title: '《布达佩斯大饭店》', relevance: 'medium', keyTakeaway: '视觉风格参考' }
-    ];
-
+  _fallback() {
+    // Keep the legacy reference shape without introducing another work or brand.
     return {
-      filmReferences: typeToFilms[input.type] || defaultFilms,
-      adReferences: [
-        { brand: 'Apple', relevance: 'medium', keyTakeaway: '极简美学与产品展示' }
+      filmReferences: [
+        { title: '观察式短片', relevance: 'medium', keyTakeaway: '用固定机位记录连续动作' },
+        { title: '节奏型短片', relevance: 'medium', keyTakeaway: '在动作转折处切换景别' }
       ],
-      styleReferences: ['电影级质感', '专业摄影']
+      adReferences: [
+        { brand: '细节展示型广告', relevance: 'medium', keyTakeaway: '从整体构图切入关键细节' }
+      ],
+      styleReferences: ['以构图留白突出主体', '切镜时保持主光方向一致']
     };
   }
 }

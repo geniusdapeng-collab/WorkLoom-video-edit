@@ -176,6 +176,19 @@ describe("StageRunner", () => {
     expect(await store.readEvents()).toContainEqual(expect.objectContaining({ kind: "stage.failed", errorClass: "GATE_REJECTED" }));
   });
 
+  it("片型预检冲突中的主张 ID 不触发限流分类，交接包不会提示按原输入续跑", async () => {
+    const ledger = new FakeLedger();
+    const runner = new StageRunner(store, ledger, "RUN-POLICY");
+    const conflict = new Error("MARKETING_SCENE_POLICY_REJECTED: T5_FOOD_USAGE CL-429000000000000000000000");
+    await expect(runner.run("preproduction", {}, async () => { throw conflict; })).rejects.toBe(conflict);
+    expect(ledger.finished).toEqual([expect.objectContaining({
+      status: "failed", outputRef: null, errorClass: "GATE_REJECTED", errorMsg: conflict.message,
+    })]);
+    const saved = await store.readJson<{ nextSteps: string[] }>("context-bundle.json");
+    expect(saved?.nextSteps.join(" ")).toContain("停止重复生成");
+    expect(saved?.nextSteps.join(" ")).not.toContain("studio.resume");
+  });
+
   it("重跑开新 attempt：第 2 次尝试独立落盘，attempt-1 不被覆盖", async () => {
     const ledger = new FakeLedger();
     const runner = new StageRunner(store, ledger, "RUN-3");

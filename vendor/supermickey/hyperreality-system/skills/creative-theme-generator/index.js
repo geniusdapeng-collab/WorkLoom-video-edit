@@ -76,28 +76,6 @@ const PRESSURE_ANCHORS = [
   { id: 'PA-12', name: '视觉欺骗', tags: ['透视违反', '超现实', '非欧几何'], types: ['艺术实验', '恐怖悬疑'] }
 ];
 
-const FILM_REFERENCES = {
-  '医疗急救': ['《急诊室的故事》', '《白色巨塔》', '《机智医生生活》'],
-  '硬科幻': ['《星际穿越》', '《2001太空漫游》', '《降临》'],
-  '赛博朋克': ['《银翼杀手2049》', '《攻壳机动队》', '《阿基拉》'],
-  '武侠动作': ['《卧虎藏龙》', '《绣春刀》', '《一代宗师》'],
-  '恐怖悬疑': ['《怪形》', '《恐怖游轮》', '《遗传厄运》'],
-  '自然纪录片': ['《蓝色星球》', '《绿色星球》', '《我们的星球》'],
-  '商业广告': ['苹果发布会风格', '《她》科技美学'],
-  '科普教育': ['《宇宙时空之旅》', '《细胞》', '《人体奥秘》'],
-  '音乐MV': ['《爱乐之城》', '《幻想曲2000》', '《创：战纪》'],
-  '家庭温情': ['《海街日记》', '《步履不停》', '《美丽人生》'],
-  '浪漫爱情': ['《爱》', '《本杰明·巴顿奇事》', '《时空恋旅人》'],
-  '喜剧荒诞': ['《楚门的世界》', '《布达佩斯大饭店》', '《摩登时代》'],
-  '历史战争': ['《拯救大兵瑞恩》', '《1917》', '《大明王朝1566》'],
-  '社会现实': ['贾樟柯作品风格', '《十二怒汉》', '《我不是药神》'],
-  '艺术实验': ['《镜子》', '《永恒和一日》', '《入侵脑细胞》'],
-  '运动竞技': ['《烈火战车》', '《极速车王》', '《摔跤吧爸爸》'],
-  '美食文化': ['《舌尖上的中国》', '《主厨的餐桌》', '《小森林》'],
-  '文化遗产': ['《我在故宫修文物》', '《数字敦煌》', '《至爱梵高》'],
-  '旅游推广': ['《航拍中国》', '《地球脉动》', '抖音 viral 风格']  // 【v2.1.8-fix】P5修复
-};
-
 const TYPE_DURATION_RANGES = {
   '医疗急救': { min: 40, max: 60 },
   '硬科幻': { min: 45, max: 60 },
@@ -1191,16 +1169,10 @@ class FieldCompleter {
   }
   
   _generateVisualStyle(type) {
-    // ⭐ v2.1.8: 优先使用动态类型配置的视觉特征
-    if (this._currentTypeConfig) {
-      const refs = this._currentTypeConfig.filmReferences || ['经典电影风格'];
-      const ref = refs[Math.floor(Math.random() * refs.length)];
-      const features = this._currentTypeConfig.visualFeatures || ['电影级质感', '专业摄影'];
-      return `${ref}风格，${features.join('，')}`;
-    }
-    
-    const refs = FILM_REFERENCES[type] || ['经典电影风格'];
-    const ref = refs[Math.floor(Math.random() * refs.length)];
+    // Older cached type configs include filmReferences. They are not customer instructions.
+    const dynamic = this._currentTypeConfig?.visualFeatures;
+    if (Array.isArray(dynamic) && dynamic.length) return dynamic.join('，');
+
     const features = {
       '医疗急救': '冷白无影灯照明，手持摄影，仪器UI界面清晰',
       '硬科幻': '宏大尺度，科学精确，冷峻色调，IMAX质感',
@@ -1212,7 +1184,7 @@ class FieldCompleter {
       '商业广告': '极简构图，产品光效，留白，高级感',
       '科普教育': '科学可视化，动画解释，信息图层，清晰易懂'
     };
-    return `${ref}风格，${features[type] || '电影级质感，专业摄影'}`;
+    return features[type] || '用景别变化突出主体，保持光源方向和色温连贯';
   }
   
   _generateSpecialNotes(type, pressureAnchors) {
@@ -1330,15 +1302,14 @@ class QualityChecker {
       message: '时长是否在合理范围内（15秒-3分钟）'
     });
     
-    // 4. 参考影片（放宽：用户自定义类型不一定需要影片参考）
-    // 【v2.1.8-fix】对旅游推广等类型放宽要求
-    const noFilmReferenceNeeded = ['旅游推广', '商业广告', '科普教育'];
+    // Validate an actual technique. A title alone cannot establish a usable visual style.
     checks.push({
-      name: '参考影片',
-      pass: !task.visual_style || task.visual_style.includes('《') || task._source === 'user_structured' || noFilmReferenceNeeded.includes(task.type),
-      message: '是否包含具体影片参考'
+      name: '视觉手法',
+      pass: typeof task.visual_style === 'string' && task.visual_style.trim().length > 0
+        && (task._source === 'user_structured' || /光|照明|色|影|构图|镜|摄影|景别|景深|画幅|机位|留白|微距|俯拍|仰拍|跟拍|手持|慢动作|纹理|焦|明暗|可视化|动画|图层|camera|lighting|lens|shot|framing/i.test(task.visual_style.replace(/《[^》]*》/g, ''))),
+      message: '视觉风格是否给出可执行的影像或光线策略'
     });
-    
+
     // 5. 特殊要求（放宽：用户自定义类型不一定需要编号列表）
     checks.push({
       name: '特殊要求',
@@ -1472,7 +1443,7 @@ class CreativeThemeGenerator {
       }
       if (!extractedFields.description && cfg.descriptionTemplate) extractedFields.description = cfg.descriptionTemplate.replace(/{theme}/g, cfg.themes?.[0] || '未知主题');
       if (!extractedFields.tone && cfg.toneOptions) extractedFields.tone = cfg.toneOptions[0];
-      if (!extractedFields.visual_style && cfg.visualFeatures) extractedFields.visual_style = `${cfg.filmReferences?.[0] || '经典电影风格'}风格，${cfg.visualFeatures.join('，')}`;
+      if (!extractedFields.visual_style && Array.isArray(cfg.visualFeatures)) extractedFields.visual_style = cfg.visualFeatures.join('，');
       if (!extractedFields.dialogue_requirement && cfg.dialoguePattern) extractedFields.dialogue_requirement = cfg.dialoguePattern;
       if (!extractedFields.special_notes && cfg.specialNotes) extractedFields.special_notes = cfg.specialNotes;
       if (!extractedFields.target_audience && cfg.targetAudience) extractedFields.target_audience = cfg.targetAudience;

@@ -14,6 +14,8 @@ const labels = new Map([
 
 const hash = value => typeof value === "string" && /^[a-f0-9]{64}$/u.test(value);
 const record = value => value !== null && typeof value === "object" && !Array.isArray(value);
+const fingerprint = input => sha(JSON.stringify(input, (_key, value) => record(value)
+  ? Object.fromEntries(Object.keys(value).sort().map(k => [k, value[k]])) : value));
 const present = file => lstatSync(file, { throwIfNoEntry: false });
 const owned = stat => stat.uid === process.getuid?.() && !(stat.mode & 0o077);
 function check(ok) { if (!ok) throw new Error("CHECKPOINT_EVIDENCE_INVALID"); }
@@ -47,7 +49,7 @@ function nativeProgress(dir, scope) {
   const files = new Set(readdirSync(root));
   const names = [...files].filter(name => name.endsWith(".json"));
   check(files.size === names.length * 2 && names.every(name => files.has(name + ".sha256")
-    && /^(?:(?:theme|discovery|requirements|G3|prd|G4|script|blueprint|production)-1|fusion-[1-9]\d*)\.json$/u.test(name)));
+    && /^(?:(?:theme|discovery|requirements|G3|prd|G4|script|blueprint|production)-1|fusion-(?:[1-9]\d*|input-[a-f0-9]{64}))\.json$/u.test(name)));
   let remaining = 128 * 1024 * 1024;
   const snapshot = name => {
     const path = join(root, name);
@@ -70,17 +72,30 @@ function nativeProgress(dir, scope) {
     check(record(data));
     if (!name.startsWith("fusion-")) continue;
     const { key, result, resultSha256 } = data;
+    if (name.startsWith("fusion-input-")) {
+      check(key?.schemaVersion === "workloom.marketing-fusion-input/v1" && id(key.agent)
+        && key.scopeSha256 === fingerprint(scope) && [key.modelSha256, key.requestSha256, data.receiptSha256].every(hash)
+        && record(data.data) && name === "fusion-input-" + fingerprint(key) + ".json"
+        && fingerprint([key, data.data, data.receiptSha256]) === data.bindingSha256);
+      continue;
+    }
     const receipts = data.proof?.receipts ?? data.receipts;
     const position = Number(name.slice(7, -5));
-    check(key?.schemaVersion === "workloom.marketing-fusion/v1" && Number.isSafeInteger(position)
-      && key.position === position && id(key.shotId) && !ids.has(key.shotId) && [key.blueprintHash, key.order, key.shotSha256].every(hash)
+    const current = key?.schemaVersion === "workloom.marketing-fusion/v2";
+    check((current || key?.schemaVersion === "workloom.marketing-fusion/v1") && Number.isSafeInteger(position)
+      && key.position === position && id(key.shotId) && !ids.has(key.shotId) && hash(key.shotSha256)
       && result?.degraded === false && !result.receiptUnverified && (result.shotId ?? result.shot_id) === key.shotId
       && (result.shot_id === undefined || result.shot_id === key.shotId)
       && Array.isArray(receipts) && receipts.length && receipts.every(hash)
-      && hash(resultSha256) && sha(JSON.stringify(result, (_key, value) => record(value)
-        ? Object.fromEntries(Object.keys(value).sort().map(k => [k, value[k]])) : value)) === resultSha256);
-    batch ??= key;
-    check(key.blueprintHash === batch.blueprintHash && key.order === batch.order);
+      && hash(resultSha256) && fingerprint(result) === resultSha256);
+    if (current) {
+      check(key.scopeSha256 === fingerprint(scope)
+        && [key.modelSha256, key.policySha256, key.blueprintSha256, key.neighborSha256].every(hash)
+        && data.proof?.primary === receipts[0] && fingerprint([key, resultSha256, data.proof]) === data.bindingSha256);
+    } else {
+      batch ??= key;
+      check(hash(key.blueprintHash) && hash(key.order) && key.blueprintHash === batch.blueprintHash && key.order === batch.order);
+    }
     ids.add(key.shotId);
   }
   return { beforeGate: "G6_PROMPT", nativeG4Observed: true, scriptObserved: true, visibleFusionShots: ids.size };
@@ -108,7 +123,7 @@ function continuationStatus({ root, archive, stage, output, info, acknowledged }
   const previous = claim?.previousFailure;
   const rejected = output.productionEvidence.gates.find(g => !g.approved);
   const decision = output.insightInterruption?.dispatchOutcome === "provider-refused" ? "refused-" + source
-    : output.insightInterruption?.dispatchOutcome === "fusion-invalid" ? "fusion-" + source
+    : stage.errorClass === "PRODUCTION_FUSION_INVALID" ? "fusion-" + source
     : output.insightInterruption ? "local-" + source : rejected?.decisionId ?? rejected?.autoApproval?.evidenceDigest;
   check(id(decision) && claim?.stageId === "preproduction" && claim.continued === true && claim.resumeGate === info.gate
     && Object.entries(scope).every(([key, value]) => claim[key] === value) && id(claim.operatorId) && id(claim.stageRunId)
@@ -193,7 +208,17 @@ export function checkpointDiagnosis({ service, archive, result, acknowledged = f
     if (reviews.some((g, i) => g.gate !== sequence[i])) return blocked;
     const refused = interruption?.dispatchOutcome === "provider-refused";
     const fusion = interruption?.dispatchOutcome === "fusion-invalid";
-    if (fusion) {
+    const signedFusion = stage.errorClass === "PRODUCTION_FUSION_INVALID" && interruption?.gate === "G6_PROMPT";
+    if (output.g4ApprovalSha256 !== undefined && (!hash(output.g4ApprovalSha256) || reviews[3]?.approved !== true)) return blocked;
+    if (signedFusion) {
+      const recovery = output.fusionRecovery;
+      if (pipeline !== "marketing" || rejected.length || proof.gates.length !== 4
+        || !hash(output.g4ApprovalSha256) || interruption.dispatchOutcome !== "not-dispatched"
+        || !hash(recovery?.reportSha256) || reviews[3]?.autoApproval?.artifactSha256 !== recovery.reportSha256
+        || ![recovery.exceptionSha256, recovery.journalSha256, recovery.claimSha256, recovery.diagnosticSha256,
+          output.insightContinuation?.sourceOutputSha256].every(hash)
+        || !Number.isSafeInteger(recovery.settlements) || recovery.settlements <= 0) return blocked;
+    } else if (fusion) {
       const recovery = output.fusionRecovery;
       if (pipeline !== "marketing" || rejected.length || stage.errorClass !== "PRODUCTION_FUSION_INVALID"
         || interruption.gate !== "G4_PRD" || reviews.length !== 3 || proof.gates.length !== 3
@@ -212,10 +237,15 @@ export function checkpointDiagnosis({ service, archive, result, acknowledged = f
       if (pipeline !== "marketing" || rejected.length || stage.errorClass !== "LOCAL_PREPARATION_FAILED"
         || interruption?.dispatchOutcome !== "not-dispatched" || !labels.has(interruption.gate)
         || interruption.gate !== sequence[reviews.length]) return blocked;
+      if (interruption.gate === "G6_PROMPT" && output.g4ApprovalSha256 !== undefined) {
+        const calls = output.marketingDispatches;
+        if (calls?.pending !== 0 || calls.unverified !== 0 || !hash(calls.receiptsSha256)
+          || !Number.isSafeInteger(calls.verified) || calls.verified < 0) return blocked;
+      }
     } else if (rejected.length !== 1 || (rejected[0].gate !== "G5_PORTRAIT" && rejected[0] !== reviews.at(-1))) return blocked;
     const gate = interruption?.gate ?? rejected[0].gate;
     const info = { evidence: "archive", gate, label: labels.get(gate), outputSha256: stage.outputSha256,
-      cause: fusion ? "fusion-invalid" : refused ? "provider-refused" : interruption ? "local-preparation" : "rejected",
+      cause: signedFusion ? "fusion-recovered" : fusion ? "fusion-invalid" : refused ? "provider-refused" : interruption ? "local-preparation" : "rejected",
       ...(interruption ? { dispatchOutcome: interruption.dispatchOutcome } : {}),
       passed: proof.gates.filter(g => g.approved).map(g => g.gate) };
     const gateDir = join(root, "workspaces", workspace, "gates", projectId, "attempt-" + attempt);

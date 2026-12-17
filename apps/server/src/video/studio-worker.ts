@@ -58,7 +58,7 @@ import {
 import { buildServerGateRecord, withGateLedger } from "./gate-ledger-bridge.js";
 import { saveG6Checkpoint, type G6CheckpointReceipt } from "./g6-checkpoint.js";
 import { prepareG6Resume, type G6ResumeContext } from "./g6-resume-runner.js";
-import { nativeArtifacts, prepareG3Resume, type G3ResumeContext } from "./g3-resume-runner.js";
+import { nativeArtifacts, prepareG3Resume, saveMarketingG4Approval, type G3ResumeContext } from "./g3-resume-runner.js";
 import { regionalSourceContext, regionalSourceNote } from "./g3-regional-source.js";
 import { composeG3Repair, interruptedMarketingGate, individualCheckStatus } from "./g3-repair.js";
 import { reviewRecoveredPackage } from "./g6-resume-review.js";
@@ -71,6 +71,7 @@ import type { ApprovedSourceScope, VerifiedApprovedSourcePlan } from "./approved
 import { createDataMiningExecutor } from "./data-mining-executor.js";
 import { prepareMarketingFacts, finalizeMarketingFacts, toJennyMarketingRaw, type PreparedMarketingFacts } from "./marketing-authority.js";
 import { createMarketingGateEvidenceGuard } from "./marketing-gate-evidence.js";
+import { checkMarketingSceneCompatibility } from "./marketing-scene-compatibility.js";
 import { canonicalRenderJson, renderSha256 } from "./gen/compiled-request.js";
 import { acceptPortraitArchiveReuse, bindRealPortraitProject, loadPortraitReuseManifest, portraitReuseEvidence,
   readCurrentPortraitArchiveCopies, verifyRealPortraitPromptShots } from "./portrait-reuse-acceptance.js";
@@ -1071,6 +1072,9 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
     scope: { tenantId: scope.tenantId, workspaceId: scope.workspaceId, projectId: input.projectId, runId: entry.runId },
   }) : undefined;
   const brief = jsonRecord(runInput.metadata?.brief);
+  const resumableMarketing = pipelineKind === "marketing" && !portraitOptions.enabled
+    && selectedBuiltinCharacters.mode === "none" && brief?.segmentContract === undefined
+    && promptContractMode === "enforce" && PRODUCER_MODE === "review";
   const usesApprovedProductionPlan = promptContractMode === "enforce" && input.isMarketing
     && brief?.segmentContract !== undefined && jsonRecord(brief.productionRequirements)?.speechPolicy === "none";
   const approvedProductionPlanFor = (shots: ReadonlyArray<Record<string, unknown>>) =>
@@ -1494,7 +1498,7 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
           };
         } else {
           producerVerdict = await reviewStage({
-            requireVerifiedReceipt: Boolean(insight),
+            requireVerifiedReceipt: Boolean(insight) || resumableMarketing && studioConfig.deferRender === true,
             stage: producerStage,
             projectId: input.projectId,
             artifacts: [currentArtifact, ...(marketingReview?.artifacts ?? []), ...(portrait?.artifacts ?? [])],
@@ -1934,14 +1938,33 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
               marketingDossierRoot = marketing.storeRoot;
               marketingDossierRef = path.posix.join("archive", scope.workspaceId, input.projectId, `${marketing.prefix}-dossier`);
             }
+            if (marketing && g1Approved && !checkpoint && selectedScenePolicy.policy) {
+              for (const warning of checkMarketingSceneCompatibility(marketingGateEvidence!.forPrd(), selectedScenePolicy.policy, selectedBuiltinCharacters)) {
+                await ctx.log("warn", warning);
+                decisionLog.push(warning);
+              }
+            }
             const verifiedRawJson = marketing ? canonicalRenderJson(toJennyMarketingRaw(marketing.raw, marketing.bundle)) : undefined;
             const marketingArchiveDirectory = !checkpoint && marketing && g1Approved && studioConfig.deferRender === true
-              && !portraitOptions.enabled && selectedBuiltinCharacters.mode === "none" && jsonRecord(runInput.metadata?.brief)?.segmentContract === undefined
-              && promptContractMode === "enforce" && PRODUCER_MODE === "review"
+              && resumableMarketing
               ? path.join(runWorkDir, "gates", input.projectId, `attempt-${ctx.attempt}`) : undefined;
+            let g4ApprovalSha256 = typeof insight?.previousOutput.g4ApprovalSha256 === "string"
+              ? insight.previousOutput.g4ApprovalSha256 : undefined;
+            let verifiedBeforeProduction = 0;
+            let marketingDispatches: ReturnType<WorkloomLLMEngine["marketingDispatchState"]> | undefined;
+            const onMarketingG4Archived = async () => {
+              if (!activeLease || !marketing || !g1Approved || runner.currentContext() !== ctx
+                || g4ApprovalSha256 || startedReviews.has("G6_PROMPT") || startedReviews.has("G7_FINAL")
+                || !startedReviews.has("G4_PRD")) throw new Error("MARKETING_G4_OUT_OF_ORDER");
+              g4ApprovalSha256 = await saveMarketingG4Approval({ scope, projectId: input.projectId,
+                runId: entry.runId, attempt: ctx.attempt, lease: activeLease }, gateProofs, insight);
+              verifiedBeforeProduction = llm.marketingDispatchState().verified;
+            };
             const studio = (!checkpoint || insight) && g1Approved ? new VideoStudio({ ...studioConfig,
+              ...(marketingArchiveDirectory || insight ? { onMarketingG4Archived } : {}),
               ...(insight ? { marketingResume: { previousOutput: insight.previousOutput,
                 resumeGate: insight.resumeGate,
+                ...(insight.fusionHistory ? { fusionHistory: insight.fusionHistory } : {}),
                 ...(research?.profiles.length ? { researchProfiles: research.profiles } : {}),
                 note: composeG3Repair(insight, background ?? ""), directory: insight.continuationDir } } : {}),
               ...(marketingArchiveDirectory ? { marketingArchiveDirectory } : {}),
@@ -1960,7 +1983,26 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
               : studio ? await studio.runPreproduction(runInput).catch((error: unknown) => {
                 if (!insight && !marketingArchiveDirectory) throw error;
                 localGate = interruptedMarketingGate(error, gateProofs, startedReviews, projectionFailure);
+                const code = error instanceof Error ? (error as Error & { code?: string }).code : undefined;
+                // A paid call can have finished normally while its returned shot
+                // still fails local checks. Never infer completion from a message.
+                if (error instanceof Error && g4ApprovalSha256 && !startedReviews.has("G6_PROMPT")
+                  && !startedReviews.has("G7_FINAL") && gateProofs.size === 4 && gateProofs.get("G4_PRD")?.approved === true
+                  && (error.name === "CinematicSkillError" && code === "PHASE3_FUSION_UNVERIFIED"
+                    && error.message === "PHASE3_FUSION_UNVERIFIED: Phase3 未通过，拒绝规则恢复/提示词重建后的出片"
+                    || error.name === "PrdAuthorityError" && code === "PRD_PRODUCTION_MODEL_UNVERIFIED"
+                      && /^PRD_PRODUCTION_MODEL_UNVERIFIED: PromptFusionAgent 单镜完整结构修正失败（FUSION_(?:SHOT_MISMATCH|FIELDS_EMPTY)）$/u.test(error.message))) {
+                  localGate = "G6_PROMPT";
+                }
                 if (!localGate || !(error instanceof Error)) throw error;
+                if (localGate === "G6_PROMPT") {
+                  if ((!g4ApprovalSha256 && insight?.resumeGate !== "G6_PROMPT")
+                    || !WorkloomLLMEngine.supportsStructuredReviewProof(llm) || modelCallOutcomes.length !== 0
+                    || startedReviews.has("G7_FINAL") || gateProofs.has("G6_PROMPT")) throw error;
+                  marketingDispatches = llm.marketingDispatchState();
+                  if (marketingDispatches.pending || marketingDispatches.unverified
+                    || (code !== "PHASE3_EXECUTION_FAILED" && marketingDispatches.verified <= verifiedBeforeProduction)) throw error;
+                }
                 // On a first failure the native theme is in the hash-bound archive.
                 const prior = jsonRecord(insight?.previousOutput.vendorConfirmations);
                 return {
@@ -2274,6 +2316,8 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
                 degraded: vendorDegraded,
                 ...(modelCallOutcomes.length ? { modelCallOutcomes: structuredClone(modelCallOutcomes) } : {}),
                 ...(marketingArchiveDirectory ? { insightArtifacts: await nativeArtifacts(marketingArchiveDirectory) } : {}),
+                ...(g4ApprovalSha256 ? { g4ApprovalSha256 } : {}),
+                ...(marketingDispatches ? { marketingDispatches } : {}),
                 ...(localGate ? { insightInterruption: { gate: localGate, dispatchOutcome: "not-dispatched" } } : {}),
                 ...(failureMessage && !r.success ? { failureMessage } : {}),
                 ...(vendorErrors.length ? { failures: vendorErrors } : {}),

@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { ArchiveStore } from "@hyperreality/video-studio";
 import type { ProjectLease } from "./archive-host.js";
 import { projectRunLockKey } from "./archive-host.js";
-import { commitContinuedStage, commitG6RejectedStage, readContinuationCandidate } from "./continue-stage-commit.js";
+import { bindMarketingG4, commitContinuedStage, commitG6RejectedStage, readContinuationCandidate } from "./continue-stage-commit.js";
 
 const append = vi.hoisted(() => vi.fn());
 vi.mock("@workloom/base/workdata", () => ({ gatewayAppendOnClient: append }));
@@ -171,7 +171,7 @@ describe("worker-only same attempt continuation", () => {
 // Only a disposable Unix socket under the dedicated test prefix is allowed.
 // Every table is connection-local; this test never uses application configuration.
 const socket = process.env.EDIT_CONTINUE_TEST_SOCKET;
-it.skipIf(!socket).each(["success", "G6 rejection"])("real PostgreSQL locks, scope, CAS and submission fences for %s", async mode => {
+it.skipIf(!socket).each(["success", "G6 rejection", "marketing G4"])("real PostgreSQL locks, scope, CAS and submission fences for %s", async mode => {
   if (!socket || !/^\/tmp\/edit-continue\.[a-zA-Z0-9]+$/u.test(socket)) throw new Error("TEST_SOCKET_REQUIRED");
   const { Client } = await import("pg");
   const c = new Client({ host: socket, user: "fixture", port: 52341, database: "postgres" });
@@ -209,6 +209,38 @@ it.skipIf(!socket).each(["success", "G6 rejection"])("real PostgreSQL locks, sco
         'GATE_REJECTED','rejected',now(),100,'{}',$7)`, [stageRunId,scope.workspaceId,projectId,runId,outputRef,input.expectedOutputSha256,stem+".input.json"]);
     await expect(commitContinuedStage(input)).rejects.toThrow("LEASE_REQUIRED");
     await c.query("SELECT pg_advisory_lock(hashtext($1))", [projectRunLockKey(scope,projectId)]);
+    if (mode === "marketing G4") {
+      let counter = 100;
+      append.mockImplementation(async (client, _context, event) => {
+        expect(client).toBe(c);
+        const eventId = "E-" + ++counter;
+        await c.query("INSERT INTO biz_events VALUES($1,$2,$3,$4)", [eventId,scope.workspaceId,scope.tenantId,event]);
+        return { eventId };
+      });
+      const initial = { inputSha256: "a".repeat(64), sourceOutputSha256: null, claimSha256: null,
+        approvalSha256: "b".repeat(64), reportSha256: "c".repeat(64), nativeSha256: "d".repeat(64) };
+      const record = { record: true } as const, verify = { record: false, stageRunId } as const;
+      await c.query("UPDATE video_projects SET kind='marketing'");
+      await expect(bindMarketingG4(input, initial, record)).rejects.toThrow("G4_STALE");
+      await c.query("UPDATE production_stage_runs SET status='running',output_ref=NULL,output_sha256=NULL,finished_at=NULL");
+      expect(await bindMarketingG4(input, initial, record)).toBe(stageRunId);
+      await expect(bindMarketingG4(input, initial, record)).rejects.toThrow("G4_ALREADY_RECORDED");
+      expect(await bindMarketingG4(input, initial, verify)).toBe(stageRunId);
+      await expect(bindMarketingG4(input, { ...initial, approvalSha256: "f".repeat(64) }, verify)).rejects.toThrow("G4_UNVERIFIED");
+      const continuation = { ...initial, sourceOutputSha256: input.expectedOutputSha256, claimSha256: "e".repeat(64) };
+      const resumed = { ...record, continuation: { stageRunId, operatorId: input.operatorId } };
+      await expect(bindMarketingG4(input, continuation, resumed)).rejects.toThrow("G4_STALE");
+      await c.query("UPDATE production_stage_runs SET status='failed',output_ref=$1,output_sha256=$2,finished_at=now()",
+        [outputRef,input.expectedOutputSha256]);
+      await expect(bindMarketingG4(input, continuation, { ...record, continuation: { stageRunId, operatorId: "other" } }))
+        .rejects.toThrow("FORBIDDEN");
+      expect(await bindMarketingG4(input, continuation, resumed)).toBe(stageRunId);
+      expect(await bindMarketingG4(input, continuation, verify)).toBe(stageRunId);
+      await c.query("INSERT INTO biz_events SELECT * FROM biz_events WHERE event_id='E-102'");
+      await expect(bindMarketingG4(input, continuation, verify)).rejects.toThrow("G4_UNVERIFIED");
+      expect(append).toHaveBeenCalledTimes(2);
+      return;
+    }
     expect((await readContinuationCandidate(input)).id).toBe(stageRunId);
     await expect(readContinuationCandidate({ ...input, runId: "wrong" })).rejects.toThrow("STALE_OR_BUSY");
     await expect(readContinuationCandidate({ ...input, operatorId: "other" })).rejects.toThrow("FORBIDDEN");

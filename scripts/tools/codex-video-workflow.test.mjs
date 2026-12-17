@@ -803,6 +803,31 @@ test("a settled fusion failure requires renewed G4 review, never an automatic re
   assert.deepEqual(f.mutations(), []);
 });
 
+test("signed G4 recovery links its report and prevents resuming uncertain calls", async t => {
+  const f = await boundFixture(t, "marketing");
+  const reportSha256 = hash("G4"), g4ApprovalSha256 = hash("worker");
+  const { proof } = f.point("G6_PROMPT", {}, true);
+  proof.gates.at(-1).autoApproval = { artifactSha256: reportSha256 };
+  for (const mismatch of [false, true]) {
+    const { archive } = f.point("G6_PROMPT", { productionEvidence: proof, g4ApprovalSha256,
+      insightContinuation: { sourceOutputSha256: hash("original") },
+      fusionRecovery: { settlements: 1, claimSha256: hash("claim"), journalSha256: hash("journal"),
+        exceptionSha256: hash("exception"), diagnosticSha256: hash("diagnostic"),
+        reportSha256: mismatch ? hash("other report") : reportSha256 } }, true);
+    archive.stages[0].errorClass = "PRODUCTION_FUSION_INVALID";
+    const status = await f.run(f.status);
+    assert.equal(status.checkpoint.action, mismatch ? "inspect" : "verify-on-service");
+    if (!mismatch) assert.match(status.next.join(" "), /G4 签收.*接续 G6/u);
+  }
+  for (const [pending, unverified] of [[1, 0], [0, 1], [0, 0]]) {
+    f.point("G6_PROMPT", { g4ApprovalSha256, marketingDispatches: {
+      pending, unverified, verified: 2, receiptsSha256: hash("measured") } }, true);
+    const status = await f.run(f.status);
+    assert.equal(status.checkpoint.action, pending || unverified ? "inspect" : "verify-on-service");
+  }
+  assert.deepEqual(f.mutations(), []);
+});
+
 test("accounted 402 requires independent G4 review and never presents a creative rejection", async t => {
   const f = await boundFixture(t, "marketing");
   for (const hold of [true, false]) {
@@ -951,6 +976,33 @@ async function continuedMarketing(t) {
   return { ...f, write, claim, exception, g4, script, result, fusion, directory, native, inspectOnly, source, inputFile,
     reconcile: [...f.continueArgs, "--reconcile-preproduction"] };
 }
+
+test("v2 snapshots are inspectable only when binding, scope and draft match", async t => {
+  const f = await continuedMarketing(t);
+  const canonical = value => hash(JSON.stringify(value, (_, x) => x && typeof x === "object" && !Array.isArray(x)
+    ? Object.fromEntries(Object.keys(x).sort().map(k => [k, x[k]])) : x));
+  const { tenantId, workspaceId, projectId, runId, attempt } = f.claim;
+  const input = { schemaVersion: "workloom.marketing-fusion-input/v1", agent: "SceneDesignAgent",
+    scopeSha256: canonical({ tenantId, workspaceId, projectId, runId, attempt }),
+    modelSha256: hash("route"), requestSha256: hash("request") };
+  const data = { scenes: [] }, receiptSha256 = hash("native response");
+  f.write("native/fusion-input-" + canonical(input) + ".json", { key: input, data, receiptSha256,
+    bindingSha256: canonical([input, data, receiptSha256]) });
+  assert.equal((await f.inspectOnly()).checkpoint.continuation.visibleFusionShots, 0);
+  const result = { shotId: "S01", degraded: false }, resultSha256 = canonical(result);
+  const proof = { primary: hash("receipt"), receipts: [hash("receipt")] };
+  const key = { schemaVersion: "workloom.marketing-fusion/v2", shotId: "S01", position: 1,
+    scopeSha256: canonical({ tenantId, workspaceId, projectId, runId, attempt }), modelSha256: hash("route"),
+    policySha256: hash("policy"), blueprintSha256: hash("local"), neighborSha256: hash("neighbors"), shotSha256: hash("shot") };
+  const snapshot = { key, result, proof, resultSha256, bindingSha256: canonical([key, resultSha256, proof]) };
+  f.write("native/fusion-1.json", snapshot);
+  assert.equal((await f.inspectOnly()).checkpoint.continuation.visibleFusionShots, 1);
+  for (const change of [{ bindingSha256: hash("different") }, { result: { ...result, changed: true } },
+    { key: { ...key, scopeSha256: hash("other workspace") } }]) {
+    f.write("native/fusion-1.json", { ...snapshot, ...change });
+    assert.equal((await f.inspectOnly()).checkpoint.continuation, undefined);
+  }
+});
 
 test("a later native interruption supersedes G4 rejection in status without inventing an approval or a new dispatch", async t => {
   const f = await continuedMarketing(t);

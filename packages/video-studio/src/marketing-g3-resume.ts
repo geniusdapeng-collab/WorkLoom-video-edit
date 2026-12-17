@@ -16,6 +16,8 @@ import { archiveReviewedMarketingPrompts } from "./marketing-resume-archive.js";
 export interface MarketingResume {
   researchProfiles?: PrdAuthority["marketingResearchProfiles"];
   previousOutput: Record<string, unknown>;
+  /** Server-verified earlier interruptions on this exact attempt, newest first. */
+  fusionHistory?: Array<{ priorDirectory: string; priorFiles: Array<{ path: string; sha256: string; bytes?: number }> }>;
   resumeGate?: "G2_THEME" | "G3_INSIGHT" | "G4_PRD" | "G6_PROMPT" | "G7_FINAL";
   note: string;
   directory: string;
@@ -913,6 +915,15 @@ export function prepareMarketingG3Resume(input: MarketingResume, authority: PrdA
   const fusionSource = (atPrompts || recheck) && !atFinal && interrupted && !hasSnapshot(previous, "production")
     && Array.isArray(previous.insightArtifacts) ? {
       priorDirectory: prior,
+      priorGroups: structuredClone(input.fusionHistory ?? []).map(group => {
+        const dir = group.priorDirectory;
+        if (typeof dir !== "string" || dir === prior || dir === directory
+          || (dir !== root && (!isHash(path.basename(dir)) || path.dirname(dir) !== path.join(root, "g3-continuation")))
+          || realpathSync(dir) !== dir || !statSync(dir).isDirectory() || !Array.isArray(group.priorFiles)) {
+          fail("历史草稿不属于本次营销轮次");
+        }
+        return group;
+      }),
       priorFiles: previous.insightArtifacts.map(item => {
         const entry = requirementRecord(item, "上次制作原件");
         if (typeof entry.path !== "string" || !isHash(entry.sha256)) fail("上次制作原件缺少路径或摘要");

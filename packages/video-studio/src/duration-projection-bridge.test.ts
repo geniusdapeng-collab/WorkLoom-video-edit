@@ -352,6 +352,52 @@ describe("原生编剧与时长来源", () => {
     await expect(project([long], long.line)).rejects.toThrow("DURATION_PROJECTION_INFEASIBLE");
   });
 
+  it.each(["en", "zh"])("recovers an empty compressed dialogue section only from its exact scene (%s)", async language => {
+    const engine = "vendor/supermickey/hyperreality-system/engines/production-engine/";
+    const { Phase3PromptFusion } = vendorRequire(resolvePath(repoRoot, engine, "phases/phase-3-prompt-fusion.js"));
+    const { PromptFusionAgent } = vendorRequire(resolvePath(repoRoot, engine, "agents/prompt-fusion-agent.js"));
+    const events: DurationProjectionEvent[] = [];
+    uninstall = installVendorDurationProjectionBridge({
+      speechDirection: { mode: "required", language, narration: true, dialogue: false, instruction: "旁白" },
+      onEvent: event => events.push(event),
+    });
+    const line = language === "en" ? "Morning light fills the valley." : "山谷亮了。";
+    const block = { speaker: "旁白", type: "narration", trigger: "晨雾升起", emotion: "calmly", line };
+    const display = "画外旁白（普通合成音色，非仿声，无人出镜）：0.4–2.6秒逐字念出 “" + line
+      + "”；保持停顿，不添词、不补句、不跨镜重复。";
+    const prompt = "01.【语言约束】保留原句\n02.【台词】\n03.【时间轴】晨雾升起";
+    const shot = { shotId: "opening", duration: 4, dialogueText: line, dialogueBlocks: [block],
+      dialogue: display, fields: { dialogue: display }, prompt, promptCharCount: prompt.length };
+    const source = { scene_id: shot.shotId, dialogue: { has_dialogue: true, lines: [{ speaker: block.speaker, text: line }],
+      blocks: [structuredClone(block)] } };
+    const original = structuredClone(shot);
+    const phase = (input = shot, scene = source) => Phase3PromptFusion.prototype._checkDialogueTiming.call(
+      { log: () => undefined }, [input], { config: { target_duration: 4 }, scenes: [scene] });
+    const [result] = await phase();
+    const rendered = prompt.replace("【台词】", PromptFusionAgent.prototype._renderDialogueBlocks([block], 4));
+    expect(result).toMatchObject({ ...shot, prompt: rendered, promptCharCount: rendered.length });
+    expect(events.at(-1)?.shots[0]).toMatchObject({ voiceFloorSeconds: language === "en" ? 3 : 2, seconds: 4 });
+    expect(shot).toEqual(original);
+    await expect(phase(result)).resolves.toMatchObject([{ prompt: rendered, duration: 4 }]);
+    const cue = "，画外旁白读出 “" + line + "”";
+    const withTimecode = display + " 时机 T00:00.4–T00:02.6";
+    await expect(phase({ ...shot, prompt: prompt + cue, dialogue: withTimecode,
+      fields: { dialogue: withTimecode } })).resolves.toMatchObject([{ prompt: rendered + cue, duration: 4 }]);
+    await expect(phase({ ...shot, prompt: prompt + cue + cue })).rejects.toThrow("DURATION_PROJECTION_INFEASIBLE");
+    const changed = display + (language === "en" ? " More words." : "还要多说一句。");
+    for (const other of [
+      { ...shot, prompt: prompt.replace("【台词】", "【台词】部分内容") },
+      { ...shot, prompt: prompt + "\n04.【台词】" },
+      { ...shot, dialogue: changed, fields: { dialogue: changed } },
+      { ...shot, dialogueText: "另一镜" },
+      { ...shot, dialogueBlocks: [{ ...block, speaker: "其他人" }] },
+    ]) await expect(phase(other)).rejects.toThrow("DURATION_PROJECTION_INFEASIBLE");
+    await expect(phase(shot, { ...source, scene_id: "ending" })).rejects.toThrow("DURATION_PROJECTION_INFEASIBLE");
+    await expect(phase(shot, { ...source, dialogue: { ...source.dialogue, has_dialogue: false } }))
+      .rejects.toThrow("DURATION_PROJECTION_INFEASIBLE");
+    expect(shot).toEqual(original);
+  });
+
   it("keeps English marketing narration intact from serialized production scenes through phase 3", async () => {
     if (!ProductionEngine) throw new Error("Actual vendor ProductionEngine is required");
     const { Phase3PromptFusion } = vendorRequire(resolvePath(repoRoot,

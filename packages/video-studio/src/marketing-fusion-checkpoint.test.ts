@@ -5,8 +5,13 @@ import { linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSy
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { OpenAiCompatibleProvider } from "@workloom/base/model-router";
 import { WorkloomLLMEngine, nativeReasonCompleted, type LLMReasonResult } from "./llm-adapter.js";
-import { bindMarketingFusionCheckpoint, recordMarketingFusionCompletion, withMarketingFusionCheckpoint } from "./marketing-fusion-checkpoint.js";
+import { bindCinematicPlan, cinematicSkillHash, planCinematicSkills } from "./cinematic-skill-policy.js";
+import {
+  bindMarketingFusionCheckpoint, marketingFusionInput, recordMarketingFusionCompletion,
+  resumingMarketingFusion, withMarketingFusionCheckpoint,
+} from "./marketing-fusion-checkpoint.js";
 
 const { PromptFusionAgent } = createRequire(import.meta.url)(
   "../../../vendor/supermickey/hyperreality-system/engines/production-engine/agents/prompt-fusion-agent.js");
@@ -57,6 +62,7 @@ async function measured(data: unknown, id = "offline-answer") {
 }
 
 type Config = Parameters<typeof withMarketingFusionCheckpoint>[0];
+type Dependencies = NonNullable<Parameters<typeof bindMarketingFusionCheckpoint>[3]>;
 const config = (priorDirectory?: string): Config => ({
   directory: fresh(), verify: vi.fn(),
   ...(priorDirectory ? { priorDirectory, priorFiles: refs(priorDirectory) } : {}),
@@ -66,7 +72,7 @@ async function generate(shot: Card) {
   recordMarketingFusionCompletion(await measured(responseData(shot.shotId)));
   return draft(shot);
 }
-function batch(input: Config, create: Generate = generate, shots = cards, blueprintHash = plan) {
+function batch(input: Config, create: Generate = generate, shots = cards, blueprintHash = plan, dependencies?: Dependencies) {
   const calls = vi.fn(create);
   const agent = {
     _currentShotIdx: -1,
@@ -82,8 +88,8 @@ function batch(input: Config, create: Generate = generate, shots = cards, bluepr
     },
   };
   const run = () => withMarketingFusionCheckpoint(input, async () => {
-    bindMarketingFusionCheckpoint(agent, blueprintHash, shots);
-    return agent.process(structuredClone(shots), {}, { checkpointManager: {}, blueprintHash });
+    bindMarketingFusionCheckpoint(agent, blueprintHash, shots, dependencies);
+    return agent.process(structuredClone(shots), dependencies?.blueprint ?? {}, { checkpointManager: {}, blueprintHash });
   });
   return { run, calls, agent };
 }
@@ -126,8 +132,8 @@ describe("same-attempt marketing fusion", () => {
     expect(replay.calls.mock.calls.map(([s]) => s.shotId)).toEqual(["SC02"]);
   });
 
-  it("runs the native serial fusion loop, retaining only the original draft on measured guard rejection", async () => {
-    const first = config();
+  it.each(["v1", "v2"])("runs the native loop, retaining the original draft on measured guard rejection (%s)", async version => {
+    const first = version === "v1" ? config() : current();
     const execute = (input: Config) => withMarketingFusionCheckpoint(input, async () => {
       const original = new PromptFusionAgent({ llmTimeout: 45_000 });
       const scoped = Object.create(original);
@@ -143,7 +149,7 @@ describe("same-attempt marketing fusion", () => {
       scoped._semanticPass = Object.create(original._semanticPass);
       scoped._semanticPass.callLLM = (...args: unknown[]) => scoped._callLLM(...args);
       const load = vi.spyOn(original, "_loadSubCheckpoint");
-      bindMarketingFusionCheckpoint(scoped, plan, [card(1)]);
+      bindMarketingFusionCheckpoint(scoped, plan, [card(1)], version === "v1" ? undefined : route());
       const result = await scoped.process([card(1)], {}, { checkpointManager: {}, blueprintHash: plan });
       expect(result.stats).toMatchObject({ total: 1, success: 1, failed: 0 });
       expect(load).not.toHaveBeenCalled();
@@ -155,7 +161,7 @@ describe("same-attempt marketing fusion", () => {
     const initial = await execute(first);
     expect(initial.calls).toHaveBeenCalledTimes(2);
     expect(refs(first.directory)).toHaveLength(1);
-    const replay = await execute(config(first.directory));
+    const replay = await execute(version === "v1" ? config(first.directory) : current(first.directory));
     expect(replay.calls).not.toHaveBeenCalled();
     expect(replay.result).toEqual(initial.result);
   });
@@ -342,5 +348,346 @@ describe("same-attempt marketing fusion", () => {
       expect((await replay.run()).map(s => (s as { prompt: string }).prompt)).toEqual(cards.map(() => "film-" + n));
       expect(replay.calls).not.toHaveBeenCalled();
     }
+  });
+});
+
+function current(prior?: string, ...history: string[]): Config {
+  return {
+    ...config(prior),
+    scope: { tenantId: "tenant", workspaceId: "studio", projectId: "film", runId: "run", attempt: 2 },
+    priorGroups: history.map(priorDirectory => ({ priorDirectory, priorFiles: refs(priorDirectory) })),
+  };
+}
+
+function route(blueprint: unknown = {}): Dependencies {
+  return { blueprint, policy: { phase: "fusion-test", g1: sha("dossier") },
+    registryHash: sha("cards"), model: sha("approved model and route") };
+}
+
+describe("verified inputs to marketing fusion", () => {
+  const identity = () => ({ modelSha256: sha("route and G4"), requestSha256: sha("complete request") });
+  const before = async (input: Config, agent = "SceneDesignAgent") => withMarketingFusionCheckpoint(input, async () => {
+    const slot = marketingFusionInput(agent, identity);
+    expect(slot?.record).toBeTypeOf("function");
+    slot!.record!(await measured(responseData("S01")));
+  });
+
+  it.each(["SceneDesignAgent", "OpeningDesignAgent", "OpeningCinematicAgent", "VisualLanguageAgent",
+    "AudioDesignAgent", "ContinuityReviewAgent", "CinematicSkillSelection"])(
+    "rechecks one %s answer through multiple interruptions without turning it into a shot or a new completion", async agent => {
+      const first = current();
+      await before(first, agent);
+      const oldest = refs(first.directory);
+      expect(oldest.map(ref => basename(ref.path))).toEqual([expect.stringMatching(/^fusion-input-[a-f0-9]{64}\.json$/u)]);
+      const second = current(first.directory);
+      await withMarketingFusionCheckpoint(second, async () => {
+        expect(resumingMarketingFusion()).toBe(true);
+        const slot = marketingFusionInput(agent, identity);
+        expect(slot?.data).toEqual(responseData("S01"));
+        expect(slot?.record).toBeUndefined();
+        expect(slot!.data).not.toHaveProperty("usage");
+        expect(slot!.data).not.toHaveProperty("success");
+        const { agent: receiver, calls } = batch(second);
+        bindMarketingFusionCheckpoint(receiver, plan, cards, route());
+        await receiver.process(cards, {}, { checkpointManager: {}, blueprintHash: plan });
+        expect(calls.mock.calls.map(([shot]) => shot.shotId)).toEqual(cards.map(shot => shot.shotId));
+      });
+      expect(refs(second.directory)).toHaveLength(4);
+      const third = current(second.directory, first.directory);
+      expect(await withMarketingFusionCheckpoint(third, () => marketingFusionInput(agent, identity)?.data)).toEqual(responseData("S01"));
+      expect(refs(third.directory)[0]?.sha256).toBe(oldest[0]!.sha256);
+      expect(resumingMarketingFusion()).toBe(false);
+    });
+
+  it("pins the actual structured transport input, independently of the remaining live deadline", async () => {
+    const bodies: string[] = [];
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      bodies.push(String(init?.body));
+      return Response.json({ id: "upstream-1", model: "deepseek-flash",
+        choices: [{ finish_reason: "stop", message: { content: JSON.stringify(responseData("S01")) } }],
+        usage: { prompt_tokens: 100, completion_tokens: 24, total_tokens: 124 } });
+    };
+    const engine = () => {
+      const options = { baseUrl: "https://provider.invalid", apiKey: "test-only", fetchImpl };
+      const provider = new OpenAiCompatibleProvider("deepseek-flash", options);
+      return new WorkloomLLMEngine({ ...options, model: provider.modelId, router: {
+        forceModel: provider.modelId, providers: new Map([[provider.modelId, provider]]),
+        sink: { recordModelTrace: async () => undefined, recordCircuitBreak: async () => undefined,
+          recordDegradation: async () => undefined },
+      } });
+    };
+    const call = (input: Config, timeoutMs: number, prompt = "approved shot", field = "scene") =>
+      withMarketingFusionCheckpoint(input, async () => {
+        const llm = engine();
+        const schema = { shotId: "S01", field };
+        const slot = marketingFusionInput("SceneDesignAgent", () => ({
+          modelSha256: llm.marketingFusionRouteSha256(),
+          requestSha256: llm.structuredReviewInputSha256(prompt, schema, {}),
+        }));
+        if (slot?.data) return slot.data;
+        const response = await llm.reasonStructured(prompt, schema, { timeoutMs, signal: AbortSignal.timeout(timeoutMs) });
+        slot?.record?.(response);
+        return response.data;
+      });
+    const first = current();
+    expect(await call(first, 80_000)).toEqual(responseData("S01"));
+    expect(await call(current(first.directory), 60_000)).toEqual(responseData("S01"));
+    expect(bodies).toHaveLength(1);
+    await call(current(first.directory), 80_000, "revised shot");
+    await call(current(first.directory), 80_000, "approved shot", "audio");
+    expect(bodies).toHaveLength(3);
+  });
+
+  it("does not import across runs, models, agent roles, unknown hosts or altered requests", async () => {
+    const first = current();
+    await before(first);
+    const next = current(first.directory);
+    withMarketingFusionCheckpoint(next, () => {
+      expect(marketingFusionInput("SceneDesignAgent", () => ({ ...identity(), modelSha256: sha("different") }))?.data).toBeUndefined();
+      expect(marketingFusionInput("SceneDesignAgent", () => ({ ...identity(), requestSha256: sha("different") }))?.data).toBeUndefined();
+      expect(marketingFusionInput("VisualLanguageAgent", identity)?.data).toBeUndefined();
+      expect(marketingFusionInput("SceneDesignAgent", () => ({}))).toBeUndefined();
+      expect(marketingFusionInput("PromptFusionAgent", identity)).toBeUndefined();
+    });
+    next.scope!.runId = "other-run";
+    withMarketingFusionCheckpoint(next, () => expect(marketingFusionInput("SceneDesignAgent", identity)?.data).toBeUndefined());
+    expect(refs(next.directory)).toEqual([]);
+  });
+
+  it("rejects changed authority after dispatch and never records an unmeasured, copied or credential-bearing result", async () => {
+    const next = current();
+    await withMarketingFusionCheckpoint(next, async () => {
+      let modelSha256 = identity().modelSha256;
+      const read = () => marketingFusionInput("AudioDesignAgent", () => ({ ...identity(), modelSha256 }))!;
+      read().record!({ success: true, data: { audio: "unmeasured" } });
+      read().record!({ ...await measured({ audio: "copied" }) });
+      read().record!(await measured({ authorization: "private" }));
+      const slot = read();
+      const answer = await measured({ audio: "measured" });
+      modelSha256 = sha("swapped");
+      expect(() => slot.record!(answer)).toThrow("MARKETING_FUSION_INPUT_CHANGED");
+    });
+    expect(refs(next.directory)).toEqual([]);
+  });
+
+  it("rejects an altered historical input before serving the first matching request", async () => {
+    const first = current(), middle = current();
+    await before(first); await before(middle);
+    const saved = refs(first.directory)[0]!;
+    const data = JSON.parse(readFileSync(saved.path, "utf8"));
+    data.data = { shots: ["altered"] };
+    const body = JSON.stringify(data);
+    writeFileSync(saved.path, body);
+    writeFileSync(saved.path + ".sha256", sha(body) + "\n");
+    const next = current(middle.directory, first.directory);
+    expect(() => withMarketingFusionCheckpoint(next, () => marketingFusionInput("SceneDesignAgent", identity)))
+      .toThrow("MARKETING_FUSION_INPUT_SNAPSHOT");
+    expect(refs(next.directory)).toEqual([]);
+  });
+});
+
+function film(input: Config, shots = cards, deps = route(), create: Generate = generate) {
+  const blueprintHash = cinematicSkillHash({ ...deps, shots });
+  return batch(input, create, shots, blueprintHash, deps);
+}
+
+describe("scoped per-shot marketing fusion v2", () => {
+  it.each(["duration", "skills", "dialogue", "composition", "movement", "transition", "shadowed movement"])(
+    "only invalidates the changed card and consumers of its effective neighbor text (%s)", async change => {
+      const original = [1, 2, 3, 4, 5].map(n => ({
+        ...card(n), dialogue: "台词", cameraString: "缓推", fields: { camera_movement: "固定", composition: "远景", transition: "硬切" },
+      }));
+      const first = current();
+      await film(first, original).run();
+      const updated = structuredClone(original), middle = updated[2]!;
+      if (change === "duration") middle.duration++;
+      if (change === "skills") middle._skillContext = "俯拍";
+      if (change === "dialogue") middle.dialogue = "原地转身";
+      if (change === "composition") middle.fields.composition = "近景";
+      if (change === "movement") middle.fields.camera_movement = "拉远";
+      if (change === "transition") middle.fields.transition = "淡入";
+      if (change === "shadowed movement") middle.cameraString = "平移";
+      const next = current(first.directory);
+      const replay = film(next, updated);
+      expect(await replay.run()).toEqual(updated.map(draft));
+      const changed = ["composition", "movement", "transition"].includes(change) ? ["SC02", "SC03", "SC04"] : ["SC03"];
+      expect(replay.calls.mock.calls.map(([s]) => s.shotId)).toEqual(changed);
+      const old = refs(first.directory);
+      for (const [i, ref] of refs(next.directory).entries()) {
+        if (!changed.includes(updated[i]!.shotId)) expect(ref.sha256).toBe(old[i]!.sha256);
+      }
+    });
+
+  it("projects each shared scene and rebinds the current native skill-plan hash", async () => {
+    const start = current();
+    const produce = async (input: Config, revision: string, g4Hash = sha("approved")) => {
+      const blueprint = {
+        timestamp: revision, config: { aspectRatio: "16:9", content_theme: "天文台开放日" },
+        scenes: cards.map((s, i) => ({ scene_id: s.shotId, setting: i === 1 ? revision : "展厅" })),
+        dialogues: [{ scene_id: "SC02", text: revision }],
+        _workloomProductionAuthority: {
+          schemaVersion: "workloom.production-authority/v1", hash: sha("diagnostic " + revision),
+          scope: input.scope, profile: { titleCard: false }, g4Hash,
+        },
+      };
+      const deps = route(blueprint);
+      const source = cards.map(({ shotId, duration }) => ({ shotId, duration, _blueprint: blueprint }));
+      const plans = await planCinematicSkills(source, blueprint, {
+        assignFilmDirector: () => ({ director: "", source: "default" }),
+        normalizeShotMeta: () => ({}), matchSkillsV2: () => [],
+        buildSkillContextText: () => "", getSkillQCBlocks: () => [],
+      }, { registryHash: deps.registryHash });
+      const bound = source.map(s => bindCinematicPlan(s, plans.get(s.shotId)!) as Card);
+      const replay = film(input, bound, deps);
+      expect(await replay.run()).toEqual(bound.map(draft));
+      return replay.calls.mock.calls.map(([s]) => s.shotId);
+    };
+    expect(await produce(start, "初稿")).toHaveLength(3);
+    const next = current(start.directory);
+    expect(await produce(next, "修订")).toEqual(["SC02"]);
+    expect(await produce(current(next.directory), "修订", sha("new approved content"))).toHaveLength(3);
+    const text = readFileSync(refs(next.directory)[0]!.path, "utf8");
+    expect(text).not.toContain("天文台开放日");
+    expect(text).not.toContain("sourceHash");
+    expect(JSON.parse(text).key).toMatchObject({ schemaVersion: "workloom.marketing-fusion/v2", shotId: "SC01" });
+  });
+
+  it.each(["tenantId", "workspaceId", "projectId", "runId", "attempt", "model", "registry", "policy",
+    "configuration", "character", "unknown model", "no scope"] as const)("refuses a different %s", async field => {
+    const first = current();
+    const deps = route({ config: { aspectRatio: "16:9" }, character_system: { characters: [{ name: "甲" }] } });
+    await film(first, cards, deps).run();
+    const next = current(first.directory);
+    if (field === "attempt") next.scope!.attempt++;
+    else if (field === "model") deps.model = sha("other route");
+    else if (field === "registry") deps.registryHash = sha("new quarantine");
+    else if (field === "policy") deps.policy = { phase: "fusion-test", g1: sha("changed dossier") };
+    else if (field === "configuration") (deps.blueprint as { config: { aspectRatio: string } }).config.aspectRatio = "9:16";
+    else if (field === "character") (deps.blueprint as { character_system: unknown }).character_system = { characters: [{ name: "乙" }] };
+    else if (field === "unknown model") deps.model = undefined;
+    else if (field === "no scope") delete next.scope;
+    else next.scope![field] = "different";
+    const replay = film(next, cards, deps);
+    await replay.run();
+    expect(replay.calls).toHaveBeenCalledTimes(3);
+    expect(refs(next.directory)).toHaveLength(field === "unknown model" || field === "no scope" ? 0 : 3);
+  });
+
+  it("walks past gaps and misses across interruptions, preserving the newest matching bytes per position", async () => {
+    const first = current();
+    await film(first, cards, route(), async s => s.shotId === "SC03" ? draft(s)
+      : { ...await generate(s), prompt: "first " + s.shotId }).run();
+    const second = current(first.directory);
+    const changed = structuredClone(cards);
+    changed[0]!.duration++;
+    await film(second, changed, route(), async s => ({ ...await generate(s), prompt: "second " + s.shotId })).run();
+    const third = current(second.directory, first.directory);
+    await film(third, cards, route(), async s => ({ ...await generate(s), prompt: "third " + s.shotId })).run();
+    const fourth = current(undefined, third.directory, second.directory, first.directory);
+    const replay = film(fourth);
+    expect(await replay.run()).toMatchObject([
+      { prompt: "first SC01" }, { prompt: "first SC02" }, { prompt: "second SC03" },
+    ]);
+    expect(replay.calls).not.toHaveBeenCalled();
+    const interrupted = current(fourth.directory);
+    const revised = structuredClone(cards);
+    revised[0]!.duration++;
+    await expect(film(interrupted, revised, route(), async () => { throw new Error("local stop"); }).run())
+      .rejects.toThrow("local stop");
+    expect(refs(interrupted.directory).map(x => basename(x.path))).toEqual(["fusion-2.json", "fusion-3.json"]);
+    const last = film(current(interrupted.directory, fourth.directory, second.directory), revised);
+    expect(await last.run()).toMatchObject([{ prompt: "second SC01" }, { prompt: "first SC02" }, { prompt: "second SC03" }]);
+    expect(last.calls).not.toHaveBeenCalled();
+  });
+
+  it("chooses the newest matching source when two independent drafts are valid", async () => {
+    const older = current(), newer = current();
+    for (const [name, target] of [["older", older], ["newer", newer]] as const) {
+      await film(target, cards, route(), async s => ({ ...await generate(s), prompt: name })).run();
+    }
+    const replay = film(current(newer.directory, older.directory));
+    expect(await replay.run()).toMatchObject(cards.map(() => ({ prompt: "newer" })));
+    expect(replay.calls).not.toHaveBeenCalled();
+  });
+
+  it.each(["stale sha", "sidecar", "duplicate group", "out-of-root", "key", "proof", "size"])(
+    "rejects corrupted older evidence even if every slot is already filled (%s)", async issue => {
+      const older = current(), newer = current();
+      await film(older).run();
+      await film(newer).run();
+      const next = current(newer.directory, older.directory);
+      const group = next.priorGroups![0]!, ref = group.priorFiles[0]!;
+      if (issue === "stale sha") ref.sha256 = sha("stale");
+      if (issue === "sidecar") writeFileSync(ref.path + ".sha256", sha("tampered") + "\n");
+      if (issue === "duplicate group") next.priorGroups!.push(group);
+      if (issue === "out-of-root") group.priorDirectory = fresh();
+      if (issue === "size") ref.bytes = 1;
+      if (issue === "key" || issue === "proof") {
+        const copy = JSON.parse(readFileSync(ref.path, "utf8"));
+        if (issue === "key") copy.key.shotSha256 = sha("other shot");
+        if (issue === "proof") copy.proof.receipts[0] = copy.proof.primary = sha("other proof");
+        const text = JSON.stringify(copy);
+        writeFileSync(ref.path, text);
+        ref.sha256 = sha(text);
+        ref.bytes = Buffer.byteLength(text);
+        writeFileSync(ref.path + ".sha256", ref.sha256 + "\n");
+      }
+      const replay = film(next);
+      await expect(replay.run()).rejects.toThrow();
+      expect(replay.calls).not.toHaveBeenCalled();
+      expect(refs(next.directory)).toEqual([]);
+    });
+
+  it("keeps legacy evidence exact, byte-for-byte, never upgrading it or applying partial matching", async () => {
+    const first = config();
+    await batch(first).run();
+    const second = current(first.directory);
+    const same = batch(second, generate, cards, plan, route());
+    await same.run();
+    expect(same.calls).not.toHaveBeenCalled();
+    expect(refs(second.directory).map(r => r.sha256)).toEqual(refs(first.directory).map(r => r.sha256));
+    const changed = structuredClone(cards);
+    changed[1]!.duration++;
+    const partial = batch(current(first.directory), generate, changed, plan, route());
+    await partial.run();
+    expect(partial.calls).toHaveBeenCalledTimes(3);
+    const older = batch(current(undefined, first.directory), generate, cards, plan, route());
+    await older.run();
+    expect(older.calls).toHaveBeenCalledTimes(3);
+  });
+
+  it.each(["meter", "copy", "rewritten", "unverified receipt", "credential", "redaction", "wrong slot"])(
+    "never persists or retries a draft with invalid evidence (%s)", async issue => {
+      const root = current();
+      const job = film(root, [card(1)], route(), async shot => {
+        const response = await measured(responseData(issue === "wrong slot" ? "SC02" : shot.shotId));
+        if (issue === "meter") response.usage = undefined;
+        if (issue === "rewritten") {
+          response.data = { ...responseData(shot.shotId), extra: "changed" };
+          response.content = JSON.stringify(response.data);
+        }
+        recordMarketingFusionCompletion(issue === "copy" ? { ...response } : response);
+        return {
+          ...draft(shot),
+          ...(issue === "unverified receipt" ? { receiptUnverified: true } : {}),
+          ...(issue === "credential" ? { nested: { refreshToken: shot.shotId } } : {}),
+          ...(issue === "redaction" ? { prompt: "[redacted]" } : {}),
+        };
+      });
+      await job.run();
+      expect(job.calls).toHaveBeenCalledTimes(1);
+      expect(refs(root.directory)).toHaveLength(0);
+    });
+
+  it("stops if the approved dependencies change in flight, without retrying the charge", async () => {
+    const next = current(), deps = route();
+    const replay = film(next, cards, deps, async shot => {
+      const response = await generate(shot);
+      deps.model = sha("substituted");
+      return response;
+    });
+    await expect(replay.run()).rejects.toThrow("MARKETING_FUSION_DEPENDENCIES");
+    expect(replay.calls).toHaveBeenCalledTimes(1);
+    expect(refs(next.directory)).toHaveLength(0);
   });
 });

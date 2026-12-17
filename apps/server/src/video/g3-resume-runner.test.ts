@@ -8,7 +8,8 @@ import { sha256Json, type StageContext } from "@hyperreality/video-studio";
 import { approvedSourceFixture, fixtureHash as sha } from "./approved-source-plan.test-support.js";
 import { canonicalRenderJson } from "./gen/compiled-request.js";
 import type { ProjectLease } from "./archive-host.js";
-import { nativeArtifacts, prepareG3Resume, recordMarketingProviderRefusal, recordMarketingFusionFailure, reconcileG3Result, type G3ResumeContext } from "./g3-resume-runner.js";
+import { nativeArtifacts, prepareG3Resume, recordMarketingProviderRefusal, recordMarketingFusionFailure, reconcileG3Result,
+  saveMarketingG4Approval, type G3ResumeContext } from "./g3-resume-runner.js";
 
 const { acquire, append } = vi.hoisted(() => ({ acquire: vi.fn(), append: vi.fn() }));
 vi.mock("./archive-host.js", async original => ({
@@ -76,7 +77,8 @@ async function recordInputs(dir: string, target: string, local = false) {
     await snapshot(dir, "discovery-1", { upstreamFields: { campaign: "synthetic" } });
   }
   if (index >= 4) {
-    await snapshot(dir, "G4-1", { approved: true, prd: { scenePlan: ["scene"] } });
+    await snapshot(dir, "G4-1", { approved: true, prd: { scenePlan: ["scene"] }, reason: "approved", suggestions: [],
+      reviewedAt: createdAt });
     await snapshot(dir, "prd-1", { scenePlan: ["scene"] });
     if (index === 4 && local) return;
     await snapshot(dir, "script-1", { validation: { passed: true } });
@@ -145,6 +147,20 @@ async function fixture() {
     call[2].decision.action === "video.preproduction.continuation_result" && call[2].decision.after.sourceOutputSha256 === source)
     .map(call => ({ binding: call[2].decision.after }));
   query.mockImplementation(async (sql: string, args: unknown[]) => {
+    if (sql.includes("SELECT r.id AS id")) {
+      expect(args.slice(0, 6)).toEqual([scope.tenantId, scope.workspaceId, input.projectId, stem + ".input.json", 11, binding.runId]);
+      if (args.length === 6) expect(sql).toContain("r.status='running'");
+      else expect(args.slice(6)).toEqual([candidate.id, ref, candidate.output_sha256]);
+      return one({ id: candidate.id });
+    }
+    if (sql.includes("video.preproduction.marketing_g4_approved")) {
+      expect(sql).toContain("e.tenant_id=$1 AND e.workspace_id=$2");
+      expect(sql).toContain("payload->'who'->>'id'='video-studio'");
+      expect(args.slice(0,4)).toEqual([scope.tenantId, scope.workspaceId, input.projectId, candidate.id]);
+      const rows = append.mock.calls.filter(call => call[2].decision.action === "video.preproduction.marketing_g4_approved"
+        && call[2].decision.after.sourceOutputSha256 === args[4]).map(call => ({ binding: call[2].decision.after }));
+      return { rowCount: rows.length, rows };
+    }
     if (sql.includes("AS binding FROM biz_events")) {
       expect(sql).toContain("e.tenant_id=$1 AND e.workspace_id=$2");
       expect(sql).toContain("payload->'who'->>'type'='system'");
@@ -186,7 +202,7 @@ async function fixture() {
       ...(local ? { failureMessage: "local validator stopped", insightInterruption: { gate: local, dispatchOutcome: "not-dispatched" } } : {}) },
     outcome: { status: "failed" as const, errorClass: local ? "LOCAL_PREPARATION_FAILED" : "GATE_REJECTED", errorMsg: "rejected" },
   });
-  return { ...f, candidate, stageInput, gate, gates, result, original: await f.store.readBytes(ref), originalSha: receipt.sha256 };
+  return { ...f, lease, candidate, stageInput, gate, gates, result, original: await f.store.readBytes(ref), originalSha: receipt.sha256 };
 }
 
 async function success(f: Awaited<ReturnType<typeof fixture>>, saved: G3ResumeContext, ctx: StageContext, gates: Row[]) {
@@ -208,6 +224,9 @@ async function success(f: Awaited<ReturnType<typeof fixture>>, saved: G3ResumeCo
 
 async function initialFailure(target: string, local = false) {
   const f = await fixture(), index = gatesInOrder.indexOf(target);
+  // approvedSourceFixture is a G6 rejection. An interrupted production
+  // fixture cannot retain that other scenario's completed prompt review.
+  if (index < 4 || index === 4 && local) await rm(join(f.gateDir, "prompt-quality"), { recursive: true, force: true });
   const gates: Row[] = [f.gates[0]!];
   for (const [i, key] of gatesInOrder.entries()) {
     if (i === 0) continue;
@@ -224,6 +243,105 @@ async function initialFailure(target: string, local = false) {
   await update();
   return { ...f, output, gates, update };
 }
+
+const dispatched = { pending: 0, unverified: 0, verified: 3, receiptsSha256: sha("verified") };
+const identity = (lease: ProjectLease) => ({ scope, projectId: binding.projectId, runId: binding.runId,
+  attempt: binding.attempt, lease });
+const proofMap = (gates: Row[]) => new Map(gates.map(g => [String(g.gate), g]));
+const partial = async (dir: string, position: number, script = "script", blueprint = "blueprint") => {
+  await snapshot(dir, "script-1", { validation: { passed: true }, script });
+  await snapshot(dir, "blueprint-1", { scenes: [blueprint] });
+  await snapshot(dir, "fusion-" + position, { position });
+  await snapshot(dir, "fusion-input-" + sha("input-" + position), { position });
+};
+describe("independently signed G4 and contiguous fusion history", () => {
+  it.each(["current", "edited", "missing event", "duplicate event", "stale input", "wrong report", "wrong hash",
+    "changed native", "pending", "unknown", "overwritten gate", "missing file", "review began"] as const)(
+    "checks the initial approval after production stops (%s)", async mode => {
+      const f = await initialFailure("G6_PROMPT", true);
+      const sign = () => saveMarketingG4Approval(identity(f.lease), proofMap(f.gates));
+      const signature = await sign();
+      const file = join(f.gateDir, "g4-approval.json");
+      expect(sha(await readFile(file))).toBe(signature);
+      const receipt = JSON.parse(await readFile(file, "utf8"));
+      expect(receipt).toMatchObject({ ...binding, sourceOutputSha256: null, claimSha256: null, gates: f.gates,
+        artifacts: f.output.insightArtifacts, inputSha256: sha(f.sourceInputBytes) });
+      expect(append.mock.calls[0]![2].decision.after).toMatchObject({ approvalSha256: signature,
+        reportSha256: sha(await readFile(join(f.gateDir, "G4_PRD.md"))), stageRunId: f.row.id });
+      await expect(sign()).rejects.toThrow();
+      await partial(f.gateDir, 1);
+      if (mode === "edited") await writeFile(file, JSON.stringify({ ...receipt, attempt: 99 }));
+      if (mode === "missing file") await rm(file);
+      if (mode === "missing event") append.mockClear();
+      if (mode === "duplicate event") append.mock.calls.push(append.mock.calls[0]!);
+      if (mode === "stale input") await writeFile(join(f.store.root, stem + ".input.json"), Buffer.concat([f.sourceInputBytes, Buffer.from(" ")]));
+      if (mode === "wrong report") await writeFile(join(f.gateDir, "G4_PRD.md"), "changed");
+      if (mode === "changed native") await snapshot(f.gateDir, "prd-1", { replaced: true });
+      if (mode === "review began") await save(join(f.gateDir, "G6_PROMPT.md"), "review");
+      if (mode === "overwritten gate") f.gates[3]!.reason = "replacement";
+      f.output.g4ApprovalSha256 = mode === "wrong hash" ? sha("other") : signature;
+      f.output.marketingDispatches = { ...dispatched, pending: Number(mode === "pending"), unverified: Number(mode === "unknown") };
+      f.output.insightArtifacts = await nativeArtifacts(f.gateDir);
+      await f.update();
+      if (mode !== "current") return void await expect(open()).rejects.toThrow();
+      const next = await open();
+      expect(next.resumeGate).toBe("G6_PROMPT");
+      expect(next.passedGates).toEqual(f.gates);
+      expect(next.fusionHistory).toBeUndefined();
+      await next.lease.release();
+    });
+
+  it.each(["invalid signature", "failed dispatch", "wrong native", "receipt write failed", "digest changed", "invalid lease"])(
+    "never accepts partial or untrusted G4 state (%s)", async mode => {
+      const f = await initialFailure("G6_PROMPT", true);
+      if (mode === "invalid signature") append.mockResolvedValueOnce({ eventId: "wrong" });
+      if (mode === "failed dispatch") f.gates[3]!.dispatchEvidence = { invocations: 1, receiptUnverified: true };
+      if (mode === "wrong native") await snapshot(f.gateDir, "G4-1", { approved: false });
+      if (mode === "receipt write failed") append.mockRejectedValueOnce(new Error("unavailable"));
+      if (mode === "digest changed") await writeFile(join(f.gateDir, "G4_PRD.md"), "changed");
+      if (mode === "invalid lease") query.mockResolvedValueOnce({ rowCount: 0 });
+      await expect(saveMarketingG4Approval(identity(f.lease), proofMap(f.gates))).rejects.toThrow();
+      expect(query.mock.calls.some(([sql]) => String(sql).includes("UPDATE production_stage_runs"))).toBe(false);
+    });
+
+  it.each(["unchanged", "script", "blueprint", "prd", "rejection"] as const)(
+    "uses only the contiguous history of the approved draft in newest-first order (%s)", async change => {
+      const f = await initialFailure("G4_PRD");
+      const directories: string[] = [];
+      let signature: string | undefined;
+      for (let i = 1; i <= 3; i++) {
+        const saved = await open(), dir = saved.continuationDir;
+        directories.push(dir);
+        await saved.runner.run("preproduction", f.stageInput, async () => {
+          const rejected = change === "rejection" && i === 3;
+          await recordInputs(dir, "G6_PROMPT", !rejected);
+          const extra = i === 1 ? [await f.gate("G4_PRD", dir)] : [];
+          if (i === 1) signature = await saveMarketingG4Approval(identity(f.lease), proofMap([...saved.passedGates, ...extra]), saved);
+          if (i === 3 && change === "prd") await snapshot(dir, "prd-1", { scenePlan: ["replacement"] });
+          await partial(dir, i, i === 3 && change === "script" ? "changed" : undefined,
+            i === 3 && change === "blueprint" ? "changed" : undefined);
+          if (rejected) extra.push(await f.gate("G6_PROMPT", dir, false));
+          const result = f.result(saved, extra, rejected ? undefined : "G6_PROMPT");
+          return { ...result, output: { ...result.output, g4ApprovalSha256: signature, marketingDispatches: dispatched } };
+        });
+        await saved.lease.release();
+      }
+      const next = await open();
+      expect(next.resumeGate).toBe("G6_PROMPT");
+      expect(next.passedGates).toHaveLength(4);
+      expect(next.fusionHistory?.map(g => g.priorDirectory)).toEqual(change === "unchanged" ? directories.slice(0,2).reverse() : undefined);
+      if (change === "unchanged") {
+        expect(next.fusionHistory?.map(group => group.priorFiles.map(file => file.path))).toEqual([2,1].map(position => {
+          const native = join(directories[position - 1]!, "native");
+          return [join(native, "fusion-" + position + ".json"), join(native, "fusion-input-" + sha("input-" + position) + ".json")];
+        }));
+      }
+      await next.lease.release();
+      expect(append.mock.calls.filter(c => c[2].decision.action === "video.preproduction.marketing_g4_approved")).toHaveLength(1);
+      await snapshot(directories[0]!, "fusion-1", { modified: true });
+      await expect(open()).rejects.toThrow("NATIVE_ARCHIVE");
+    });
+});
 
 describe("interrupted production after a confirmed balance refusal", () => {
   it.each(["record", "journal", "wrong code", "operator", "changed", "existing review", "missing script", "unverified"] as const)(
@@ -280,15 +398,29 @@ describe("interrupted production after a confirmed balance refusal", () => {
 });
 
 describe("reconcile a local rejection of degraded fusion", () => {
-  it.each(["valid", "skill", "different diagnosis", "pending", "different request", "foreign", "snapshot", "started", "no explicit failure", "wrong shot",
+  it.each(["valid", "skill", "skill detail", "invalid detail", "signed", "signed pending", "signed changed", "signed event missing", "signed replay",
+    "different diagnosis", "pending", "different request", "foreign", "snapshot", "started", "no explicit failure", "wrong shot",
     "frozen", "repeated", "late", "log changed", "wrong stage", "accounting"] as const)("does not invent G4 or G6 (%s)", async mode => {
-    const f = await initialFailure("G4_PRD"), saved = await open(), dir = saved.continuationDir;
+    const replay = mode === "signed replay", signed = mode.startsWith("signed");
+    const f = await initialFailure(replay ? "G6_PROMPT" : "G4_PRD", replay);
+    if (replay) {
+      f.output.g4ApprovalSha256 = await saveMarketingG4Approval(identity(f.lease), proofMap(f.gates));
+      f.output.marketingDispatches = dispatched;
+      await f.update();
+    }
+    const saved = await open(), dir = saved.continuationDir;
+    const report = join(replay ? f.gateDir : dir, "G4_PRD.md");
+    const selected = mode === "skill" || mode === "skill detail" || mode === "invalid detail";
     await expect(saved.runner.run("preproduction", f.stageInput, async () => {
       await recordInputs(dir, "G6_PROMPT", true);
-      await save(join(dir, "G4_PRD.md"), "original");
+      if (!signed) await save(report, "original");
+      else if (!replay) {
+        const proof = await f.gate("G4_PRD", dir);
+        await saveMarketingG4Approval(identity(f.lease), proofMap([...saved.passedGates, proof]), saved);
+      }
       await snapshot(dir, "script-1", { validation: { passed: true } });
       await snapshot(dir, "blueprint-1", { scenes: ["scene"] });
-      if (mode === "skill" || mode === "different diagnosis") throw new Error("SKILL_SELECTION_INVALID: Phase3 未通过，拒绝规则恢复/提示词重建后的出片");
+      if (selected || mode === "different diagnosis") throw new Error("SKILL_SELECTION_INVALID: Phase3 未通过，拒绝规则恢复/提示词重建后的出片");
       throw new Error("PHASE3_FUSION_UNVERIFIED: Phase3 未通过，拒绝规则恢复/提示词重建后的出片");
     })).rejects.toThrow("Phase3 未通过");
     await saved.lease.release();
@@ -298,37 +430,44 @@ describe("reconcile a local rejection of degraded fusion", () => {
     const reserve = { type: "reserve", hash, at, wireSha256: sha("wire"), claim: { microCny: 40, kind: "llm" } };
     const settle = { type: "settle", hash: mode === "different request" ? sha("b") : hash,
       at: at + Number(mode === "late"), usage: { kind: "llm", microCny: 20 } };
-    const ledger = [header, reserve, ...(mode === "pending" ? [] : [settle]), ...(mode === "repeated" ? [reserve, settle] : []),
+    const ledger = [header, reserve, ...(mode === "pending" || mode === "signed pending" ? [] : [settle]), ...(mode === "repeated" ? [reserve, settle] : []),
       ...(mode === "frozen" ? [{ type: "freeze", at }] : [])].map(item => JSON.stringify(item) + "\n").join("");
     const journalPath = join(root, "budget"), logPath = join(f.store.root, "logs/preproduction.jsonl");
     const msg = "[PROMPT-FUSION-FAIL] [Phase3-PromptFusion] PHASE3_FUSION_UNVERIFIED: 融合镜头合同无效：index=0 expected=a actual="
       + (mode === "wrong shot" ? "b" : "a") + " prompt=present degraded=true explicitDegradation=true";
     const log = JSON.stringify({ ts, stage: "preproduction", attempt: 11,
-      msg: mode === "skill" ? "[PROMPT-FUSION-FAIL] [Phase3-PromptFusion] SKILL_SELECTION_INVALID: 技能选择包含未知/重复技能或缺依据"
+      msg: selected ? "[PROMPT-FUSION-FAIL] [Phase3-PromptFusion] SKILL_SELECTION_INVALID: 技能选择包含未知/重复技能或缺依据"
+        + (mode === "skill" ? "" : " [shot=1 pick=1 candidate=" + (mode === "invalid detail" ? "9" : "0")
+          + " ref=abc123def456 issue=unknown-file]")
         : mode === "no explicit failure" ? "timeout" : msg }) + "\n";
     await save(logPath, log);
     await save(journalPath, ledger);
     const proof = { ...input, expectedStageRunId: saved.stageRunId, expectedOutputSha256: saved.failure.outputSha256,
       journalPath, task, journalSha256: sha(ledger), diagnosticSha256: sha(log), nativeSha256: sha256Json(await nativeArtifacts(dir)),
-      claimSha256: sha(claim), exceptionSha256: sha(exception), reportSha256: sha("original"), commit: false };
+      claimSha256: sha(claim), exceptionSha256: sha(exception), reportSha256: sha(await readFile(report)), commit: false };
+    if (mode === "signed event missing") append.mockClear();
+    if (mode === "signed changed") await writeFile(join(dir, "g4-approval.json"), "{}");
     if (mode === "snapshot") proof.nativeSha256 = sha("other");
     if (mode === "started") await save(join(dir, "G6_PROMPT.md"), "existing");
     if (mode === "foreign") proof.task = "foreign";
     if (mode === "wrong stage") proof.expectedStageRunId = "foreign";
     if (mode === "log changed") proof.diagnosticSha256 = sha("different");
     if (mode === "accounting") proof.journalSha256 = sha("different");
-    if (mode !== "valid" && mode !== "skill") {
+    const initialEvents = append.mock.calls.length;
+    if (mode !== "valid" && mode !== "skill" && mode !== "skill detail" && mode !== "signed" && !replay) {
       await expect(recordMarketingFusionFailure(scope, { ...proof, commit: true })).rejects.toThrow();
-      expect(append).not.toHaveBeenCalled();
+      expect(append).toHaveBeenCalledTimes(initialEvents);
       return;
     }
     const preview = await recordMarketingFusionFailure(scope, proof);
-    expect(preview).toMatchObject({ committed: false, next: "G4_PRD", settlements: 1 });
-    expect(append).not.toHaveBeenCalled();
+    expect(preview).toMatchObject({ committed: false, next: signed ? "G6_PROMPT" : "G4_PRD", settlements: 1 });
+    expect(append).toHaveBeenCalledTimes(initialEvents);
     expect(await recordMarketingFusionFailure(scope, { ...proof, commit: true })).toEqual({ ...preview, committed: true });
     const next = await open();
-    expect(next.resumeGate).toBe("G4_PRD");
-    expect(next.passedGates.map(g => g.gate)).toEqual(gatesInOrder.slice(0, 3));
+    expect(next.resumeGate).toBe(signed ? "G6_PROMPT" : "G4_PRD");
+    expect(next.passedGates.map(g => g.gate)).toEqual(gatesInOrder.slice(0, signed ? 4 : 3));
+    if (signed) expect(next.previousOutput).toMatchObject({ g4ApprovalSha256: sha(await readFile(join(dirname(report), "g4-approval.json"))),
+      insightInterruption: { dispatchOutcome: "not-dispatched", gate: "G6_PROMPT" }, fusionRecovery: { reportSha256: proof.reportSha256 } });
     await next.lease.release();
     await expect(recordMarketingFusionFailure(scope, { ...proof, commit: true })).rejects.toThrow();
   });

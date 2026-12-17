@@ -183,6 +183,8 @@ export interface StudioConfig {
   marketingResume?: MarketingResume;
   /** Private initial gate directory. Continuations always use their own exclusive directory. */
   marketingArchiveDirectory?: string;
+  /** Host records the original decision after the native G4 snapshot, before script production. */
+  onMarketingG4Archived?: () => Promise<void>;
   /** Server-verified historical input. Never populated from HTTP metadata. */
   narrativeDraft?: NarrativeDraft;
   /** Host invocation, never inherited from a customer draft or prior attempt. */
@@ -1041,7 +1043,10 @@ export class VideoStudio {
           resume.bind(system, approved => { approvedRequirementTheme = approved; });
         }
         const archiveDirectory = resume?.directory ?? cfg.marketingArchiveDirectory;
-        if (archiveDirectory !== undefined) nativeArchive = installMarketingResumeArchive(system, archiveDirectory);
+        if (archiveDirectory !== undefined) {
+          const replay = cfg.marketingResume?.resumeGate === "G6_PROMPT" || cfg.marketingResume?.resumeGate === "G7_FINAL";
+          nativeArchive = installMarketingResumeArchive(system, archiveDirectory, replay ? undefined : cfg.onMarketingG4Archived);
+        }
         const create = () => withVendorDurationProjectionScope(projectionOptions, () => withPrdAuthorityScope(prdAuthority, () => withRequirementContractScope(metadata, () => withPortraitArchivePlan(portraitRuntime, () =>
           cfg.narrativeDraft
             ? reviseNarrativeDraft({ source: cfg.narrativeDraft, projectId: input.projectId, metadata,
@@ -1052,7 +1057,8 @@ export class VideoStudio {
           prdAuthority ? () => approvedRequirementTheme && structuredClone(approvedRequirementTheme) : undefined));
         const nativeResult = archiveDirectory !== undefined && validateRequirementAuthority
           ? await withMarketingFusionCheckpoint({
-            directory: archiveDirectory, ...resume?.fusionSource, verify: validateRequirementAuthority,
+            directory: archiveDirectory, scope: prdAuthority?.marketing.scope,
+            ...resume?.fusionSource, verify: validateRequirementAuthority,
           }, create)
           : await create();
         if (blockedTheme) throw blockedTheme.error;

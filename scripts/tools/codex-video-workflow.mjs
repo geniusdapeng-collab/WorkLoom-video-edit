@@ -26,7 +26,7 @@ const RECONCILE_ONLY = "--continue --reconcile-preproduction --receipt <原回�
 const CHECKPOINT_NEXT = [
   "先核对原工作单的运行编号、轮次、授权和剩余额度。普通 --continue 不重做前期。",
   "--continue --resume-preproduction --receipt <原回执> 按同轮断点接续营销片 G2、G3、G4、G6、G7 或叙事片 G6。服务复核原件、审核、租约与任务权限后才执行。",
-  "--continue --restart-preproduction --receipt <原回执> 仅在另有明确重做指令且已核算费用时使用。此操作会重开前期，可能重新计费。",
+  "--continue --restart-preproduction --receipt <原回执> 仅在另有明确重做指令且已核算费用时使用。此操作会从头重做前期，可能重新计费。",
 ];
 const RECONCILE = ["--status --receipt <原回执>", "核对原项目、轮次、接续回执和用量。上次结果不明时只查原单，禁止换回执、重开或重投。"];
 const PRODUCTION_SHOTS = "video.production.shots";
@@ -391,6 +391,9 @@ function checkpointReason(diagnosis) {
     return [...progress, pending.status === "exception"
       ? "续办异常中断，缺少 result.json，当前没有可补交的结果。不会自动启动或重新派发任务。保留原回执和占用记录，由服务核对异常前的调用、费用和在途状态。"
       : "续办已登记，尚未见 result.json。核对原服务任务及在途调用，保留原回执等待结果。"];
+  }
+  if (diagnosis.cause === "fusion-recovered") {
+    return ["已有 G4 签收和本次调用核账记录。服务将核对原件并接续 G6 准备，镜头草稿仍须通过逐镜审核和终审。"];
   }
   if (diagnosis.cause === "fusion-invalid") {
     return ["已核对本次文字调用结算。提示词融合校验未通过，原 G4 制作规格须重新独立审核，草稿不计入审核通过数。"];

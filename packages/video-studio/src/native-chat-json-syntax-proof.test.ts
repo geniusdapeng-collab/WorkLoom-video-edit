@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { OpenAiCompatibleProvider, resetCircuit, type EventSink } from "@workloom/base/model-router";
 import { nativeChatJsonSyntaxCorrected, nativeChatJsonSyntaxRouteCurrent, nativeReasonCompleted, nativeReasonFailure,
-  WorkloomLLMEngine } from "./llm-adapter.js";
+  nativeMarketingFusionReceiptSha256, WorkloomLLMEngine } from "./llm-adapter.js";
 
 const scene = "video.preproduction.plan";
 const schema = { coreTheme: "核心主题" };
@@ -31,6 +31,58 @@ function engineFor(...bodies: Response[]) {
 }
 
 afterEach(() => resetCircuit(scene));
+
+describe("marketing dispatch accounting", () => {
+  it("attests the original measured text and usage, never a copied, mutated or duplicate answer", async () => {
+    const { engine } = engineFor(new Response(wire(completed)), new Response(wire(completed)),
+      new Response(wire(completed, "new-id")));
+    const answer = await engine.reasonStructured("原始内容", schema);
+    const first = nativeMarketingFusionReceiptSha256(answer);
+    expect(first).toMatch(/^[a-f0-9]{64}$/u);
+    expect(nativeMarketingFusionReceiptSha256({ ...answer })).toBeUndefined();
+    const original = answer.content;
+    answer.content = "altered";
+    expect(nativeMarketingFusionReceiptSha256(answer)).toBeUndefined();
+    answer.content = original;
+    answer.usage!.completionTokens = 41;
+    expect(nativeMarketingFusionReceiptSha256(answer)).toBeUndefined();
+    expect(nativeMarketingFusionReceiptSha256(await engine.reasonStructured("重复", schema))).toBeUndefined();
+    expect(nativeMarketingFusionReceiptSha256(await engine.reasonStructured("独立计量", schema))).not.toBe(first);
+  });
+
+  it("keeps a raw request pending while another response completes and never forgets an unknown outcome", async () => {
+    const { engine, fetchImpl } = engineFor();
+    let settle!: (response: Response) => void;
+    fetchImpl.mockReturnValueOnce(new Promise<Response>(resolve => { settle = resolve; }))
+      .mockResolvedValueOnce(new Response(wire(completed)))
+      .mockResolvedValueOnce(new Response(wire(completed, "second")));
+    const inflight = engine.reasonRaw("另一条在途请求");
+    expect(engine.marketingDispatchState()).toMatchObject({ pending: 1, verified: 0, unverified: 0 });
+    await engine.reasonStructured("已完成", schema);
+    const during = engine.marketingDispatchState();
+    expect(during).toMatchObject({ pending: 1, verified: 1, unverified: 0 });
+    expect(Object.isFrozen(during)).toBe(true);
+    settle(new Response("unknown", { status: 503 }));
+    await inflight;
+    expect(engine.marketingDispatchState()).toEqual({ ...during, pending: 0, unverified: 1 });
+    await engine.reasonStructured("完成另一条", schema);
+    expect(engine.marketingDispatchState()).toMatchObject({ pending: 0, verified: 2, unverified: 1 });
+    expect(engine.marketingDispatchState().receiptsSha256).not.toBe(during.receiptsSha256);
+    expect(engineFor().engine.marketingDispatchState()).toMatchObject({ pending: 0, verified: 0, unverified: 0 });
+  });
+
+  it("counts measured syntax errors only once and refuses duplicate, aborted and missing receipts", async () => {
+    const { engine } = engineFor(new Response(wire(malformed)), new Response(wire(completed)),
+      new Response(wire(completed, "")));
+    await engine.reasonStructured("完整但格式错", schema);
+    const first = engine.marketingDispatchState();
+    expect(first).toMatchObject({ pending: 0, verified: 1, unverified: 0 });
+    await engine.reasonStructured("响应号重复", schema);
+    await engine.reasonStructured("没有响应号", schema);
+    await engine.reasonRaw("超时", { signal: AbortSignal.abort() });
+    expect(engine.marketingDispatchState()).toEqual({ ...first, unverified: 3 });
+  });
+});
 
 describe("native structured Chat syntax reissue evidence", () => {
   it("binds exact native structured requests, content, usage and distinct measured identities", async () => {

@@ -89,6 +89,12 @@ export async function summarizeArchiveProgress(
 }
 
 function deriveNextSteps(input: ContextBundleInput, progress: string): string[] {
+  if (input.failedStage === "preproduction" && input.errorMsg?.startsWith("MARKETING_SCENE_POLICY_REJECTED:")) {
+    return [
+      "按片型预检规则核对本次 G1 引用、客户限制与角色授权。在补齐可核实事实或明确修改需求前，停止重复生成。",
+      "片型保持原选择。若要换片型，须由客户明确指定。修改后的输入需重新审核。",
+    ];
+  }
   if (input.failedStage) {
     return [
       `修复 ${input.failedStage} 失败（${input.errorClass ?? "未分类"}）后调用 video.studio.resume 续跑`,

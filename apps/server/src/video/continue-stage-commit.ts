@@ -68,7 +68,7 @@ async function preserve(file: string, bytes: Buffer) {
  * rather than acquiring a new one after a lease was released. */
 type StageIdentity = Pick<ContinuedStageCommit, "scope" | "projectId" | "runId" | "attempt" | "operatorId" | "lease">;
 
-async function guardLease(client: import("pg").PoolClient, input: StageIdentity) {
+async function guardLease(client: import("pg").PoolClient, input: Omit<StageIdentity, "operatorId">) {
   const { scope, projectId } = input;
   const lease = await client.query(`
     SELECT 1 FROM pg_locks WHERE pid=pg_backend_pid() AND locktype='advisory'
@@ -149,6 +149,77 @@ async function readCandidate(input: StageIdentity, kind: "marketing" | "narrativ
 
 export const readContinuationCandidate = (input: StageIdentity) => readCandidate(input, "narrative");
 export const readG3ContinuationCandidate = (input: StageIdentity, beforeDispatch = false) => readCandidate(input, "marketing", beforeDispatch);
+
+type G4Identity = Omit<StageIdentity, "operatorId">;
+interface G4Binding {
+  inputSha256: string;
+  sourceOutputSha256: string | null;
+  claimSha256: string | null;
+  reportSha256: string;
+  nativeSha256: string;
+  approvalSha256: string;
+}
+const approvalAction = "video.preproduction.marketing_g4_approved";
+
+/** A live worker can sign only its running stage or its owner's exact failed
+ * predecessor. Reconciliation reads the signature, never writes one. */
+export async function bindMarketingG4(input: G4Identity, binding: G4Binding,
+  mode: { record: true; continuation?: { stageRunId: string; operatorId: string } } | { record: false; stageRunId: string }) {
+  const { scope, projectId, runId, attempt, lease } = input;
+  const { inputSha256, sourceOutputSha256, claimSha256, reportSha256, nativeSha256, approvalSha256 } = binding;
+  const initial = sourceOutputSha256 === null;
+  check(lease.projectId === projectId && (initial === (claimSha256 === null))
+    && [inputSha256, reportSha256, nativeSha256, approvalSha256, ...(initial ? [] : [sourceOutputSha256, claimSha256])]
+      .every(s => typeof s === "string" && /^[a-f0-9]{64}$/u.test(s)), "G4_BINDING");
+  const actor = { type: "system" as const, id: "video-studio" };
+  return lease.withScopedTransaction(async client => {
+    await guardLease(client, input);
+    let stageRunId: string;
+    if (mode.record) {
+      check(initial === !mode.continuation, "G4_BINDING");
+      if (mode.continuation) await guardOperator(client, { ...input, operatorId: mode.continuation.operatorId });
+      const stem = `stages/preproduction/attempt-${attempt}`;
+      const stage = await client.query<{ id: string }>(`
+        SELECT r.id AS id FROM production_stage_runs r JOIN video_projects p
+          ON p.workspace_id=r.workspace_id AND p.id=r.project_id
+         WHERE p.kind='marketing' AND p.status='preproduction' AND r.input_ref=$4 AND
+         ${initial ? `r.workspace_id=$2 AND r.project_id=$3 AND r.attempt=$5 AND r.run_id=$6
+           AND r.stage_id='preproduction' AND r.pipeline_run_id IS NULL AND r.status='running'
+           AND r.output_ref IS NULL AND r.output_sha256 IS NULL AND r.finished_at IS NULL
+           AND EXISTS (SELECT 1 FROM workspaces w WHERE w.id=$2 AND w.tenant_id=$1)`
+          : candidate + " AND r.id=$7 AND r.output_ref=$8 AND r.output_sha256=$9"
+            + ` AND NOT EXISTS (SELECT 1 ${resultEvent}r.output_sha256)`}
+          FOR SHARE OF p,r`, [scope.tenantId, scope.workspaceId, projectId, stem + ".input.json", attempt, runId,
+            ...(mode.continuation ? [mode.continuation.stageRunId, stem + ".output.json", sourceOutputSha256] : [])]);
+      check(stage.rowCount === 1 && stage.rows[0]?.id, "G4_STALE");
+      stageRunId = stage.rows[0].id;
+    } else stageRunId = mode.stageRunId;
+    const after = { projectId, runId, attempt, stageId: "preproduction", stageRunId, pipelineKind: "marketing", ...binding };
+    const records = () => client.query<{ binding: unknown }>(`
+      SELECT e.payload->'decision'->'after' AS binding FROM biz_events e
+       WHERE e.tenant_id=$1 AND e.workspace_id=$2 AND e.event_id ~ '^E-[0-9]+$'
+         AND e.payload->'who'->>'type'='system' AND e.payload->'who'->>'id'='video-studio'
+         AND e.payload->'object'->>'type'='video_project' AND e.payload->'object'->>'id'=$3
+         AND e.payload->'decision'->>'action'='${approvalAction}'
+         AND e.payload->'decision'->'after'->>'stageRunId'=$4
+         AND e.payload->'decision'->'after'->>'sourceOutputSha256' IS NOT DISTINCT FROM $5::text LIMIT 2`,
+      [scope.tenantId, scope.workspaceId, projectId, stageRunId, sourceOutputSha256]);
+    if (mode.record) {
+      check((await records()).rowCount === 0, "G4_ALREADY_RECORDED");
+      const receipt = await gatewayAppendOnClient(client, { ...scope, actor }, {
+        who: actor,
+        context: { tenant_id: scope.tenantId, workspace_id: scope.workspaceId, channel: "inapp", time: new Date().toISOString() },
+        object: { type: "video_project", id: projectId },
+        decision: { action: approvalAction, after, basis: ["G4 原稿与本轮 G1 至 G4 完整裁决已归档，后续制作仍须独立验收"] },
+        rule_impact: [],
+      });
+      check(!receipt.deduped && !receipt.piiHits && /^E-[0-9]+$/u.test(receipt.eventId), "G4_UNVERIFIED");
+    }
+    const result = await records();
+    check(result.rowCount === 1 && isDeepStrictEqual(result.rows[0]?.binding, after), "G4_UNVERIFIED");
+    return stageRunId;
+  });
+}
 
 interface ResultBinding {
   stageRunId: string;
@@ -241,7 +312,21 @@ async function validateOutput(store: ArchiveStore, input: ContinuedStageCommit, 
       const rejected = evidence.gates.filter((gate: { approved: boolean }) => gate.approved === false);
       const local = marketing && result.insightInterruption?.dispatchOutcome === "not-dispatched";
       const refused = marketing && result.insightInterruption?.dispatchOutcome === "provider-refused";
-      const fusion = marketing && result.insightInterruption?.dispatchOutcome === "fusion-invalid";
+      const fusion = marketing && (result.insightInterruption?.dispatchOutcome === "fusion-invalid"
+        || transition.failure.errorClass === "PRODUCTION_FUSION_INVALID");
+      const signed = marketing && result.g4ApprovalSha256 !== undefined;
+      if (signed && (local || fusion)) {
+        const order = ["G1_DOSSIER", "G2_THEME", "G3_INSIGHT", "G4_PRD"];
+        const retained = JSON.parse(previous.toString("utf8")).productionEvidence?.gates;
+        check(local && result.insightInterruption.gate === "G6_PROMPT" && evidence.gates.length === 4
+          && /^[a-f0-9]{64}$/u.test(result.g4ApprovalSha256) && order.every((key,i) => {
+            const gate = evidence.gates[i];
+            return gate.gate === key && gate.approved === true && gate.status === "passed" && gate.degraded === false
+              && gate.via === "llm" && gate.dispatchEvidence?.receiptUnverified === false
+              && Array.isArray(gate.receipts) && gate.receipts.length > 0 && gate.receipts.length === gate.dispatchEvidence.invocations;
+          }) && Array.isArray(retained) && retained.filter((g: { approved: boolean }) => g.approved)
+            .every((g: unknown, i: number) => isDeepStrictEqual(g, evidence.gates[i])), "G4_BINDING");
+      }
       check(transition.failure.errorClass && transition.failure.errorClass !== "RECEIPT_UNVERIFIED"
         && transition.failure.errorMsg?.trim() && !result.receiptUnverified && !result.promptsRef && !result.cliShotlistRef
         && !result.marketingFactsRef && !result.shotlistRef && !result.scenePolicyReportRef
@@ -250,14 +335,17 @@ async function validateOutput(store: ArchiveStore, input: ContinuedStageCommit, 
         && evidence.gates.every((gate: { dispatchEvidence?: { receiptUnverified?: boolean } }) =>
           gate.dispatchEvidence === undefined || gate.dispatchEvidence?.receiptUnverified === false)
         && (fusion ? rejected.length === 0 && transition.failure.errorClass === "PRODUCTION_FUSION_INVALID"
-          && result.insightInterruption.gate === "G4_PRD" && evidence.gates.length === 3
-          && result.insightInterruption.exceptionSha256 === result.fusionRecovery?.exceptionSha256
+          && (signed ? result.fusionRecovery?.reportSha256 === evidence.gates[3].autoApproval?.artifactSha256
+            && /^[a-f0-9]{64}$/u.test(result.fusionRecovery?.exceptionSha256)
+            : result.insightInterruption.gate === "G4_PRD" && evidence.gates.length === 3
+              && result.insightInterruption.exceptionSha256 === result.fusionRecovery?.exceptionSha256)
           && Number.isSafeInteger(result.fusionRecovery?.settlements) && result.fusionRecovery.settlements > 0
           : refused ? rejected.length === 0 && transition.failure.errorClass === "PRODUCTION_PROVIDER_REFUSED"
           && result.providerRecovery?.status === 402 && result.providerRecovery?.taskHoldPreserved === true
           && result.insightInterruption.gate === "G4_PRD" && evidence.gates.length === 3
           && result.insightInterruption.refusalSha256 === result.providerRecovery.requestHash
           : local ? rejected.length === 0 && transition.failure.errorClass === "LOCAL_PREPARATION_FAILED"
+            && (!signed || result.marketingDispatches?.pending === 0 && result.marketingDispatches.unverified === 0)
           : rejected.length === 1 && ["failed", "blocked"].includes(rejected[0].status)), "FAILURE_UNVERIFIED");
       if (!marketing) checkNarrativeRejection(previous, bytes, transition.sourceDecisionId);
       return;

@@ -161,6 +161,30 @@ describe("原生制作响应的摄影技能结构校验", () => {
   const secondary = { file: "慢速.md", reason: "镜头已有缓慢环绕" };
   const duplicate = () => ({ picks: [{ ...primary }, { ...primary, reason: "另一个理由" }] });
 
+  it.each([
+    { issue: "missing-file", item: { reason: "私有依据" }, candidate: 0 },
+    { issue: "unknown-file", item: { file: "私有文件\n伪造日志.md", reason: "私有依据" }, candidate: 0 },
+    { issue: "missing-reason", item: { file: secondary.file, reason: " " }, candidate: 2 },
+    { issue: "duplicate-file", item: primary, candidate: 1 },
+  ])("非法选卡记录镜头和选项序号与安全摘要，禁止回显原文 $issue", async ({ issue, item, candidate }) => {
+    const data = { picks: [primary, item] };
+    const router = makeRouter([skill(primary.file), skill(secondary.file)]);
+    let calls = 0;
+    const task = planCinematicSkills([shot, { ...shot, shotId: "私有镜头" }], {}, router, { llmCaller: async prompt => {
+      if (++calls === 1) return { picks: [] };
+      if (issue !== "duplicate-file") {
+        const correction = skillSelectionIssue(prompt, data);
+        expect(correction).toContain("issue=" + issue);
+        expect(correction).not.toMatch(/私有|伪造日志|摄影\.md|慢速\.md/);
+      }
+      return data;
+    } });
+    const diagnostic = new RegExp("^SKILL_SELECTION_INVALID: 技能选择包含未知/重复技能或缺依据 "
+      + "\\[shot=2 pick=2 candidate=" + candidate + " ref=[a-f0-9]{12} issue=" + issue + "\\]$");
+    await expect(task).rejects.toThrow(diagnostic);
+    expect(calls).toBe(2);
+  });
+
   it("已核实的同文件重复只保留第一项及其依据，不额外派发", async () => {
     const router = makeRouter(), before = vi.fn();
     const data = duplicate(), original = structuredClone(data);
@@ -199,6 +223,8 @@ describe("原生制作响应的摄影技能结构校验", () => {
     expect(plan.directives).toMatchObject([{ file: secondary.file, kind: "geometry" }]);
     expect(plan.contextText).not.toContain("保持环绕1");
     expect(plan.filtered.duplicateSelection).toBe(1);
+    await expect(planCinematicSkills([shot], {}, router, { llmCaller: async () => ({ picks: [secondary, primary] }) }))
+      .rejects.toThrow(/shot=1 pick=2 candidate=1 ref=[a-f0-9]{12} issue=duplicate-operation/);
   });
 
   it.each([

@@ -34,7 +34,7 @@ export function archiveReviewedMarketingPrompts(directory: string, prompts: unkn
 }
 
 /** Archive the native data returned at each transition. No engine configuration or request arguments. */
-export function installMarketingResumeArchive(system: object, directory: string) {
+export function installMarketingResumeArchive(system: object, directory: string, onG4Archived?: () => Promise<void>) {
   const save = createArchiveWriter(directory);
   const source = system as Obj;
   // The native generator continues to mutate the confirmed theme until the
@@ -60,6 +60,10 @@ export function installMarketingResumeArchive(system: object, directory: string)
     if (typeof original !== "function") throw new Error("MARKETING_ARCHIVE_METHOD:" + name);
     const record = (value: unknown) => {
       save(step, value);
+      // The independent decision must be durable before downstream work starts.
+      if (step === "G4" && (value as Obj | null)?.approved === true && onG4Archived) {
+        return onG4Archived().then(() => value);
+      }
       return value;
     };
     owner[name] = function (this: object, ...args: unknown[]) {

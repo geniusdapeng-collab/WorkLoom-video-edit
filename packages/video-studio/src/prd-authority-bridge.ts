@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { recordMarketingFusionCompletion } from "./marketing-fusion-checkpoint.js";
-import { skillSelectionIssue } from "./cinematic-skill-policy.js";
+import { marketingFusionInput, recordMarketingFusionCompletion, resumingMarketingFusion } from "./marketing-fusion-checkpoint.js";
+import { currentSkillSelectionHash, skillSelectionIssue } from "./cinematic-skill-policy.js";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import path from "node:path";
@@ -162,6 +162,22 @@ function current(): Scope | undefined {
   return scope;
 }
 
+/** Private host identity only. A vendor-supplied model name cannot authorize draft reuse. */
+export function marketingFusionRouteSha256(): string | undefined {
+  const scope = current();
+  if (!scope || scope.g4Decision !== "approved") return undefined;
+  assertProductionAuthority(scope);
+  const engine = scope.system?.llmEngine;
+  const route = engine instanceof WorkloomLLMEngine && WorkloomLLMEngine.supportsStructuredReviewProof(engine)
+    ? engine.marketingFusionRouteSha256() : undefined;
+  if (!route || !scope.reviewedThemeHash || !scope.reviewedHash || !scope.contract) return undefined;
+  // The new interruption report is diagnostic only. Retain the substantive
+  // inputs that were independently accepted before this draft was produced.
+  return requirementHash({ route, g1: scope.authority.marketing.g1Artifact.sha256,
+    g2: scope.reviewedThemeHash, g3: scope.contract, g4: scope.reviewedHash,
+    portraits: scope.authority.portraitSources, research: scope.authority.marketingResearchProfiles });
+}
+
 function scopedReceiver(receiver: RequirementRecord, kind: "system" | "generator"): Scope | undefined {
   const scope = current(), bound = (kind === "system" ? systems : generators).get(receiver);
   if (bound && bound !== scope) {
@@ -225,9 +241,9 @@ export function productionModelInput(prompt: string, reviewScope?: "g6-semantic"
     _workloomRequirementContract: prdContractExecutionView(scope.authority, scope.contract!),
   } : scope.reviewedResult;
   const rival = rivalProduction.getStore();
-  // Keep the latest diagnostics for production and repair. Independent G6
-  // reviews reconstruct the same model input the original G4 approval supplied.
-  const restored = reviewScope === "g6-semantic" ? scope.restoredReviewInput : undefined;
+  // An interruption without a new creative decision carries diagnostic notes,
+  // not revised G4 instructions. An actual G6 rejection retains the repair note.
+  const restored = reviewScope === "g6-semantic" || resumingMarketingFusion() ? scope.restoredReviewInput : undefined;
   const reviewedContent = restored?.markdown ?? scope.reviewedContent!;
   const sourceAuthority = prdAuthorityPrompt(restored
     ? { ...scope.authority, marketingReviewSupplement: restored.supplement }
@@ -1761,6 +1777,26 @@ export function installPrdProductionBridge(deps: ProductionDependencies): () => 
         return response;
       }, remaining(limit));
       const valid = (value: unknown) => requirementRecord(Reflect.apply(validate, this, [value, schema]), "原生制作响应校验").valid === true;
+      // The normalized input uses the engine's configured timeout. A shrinking
+      // deadline and AbortSignal control live execution only. Never include a
+      // primary fusion, fill, refinement or review in this upstream snapshot.
+      const selection = currentSkillSelectionHash(prompt);
+      const upstream = !primary && marketingFusionInput(selection ? "CinematicSkillSelection" : name, () => {
+        checkEngine();
+        const model = marketingFusionRouteSha256();
+        return {
+          modelSha256: selection && model ? requirementHash({ model, selection }) : model,
+          requestSha256: model && engine.structuredReviewInputSha256(fullPrompt, schema, {}),
+        };
+      });
+      if (upstream && upstream.data) {
+        const result = upstream.data;
+        if (!valid(result) || (selection && skillSelectionIssue(prompt, result))) {
+          prdFail("PRD_PRODUCTION_MODEL_UNVERIFIED", "已归档的制作输入未通过当前原生结构或候选校验");
+        }
+        checkEngine();
+        return { result, degraded: false, degradeReason: null, attempts: 0 };
+      }
       const first = await invoke(fullPrompt);
       const completed = nativeReasonCompleted(first);
       const blank = (primary?.allowBlank || sceneDesign) && options.critical === true && !first.success && !completed && nativeReasonBlankJson(first);
@@ -1776,6 +1812,9 @@ export function installPrdProductionBridge(deps: ProductionDependencies): () => 
       const skillCorrection = completed && first.success ? skillSelectionIssue(prompt, first.data) : undefined;
       if (first.success && valid(first.data) && !issue && !skillCorrection) {
         if (sceneDesign && !strictObject(first)) prdFail("PRD_PRODUCTION_MODEL_UNVERIFIED", "原生场景设计正文未通过严格 JSON 校验");
+        // A correction has a different model input. Only the response to the
+        // original request can be used for a future exact-input match.
+        if (upstream) upstream.record?.(first);
         recordMarketingFusionCompletion(first);
         return { result: first.data, degraded: false, degradeReason: null, attempts: 1 };
       }

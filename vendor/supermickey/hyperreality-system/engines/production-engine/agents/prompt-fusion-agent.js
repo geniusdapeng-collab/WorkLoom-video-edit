@@ -252,7 +252,7 @@ scene≥120, lighting≥150, composition≥100, action≥120, camera_movement≥
     const characters = blueprint.character_system?.characters || [];
 
     const results = new Array(shots.length);
-    let failed = 0;
+    const exceptions = new Set();
 
     // 【v2.1.8-fix】镜头级断点续跑：检查子 checkpoint
     const checkpointMgr = options.checkpointManager;
@@ -339,7 +339,7 @@ scene≥120, lighting≥150, composition≥100, action≥120, camera_movement≥
         results[i] = fused;
         console.log(`  ✅ ${shot.shotId} 完成 | 调用次数=${callCounter.count}`);
       } catch (e) {
-        failed++;
+        exceptions.add(i);
         console.warn(`  ❌ ${shot.shotId} 融合失败: ${e.message}`);
 
         // 【P0-ARCH-03 修复】重试风暴检测:如果已超过上限,直接兜底
@@ -409,10 +409,28 @@ scene≥120, lighting≥150, composition≥100, action≥120, camera_movement≥
       }
     }
 
-    if (failed > 0) {
-      console.warn(`[PromptFusionAgent] ⚠️ ${failed}/${shots.length} 镜头需要补全/兜底`);
+    // Empty responses, rule-filled fields and restored drafts can all carry
+    // degradation without throwing. Count final results separately, preserving
+    // the existing rejection of any caught exception, including a later retry.
+    const rejected = new Set(exceptions);
+    let degraded = 0;
+    for (let i = 0; i < shots.length; i++) {
+      const result = results[i];
+      if (!result || result.degraded === true || result.degradeReason || result.degradedReason
+          || result.degrade_reason || result.degraded_reason || result.error || result._pf_fallback
+          || [result.degradedFields, result.degraded_fields, result._degradedFields]
+            .some(value => value && typeof value === 'object' && Object.keys(value).length)) {
+        degraded++;
+        rejected.add(i);
+        // Never log free text or model-provided keys from a restored draft.
+        const names = list => REQUIRED_FIELDS.filter(name => Array.isArray(list)
+          ? list.includes(name) : list && Object.hasOwn(list, name)).join(',') || '-';
+        const fields = result?.degradedFields ?? result?.degraded_fields ?? result?._degradedFields;
+        console.warn(`[PromptFusionAgent] shot=${i + 1} degradedFields=${names(fields)} missingFields=${names(result?.missingFields)}`);
+      }
     }
-    console.log(`[PromptFusionAgent] 完成 ✓ | 降级: ${failed}/${shots.length}`);
+    const failed = rejected.size;
+    console.log(`[PromptFusionAgent] 完成 | 降级: ${degraded}/${shots.length} | 异常: ${exceptions.size} | 未通过: ${failed}`);
 
     // 【v2.1.10-fix 提示词融合断点】全部镜头完成后显式清理子 checkpoint，避免残留文件累积
     if (checkpointMgr && blueprintHash) {
@@ -422,8 +440,8 @@ scene≥120, lighting≥150, composition≥100, action≥120, camera_movement≥
     return {
       shots: results,
       degraded: failed > 0,
-      degradeReason: failed > 0 ? `${failed}个镜头降级(调用次数受限或预算耗尽)` : null,
-      stats: { total: shots.length, failed, success: shots.length - failed }
+      degradeReason: failed > 0 ? `${failed}个镜头未通过，降级${degraded}个，异常${exceptions.size}个` : null,
+      stats: { total: shots.length, failed, success: shots.length - failed, degraded, exceptions: exceptions.size }
     };
   }
 
@@ -565,7 +583,10 @@ scene≥120, lighting≥150, composition≥100, action≥120, camera_movement≥
     const fieldValues = Object.values(fields).filter(v => v !== undefined && v !== null && String(v).trim() !== '');
     if (fieldValues.length === 0) {
       console.warn(`[PromptFusion] ${shot.shotId} LLM返回字段全空,直接降级`);
-      return this._fastFallback(shot, ratio);
+      const fallback = this._fastFallback(shot, ratio);
+      fallback.degradeReason = '主LLM返回字段全空';
+      fallback.missingFields = _getRequiredFieldsForShot(shot);
+      return fallback;
     }
 
     // 【v2.1.4-fix10】在 LLM 输出入口统一标准化为 snake_case
@@ -610,7 +631,10 @@ scene≥120, lighting≥150, composition≥100, action≥120, camera_movement≥
       prompt: fullPrompt, // 【P0-PROMPT-05 修复】现在包含 autoFix 的修改
       promptCharCount: this._countChars(fullPrompt),
       degraded: finalDegraded, // 【P1-4 修复】真实降级标记
-      degradeReason: finalDegradeReason
+      degradeReason: finalDegradeReason,
+      ...(completeness.missingFields?.length ? { missingFields: completeness.missingFields } : {}),
+      ...(usedFallback ? { degradedFields: _getRequiredFieldsForShot(shot) }
+        : completeness.degradedFields?.length ? { degradedFields: completeness.degradedFields } : {})
     });
   }
 
@@ -702,7 +726,7 @@ scene≥120, lighting≥150, composition≥100, action≥120, camera_movement≥
       console.warn(`[PromptFusion] ${shot.shotId} 兜底 ${stillMissing.length} 字段(批量 LLM + 规则兜底)`);
     }
 
-    return { fields, usedRuleFallback };
+    return { fields, usedRuleFallback, missingFields: missing, degradedFields: stillMissing };
   }
 
   /**
@@ -748,7 +772,8 @@ scene≥120, lighting≥150, composition≥100, action≥120, camera_movement≥
       prompt: fullPrompt,
       promptCharCount: this._countChars(fullPrompt),
       degraded: true,
-      degradeReason: '主LLM超时,通过重试补全生成',
+      degradedFields: _getRequiredFieldsForShot(shot),
+      degradeReason: '规则快速兜底',
       semanticRefinement: { applied: false, actions: [], fallbackReason: 'fastFallback路径跳过' }
     };
   }
@@ -1884,7 +1909,10 @@ ${missing.map(f => `- ${f}:${FIELD_DESCS[f]}`).join('\n')}
   _truncateStandardPrompt(fullPrompt) {
     if (this._countChars(fullPrompt) <= this.maxPromptLength) return fullPrompt;
 
-    const segments = fullPrompt.split(/(?=【)/).filter(s => s.trim());
+    // Consume each assembler separator once. Keeping it inside the previous
+    // segment and joining a second time leaves " | | " after the closing
+    // quote, so FieldContentRefiner._repairDialogue drops the complete line.
+    const segments = fullPrompt.split(/ \| (?=【)|(?=【)/).filter(s => s.trim());
     if (segments.length <= 1) return fullPrompt.substring(0, this.maxPromptLength);
 
     const NO_TRUNCATE = new Set(['【语言约束】', '【台词】', '【强制中文输出】']);

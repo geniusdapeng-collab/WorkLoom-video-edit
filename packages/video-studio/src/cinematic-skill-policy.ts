@@ -293,12 +293,21 @@ function operation(candidate: RankedCinematicSkill): string {
 type Selection = { file: string; reason: string };
 type SelectionScope = {
   prompt: string;
+  registryHash?: string;
+  position: number;
   allowed: Map<string, string>;
   accepted?: { data: unknown; hash: string } | null;
 };
 const activeSelection = new AsyncLocalStorage<SelectionScope>();
 
-function parseSelection(raw: unknown, allowed: Map<string, string>, verified: boolean) {
+/** Never allow a similarly shaped fill or refinement to claim a selector result. */
+export function currentSkillSelectionHash(prompt: string): string | undefined {
+  const scope = activeSelection.getStore();
+  if (!scope?.registryHash || !/^[a-f0-9]{64}$/u.test(scope.registryHash) || scope.prompt !== prompt) return;
+  return cinematicSkillHash([scope.registryHash, scope.position, [...scope.allowed]]);
+}
+
+function parseSelection(raw: unknown, { allowed, position }: SelectionScope, verified: boolean) {
   let value = raw;
   if (typeof raw === "string") {
     const json = raw.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
@@ -311,19 +320,28 @@ function parseSelection(raw: unknown, allowed: Map<string, string>, verified: bo
   if (picks.length > 2) throw new CinematicSkillError("SKILL_SELECTION_INVALID", "每镜最多选择两个技能", "unverified");
   const selected: Selection[] = [];
   const seen = new Set<string>();
-  for (const pick of picks) {
+  for (const [index, pick] of picks.entries()) {
     if (!pick || typeof pick !== "object" || Array.isArray(pick)) {
-      throw new CinematicSkillError("SKILL_SELECTION_INVALID", "技能选择条目无效", "unverified");
+      throw new CinematicSkillError("SKILL_SELECTION_INVALID", `技能选择条目无效 [shot=${position} pick=${index + 1}]`, "unverified");
     }
     const { file, reason } = pick as Card;
-    if (typeof file !== "string" || !allowed.has(file) || typeof reason !== "string" || !reason.trim()) {
-      throw new CinematicSkillError("SKILL_SELECTION_INVALID", "技能选择包含未知/重复技能或缺依据", "unverified");
-    }
+    // Only ordinals and a short digest cross the diagnostic boundary.
+    // Never interpolate a returned filename, shot id, reason or raw response.
+    const invalid = (issue: "unknown-file" | "missing-file" | "missing-reason" | "duplicate-file" | "duplicate-operation") => {
+      const name = typeof file === "string" ? file : "";
+      const candidate = [...allowed.keys()].indexOf(name) + 1;
+      const ref = createHash("sha256").update(name).digest("hex").slice(0, 12);
+      return new CinematicSkillError("SKILL_SELECTION_INVALID", "技能选择包含未知/重复技能或缺依据 "
+        + `[shot=${position} pick=${index + 1} candidate=${candidate} ref=${ref} issue=${issue}]`, "unverified");
+    };
+    if (typeof file !== "string" || !file.trim()) throw invalid("missing-file");
+    if (!allowed.has(file)) throw invalid("unknown-file");
+    if (typeof reason !== "string" || !reason.trim()) throw invalid("missing-reason");
     const key = allowed.get(file)!;
     if (seen.has(key)) {
       // Preserve the primary choice only after checking every entry, including
       // the duplicate. A missing reason or an unknown file is never discarded.
-      if (!verified) throw new CinematicSkillError("SKILL_SELECTION_INVALID", "技能选择包含未知/重复技能或缺依据", "unverified");
+      if (!verified) throw invalid(selected.some(item => item.file === file) ? "duplicate-file" : "duplicate-operation");
       continue;
     }
     seen.add(key);
@@ -340,12 +358,12 @@ export function skillSelectionIssue(prompt: string, data: unknown): string | und
   if (!scope || scope.prompt !== prompt) return;
   scope.accepted = null;
   try {
-    parseSelection(data, scope.allowed, true);
+    parseSelection(data, scope, true);
     scope.accepted = { data, hash: cinematicSkillHash(data) };
     return;
   } catch (error) {
     if (!(error instanceof CinematicSkillError) || error.code !== "SKILL_SELECTION_INVALID") throw error;
-    return '仅修正当前镜头的技能选择结构。返回一个含 picks 数组的 JSON 对象。逐字复制本镜候选的 file，'
+    return error.message + "。仅修正当前镜头的技能选择结构。返回一个含 picks 数组的 JSON 对象。逐字复制本镜候选的 file，"
       + '每项填写非空 reason 说明本镜依据。最多两项，file 和 operation 均不得重复。没有适用候选时明确返回 {"picks":[]}。';
   }
 }
@@ -421,10 +439,11 @@ export async function planCinematicSkills(
         })))}`,
         '输出格式：{"picks":[{"file":"候选完整文件名","reason":"具体适用依据"}]}',
       ].join("\n");
-      const scope: SelectionScope = { prompt, allowed: new Map(candidates.map(c => [c.skill.file, operation(c)])) };
+      const scope: SelectionScope = { prompt, registryHash: options.registryHash, position: plan.size + 1,
+        allowed: new Map(candidates.map(c => [c.skill.file, operation(c)])) };
       const data = await activeSelection.run(scope, options.llmCaller, prompt);
       const verified = !!scope.accepted && scope.accepted.data === data && scope.accepted.hash === cinematicSkillHash(data);
-      const result = parseSelection(data, scope.allowed, verified);
+      const result = parseSelection(data, scope, verified);
       if (scope.accepted !== undefined && !verified) {
         throw new CinematicSkillError("SKILL_SELECTION_INVALID", "精选返回与本镜已核验结果不一致", "unverified");
       }
