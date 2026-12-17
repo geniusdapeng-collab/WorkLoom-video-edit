@@ -183,6 +183,46 @@ const FIELD_REQUIREMENTS = {
   consistency: '须包含 PRD 角色名，锚定不可变更的外观要素（发型/服装/面部特征）',
 };
 
+// The native no-cast marker is paired with a written denial. Neither a
+// missing reference nor a phrase in the scene or dialogue is sufficient.
+function explicitlyUnoccupied(shot) {
+  const fields = shot?.fields;
+  if (shot?.characterRef !== 'NONE' || !Array.isArray(shot.characters) || shot.characters.length
+    || shot.portraits !== 'NONE' || fields?.portraits !== 'NONE'
+    || typeof shot.character !== 'string' || shot.character !== fields.character) return false;
+  const text = shot.character.trim();
+  const denial = /^(?:本镜|画面|全片)?(?:无(?:任何|人类)?(?:人物角色(?:出场|出镜|入镜)|(?:人物|角色)(?:出场|出镜|入镜)?)|无人|NONE)(?=[，,。；;、：:]|$)/iu.exec(text);
+  if (!denial) return false;
+  const detail = text.slice(denial[0].length)
+    .replace(/(?:不|禁止|不得)(?:新增|猜测|替换)(?:[、或和](?:新增|猜测|替换))*(?:任何)?(?:出镜)?人物/gu, '')
+    .replace(/(?:无|不含|不出现|禁止出现)(?:人物|手部?|人体局部)(?:[、与或](?:人物|手部?|人体局部))*/gu, '');
+  if (/人|角色|演员|模特|男|女|儿童|小孩|游客|店员|顾客|厨师|出镜|入镜|出场|面孔|脸|手部|双手|身穿|身着|例外|除外|\b(?:actor|actress|person|people|man|woman|human|child|hands?)\b/iu.test(detail)) return false;
+  for (const source of [shot, fields]) {
+    if (source.characterRef !== undefined && source.characterRef !== 'NONE'
+      || source.character_ref !== undefined && source.character_ref !== 'NONE'
+      || source.characters !== undefined && (!Array.isArray(source.characters) || source.characters.length)
+      || source._workloomNarrativePortrait || source._workloomBoundCharacters
+      || source.portraitBindings || source.portrait_bindings || source.referenceImages || source.reference_images
+      || source.portraitPath || source.portrait_path || source.portraitPaths || source.portrait_paths
+      || source.referenceImageUrls || source.reference_image_urls) return false;
+    for (const field of ['bright_constraint', 'character_constraint']) {
+      for (const key of [field, SNAKE_TO_CAMEL[field]]) {
+        if (source[key] !== undefined && source[key] !== shot[field]) return false;
+      }
+    }
+  }
+  return true;
+}
+
+const UNOCCUPIED_REQUIREMENTS = {
+  bright_constraint: '说明本镜物件或环境的亮度与可见性，保留明暗层次。',
+  character_constraint: '明确画面无人物，禁止人物及人体局部入镜。',
+  character: '保留无人物出场声明，只描述本镜可见主体。',
+  action: '仅描述原稿中物件或环境的可见变化，不添加人物动作。',
+  consistency: '保持本镜主体、材质与光线一致，不引入人物。',
+  costume: '本镜无人物，不添加服装。',
+};
+
 class Issue {
   constructor({ fieldEn, fieldCn, severity, issueType, description, suggestion, currentValue = '' }) {
     this.fieldEn = fieldEn;
@@ -390,20 +430,22 @@ class RuleChecker {
       }
     }
 
-    // 明亮约束：须含亮度+可见性+面部明亮
+    const unoccupied = explicitlyUnoccupied(shot);
+    // 明亮约束：空镜仍需亮度和可见性。
     const bc = shot.bright_constraint || '';
     if (bc) {
       const bcLower = (bc && typeof bc === "string") ? bc.toLowerCase() : "";
       const missing = [];
       if (!/bright|well-lit|明亮|光线充足/.test(bcLower)) missing.push('亮度要求');
       if (!/visibility|visible|clear|可见|清晰/.test(bcLower)) missing.push('可见性');
-      if (!/face|面部|facial|no dark shadow/.test(bcLower)) missing.push('面部明亮');
+      if (!unoccupied && !/face|面部|facial|no dark shadow/.test(bcLower)) missing.push('面部明亮');
       if (missing.length) {
         issues.push(new Issue({
           fieldEn: 'bright_constraint', fieldCn: '明亮约束',
           severity: Severity.MAJOR, issueType: IssueType.INCOMPLETE,
           description: `明亮约束缺少要素：${missing.join('、')}`,
-          suggestion: `明亮约束须含亮度+可见性+面部明亮。标准格式：'bright lighting, well-lit scene, clear visibility, no dark shadows on face, adequate illumination, face clearly lit'`,
+          suggestion: unoccupied ? UNOCCUPIED_REQUIREMENTS.bright_constraint
+            : `明亮约束须含亮度+可见性+面部明亮。标准格式：'bright lighting, well-lit scene, clear visibility, no dark shadows on face, adequate illumination, face clearly lit'`,
           currentValue: (typeof bc === "string" ? bc.slice(0, 60) : String(bc).slice(0, 60))
         }));
       }
@@ -411,7 +453,18 @@ class RuleChecker {
 
     // 角色约束：须含单角色限制+禁止分身
     const cc = shot.character_constraint || '';
-    if (cc) {
+    if (cc && unoccupied) {
+      const value = asStringLower(cc);
+      const conflict = /(?:仅|只)出现(?:指定)?(?:角色|人物)|单角色|single character|only one (?:character|person)/u.test(value);
+      if (conflict || !/无(?:任何)?(?:出镜)?(?:人物|角色)|无人(?:入镜|出镜|[，,。；;]|$)|零人物|(?:禁止|不得|不)(?:出现|新增|引入)?(?:任何)?人物|\bno (?:people|characters?|humans?)\b/u.test(value)) {
+        issues.push(new Issue({
+          fieldEn: 'character_constraint', fieldCn: '角色约束', severity: Severity.MAJOR,
+          issueType: conflict ? IssueType.CONFLICT : IssueType.INCOMPLETE,
+          description: conflict ? '角色约束要求人物出场，与本镜无人声明冲突' : '角色约束缺少无人入镜声明',
+          suggestion: UNOCCUPIED_REQUIREMENTS.character_constraint, currentValue: safeSlice(cc, 0, 60)
+        }));
+      }
+    } else if (cc) {
       const ccLower = asStringLower(cc);
       const hasSingle = /只出现|仅出现|single character|only.*one/.test(ccLower);
       const hasNoClone = /分身|克隆|duplicate|clone|repeat/.test(ccLower);
@@ -431,7 +484,7 @@ class RuleChecker {
 
     // 定妆照路径格式
     const pt = shot.portraits || '';
-    if (pt && !/\/characters\/[\w_]+\/portrait_v\d+\.(png|jpg)/.test(pt)) {
+    if (pt && !unoccupied && !/\/characters\/[\w_]+\/portrait_v\d+\.(png|jpg)/.test(pt)) {
       issues.push(new Issue({
         fieldEn: 'portraits', fieldCn: '定妆照',
         severity: Severity.MAJOR, issueType: IssueType.FORMAT_ERROR,
@@ -781,6 +834,8 @@ module.exports = {
   FIELD_SPECS,
   SPEC_MAP,
   FIELD_REQUIREMENTS,
+  UNOCCUPIED_REQUIREMENTS,
+  explicitlyUnoccupied,
   Priority,
   Severity,
   IssueType,

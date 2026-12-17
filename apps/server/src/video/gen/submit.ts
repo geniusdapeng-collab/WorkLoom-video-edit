@@ -11,7 +11,7 @@ import { getModel, findFallbackModels, resolveProviderModel } from "./catalog.js
 import { costCaps, estimateCost } from "./cost.js";
 import { happyWanReferences } from "./happywan-reference.js";
 import { assertSceneProvider } from "./happywan.js";
-import { submitHappyWanReference, videoGenPool } from "./providers.js";
+import { happyWanRejectionSummary, submitHappyWanReference, videoGenPool } from "./providers.js";
 import type { VideoGenParams } from "./types.js";
 import type { Scope } from "./db.js";
 import { happyWanProjectCapFen, SubmissionError, SubmissionLedger, submissionRequestHash, type SubmissionReceipt, type SubmissionRow } from "./submission-ledger.js";
@@ -240,7 +240,8 @@ async function submitWithLedger(input: SubmitGenJobInput, authorization: Awaited
     if (!taskId) throw new SubmissionError("PROVIDERS_UNAVAILABLE", "生成供应商全链不可用；没有已接受任务");
   } catch (error) {
     try {
-      await ledger.recordFailure(row.id, owner, dispatchUnresolved ? "unknown" : "rejected", failureReason(error));
+      const rejection = !dispatchUnresolved && model.provider === "happywan" ? happyWanRejectionSummary(error) : undefined;
+      await ledger.recordFailure(row.id, owner, dispatchUnresolved ? "unknown" : "rejected", rejection ?? failureReason(error));
     } catch (ledgerError) {
       throw new AggregateError([error, ledgerError], `生成提交 ${row.id} 状态未核实，禁止重新提交`);
     }
