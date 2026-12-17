@@ -2406,7 +2406,7 @@ describe("approved production authority at native technical and title seams", ()
     const fromBlueprint = (PRD as unknown as { fromBlueprint(value: RequirementRecord): RequirementRecord }).fromBlueprint;
     const prd = Reflect.apply(fromBlueprint, PRD, [{ characters: [{ name: "合成人物" }],
       scenes: nativeSceneIds.map((scene_id, index) => ({ scene_id, scene_name: `原生场景${index}`, visual: `完整的实际镜头${index}` })) }]);
-    expect((prd.scenes as string[])[0]).toContain('{"scene_id":"opening","scene_name"');
+    expect(prd.scenes).toEqual(["原生场景0", "原生场景1", "原生场景2"]);
     const run = h.make(value), rule = new RuleRepairer();
     await h.accepted(run, () => {
       for (const shotId of nativeSceneIds) {
@@ -2419,8 +2419,9 @@ describe("approved production authority at native technical and title seams", ()
           expect(repaired.scene).toBe(shot.scene);
           expect(repaired.director_instruction).toBe(shot.director_instruction);
         } else {
-          expect(repaired.scene).toMatch(/^\{"scene_id":"opening","scene_n/u);
-          expect(repaired.director_instruction).toMatch(/^\{"scene_id":"opening","scene_n/u);
+          const prefix = `原生场景${nativeSceneIds.indexOf(shotId)}，`;
+          expect(repaired.scene).toBe(prefix + shot.scene);
+          expect(repaired.director_instruction).toBe(prefix + shot.director_instruction);
         }
         expect(repaired.character).toContain("角色锚定：合成人物");
         expect(repaired.consistency).toContain("角色锚定：合成人物");

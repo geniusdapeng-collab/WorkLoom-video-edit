@@ -54,7 +54,9 @@ describe("portrait field repair in the native quality pipeline", () => {
     const bad = repairer.repair(input, { issues }, prd);
     expect(bad.repaired.costume).toContain("外套：合身外套，内搭：简约内衬");
     expect(bad.repaired.camera_movement).toContain("速度0.5m/s，时间分布：开场0-2秒建立，中段推进，收尾定格");
-    expect(bad.repaired.scene).toContain('{"scene_id":"s1","scene_name":');
+    // The native repairer must not infer "s1" from "S1" even without the bridge.
+    expect(bad.repaired.scene).toBe(original.scene);
+    expect(bad.repaired.director_instruction).toBe(original.director_instruction);
     const restore = installVendorFieldQualityBridge();
     try {
       await withVendorDurationProjectionScope({ narrativeTiming: portrait() }, async () => {
@@ -82,7 +84,8 @@ describe("portrait field repair in the native quality pipeline", () => {
     const fallback = () => repair._generateDefault(field, prd, shot);
     try {
       const baseline = fallback();
-      expect(baseline).toBeTruthy();
+      if (field === "scene") expect(baseline).toBe("");
+      else expect(baseline).toBeTruthy();
       const test = (narrativeTiming: NarrativeTiming) => withVendorDurationProjectionScope({ narrativeTiming }, async () => {
         await Promise.resolve();
         return fallback();
