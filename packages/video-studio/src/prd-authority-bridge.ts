@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { recordMarketingFusionCompletion } from "./marketing-fusion-checkpoint.js";
+import { skillSelectionIssue } from "./cinematic-skill-policy.js";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import path from "node:path";
@@ -1772,7 +1773,8 @@ export function installPrdProductionBridge(deps: ProductionDependencies): () => 
         return parsed !== undefined && requirementHash(parsed) === requirementHash(answer.data);
       };
       const issue = primary && first.success ? fusionIssue(first.data, primary.shotId) : undefined;
-      if (first.success && valid(first.data) && !issue) {
+      const skillCorrection = completed && first.success ? skillSelectionIssue(prompt, first.data) : undefined;
+      if (first.success && valid(first.data) && !issue && !skillCorrection) {
         if (sceneDesign && !strictObject(first)) prdFail("PRD_PRODUCTION_MODEL_UNVERIFIED", "原生场景设计正文未通过严格 JSON 校验");
         recordMarketingFusionCompletion(first);
         return { result: first.data, degraded: false, degradeReason: null, attempts: 1 };
@@ -1782,9 +1784,9 @@ export function installPrdProductionBridge(deps: ProductionDependencies): () => 
         prdFail("PRD_PRODUCTION_MODEL_UNVERIFIED", `${name} 的原生制作响应未通过校验`);
       }
       if (blank) used.add(scope);
-      const correction = issue && primary
+      const correction = skillCorrection ?? (issue && primary
         ? `只返回一个镜头，shots[0].shotId 必须逐字等于 ${JSON.stringify(primary.shotId)}。按原模板在 shots[0].fields 对象内填写本镜完整内容。`
-        : first.success ? "原回复缺失或不符合目标字段结构。" : "原回复不是合法 JSON。";
+        : first.success ? "原回复缺失或不符合目标字段结构。" : "原回复不是合法 JSON。");
       const instruction = sceneBlank ? SCENE_DESIGN_BLANK_JSON_CORRECTION : blank ? FUSION_BLANK_JSON_CORRECTION
         : `## 完整结构修正\n${correction}重新按上文完整任务和同一目标结构生成一次完整 JSON。保留每个镜头、事实与约束；不要引用原错误内容，不要缩减任务或字段。`;
       const second = await invoke(`${fullPrompt}\n\n${instruction}`, blank ? first : undefined, sceneBlank ? sceneDeadline : deadline);
@@ -1804,6 +1806,9 @@ export function installPrdProductionBridge(deps: ProductionDependencies): () => 
           prdFail("PRD_PRODUCTION_MODEL_UNVERIFIED", "场景设计的原生空 JSON 修正未通过本次镜头合同");
         }
       }
+      // The caller still validates corrected picks against the original shortlist.
+      // A second invalid selection is a local validation error, never a third call.
+      skillSelectionIssue(prompt, second.data);
       recordMarketingFusionCompletion(second);
       return { result: second.data, degraded: false, degradeReason: null, attempts: 2 };
     });

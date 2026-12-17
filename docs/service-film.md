@@ -32,7 +32,7 @@ node --import tsx scripts/tools/codex-video-workflow.mjs --continue --service-po
 | `cause=rejected` | 该步审核退修。查同一项目的审核意见和镜头卡，处理对应问题。 |
 | `cause=local-preparation` | 归档的 `insightInterruption` 显示本地准备中断，`dispatchOutcome=not-dispatched` 只适用于这一步。前序调用仍按原账本结算。 |
 | `cause=provider-refused` | 服务已核对提示词融合时的余额不足拒绝，并保留原请求费用上界。G1 至 G3 的通过记录仍有效。原 G4 缺少完整审核回执，下一步要把原稿交回 G4 独立重审。 |
-| `cause=fusion-invalid` | 该次续办的文字请求已结算，服务核对了本地拦截降级镜头的记录。保留 G1 至 G3，先独立重审 G4 原稿，再按本次输入核验可沿用的单镜草稿。 |
+| `cause=fusion-invalid` | 该次续办的文字请求已结算，服务核对了本地拦截降级镜头或无效技能选择的记录。保留 G1 至 G3，先独立重审 G4 原稿，再按本次输入核验可沿用的单镜草稿。 |
 | `cause=continuation` | 同一来源已登记续办。`sourceGate` 指向续办起点，最新进度见下表的 `checkpoint.continuation`。保留原工作单和防重记录。 |
 | `evidence=ledger-only` | CLI 没有共享私有目录，只能定位运行与轮次。设置与受信服务相同的 `WORKLOOM_EDIT_STUDIO_ROOT` 或使用已有的绝对路径 `HR_WORK_DIR`，重新查询。 |
 | `action=inspect` 或 `evidence=unverified` | 先查原回执、前期目录、用量和运行状态。未核实、冲突、结果不明或已受理但无新退修时均不要再次派发。 |

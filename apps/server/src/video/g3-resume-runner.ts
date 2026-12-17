@@ -709,6 +709,7 @@ export async function recordMarketingFusionFailure(scope: Scope, input: G3Resume
     const old = await readG3ContinuationCandidate(identity, true);
     const saved = await recover(identity, claimBytes);
     const start = Date.parse(String(claim.claimedAt)), end = Date.parse(String(error.failedAt));
+    const skill = error.message === "SKILL_SELECTION_INVALID: Phase3 未通过，拒绝规则恢复/提示词重建后的出片";
     check(equal(saved.prior, old) && old.output_sha256 === source && old.id === input.expectedStageRunId
       && saved.continuationDir === dir && saved.point.resumeGate === "G4_PRD" && saved.point.passedGates.length === 3
       && digest(claimBytes) === input.claimSha256 && digest(exception) === input.exceptionSha256
@@ -717,7 +718,7 @@ export async function recordMarketingFusionFailure(scope: Scope, input: G3Resume
       && claim.tenantId === scope.tenantId && claim.workspaceId === scope.workspaceId
       && Object.entries({ stageId: "preproduction", stageRunId: old.id, projectId, operatorId, attempt, runId, continued: true })
         .every(([key,value]) => claim[key] === value && error[key] === value)
-      && error.message === "PHASE3_FUSION_UNVERIFIED: Phase3 未通过，拒绝规则恢复/提示词重建后的出片"
+      && (skill || error.message === "PHASE3_FUSION_UNVERIFIED: Phase3 未通过，拒绝规则恢复/提示词重建后的出片")
       && equal(error.artifacts, {}) && start <= end, "FUSION_SCOPE");
     const diagnostic = join(saved.store.root, "logs", "preproduction.jsonl");
     const journal = await read(input.journalPath, 32 * 1024 * 1024), log = await read(diagnostic, 32 * 1024 * 1024);
@@ -728,7 +729,8 @@ export async function recordMarketingFusionFailure(scope: Scope, input: G3Resume
     };
     const match = records(log).filter(e => e.stage === "preproduction" && e.attempt === attempt
       && start <= Date.parse(String(e.ts)) && Date.parse(String(e.ts)) <= end && typeof e.msg === "string"
-      && /^\[PROMPT-FUSION-FAIL\] \[Phase3-PromptFusion\] PHASE3_FUSION_UNVERIFIED: 融合镜头合同无效：index=\d+ expected=([\w.:-]+) actual=\1 prompt=present degraded=true explicitDegradation=true$/u.test(e.msg));
+      && (skill ? e.msg === "[PROMPT-FUSION-FAIL] [Phase3-PromptFusion] SKILL_SELECTION_INVALID: 技能选择包含未知/重复技能或缺依据"
+        : /^\[PROMPT-FUSION-FAIL\] \[Phase3-PromptFusion\] PHASE3_FUSION_UNVERIFIED: 融合镜头合同无效：index=\d+ expected=([\w.:-]+) actual=\1 prompt=present degraded=true explicitDegradation=true$/u.test(e.msg)));
     const ledger = records(journal);
     check(digest(journal) === input.journalSha256 && digest(log) === input.diagnosticSha256 && match.length === 1
       && ledger[0]?.type === "open" && ledger[0].task === input.task && ledger[0].schema === "workloom.provider-budget-wal/v2", "FUSION_LEDGER");
@@ -753,7 +755,9 @@ export async function recordMarketingFusionFailure(scope: Scope, input: G3Resume
     }
     const snapshots = await nativeArtifacts(dir);
     check(sha256Json(snapshots) === input.nativeSha256 && seen.size > 0, "FUSION_DRAFT");
-    const errorMsg = "本次文字调用已结算，单镜字段缺失导致本地融合校验拒绝降级稿。保留同轮剧本及可核验的单镜草稿，重新独立审核原 G4，缺失镜头必须按原分场生成完整结构。";
+    const errorMsg = (skill ? "本次文字调用已结算，融合前的技能选择未通过本地校验。"
+      : "本次文字调用已结算，单镜字段缺失导致本地融合校验拒绝降级稿。")
+      + "保留同轮剧本及可核验的单镜草稿，重新独立审核原 G4，缺失镜头必须按原分场生成完整结构。";
     const output = {
       success: false, degraded: false, resumed: true, failureMessage: errorMsg,
       productionEvidence: { ...row(saved.previousOutput.productionEvidence), gates: saved.point.passedGates },

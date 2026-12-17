@@ -97,7 +97,7 @@ pnpm exec trpc video.studio.resume '{ "projectId": "VID-1004" }'
 | 情况 | 宿主核账条件 | 提交的失败类别 |
 |---|---|---|
 | 余额不足，供应商明确拒绝 | `recordMarketingProviderRefusal` 核对原任务的预占、冻结和保留费用决定。请求和发送内容摘要须与原记录相符。供应商拒绝记录须包含 HTTP 402 和 `insufficient_balance_error`。保留原请求的费用上界，不释放预占。 | `PRODUCTION_PROVIDER_REFUSED` |
-| 提示词融合时本地拦截降级镜头 | `recordMarketingFusionFailure` 核对原任务账本和 `logs/preproduction.jsonl` 摘要。登记到异常之间须有唯一一条符合该轮次的降级诊断，预期与实际镜号一致。登记起的文字请求须逐笔按顺序配对预占和结算，金额不超预占，且在异常前结算完毕。回读 `settlements` 核对笔数。 | `PRODUCTION_FUSION_INVALID` |
+| 提示词融合时本地拦截降级镜头或无效技能选择 | `recordMarketingFusionFailure` 核对原任务账本和 `logs/preproduction.jsonl` 摘要。登记到异常之间须有唯一一条符合该轮次和异常类型的诊断。降级镜头须核对预期与实际镜号，选技法失败须核对未知、重复或缺依据的本地校验记录。登记起的文字请求须逐笔按顺序配对预占和结算，金额不超预占，且在异常前结算完毕。回读 `settlements` 核对笔数。 | `PRODUCTION_FUSION_INVALID` |
 
 1. **先核验再登记。** `commit=false` 仅核验。核对返回的来源摘要、拟提交输出摘要及下一阶段。正式登记会复读证据，绑定结果摘要，追加一致的 `result.json` 和 `failure.json`，按上述类别提交失败。保留原异常，不重发原请求。回读新输出摘要和 G1 至 G3 通过记录。若提交中断，先查已有结果与独立登记，禁止删除占用记录。
 2. **重审 G4 原稿。** 核账后仍须按原单申请续办。宿主从同轮原生制作规格重建正文，核对原文摘要、合同、场景、选角和质量阈值。原稿必须逐字匹配，修订附录使用本次材料。原 G4 本机记录只能用于核对原稿。新独立审核拒绝时走 G4 退修，不进入剧本制作。

@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   affirmativeSkillText, boundCinematicSkillContext, checkCinematicSkillCompliance,
-  cinematicSkillHash, normalizeCinematicSkillShot, planCinematicSkills,
+  cinematicSkillHash, normalizeCinematicSkillShot, planCinematicSkills, skillSelectionIssue,
   type CinematicSkillRouter, type RankedCinematicSkill,
 } from "./cinematic-skill-policy.js";
 
@@ -153,6 +153,112 @@ describe("技能选择准入", () => {
     const router = makeRouter();
     router.getSkillQCBlocks = () => [];
     await expect(planCinematicSkills([shot], {}, router)).rejects.toThrow("SKILL_QC_MISSING");
+  });
+});
+
+describe("原生制作响应的摄影技能结构校验", () => {
+  const primary = { file: "温情摄影.md", reason: "面部近景与温情一致" };
+  const secondary = { file: "慢速.md", reason: "镜头已有缓慢环绕" };
+  const duplicate = () => ({ picks: [{ ...primary }, { ...primary, reason: "另一个理由" }] });
+
+  it("已核实的同文件重复只保留第一项及其依据，不额外派发", async () => {
+    const router = makeRouter(), before = vi.fn();
+    const data = duplicate(), original = structuredClone(data);
+    const call = vi.fn(async (prompt: string) => {
+      expect(skillSelectionIssue(prompt, data)).toBeUndefined();
+      return data;
+    });
+    const plans = await planCinematicSkills([shot], {}, router, { llmCaller: call, beforeExternalCall: before });
+    const plan = plans.get(shot.shotId)!;
+    expect(data).toEqual(original);
+    expect(call).toHaveBeenCalledOnce();
+    expect(before).toHaveBeenCalledOnce();
+    expect(plan.filtered.duplicateSelection).toBe(1);
+    expect(plan.matched).toMatchObject([{ file: primary.file, llmReason: primary.reason }]);
+    expect(router.getSkillQCBlocks).toHaveBeenCalledWith([primary.file]);
+  });
+
+  it("同一摄影动作来自不同文件也只注入首选，不按排名擅自换卡", async () => {
+    const rows = [primary, secondary].map(({ file }, index) => {
+      const kind = index ? "geometry" : "camera";
+      const title = "运镜", line = index + 1, instruction = "保持环绕" + line;
+      return { ...skill(file), skill: { ...skill(file).skill, skill_id: "card-" + line },
+        reasons: ["camera", "technique:" + kind], adaptation: {
+          instruction, kind, title, line, rhythm: "落幅停稳", exactMode: true,
+          evidence: { title, line, action: instruction, beats: [{ start: 0, end: 1, text: "环绕" }], check: "速度稳定" },
+        } };
+    });
+    const router = makeRouter(rows);
+    router.buildSkillContextText = ([entry]) => entry!.adaptation!.instruction + "落幅停稳，时间轴:全镜";
+    const plans = await planCinematicSkills([shot], {}, router, { llmCaller: async prompt => {
+      const data = { picks: [secondary, primary] };
+      expect(skillSelectionIssue(prompt, data)).toBeUndefined();
+      return data;
+    } });
+    const plan = plans.get(shot.shotId)!;
+    expect(plan.directives).toMatchObject([{ file: secondary.file, kind: "geometry" }]);
+    expect(plan.contextText).not.toContain("保持环绕1");
+    expect(plan.filtered.duplicateSelection).toBe(1);
+  });
+
+  it.each([
+    { picks: [primary, { file: "外部技能.md", reason: "禁止回显原始内容" }] },
+    { picks: [primary, { file: primary.file, reason: "  " }] },
+    { picks: [primary, null] },
+    { picks: [primary, secondary, primary] },
+    { picks: "bad" },
+  ])("无效项只提供结构修正说明，原结果不能放行 %j", async data => {
+    const call = vi.fn(async (prompt: string) => {
+      const issue = skillSelectionIssue(prompt, data);
+      expect(issue).toMatch(/本镜候选.*file.*reason.*operation/);
+      expect(issue).not.toMatch(/外部技能|禁止回显原始内容/);
+      return data;
+    });
+    await expect(planCinematicSkills([shot], {}, makeRouter(), { llmCaller: call })).rejects.toThrow("SKILL_SELECTION_INVALID");
+    expect(call).toHaveBeenCalledOnce();
+  });
+
+  it.each(["合法修正", "仍然越界", "明确空选"] as const)("继续按原八张候选核对修正结果：%s", async mode => {
+    const cards = Array.from({ length: 9 }, (_, i) => skill("候选" + i + ".md"));
+    const router = makeRouter(cards);
+    const plans = planCinematicSkills([shot], {}, router, { llmCaller: async prompt => {
+      const invalid = { picks: [{ file: "候选8.md", reason: "不在本镜名单" }] };
+      expect(prompt).not.toContain("候选8.md");
+      expect(skillSelectionIssue(prompt, invalid)).toContain("仅修正");
+      const result = mode === "合法修正" ? { picks: [{ file: "候选7.md", reason: primary.reason }] }
+        : mode === "明确空选" ? { picks: [] } : invalid;
+      const issue = skillSelectionIssue(prompt, result);
+      expect(Boolean(issue)).toBe(mode === "仍然越界");
+      return result;
+    } });
+    if (mode === "仍然越界") await expect(plans).rejects.toThrow("SKILL_SELECTION_INVALID");
+    else {
+      const result = (await plans).get(shot.shotId)!;
+      expect(result.status).toBe(mode === "明确空选" ? "not_applicable" : "passed");
+      expect(result.matched.map(m => m.file)).toEqual(mode === "明确空选" ? [] : ["候选7.md"]);
+    }
+    expect(router.matchSkillsV2).toHaveBeenCalledOnce();
+  });
+
+  it.each(["未核实", "别的请求", "调换对象", "修改原件"] as const)("不能对不可信结果去重：%s", async mode => {
+    const data = duplicate();
+    expect(skillSelectionIssue("无活动镜头", data)).toBeUndefined();
+    await expect(planCinematicSkills([shot], {}, makeRouter(), { llmCaller: async prompt => {
+      if (mode !== "未核实") skillSelectionIssue(mode === "别的请求" ? prompt + "!" : prompt, data);
+      if (mode === "修改原件") data.picks[0]!.reason = "替换原来的选择理由";
+      return mode === "调换对象" ? structuredClone(data) : data;
+    } })).rejects.toThrow("SKILL_SELECTION_INVALID");
+  });
+
+  it("相同输入并发执行不能共享去重的核验记录", async () => {
+    const data = duplicate();
+    const results = await Promise.allSettled([true, false].map(verified =>
+      planCinematicSkills([shot], {}, makeRouter(), { llmCaller: async prompt => {
+        await Promise.resolve();
+        if (verified) skillSelectionIssue(prompt, data);
+        return data;
+      } })));
+    expect(results.map(r => r.status)).toEqual(["fulfilled", "rejected"]);
   });
 });
 

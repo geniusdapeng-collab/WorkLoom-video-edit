@@ -280,7 +280,7 @@ describe("interrupted production after a confirmed balance refusal", () => {
 });
 
 describe("reconcile a local rejection of degraded fusion", () => {
-  it.each(["valid", "pending", "different request", "foreign", "snapshot", "started", "no explicit failure", "wrong shot",
+  it.each(["valid", "skill", "different diagnosis", "pending", "different request", "foreign", "snapshot", "started", "no explicit failure", "wrong shot",
     "frozen", "repeated", "late", "log changed", "wrong stage", "accounting"] as const)("does not invent G4 or G6 (%s)", async mode => {
     const f = await initialFailure("G4_PRD"), saved = await open(), dir = saved.continuationDir;
     await expect(saved.runner.run("preproduction", f.stageInput, async () => {
@@ -288,8 +288,9 @@ describe("reconcile a local rejection of degraded fusion", () => {
       await save(join(dir, "G4_PRD.md"), "original");
       await snapshot(dir, "script-1", { validation: { passed: true } });
       await snapshot(dir, "blueprint-1", { scenes: ["scene"] });
+      if (mode === "skill" || mode === "different diagnosis") throw new Error("SKILL_SELECTION_INVALID: Phase3 未通过，拒绝规则恢复/提示词重建后的出片");
       throw new Error("PHASE3_FUSION_UNVERIFIED: Phase3 未通过，拒绝规则恢复/提示词重建后的出片");
-    })).rejects.toThrow("PHASE3_FUSION_UNVERIFIED");
+    })).rejects.toThrow("Phase3 未通过");
     await saved.lease.release();
     const claim = await readFile(join(dir, "claim.json"), "utf8"), exception = await readFile(join(dir, "exception.json"), "utf8");
     const ts = JSON.parse(exception).failedAt, at = Date.parse(ts), task = "synthetic", hash = sha("a");
@@ -302,7 +303,9 @@ describe("reconcile a local rejection of degraded fusion", () => {
     const journalPath = join(root, "budget"), logPath = join(f.store.root, "logs/preproduction.jsonl");
     const msg = "[PROMPT-FUSION-FAIL] [Phase3-PromptFusion] PHASE3_FUSION_UNVERIFIED: 融合镜头合同无效：index=0 expected=a actual="
       + (mode === "wrong shot" ? "b" : "a") + " prompt=present degraded=true explicitDegradation=true";
-    const log = JSON.stringify({ ts, stage: "preproduction", attempt: 11, msg: mode === "no explicit failure" ? "timeout" : msg }) + "\n";
+    const log = JSON.stringify({ ts, stage: "preproduction", attempt: 11,
+      msg: mode === "skill" ? "[PROMPT-FUSION-FAIL] [Phase3-PromptFusion] SKILL_SELECTION_INVALID: 技能选择包含未知/重复技能或缺依据"
+        : mode === "no explicit failure" ? "timeout" : msg }) + "\n";
     await save(logPath, log);
     await save(journalPath, ledger);
     const proof = { ...input, expectedStageRunId: saved.stageRunId, expectedOutputSha256: saved.failure.outputSha256,
@@ -314,7 +317,7 @@ describe("reconcile a local rejection of degraded fusion", () => {
     if (mode === "wrong stage") proof.expectedStageRunId = "foreign";
     if (mode === "log changed") proof.diagnosticSha256 = sha("different");
     if (mode === "accounting") proof.journalSha256 = sha("different");
-    if (mode !== "valid") {
+    if (mode !== "valid" && mode !== "skill") {
       await expect(recordMarketingFusionFailure(scope, { ...proof, commit: true })).rejects.toThrow();
       expect(append).not.toHaveBeenCalled();
       return;

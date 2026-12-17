@@ -45,7 +45,8 @@ export function interruptedMarketingGate(error: unknown, proofs: ReadonlyMap<str
     if (!started.has("G4_PRD") && error.name === "PrdAuthorityError"
       && /^PRD_(?:QUALITY|PRODUCTION|PRODUCTION_FIELDS|DELIVERY)_INVALID$/.test(code)) return "G4_PRD";
   } else if (!proofs.has("G6_PROMPT") && !started.has("G6_PROMPT") && error.name === "CinematicSkillError"
-    && ((code === "PHASE3_EXECUTION_FAILED" && projectionFailure?.trim()) || code === "PHASE3_SKILL_QC_FAILED")) {
+    && ((code === "PHASE3_EXECUTION_FAILED" && projectionFailure?.trim()) || code === "PHASE3_SKILL_QC_FAILED"
+      || code === "SKILL_SELECTION_INVALID")) {
     return "G6_PROMPT";
   }
 }

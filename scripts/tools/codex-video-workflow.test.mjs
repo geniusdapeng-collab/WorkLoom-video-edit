@@ -798,7 +798,7 @@ test("a settled fusion failure requires renewed G4 review, never an automatic re
     archive.stages[0].errorClass = "PRODUCTION_FUSION_INVALID";
     const status = await f.run(f.status);
     assert.equal(status.checkpoint.action, settlements ? "verify-on-service" : "inspect");
-    if (settlements) assert.match(status.next.join(" "), /单镜融合出现降级.*独立审核/u);
+    if (settlements) assert.match(status.next.join(" "), /提示词融合校验未通过.*独立审核/u);
   }
   assert.deepEqual(f.mutations(), []);
 });

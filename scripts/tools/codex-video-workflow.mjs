@@ -393,7 +393,7 @@ function checkpointReason(diagnosis) {
       : "续办已登记，尚未见 result.json。核对原服务任务及在途调用，保留原回执等待结果。"];
   }
   if (diagnosis.cause === "fusion-invalid") {
-    return ["已核对本次文字调用结算。单镜融合出现降级，原 G4 制作规格须重新独立审核，草稿不计入审核通过数。"];
+    return ["已核对本次文字调用结算。提示词融合校验未通过，原 G4 制作规格须重新独立审核，草稿不计入审核通过数。"];
   }
   if (diagnosis.cause === "provider-refused") {
     return ["上游拒绝已核对，保留原请求费用上界。原 G4 制作规格须重新独立审核，禁止重发原请求。"];

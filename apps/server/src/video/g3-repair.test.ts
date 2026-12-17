@@ -65,6 +65,13 @@ describe("marketing checkpoint editorial input", () => {
 describe("truthful local failures", () => {
   const gates = ["G1_DOSSIER", "G2_THEME", "G3_INSIGHT", "G4_PRD"];
   const proofs = (length: number) => new Map(gates.slice(0, length).map(g => [g, { approved: true }]));
+  it.each(["SKILL_SELECTION_INVALID", "SKILL_SELECTION_UNVERIFIED", "PHASE3_FUSION_UNVERIFIED", "PRD_PRODUCTION_MODEL_UNVERIFIED"])(
+    "distinguishes a completed selection rejected by local validation from unresolved calls (%s)", code => {
+      const err = Object.assign(new Error(code + ": validation"), { name: "CinematicSkillError", code });
+      expect(interruptedMarketingGate(err, proofs(4), new Set(), undefined))
+        .toBe(code === "SKILL_SELECTION_INVALID" ? "G6_PROMPT" : undefined);
+      expect(interruptedMarketingGate(err, proofs(4), new Set(["G6_PROMPT"]), undefined)).toBeUndefined();
+    });
   it("keeps independent check results even after a different review fails", () => {
     expect(individualCheckStatus({ pass: true })).toEqual("passed");
     expect(individualCheckStatus({ pass: true, status: "failed" })).toEqual("failed");
