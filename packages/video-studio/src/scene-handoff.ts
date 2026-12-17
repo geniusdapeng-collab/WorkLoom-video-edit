@@ -1,6 +1,8 @@
 /** A single production process may wait for a private operator selection at G6.
  * The directory is exclusive to this run. No HTTP client can supply its path or approval. */
+import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { isAbsolute, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
@@ -44,6 +46,99 @@ type Request = {
   tenantId: string; workspaceId: string; projectId: string; aspectRatio: string; modelId: string;
   shots: ReadonlyArray<Record<string, unknown>>;
 };
+/** A batch is an explicit local instruction to look up specific public terms or prepare
+ * imagegen requests. It cannot approve a scene or supply executable paths or credentials. */
+function ipeService(root: string, requestSha256: string, deadline: number, aborted: () => boolean) {
+  const present = (name: string) => existsSync(join(root, name));
+  const batch = "ipe-batch.json", start = "ipe-service-start.json", failed = "ipe-service-failed.json";
+  const result = "ipe-batch-result.json";
+  let attempted = false;
+  let child: ChildProcess | undefined;
+  let monitor: NodeJS.Timeout | undefined;
+
+  function write(name: string, value: unknown) {
+    sceneCheck(sceneInbox({ HR_SCENE_ARCHIVE_INBOX: root }) === root, "SCENE_INBOX_INVALID");
+    writeFileSync(join(root, name), JSON.stringify(value) + "\n", { flag: "wx", mode: 0o600 });
+  }
+  function failure(code: string) {
+    try { write(failed, { code }); }
+    catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") process.emitWarning("IPE_SERVICE_RECEIPT_UNWRITABLE");
+    }
+  }
+  function release() {
+    clearInterval(monitor);
+    process.off("exit", stop);
+    child = undefined;
+  }
+  function stop() {
+    if (!child) return;
+    const running = child;
+    release();
+    failure("IPE_SERVICE_STOPPED");
+    // On POSIX the detached group includes any curl and FFmpeg processes as well.
+    if (running.pid && running.exitCode === null && running.signalCode === null) {
+      try { process.kill(-running.pid, "SIGKILL"); }
+      catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ESRCH" && !running.kill("SIGKILL")) {
+          process.emitWarning("IPE_SERVICE_STOP_FAILED");
+        }
+      }
+    }
+  }
+  function poll() {
+    if (attempted || !present(batch)) return;
+    attempted = true;
+    try {
+      if ([start, failed, result, "ipe-batch-claim.json"].some(present)) return;
+      sceneCheck(process.platform !== "win32" && sceneInbox(process.env) === root, "IPE_SERVICE_UNAVAILABLE");
+      const bytes = privateFile(root, batch, 262144);
+      const batchSha256 = sceneHash(bytes);
+      const plan = z.object({ requestSha256: z.literal(requestSha256),
+        items: z.array(z.object({ demandId: hash })).min(1).max(20) }).parse(JSON.parse(bytes.toString("utf8")));
+      const unchanged = () => sceneInbox(process.env) === root && process.env.HR_SCENE_IPE_AUTO === "1"
+        && sceneHash(privateFile(root, "request.json", 4 * 1024 * 1024)) === requestSha256
+        && sceneHash(privateFile(root, batch, 262144)) === batchSha256;
+      const cancelled = () => Date.now() >= deadline || aborted() || present("approved.json") || present(failed);
+      const cwd = fileURLToPath(new URL("../../../", import.meta.url));
+      const script = join(cwd, "scripts/tools/scene-ipe.mts");
+      sceneCheck(realpathSync(script) === script && statSync(script).isFile() && unchanged(), "IPE_SERVICE_UNAVAILABLE");
+      if (cancelled()) return;
+      write(start, { requestSha256, batchSha256 });
+      if (cancelled() || !unchanged()) return failure("IPE_SERVICE_STOPPED");
+      child = spawn(process.execPath, ["--import", "tsx", script, "batch", "--root", root, "--service"], {
+        cwd, stdio: "ignore", detached: true, env: { PATH: process.env.PATH, WL_FFMPEG: process.env.WL_FFMPEG },
+      });
+      child.once("error", () => {
+        if (!child) return;
+        release();
+        failure("IPE_SERVICE_LAUNCH_FAILED");
+      });
+      child.once("close", code => {
+        if (!child) return;
+        release();
+        if (code !== 0) return failure("IPE_SERVICE_BATCH_FAILED");
+        try {
+          const receipt = z.object({ requestSha256: z.literal(requestSha256), batchSha256: z.literal(batchSha256),
+            results: z.array(z.object({ demandId: hash })).length(plan.items.length) })
+            .parse(JSON.parse(privateFile(root, result, 262144).toString("utf8")));
+          sceneCheck(unchanged() && receipt.results.every((row, i) => row.demandId === plan.items[i]?.demandId),
+            "IPE_SERVICE_RESULT_INVALID");
+        } catch { failure("IPE_SERVICE_RESULT_INVALID"); }
+      });
+      process.once("exit", stop);
+      // Keep cancellation live even while the original worker awaits a heartbeat.
+      monitor = setInterval(() => {
+        try { if (cancelled() || !unchanged()) stop(); }
+        catch { stop(); }
+      }, 500);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") failure("IPE_SERVICE_LAUNCH_FAILED");
+    }
+  }
+  return { poll, stop };
+}
+
 export async function awaitSceneManifest(root: string, request: Request, control: {
   timeoutMs: number; aborted: () => boolean; heartbeat: () => Promise<void>;
 }): Promise<SceneManifestPin> {
@@ -66,15 +161,24 @@ export async function awaitSceneManifest(root: string, request: Request, control
   try { writeFileSync(join(root, "request.json"), data, { mode: 0o600, flag: "wx" }); }
   catch { throw new SceneArchiveError("SCENE_INBOX_WRITE_FAILED"); }
   const deadline = Date.now() + control.timeoutMs;
+  const requestSha256 = sceneHash(data);
+  const service = process.env.HR_SCENE_IPE_AUTO === "1"
+    ? ipeService(root, requestSha256, deadline, control.aborted) : undefined;
   let nextBeat = 0;
-  while (Date.now() < deadline) {
-    sceneCheck(!control.aborted(), "SCENE_HANDOFF_ABORTED");
-    if (existsSync(join(root, "approved.json"))) return approvedSceneManifest(root, sceneHash(data));
-    if (Date.now() >= nextBeat) {
-      await control.heartbeat();
-      nextBeat = Date.now() + 15_000;
+  try {
+    while (Date.now() < deadline) {
+      sceneCheck(!control.aborted(), "SCENE_HANDOFF_ABORTED");
+      if (existsSync(join(root, "approved.json"))) return approvedSceneManifest(root, requestSha256);
+      if (Date.now() >= nextBeat) {
+        await control.heartbeat();
+        nextBeat = Date.now() + 15_000;
+        continue;
+      }
+      service?.poll();
+      await delay(Math.min(1000, Math.max(0, deadline - Date.now())));
     }
-    await delay(Math.min(1000, Math.max(0, deadline - Date.now())));
+    throw new SceneArchiveError("SCENE_HANDOFF_TIMEOUT");
+  } finally {
+    service?.stop();
   }
-  throw new SceneArchiveError("SCENE_HANDOFF_TIMEOUT");
 }

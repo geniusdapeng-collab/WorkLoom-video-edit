@@ -1,7 +1,7 @@
 # WorkLoom Video Edit 视频调用指南：AI 工作台先读，再执行
 
-> guideVersion: 2026-12-17.1
-> 适用仓库：`workloom-ai/WorkLoom-video-edit`。本版增加北京 HappyWan 的场景档案、逐镜选图与请求核验。需指定实景、固定空间或跨镜复用机位时，在启动前阅读 §5.0.1。实际源码 SHA 以本次运行记录为准。
+> guideVersion: 2026-12-18.1
+> 适用仓库：`workloom-ai/WorkLoom-video-edit`。本版为场景档案增加公网搜图、复用和虚构空景生成与编辑。需指定实景、固定空间或跨镜复用机位时，在启动前阅读 §5.0.1。实际源码 SHA 以本次运行记录为准。
 > 读者：Codex、Qoder、DeepSeek Harness 及能调用本仓 CLI / stdio MCP 的 AI 工作台。
 
 本指南把已成功视频作业的经验固化为调用纪律，帮助工作台从用户原话走到系统前期、渲染、后期和交付核验。先读取本仓能力，冻结人、商品、平台、时长、账号调性、声音与特殊要求，再走现有官方流程。不能把另一个仓库的功能、成片或测试结果算成本仓能力。
@@ -450,6 +450,8 @@ Edit 提供分流、正式前期、全链 CLI、阶段账本和交付核验入�
 2. **G6 等待选图时**从专用目录读取 `request.json`，用 `scripts/tools/scene-archive.mts init` 初始化库存。按本次镜号与画幅登记空间、时段、机位、原件和单图许可。可查看[本机分镜表](scene-board.md)，逐镜检查裁切、替换共用图并导出草稿。用同一库存执行 `preview`，必需镜头有缺口时先补齐。核对 `selectionSha256` 后以 `lock --expect` 锁版，并用 `--handoff` 交给正在等待的服务。离线导出草稿不会自动生效。
 3. **G7 后**按[场景参考图随任务授权](video-task-authorization.md#场景参考图随任务授权)核对 `video.production.shots` 的 `sceneArchiveSha256`。已选图的镜头须有 `sceneReference`，其 JPEG 摘要对应 `happyWanReferenceImages` 的末项。人物图在前，每镜最多一张场景图，图片总数上限仍为 50。明确无人物时 `portraits` 保持 `NONE`。场景字段 `sceneReferences` 单独记录说明与绑定摘要，不占用 25 或 30 个原生创作字段。
 4. **正式发单及恢复**沿用同一服务、项目、清单与预算。客户端不得追加参考图。核对每镜实际请求、末张参考图摘要和供应商任务。原件、许可、裁切或范围变化时停止新提交，回到对应环节核验。已成功或结果未知的请求保留原回执，不换键重发。图片摘要匹配只证明输入一致。
+
+**G6 缺图时**按[场景搜图与生图](scene-ipe.md)处理。在源码工作树运行 `pnpm scene:ipe needs`，用受信目录绑定当前库存和正式镜号。公开检索只传可公开的短词。真实地点不得用生图替代。专用服务端可设 `HR_SCENE_IPE_AUTO=1`，按[自动补图](ipe-service.md)提交 `ipe-batch.json`。运行 `pnpm scene:ipe status` 核对 `ipe-batch-result.json` 和逐组候选。Codex 按 `edit-scene-ipe` 技能处理新 `invoke-imagegen` 待办，使用内置 `imagegen` 生成或编辑，调用 `complete` 回填。独立 CLI 只准备待办。百炼千问限显式选用，并核对模型权限、预算预占及请求确认。按[核查与入库](ipe-intake.md)走 `review`、`admit`，用返回的新库存预检和交接。所有步骤受原审批时限约束。CLI、MCP 读指南不会触发生图或外发。
 
 旧项目的 `full-chain-film.mts` 构图稿仅读本镜 `venueRefs` 首张，未指定时不借其他镜头的图。旧版 `render-project.mts --dry-run` 预览只认 `--refs` 池中由本镜点名的图，不能覆盖场景档案。遇到 `SCENE_ARCHIVE_SERVICE_REQUIRED` 时回到 §5.0 服务入口，勿删除场景要求重试。使用已入库原片的纯后期仍可按原签名回执继续。
 

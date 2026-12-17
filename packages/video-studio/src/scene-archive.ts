@@ -72,6 +72,7 @@ const viewSchema = z.strictObject({
   viewId: id, revision, spaceId: id, stateId: id, stateRevision: revision, cameraId: id,
   description: description.refine(text => text.length <= 119),
   sourceRef: relative, sourceSha256: digest, rightsRef: relative, mediaReceiptSha256: digest.optional(),
+  ipeEvidenceSha256: digest.optional(),
   // evidenceId identifies the source/location record, not a license.
   origin: z.enum(["photo", "generated", "illustration"]), evidenceId: id, locationVerified: z.boolean(),
   people: z.enum(["none", "present", "unknown"]), watermark: z.enum(["none", "present", "unknown"]),
@@ -177,6 +178,37 @@ function verifyProject(scope: Scope, shots: string[], project: Project) {
     && new Set(shots).size === shots.length && shots.every((shot, index) => shot === project.shotIds[index]),
   "SCENE_SHOTS_MISMATCH");
 }
+/** Use the same project, digest, permission and time checks before deriving a new view and at dispatch. */
+export function checkSceneRights(rightsBytes: Buffer, scope: Scope, sourceSha256: string, now = Date.now()): SceneRights {
+  const grant = decode(grantSchema, rightsBytes, "SCENE_RIGHTS_INVALID");
+  const actualScope = scopeSchema.safeParse(scope);
+  sceneCheck(actualScope.success && jsonHash(grant.scope) === jsonHash(actualScope.data) && grant.sourceSha256 === sourceSha256
+    && grant.status === "approved" && new Set(grant.permissions).size === 3, "SCENE_RIGHTS_DENIED");
+  sceneCheck(Date.parse(grant.validFrom) <= now && now < Date.parse(grant.expiresAt), "SCENE_RIGHTS_EXPIRED");
+  return grant;
+}
+
+const intakeEvidence = z.strictObject({
+  schemaVersion: z.literal("workloom.ipe-evidence/v1"), scope: scopeSchema, requestSha256: digest,
+  demandId: digest, shotIds: z.array(id).min(1).max(1000), state: stateSchema,
+  view: viewSchema.omit({ ipeEvidenceSha256: true }), rightsSha256: digest, evidence: z.record(z.string(), z.unknown()),
+});
+
+/** Pin the review, original and origin separately from the revocable grant. Never interpret a URL as permission. */
+function verifyIntake(root: string, scope: Scope, state: State, view: View, grantHash: string) {
+  const { ipeEvidenceSha256, ...recorded } = view;
+  if (!ipeEvidenceSha256 && !/^ipe-[a-f0-9]{64}$/.test(view.viewId)
+    && !/^ipe-(?:source|candidate|return)-[a-f0-9]{64}\.(jpg|png)$/.test(view.sourceRef)
+    && !/^ipe-rights-[a-f0-9]{64}\.json$/.test(view.rightsRef)) return;
+  sceneCheck(ipeEvidenceSha256, "SCENE_IPE_EVIDENCE_INVALID");
+  const bytes = privateFile(root, `ipe-evidence-${ipeEvidenceSha256}.json`, 256 * 1024);
+  sceneCheck(sceneHash(bytes) === ipeEvidenceSha256, "SCENE_IPE_EVIDENCE_CHANGED");
+  const proof = decode(intakeEvidence, bytes, "SCENE_IPE_EVIDENCE_INVALID");
+  sceneCheck(jsonHash(proof.scope) === jsonHash(scope) && jsonHash(proof.state) === jsonHash(state)
+    && jsonHash(proof.view) === jsonHash(recorded) && proof.rightsSha256 === grantHash
+    && Object.keys(proof.evidence).length, "SCENE_IPE_EVIDENCE_CHANGED");
+}
+
 function checkView(scope: Scope, state: State, target: Target, view: View, root: string, now: number, rightsSha256?: string) {
   sceneCheck(target.spaceId === state.spaceId && target.stateId === state.stateId
     && view.spaceId === state.spaceId && view.stateId === state.stateId && view.stateRevision === state.revision
@@ -186,12 +218,10 @@ function checkView(scope: Scope, state: State, target: Target, view: View, root:
   sceneCheck(view.people === "none" && view.watermark === "none", "SCENE_NOT_CLEAN");
   verifySceneMedia(root, scope, view);
   const rightsBytes = privateFile(root, view.rightsRef, 64 * 1024);
-  const grant = decode(grantSchema, rightsBytes, "SCENE_RIGHTS_INVALID");
-  sceneCheck(jsonHash(grant.scope) === jsonHash(scope) && grant.sourceSha256 === view.sourceSha256
-    && grant.status === "approved" && new Set(grant.permissions).size === 3, "SCENE_RIGHTS_DENIED");
-  sceneCheck(Date.parse(grant.validFrom) <= now && now < Date.parse(grant.expiresAt), "SCENE_RIGHTS_EXPIRED");
+  const grant = checkSceneRights(rightsBytes, scope, view.sourceSha256, now);
   const grantHash = sceneHash(rightsBytes);
   sceneCheck(!rightsSha256 || grantHash === rightsSha256, "SCENE_RIGHTS_CHANGED");
+  verifyIntake(root, scope, state, view, grantHash);
   const source = privateFile(root, view.sourceRef, SCENE_IMAGE_MAX_BYTES);
   sceneCheck(sceneHash(source) === view.sourceSha256, "SCENE_SOURCE_CHANGED");
   return { source, grant, grantHash, geometry: sceneGeometry(source, scope.aspectRatio, view, target.safeRect) };
@@ -305,9 +335,9 @@ function choose(input: SceneInventoryInput, saveImage?: (root: string, sha: stri
     const rejected: NonNullable<PreviewRow["rejected"]> = [];
     let selected: Selection | undefined;
     if (state) {
-      // Exact state/camera only. Prefer continuity, then the editor's inventory order.
+      // IPE assignments must be explicit. A new candidate cannot silently fill or displace another shot.
       const available = views.filter(view => request.viewId ? view.viewId === request.viewId
-        : view.spaceId === spaceId && view.stateId === stateId && view.cameraId === cameraId);
+        : !view.ipeEvidenceSha256 && view.spaceId === spaceId && view.stateId === stateId && view.cameraId === cameraId);
       const prior = last.get(key);
       available.sort((a, b) => Number(b.viewId === prior) - Number(a.viewId === prior));
       for (const view of available) {
@@ -331,7 +361,7 @@ function choose(input: SceneInventoryInput, saveImage?: (root: string, sha: stri
     }
     const preview = { shotId, spaceId, stateId, cameraId, rejected };
     if (selected) {
-      last.set(key, selected.view.viewId);
+      if (!selected.view.ipeEvidenceSha256) last.set(key, selected.view.viewId);
       archive.shots.push(selected);
       report.shots.push({ ...preview, status: "selected", viewId: selected.view.viewId,
         viewRevision: selected.view.revision, ...selected.jpeg });
