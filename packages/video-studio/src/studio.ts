@@ -264,6 +264,24 @@ function resolveVendorEntry(): string {
   throw new Error("未找到 vendor/supermickey/hyperreality-system/index.js");
 }
 
+/** Whether a consented, builtin real-person HappyWan portrait archive may enter this route. */
+export function realPortraitRouteAllowed(input: {
+  isMarketing: boolean;
+  videoModelId: unknown;
+  noPeople: boolean;
+  deferRender: boolean;
+  portraitsEnabled: boolean;
+  archivedCharactersOnly: boolean;
+  rawIntentMatches: boolean;
+}): boolean {
+  return input.videoModelId === "happywan"
+    && !input.noPeople
+    && input.deferRender
+    && input.portraitsEnabled
+    && input.archivedCharactersOnly
+    && input.rawIntentMatches;
+}
+
 export class VideoStudio {
   private readonly cfg: StudioConfig;
 
@@ -354,9 +372,15 @@ export class VideoStudio {
     const portraitCfg = cfg.portraits;
     const archive = portraitCfg && portraitCfg.enabled !== false ? portraitCfg.archivedCharacters : undefined;
     const currentContract = () => currentRequirementMetadata()?._workloomRequirementContract;
-    if (archive?.realPersonConsent && (!happyWanNarrative || noPeople || cfg.deferRender !== true
-      || !portraitCfg || portraitCfg.enabled === false || portraitCfg.archivedCharactersOnly !== true
-      || archive.approvedSelection.rawIntent !== metadata.customerOriginalIntent)) {
+    if (archive?.realPersonConsent && !realPortraitRouteAllowed({
+      isMarketing: input.isMarketing === true,
+      videoModelId: brief.videoModelId,
+      noPeople: Boolean(noPeople),
+      deferRender: cfg.deferRender === true,
+      portraitsEnabled: Boolean(portraitCfg && portraitCfg.enabled !== false),
+      archivedCharactersOnly: Boolean(portraitCfg && portraitCfg.enabled !== false && portraitCfg.archivedCharactersOnly === true),
+      rawIntentMatches: archive.approvedSelection.rawIntent === metadata.customerOriginalIntent,
+    })) {
       throw new Error("NARRATIVE_PORTRAIT_UNVERIFIED: 本次真人授权只允许原项目复用并由宿主审核后提交");
     }
     const realPortraits: NarrativePortraitTiming | undefined = archive?.realPersonConsent
@@ -716,6 +740,10 @@ export class VideoStudio {
                 cfg.narrativeDraft ? validateRevision ?? cfg.narrativeDraft.assertCurrent : undefined,
                 cfg.narrativeDraft ? direction : undefined);
               if (cfg.narrativeDraft && written !== true) throw new Error("NARRATIVE_REVISION_WRITER_REQUIRED");
+            }
+            if (realPortraits && input.isMarketing) {
+              // Marketing has no narrative duration-projection bridge to call link() for it.
+              realPortraits.linkMarketingShots(prompts as Record<string, unknown>[]);
             }
             const index = realPortraits && portraitRuntime?.snapshot();
             if (realPortraits && (!index || verifiedReusedPortraitCount(index, input.projectId) !== archive?.approvedSelection.expectedPortraits)) {

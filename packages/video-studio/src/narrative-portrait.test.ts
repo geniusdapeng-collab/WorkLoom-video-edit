@@ -188,3 +188,21 @@ describe("HappyWan portrait fusion delivery", () => {
     expect(() => view._getSystemPrompt()).toThrow("字段发生变化");
   });
 });
+
+describe("marketing scene-link projection for real portraits", () => {
+  it("links the one-to-one G4 scene ids without the narrative duration bridge", () => {
+    const timing = new NarrativePortraitTiming(story, archive);
+    const prompts: Row[] = story().scenes.map(scene => ({ shotId: scene.id, fields: {} }));
+    timing.linkMarketingShots(prompts);
+    expect(prompts[0]!.characters).toEqual([]);
+    expect(prompts[1]!.characters).toEqual([actorId]);
+    expect(timing.describe("ending", 4, 12).sourceSceneId).toBe("ending");
+  });
+
+  it("rejects missing or duplicate marketing shot ids", () => {
+    for (const shots of [[{ fields: {} }], [{ shotId: "opening" }, { shotId: "opening" }]]) {
+      const timing = new NarrativePortraitTiming(story, archive);
+      expect(() => timing.linkMarketingShots(shots as Row[])).toThrow("营销镜头缺少唯一可绑定的镜号");
+    }
+  });
+});
