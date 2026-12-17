@@ -14,6 +14,13 @@ function classifyProductKind(product: RecordValue): { kind: "physical" | "digita
   return { kind: null, basis: "品类不足以可靠区分实体或数字商品，保留未判定" };
 }
 
+/** Exact customer instruction that waives image-rights blockers for this task only. */
+export function customerImageUseWaiver(intentValue: unknown): string {
+  const intent = text(intentValue);
+  const match = intent.match(/所有(?:的)?商品图以及(?:其他|其它)的图[，,]?\s*暂不考虑版权问题[，,]?\s*你?直接使用/u);
+  return match ? match[0].trim() : "";
+}
+
 export function customerRestrictionLines(intentValue: unknown): string[] {
   const intent = text(intentValue);
   if (!intent) return [];
@@ -36,6 +43,8 @@ export function normalizeMarketingDossierPresentation(
     hasCompetitorEvidence?: boolean;
     sellingPointClaims?: Array<{ pointer: string; claimId: string; sourceId: string; sourceUrl?: string | null }>;
     customerRestrictions?: string[];
+    /** Task-scoped customer instruction to use images despite unresolved rights. */
+    customerImageUseWaiver?: string;
   } = {},
 ): { dossier: RecordValue; cards: RecordValue; changes: string[] } {
   const dossier = structuredClone(record(dossierValue));
@@ -115,19 +124,30 @@ export function normalizeMarketingDossierPresentation(
     changes.push("missing-source-images-explicit");
   }
   if (highRisk.length > 0) {
-    portrait.needs_more_reference = true;
-    visual.needs_more_reference = true;
+    const waiver = text(options.customerImageUseWaiver);
+    portrait.needs_more_reference = waiver ? images.length < 2 : true;
+    visual.needs_more_reference = waiver ? images.length < 2 : true;
     dossier.visual_assets = visual;
-    portrait.handoff_note = "参考图含 license_risk=high；未取得明确商用授权前禁止传播或出图，必须替换或补充授权证据。执行方只能核对来源、授权状态与界面真实性，不得把参考图当作产品型号或可运行效果证据";
+    const ids = highRisk.map((image) => text(image.id)).filter(Boolean);
+    const sourceRisk = `来源档案 visual_assets.images[].license_risk=high（${ids.join("、") || `${highRisk.length} 张`}）`;
+    portrait.handoff_note = waiver
+      ? `参考图含 license_risk=high；客户已明确指令“${waiver}”。按客户指令本次直接使用，版权风险由客户承担；这不代表已取得授权，原始来源风险记录保持。执行方仍须核对来源、授权状态与界面真实性，不得把参考图当作产品型号或可运行效果证据`
+      : "参考图含 license_risk=high；未取得明确商用授权前禁止传播或出图，必须替换或补充授权证据。执行方只能核对来源、授权状态与界面真实性，不得把参考图当作产品型号或可运行效果证据";
     const currentPrdCard = record(cards.prd_card);
     const redlines = list(currentPrdCard.compliance_redlines).map(text).filter(Boolean);
-    const ids = highRisk.map((image) => text(image.id)).filter(Boolean);
-    const line = `来源档案 visual_assets.images[].license_risk=high（${ids.join("、") || `${highRisk.length} 张`}）；未取得明确商用授权前禁止传播，必须替换或补充授权证据`;
+    const line = waiver
+      ? `${sourceRisk}；客户已明确指令“${waiver}”，直接使用，版权风险由客户承担；本条不作为阻塞，且不视为版权已核实`
+      : `${sourceRisk}；未取得明确商用授权前禁止传播，必须替换或补充授权证据`;
     if (!redlines.includes(line)) {
       redlines.push(line);
       currentPrdCard.compliance_redlines = redlines;
       cards.prd_card = currentPrdCard;
-      changes.push("image-license-redline-added");
+      changes.push(waiver ? "image-license-customer-waiver-recorded" : "image-license-redline-added");
+    }
+    if (waiver) {
+      dossier.restrictions = [...new Set([...list(dossier.restrictions).map(text).filter(Boolean),
+        `客户图片使用指令：${waiver}（版权风险客户承担，不视为版权已核实）`])];
+      changes.push("customer-image-waiver-restriction-added");
     }
   }
   cards.portrait_manifest = portrait;
