@@ -142,10 +142,18 @@ describe("current requirement authority and original transport", () => {
   it("pins the exact native source bodies used by the offline fixtures", () => {
     for (const [relative, hash] of [
       ["index.js", "c1b2b536f463b4bfe524e5557c09e1283d9efb67355a88e04a5e448e5e46ea47"],
-      ["engines/requirement-discovery-engine.js", "d372d61aa6c851e8f4c5976ab2bb97604722d101054aabe3fae9b31c835697b6"],
-      ["skills/creative-theme-generator/index.js", "cd1ab2f55b544021ce3c2965794f6321dd60b16ea89d45153fba83536ab277ff"],
+      ["engines/requirement-discovery-engine.js", "68dc59ae367e7c8b45c83f44da3f08618cdfd3cf15d44bc241820cf7bcd0a3cf"],
+      ["skills/creative-theme-generator/index.js", "f2dff1a18b0d397a8e0bab536b46563cd35990787905fe1469a1519886b83d31"],
       ["skills/creative-theme-generator/dynamic-type-resolver.js", "65bf2ea16a8871c65c21bea0621af92b98ff5f924b753be4dc96223561c61368"]
     ]) expect(digest(readFileSync(path.join(vendor, relative!), "utf8"))).toBe(hash);
+  });
+
+  it("does not seed marketing creative prompts with named directors or films", () => {
+    for (const relative of ["engines/requirement-discovery-engine.js", "engines/production-engine/agents/prompt-fusion-agent.js", "skills/creative-theme-generator/index.js"]) {
+      expect(readFileSync(path.join(vendor, relative!), "utf8")).not.toMatch(/是枝裕和|小津/u);
+    }
+    expect(readFileSync(path.join(vendor, "skills/creative-theme-generator/index.js"), "utf8"))
+      .not.toContain("visual_style 必须点名可参考的影片/导演美学");
   });
 
   it("changes only the exact appended source label, preserving identical text inside intent, product and facts", () => {
