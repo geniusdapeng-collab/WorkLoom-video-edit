@@ -1295,6 +1295,16 @@ class PressureAnchorSelector {
 }
 
 // ============ 质量检查器 ============
+/** LLM extraction can return an array for free-text notes; normalize it before any string API. */
+function normalizeCreativeThemeSpecialNotes(value) {
+  if (typeof value === 'string') return value.trim();
+  if (Array.isArray(value)) return value
+    .map(item => (typeof item === 'string' ? item.trim() : JSON.stringify(item)))
+    .filter(Boolean).join('；');
+  if (value && typeof value === 'object') return JSON.stringify(value);
+  return '';
+}
+
 class QualityChecker {
   check(task) {
     const checks = [];
@@ -1332,7 +1342,7 @@ class QualityChecker {
     // 5. 特殊要求（放宽：用户自定义类型不一定需要编号列表）
     checks.push({
       name: '特殊要求',
-      pass: !task.special_notes || task.special_notes.length > 10 || task.special_notes.includes('①'),
+      pass: !normalizeCreativeThemeSpecialNotes(task.special_notes) || normalizeCreativeThemeSpecialNotes(task.special_notes).length > 10 || normalizeCreativeThemeSpecialNotes(task.special_notes).includes('①'),
       message: '是否包含特殊要求说明'
     });
     
@@ -1472,6 +1482,7 @@ class CreativeThemeGenerator {
     
     // Step 4: 补全所有字段（已有字段保留，只补缺失）
     const completedTask = this.fieldCompleter.complete(extractedFields, parseResult.scene, parseResult.input);
+    completedTask.special_notes = normalizeCreativeThemeSpecialNotes(completedTask.special_notes);
     
     // Step 5: 质量检查（放宽对用户自定义类型的约束）
     const quality = this.qualityChecker.check(completedTask);
@@ -1755,4 +1766,4 @@ ${box('🎯', task.target_audience)}${storyBox}
   }
 }
 
-module.exports = { CreativeThemeGenerator };
+module.exports = { CreativeThemeGenerator, QualityChecker, normalizeCreativeThemeSpecialNotes };

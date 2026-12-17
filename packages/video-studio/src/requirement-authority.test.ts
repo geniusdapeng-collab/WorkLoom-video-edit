@@ -143,7 +143,7 @@ describe("current requirement authority and original transport", () => {
     for (const [relative, hash] of [
       ["index.js", "c1b2b536f463b4bfe524e5557c09e1283d9efb67355a88e04a5e448e5e46ea47"],
       ["engines/requirement-discovery-engine.js", "d372d61aa6c851e8f4c5976ab2bb97604722d101054aabe3fae9b31c835697b6"],
-      ["skills/creative-theme-generator/index.js", "e79065e6bb87b0aa1418c9a509deabb575750635ef22f4b162148e6456fbeaae"],
+      ["skills/creative-theme-generator/index.js", "cd1ab2f55b544021ce3c2965794f6321dd60b16ea89d45153fba83536ab277ff"],
       ["skills/creative-theme-generator/dynamic-type-resolver.js", "65bf2ea16a8871c65c21bea0621af92b98ff5f924b753be4dc96223561c61368"]
     ]) expect(digest(readFileSync(path.join(vendor, relative!), "utf8"))).toBe(hash);
   });
