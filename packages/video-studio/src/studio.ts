@@ -54,6 +54,7 @@ import {
 import { configureRequirementRetryPolicy } from "./requirement-retry-policy.js";
 import { prepareMarketingG3Resume, type MarketingResume } from "./marketing-g3-resume.js";
 import { installMarketingResumeArchive } from "./marketing-resume-archive.js";
+import { withMarketingFusionCheckpoint } from "./marketing-fusion-checkpoint.js";
 import {
   applyDurationPolicyToManager,
   installVendorAudioDisciplineBridge,
@@ -1041,7 +1042,7 @@ export class VideoStudio {
         }
         const archiveDirectory = resume?.directory ?? cfg.marketingArchiveDirectory;
         if (archiveDirectory !== undefined) nativeArchive = installMarketingResumeArchive(system, archiveDirectory);
-        const nativeResult = await withVendorDurationProjectionScope(projectionOptions, () => withPrdAuthorityScope(prdAuthority, () => withRequirementContractScope(metadata, () => withPortraitArchivePlan(portraitRuntime, () =>
+        const create = () => withVendorDurationProjectionScope(projectionOptions, () => withPrdAuthorityScope(prdAuthority, () => withRequirementContractScope(metadata, () => withPortraitArchivePlan(portraitRuntime, () =>
           cfg.narrativeDraft
             ? reviseNarrativeDraft({ source: cfg.narrativeDraft, projectId: input.projectId, metadata,
                 workDir: cfg.workDir, target: requestedDuration, min: minSingleShot, max: maxSingleShot, handler, system })
@@ -1049,6 +1050,11 @@ export class VideoStudio {
         ), prdAuthority ? { authority: prdAuthority, validateAuthority: validateRequirementAuthority!,
           approvedTheme: () => approvedRequirementTheme && structuredClone(approvedRequirementTheme) } : undefined), validateRequirementAuthority,
           prdAuthority ? () => approvedRequirementTheme && structuredClone(approvedRequirementTheme) : undefined));
+        const nativeResult = archiveDirectory !== undefined && validateRequirementAuthority
+          ? await withMarketingFusionCheckpoint({
+            directory: archiveDirectory, ...resume?.fusionSource, verify: validateRequirementAuthority,
+          }, create)
+          : await create();
         if (blockedTheme) throw blockedTheme.error;
         if (blockedPrd) throw blockedPrd.error;
         checkOpening?.();

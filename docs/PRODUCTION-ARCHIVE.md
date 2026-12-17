@@ -80,6 +80,31 @@ pnpm exec trpc video.studio.resume '{ "projectId": "VID-1004" }'
 | `awaiting_approval` | 本项目有 pending 审批门 | 去审批中心裁决，不要重跑（重跑会多出一张待批单） |
 | `busy` | 已有执行者持有运行租约 | 等它跑完；确认进程已死则用启动扫描或 `mark-interrupted` 归位 |
 
+#### 营销片续办异常与核账
+
+在同一轮的 `g3-continuation/<sourceOutputSha256>/` 中，先按原工作单核对 `claim.json` 所属的项目、运行、轮次、操作人、阶段、输入摘要与上一次失败。保留原件和独占登记。不要把账本、错误正文、客户选文或模型请求复制进工单或仓库。
+
+| 已有证据 | 允许的操作 |
+|---|---|
+| 仅有登记，或有 `exception.json` 但没有 `result.json` | 核对服务进程、在途请求、原始回执与预占。普通补交要求已有结果。即使 `native/` 内有制作规格、剧本或镜头草稿，也不能据此补造结果或发起第二次续办。 |
+| 已有 `result.json`，阶段提交未完成 | 使用原工作单的补交操作。服务核对另行登记的输入、来源、登记和结果摘要，复核各阶段证据，再提交已有结果。补交不运行创作或审核。 |
+| 服务已提交新的失败输出 | 重新读取同一工作单与最新失败摘要，按服务核验的断点继续。旧受理回执不能再次使用。 |
+
+**有两类异常可以在核账后登记为失败。** 仅限已停止的营销片 G4 续办，且提示词融合阶段中断，尚无正式 G6 结果。由原私有宿主调用[核账函数](../apps/server/src/video/g3-resume-runner.ts)，普通客户端没有这项写入能力。
+
+先核对同一阶段的工作单、登记、异常、操作人、时间顺序、G4 原文和原生快照清单。应有制作规格、G4 本机记录、剧本和制作蓝图，且没有已登记结果、完成的制作包、G6 送审包、审核、终审及渲染资格产物。再按实际异常核对下列证据。
+
+| 情况 | 宿主核账条件 | 提交的失败类别 |
+|---|---|---|
+| 余额不足，供应商明确拒绝 | `recordMarketingProviderRefusal` 核对原任务的预占、冻结和保留费用决定。请求和发送内容摘要须与原记录相符。供应商拒绝记录须包含 HTTP 402 和 `insufficient_balance_error`。保留原请求的费用上界，不释放预占。 | `PRODUCTION_PROVIDER_REFUSED` |
+| 提示词融合时本地拦截降级镜头 | `recordMarketingFusionFailure` 核对原任务账本和 `logs/preproduction.jsonl` 摘要。登记到异常之间须有唯一一条符合该轮次的降级诊断，预期与实际镜号一致。登记起的文字请求须逐笔按顺序配对预占和结算，金额不超预占，且在异常前结算完毕。回读 `settlements` 核对笔数。 | `PRODUCTION_FUSION_INVALID` |
+
+1. **先核验再登记。** `commit=false` 仅核验。核对返回的来源摘要、拟提交输出摘要及下一阶段。正式登记会复读证据，绑定结果摘要，追加一致的 `result.json` 和 `failure.json`，按上述类别提交失败。保留原异常，不重发原请求。回读新输出摘要和 G1 至 G3 通过记录。若提交中断，先查已有结果与独立登记，禁止删除占用记录。
+2. **重审 G4 原稿。** 核账后仍须按原单申请续办。宿主从同轮原生制作规格重建正文，核对原文摘要、合同、场景、选角和质量阈值。原稿必须逐字匹配，修订附录使用本次材料。原 G4 本机记录只能用于核对原稿。新独立审核拒绝时走 G4 退修，不进入剧本制作。
+3. **核对剧本及草稿。** 新 G4 通过后，[剧本恢复逻辑](../packages/video-studio/src/marketing-g3-resume.ts)复核原生剧本、蓝图、选角、校验结果和适配报告。明确无人且角色表与场景出镜名单均为空时，原生校验可保留唯一失败项 `has_protagonist`，总分须至少 60，其他检查、修复计划及无警告的适配报告仍须可验证。保留原报告。不能沿用的剧本交回正常创作流程。仅在本次蓝图和整批逐镜输入一致时才可沿用有凭据的单镜草稿。缺件、摘要冲突或审核期间资料变化则中止。
+
+网络超时、回执未知及缺少核账证据的异常仍待对账。原任务的限额、用量和后续审批继续生效。提示词草稿及退修稿的适用条件见[营销镜头恢复说明](marketing-review-context.md#营销片逐镜草稿与退修稿)。
+
 ### 3.4 巡检（建议每 15 分钟）
 
 ```bash
@@ -105,7 +130,7 @@ archive-watch 巡检 → engineering_findings（按 dedupe_key 幂等，occurren
 
 1. **Phase 级零重跑在真实模型下不成立**：vendor 用 blueprint 指纹校验 checkpoint，真实 LLM 每次生成的
    scenes 不同，指纹不匹配即删除 checkpoint 并全量重跑（实测 `VID-1004` attempt=3 与全量轮耗时持平、
-   `resumed=false`）。根因修复见任务卡 #160（T-2026-0926-0004）；当前缓解 = 开跑前快照 + 巡检规则⑥。
+   `resumed=false`）。根因修复见任务卡 #160（T-2026-0926-0004）；可结合开跑前快照和巡检规则⑥核对。营销片的单镜草稿另按本轮制作输入和模型回执验证，不能单凭 Phase 状态推算节省了几次调用。
 2. **接续审核和重新创作可能收费**。沿用原任务账本与限额，不自动授予额外费用或渲染权限。启动扫描只归位遗留运行。
 3. **只覆盖制片类管线**：`narrative-film` / `marketing-film`；`account-ops` / `ads-creative-factory` /
    `settlement-recon` 不在本机制范围。
@@ -117,7 +142,7 @@ archive-watch 巡检 → engineering_findings（按 dedupe_key 幂等，occurren
 |---|---|---|
 | 档案夹没有产物 | `show --project <id>` | 有 `attempt-N.input.json` 无 output = 该环节没跑完/失败；看 `meta.json` 与 `logs/<stage>.jsonl` |
 | 巡检报"台账/档案漂移" | `echo $HR_WORK_DIR` | server 与 CLI 必须解析出同一路径（`archiveWorkDir()` 已统一；跨机巡检要给绝对路径） |
-| 巡检报"恢复未生效" | 产物里的 `resumed` 与 `preCheckpointSnapshot` | `resumed=false` 即全量重跑；见限制 1 |
+| 巡检报"恢复未生效" | 产物里的 `resumed` 与 `preCheckpointSnapshot.resumed` | 前者可表示同轮接续，后者记录原生阶段恢复。另核对各镜输入摘要、回执和计费记录，见限制 1 |
 | 启动扫描没动 running 行 | `ARCHIVE_AUTO_RESUME` / `ARCHIVE_STALE_RUNNING_MIN` | 默认 0 不扫描；阈值默认 10 分钟 |
 | `resume` 返回 busy | 是否有执行者持锁 | 先查心跳、原始回执和任务状态。确认进程已退出后再处理孤立记录，勿自动重投。 |
 | 渲染 job 停在 submitted/rendering | `video.render.poll` | 轮询是 PG 驱动、重启安全；确认 server 在跑且供应商密钥就绪 |

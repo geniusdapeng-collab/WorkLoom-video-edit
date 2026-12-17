@@ -240,6 +240,8 @@ async function validateOutput(store: ArchiveStore, input: ContinuedStageCommit, 
     if (transition.failure) {
       const rejected = evidence.gates.filter((gate: { approved: boolean }) => gate.approved === false);
       const local = marketing && result.insightInterruption?.dispatchOutcome === "not-dispatched";
+      const refused = marketing && result.insightInterruption?.dispatchOutcome === "provider-refused";
+      const fusion = marketing && result.insightInterruption?.dispatchOutcome === "fusion-invalid";
       check(transition.failure.errorClass && transition.failure.errorClass !== "RECEIPT_UNVERIFIED"
         && transition.failure.errorMsg?.trim() && !result.receiptUnverified && !result.promptsRef && !result.cliShotlistRef
         && !result.marketingFactsRef && !result.shotlistRef && !result.scenePolicyReportRef
@@ -247,7 +249,15 @@ async function validateOutput(store: ArchiveStore, input: ContinuedStageCommit, 
           && result.modelCallOutcomes.every((call: { dispatchOutcome?: string }) => call?.dispatchOutcome === "verified-complete"))
         && evidence.gates.every((gate: { dispatchEvidence?: { receiptUnverified?: boolean } }) =>
           gate.dispatchEvidence === undefined || gate.dispatchEvidence?.receiptUnverified === false)
-        && (local ? rejected.length === 0 && transition.failure.errorClass === "LOCAL_PREPARATION_FAILED"
+        && (fusion ? rejected.length === 0 && transition.failure.errorClass === "PRODUCTION_FUSION_INVALID"
+          && result.insightInterruption.gate === "G4_PRD" && evidence.gates.length === 3
+          && result.insightInterruption.exceptionSha256 === result.fusionRecovery?.exceptionSha256
+          && Number.isSafeInteger(result.fusionRecovery?.settlements) && result.fusionRecovery.settlements > 0
+          : refused ? rejected.length === 0 && transition.failure.errorClass === "PRODUCTION_PROVIDER_REFUSED"
+          && result.providerRecovery?.status === 402 && result.providerRecovery?.taskHoldPreserved === true
+          && result.insightInterruption.gate === "G4_PRD" && evidence.gates.length === 3
+          && result.insightInterruption.refusalSha256 === result.providerRecovery.requestHash
+          : local ? rejected.length === 0 && transition.failure.errorClass === "LOCAL_PREPARATION_FAILED"
           : rejected.length === 1 && ["failed", "blocked"].includes(rejected[0].status)), "FAILURE_UNVERIFIED");
       if (!marketing) checkNarrativeRejection(previous, bytes, transition.sourceDecisionId);
       return;

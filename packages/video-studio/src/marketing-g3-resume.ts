@@ -392,8 +392,91 @@ function completedProduction(previous: RequirementRecord, dir: string, rejection
   return { bind, verify, restorePrompts };
 }
 
+/** Recheck the original blueprint locally. The native validator requires a
+ * protagonist even when the approved cast explicitly excludes everyone.
+ * Preserve the original report and require every other check in that case. */
+function revalidatedScript(script: RequirementRecord, prd: RequirementRecord, authority: PrdAuthority) {
+  const validation = script.validation as RequirementRecord | undefined;
+  if (typeof validation?.passed !== "boolean" || script.degraded !== false || script.degradeReason
+    || typeof script.blueprint !== "string" || (validation.passed ? script.repairPlan != null : !script.repairPlan)) return false;
+  const empty = (value: unknown) => Array.isArray(value) && value.length === 0;
+  const cast = requirementCast(authority.metadata);
+  if (!validation.passed && cast.mode !== "none") return false;
+  const contract = requirementRecord(prd._workloomRequirementContract, "G4 选角合同");
+  const source = requirementRecord(prd._workloomPrdAuthority, "G4 来源");
+  const intent = requirementRecord(script.userIntent, "剧本需求");
+  const metadata = requirementRecord(intent.metadata, "剧本选角");
+  if (source.castHash !== cast.hash || requirementHash(contract.cast) !== requirementHash(cast)
+    || source.requirementContractHash !== contract.hash || !isHash(contract.hash)
+    || source.characterSystemHash !== requirementHash(prd.characterSystem)
+    || (cast.mode === "none" && !empty(requirementRecord(prd.characterSystem, "G4 人物").characters))
+    || requirementCast(metadata).hash !== cast.hash || requirementHash(metadata._prd) !== requirementHash(prd)) return false;
+
+  const load = createRequire(import.meta.url);
+  const { ScriptBlueprint } = load("../../../vendor/supermickey/hyperreality-system/engines/script-engine/core/script-blueprint.js");
+  const { ScriptValidator } = load("../../../vendor/supermickey/hyperreality-system/engines/script-engine/core/script-validator.js");
+  const { ScriptBlueprintAdapter } = load("../../../vendor/supermickey/hyperreality-system/engines/script-engine/core/adapter.js");
+  const blueprint = ScriptBlueprint.fromJSON(script.blueprint);
+  if (blueprint.toJSON() !== script.blueprint || !blueprint.blueprint_id || !intent.intent_id || blueprint.intent_ref !== intent.intent_id
+    || requirementHash(blueprint.meta._metadata?._prd) !== requirementHash(prd)
+    || !Array.isArray(blueprint.character_system.characters) || !Array.isArray(blueprint.structure.scenes)
+    || requirementHash(blueprint.character_system.characters.map((c: RequirementRecord) => [c.character_id, c.name]))
+      !== requirementHash(cast.characters.map(c => [c.id, c.name]))
+    || (cast.mode === "none" && blueprint.structure.scenes.some((scene: RequirementRecord) => !empty(scene.characters)))
+    || !blueprint.validate().valid) return false;
+
+  const sameReport = (original: unknown, replayed: RequirementRecord) => {
+    const { timestamp } = requirementRecord(original, "剧本核验记录");
+    return typeof timestamp === "string" && Number.isFinite(Date.parse(timestamp))
+      && requirementHash(original) === requirementHash({ ...replayed, timestamp });
+  };
+  const validator = new ScriptValidator();
+  const checked = validator.validate(blueprint);
+  if (!sameReport(validation, checked)) return false;
+  const failed = checked.checks.filter((check: RequirementRecord) => check.passed !== true);
+  if (!validation.passed && (failed.length !== 1 || failed[0].name !== "has_protagonist" || failed[0].category !== "character"
+    || failed[0].severity !== "critical" || failed[0].passed !== false || checked.overall_score < 60
+    || requirementHash(script.repairPlan) !== requirementHash(validator.generateRepairPlan(checked)))) {
+    return false;
+  }
+  const adapter = new ScriptBlueprintAdapter();
+  const adapted = adapter.adapt(blueprint);
+  const report = adapter.generateReport(adapted);
+  return report.adaptation_status === "success" && report.characters_count === cast.characters.length && empty(report.warnings)
+    && requirementHash(adapted) === requirementHash(script.adapted) && sameReport(script.report, report);
+}
+
+/** Only the server can reconcile the original refused request. Its private
+ * projection pins the previous draft but supplies no G4 approval. */
+function interruptedPrd(previous: RequirementRecord, dir: string, resumeGate: string) {
+  if (previous.insightInterruption === undefined) return;
+  const interruption = requirementRecord(previous.insightInterruption, "中断记录");
+  const fusion = interruption.dispatchOutcome === "fusion-invalid";
+  if (!fusion && interruption.dispatchOutcome !== "provider-refused") return;
+  const { reportSha256, refusalSha256 } = interruption;
+  const recovery = previous.providerRecovery === undefined ? undefined : requirementRecord(previous.providerRecovery, "拒绝核账记录");
+  const settled = fusion ? requirementRecord(previous.fusionRecovery, "融合异常记录") : undefined;
+  const confirmations = requirementRecord(previous.vendorConfirmations ?? {}, "原生确认记录");
+  if (resumeGate !== "G4_PRD" || interruption.gate !== resumeGate || Object.keys(interruption).length !== 4
+    || !isHash(reportSha256)
+    || (settled ? !isHash(interruption.exceptionSha256) || recovery !== undefined
+      || settled.exceptionSha256 !== interruption.exceptionSha256
+      || !isHash(settled.journalSha256) || !isHash(settled.diagnosticSha256)
+      || !Number.isSafeInteger(settled.settlements) || Number(settled.settlements) <= 0
+      : !isHash(refusalSha256) || reportSha256 === refusalSha256)
+    || recovery && (recovery.requestHash !== refusalSha256 || recovery.status !== 402
+      || recovery.code !== "insufficient_balance_error" || recovery.taskHoldPreserved !== true)
+    || previous.insightContinuation === undefined || !hasSnapshot(previous, "script")
+    || ["production", "g6-source", "g6-reviewed"].some(step => hasSnapshot(previous, step))
+    || ["prd", "prompts", "preproduction"].some(key => Object.hasOwn(confirmations, key))) {
+    fail("上游拒绝记录与 G4 原稿重审断点不一致");
+  }
+  const verify = () => readOriginal(path.join(dir, "G4_PRD.md"), reportSha256);
+  return { content: verify(), verify };
+}
+
 function prepareApprovedPrd(previous: RequirementRecord, dir: string, content: string, initial: boolean,
-  ready: () => boolean, rejection?: ReturnType<typeof rejectedPrompts>) {
+  authority: PrdAuthority, ready: () => boolean, rejection?: ReturnType<typeof rejectedPrompts>, recheck = false) {
   const generated = nativeSnapshot(previous, dir, "prd");
   const approval = nativeSnapshot(previous, dir, "G4");
   const decision = approval.data, final = requirementRecord(decision.prd, "G4 批准稿");
@@ -409,11 +492,12 @@ function prepareApprovedPrd(previous: RequirementRecord, dir: string, content: s
   const production = completedProduction(previous, dir, rejection);
   const scenes = (script?.data.adapted as RequirementRecord | undefined)?.scenes;
   const reusableScript = script && Array.isArray(scenes) && scenes.length && script.data.report
-    && (script.data.validation as RequirementRecord | undefined)?.passed === true
-    && !script.data.degraded && !script.data._degraded;
+    && !script.data.degraded && !script.data._degraded
+    && ((!recheck && (script.data.validation as RequirementRecord | undefined)?.passed === true)
+      || revalidatedScript(script.data, final, authority));
   if (production && !reusableScript) fail("已完成制作缺少同轮有效剧本");
   const verify = () => { generated.verify(); approval.verify(); script?.verify(); production?.verify(); };
-  let live: RequirementRecord | undefined, confirmed = false;
+  let live: RequirementRecord | undefined, requested = false, confirmed = false;
   const restore = () => {
     verify();
     if (!ready() || live) fail("G4 原件只能在原 G3 绑定后恢复一次");
@@ -422,17 +506,28 @@ function prepareApprovedPrd(previous: RequirementRecord, dir: string, content: s
   };
   const confirm = (markdown: unknown, actual: RequirementRecord) => {
     verify();
-    if (confirmed || !live || live !== actual || requirementHash(actual) !== requirementHash(final)
+    if (requested || !live || live !== actual || requirementHash(actual) !== requirementHash(final)
       || typeof markdown !== "string" || !markdown.trim() || (initial ? content !== markdown : !content.startsWith(markdown + annexHeading))) {
-      fail("已审 G4 版本、原始审核稿或本轮主题不匹配");
+      fail("G4 版本、原始审核稿或本轮主题不匹配");
     }
-    confirmed = true;
+    requested = true;
+    // A native snapshot alone never restores the missing independent review.
+    if (recheck) return;
     return { ...decision, prd: actual };
   };
-  const bind = (system: RequirementRecord, authority: PrdAuthority) => {
+  const accept = (verdict: RequirementRecord) => {
+    verify();
+    if (!requested || confirmed || !live || verdict.prd !== live || verdict.approved !== true
+      || verdict.fatal || verdict.adjustments != null || !Array.isArray(verdict.suggestions) || verdict.suggestions.length
+      || typeof verdict.reason !== "string" || !verdict.reason.trim()
+      || typeof verdict.reviewedAt !== "string" || !Number.isFinite(Date.parse(verdict.reviewedAt))
+      || requirementHash(live) !== requirementHash(final)) fail("G4 审核未绑定本轮原稿");
+    confirmed = true;
+  };
+  const bind = (system: RequirementRecord) => {
     const generator = requirementRecord(system.prdGenerator, "G4 原生生成器");
     if (approvedPrds.has(generator)) fail("重复绑定 G4 生成器");
-    approvedPrds.set(generator, { authority, content, restore, confirm });
+    approvedPrds.set(generator, { authority, content: recheck ? undefined : content, restore, confirm, accept });
     // The script itself has no independent approval. Reuse only a completed
     // native script. A failure before that point still runs the real writer.
     const engine = requirementRecord(system.scriptEngine, "原生剧本引擎"), process = engine.process;
@@ -463,9 +558,10 @@ function prepareApprovedPrd(previous: RequirementRecord, dir: string, content: s
 
 interface BoundPrd {
   authority: PrdAuthority;
-  content: string;
+  content: string | undefined;
   restore(): { prd: RequirementRecord; quality: ReturnType<typeof approvedQuality> };
-  confirm(markdown: unknown, prd: RequirementRecord): RequirementRecord;
+  confirm(markdown: unknown, prd: RequirementRecord): RequirementRecord | undefined;
+  accept(verdict: RequirementRecord): void;
 }
 // Not transferable through metadata or JSON. Only the exact generator and
 // private authority of this verified attempt can enter the replay branch.
@@ -672,8 +768,9 @@ export function prepareMarketingG3Resume(input: MarketingResume, authority: PrdA
   const interrupted = previous.insightInterruption !== undefined;
   const expectedGates = (atFinal ? 6 : atPrompts ? 5 : atPrd ? 4 : reviseTheme ? 2 : 3) - Number(interrupted);
   const prior = priorDirectory(previous, authority), root = path.dirname(g1Artifact.path);
+  const recheck = interruptedPrd(previous, prior, resumeGate);
   if ((!atPrd && !reviseTheme && resumeGate !== "G3_INSIGHT") || gates.length !== expectedGates || directory === prior
-    || (interrupted && requirementHash(previous.insightInterruption)
+    || (interrupted && !recheck && requirementHash(previous.insightInterruption)
       !== requirementHash({ gate: resumeGate, dispatchOutcome: "not-dispatched" }))) fail("未能识别同轮营销断点");
   const directoryStat = statSync(directory);
   if (realpathSync(directory) !== directory || !directoryStat.isDirectory()
@@ -689,11 +786,12 @@ export function prepareMarketingG3Resume(input: MarketingResume, authority: PrdA
   const g3 = !reviseTheme && (atPrd || !interrupted)
     ? gateOriginal(gates[2], "G3_INSIGHT", authority, atPrd, g3Dir) : undefined;
   const g4 = atPrd && (atPrompts || !interrupted)
-    ? gateOriginal(gates[3], "G4_PRD", authority, atPrompts, g4Dir) : undefined;
+    ? gateOriginal(gates[3], "G4_PRD", authority, atPrompts, g4Dir) : recheck;
   const final = atFinal ? finalReview(previous, gates, authority, prior, directory) : undefined;
   const g6 = atPrompts && !atFinal && !interrupted ? rejectedPrompts(gates[4], prior, scope.runId) : undefined;
   const insight = atPrd && !atFinal ? prepareApprovedInsight(previous, prior, authority, g3!.content, g3Dir === root) : undefined;
-  const prd = atPrompts && !atFinal ? prepareApprovedPrd(previous, prior, g4!.content, g4Dir === root, insight!.approved, g6) : undefined;
+  const prd = (atPrompts || recheck) && !atFinal
+    ? prepareApprovedPrd(previous, prior, g4!.content, g4Dir === root, authority, insight!.approved, g6, !!recheck) : undefined;
   const facts = requirementRecord(JSON.parse(g1.content).facts, "G1 事实");
   // The server's toJennyMarketingRaw projection binds source URLs before assembly.
   // Its separate digest is checked in Studio; it is not the original G1 raw hash.
@@ -771,7 +869,7 @@ export function prepareMarketingG3Resume(input: MarketingResume, authority: PrdA
     if (!approval || !theme || !g2) fail("缺少已审主题");
     let restored = false, checked = false;
     insight?.bind(instance, () => checked);
-    prd?.bind(instance, authority);
+    prd?.bind(instance);
     // The native loop appends a dossier block *after* approval to the same task
     // reference. Both the pre-injection report and the post-injection object are checked.
     const draft = structuredClone(theme);
@@ -810,6 +908,17 @@ export function prepareMarketingG3Resume(input: MarketingResume, authority: PrdA
       return verdict;
     };
   };
-  return { directory, supplement, verify, bind, reviseTheme, createDossierStore, final, restoreApproval: insight?.restoreApproval,
+  // Only consider drafts when the prompt gate never opened. Completed
+  // production and adjudicated prompts have their own stronger evidence.
+  const fusionSource = (atPrompts || recheck) && !atFinal && interrupted && !hasSnapshot(previous, "production")
+    && Array.isArray(previous.insightArtifacts) ? {
+      priorDirectory: prior,
+      priorFiles: previous.insightArtifacts.map(item => {
+        const entry = requirementRecord(item, "上次制作原件");
+        if (typeof entry.path !== "string" || !isHash(entry.sha256)) fail("上次制作原件缺少路径或摘要");
+        return { path: entry.path, sha256: entry.sha256 };
+      }),
+    } : undefined;
+  return { directory, supplement, verify, bind, reviseTheme, createDossierStore, final, fusionSource, restoreApproval: insight?.restoreApproval,
     restorePrompts: prd?.restorePrompts };
 }

@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { recordMarketingFusionCompletion } from "./marketing-fusion-checkpoint.js";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import path from "node:path";
@@ -118,6 +119,7 @@ interface Scope {
   reviewedProjectionHash?: string;
   reviewedResult?: RequirementRecord;
   reviewedContent?: string;
+  restoredReviewInput?: { markdown: string; supplement?: string };
   reviewedVerdict?: RequirementRecord;
   portraitReviewArtifactHash?: string;
   g4Decision?: "pending" | "approved" | "rejected";
@@ -209,7 +211,7 @@ function assertProductionAuthority(scope: Scope): void {
 }
 
 /** The existing request boundary uses this private run snapshot, never metadata declarations. */
-export function productionModelInput(prompt: string): { prompt: string; verify: () => void } {
+export function productionModelInput(prompt: string, reviewScope?: "g6-semantic"): { prompt: string; verify: () => void } {
   const scope = current();
   if (!scope) return { prompt, verify: () => undefined };
   const verify = () => assertProductionAuthority(scope);
@@ -222,7 +224,13 @@ export function productionModelInput(prompt: string): { prompt: string; verify: 
     _workloomRequirementContract: prdContractExecutionView(scope.authority, scope.contract!),
   } : scope.reviewedResult;
   const rival = rivalProduction.getStore();
-  const sourceAuthority = prdAuthorityPrompt(scope.authority, scope.contract!);
+  // Keep the latest diagnostics for production and repair. Independent G6
+  // reviews reconstruct the same model input the original G4 approval supplied.
+  const restored = reviewScope === "g6-semantic" ? scope.restoredReviewInput : undefined;
+  const reviewedContent = restored?.markdown ?? scope.reviewedContent!;
+  const sourceAuthority = prdAuthorityPrompt(restored
+    ? { ...scope.authority, marketingReviewSupplement: restored.supplement }
+    : scope.authority, scope.contract!);
   const productionAuthority = rival?.scope === scope
     ? guard(scope, () => bindRivalAuthorityIdentity(sourceAuthority)) : sourceAuthority;
   const addition = `\n\n## 本次宿主已审制作权威输入 ${scope.reviewedHash}\n`
@@ -232,7 +240,7 @@ export function productionModelInput(prompt: string): { prompt: string; verify: 
     + productionAuthority
     + (scope.reviewedThemeHash ? `\n本次真实 G2 已审完整主题与原始裁决（SHA256 ${scope.reviewedThemeHash}）：\n${JSON.stringify(scope.reviewedTheme)}\n`
       + "保留 G2 主题和调性。特别备注中的创意建议和备选拍法仅供追溯，除客户明确要求、事实与素材限制外，按已审 G3 场景与 G4 执行规格制作。\n" : "")
-    + `\n本次真实 G4 完整审核原文（SHA256 ${createHash("sha256").update(scope.reviewedContent!).digest("hex")}）：\n${scope.reviewedContent}\n`
+    + `\n本次真实 G4 完整审核原文（SHA256 ${createHash("sha256").update(reviewedContent).digest("hex")}）：\n${reviewedContent}\n`
     + `本次 G4 原始返回裁决（建议保持非阻断层级，不驱动额外调用）：\n${JSON.stringify(scope.reviewedVerdict)}\n`
     + `本次 G4 绑定的${visualSegments ? " PRD 执行视图（受众推测原件仅供审计）" : "完整 PRD 对象"}（人物 portraitPath 可在后续合法填入；其他创作内容不得继承未经重审的修改）：\n${JSON.stringify(reviewedExecution)}\n`
     + `保留当前调用的输出结构、真实镜号、字段、模型参数、超时、重试与输出预算。`
@@ -1109,7 +1117,9 @@ export function installPrdAuthorityBridge(
         + (scope.authority.portraitSources?.length ? `verifiedPortraitSourcesAwaitingG5 是宿主已核验的原始来源及既有用途回执。项目复制路径、当前 G5 审核和跨镜一致性结果均待实际执行，不能从这些证据推定通过。` : "")
         + `shotMapping原样展示实际数组；原生场景文字中的箭头仅为Markdown连接展示，不是shotBreakdownHint的原始枚举值。`
         + `缺失计划继续交本次 G4 判断，不能用此说明替代实际计划或批准。\n\n\`\`\`json\n${JSON.stringify(planning, null, 2)}\n\`\`\`\n`;
-      if (portraitReferenceSelection || scope.authority.marketingResearchProfiles) scope.portraitReviewArtifactHash = requirementHash(report);
+      if (portraitReferenceSelection || scope.authority.marketingResearchProfiles || scope.restoredPrd) {
+        scope.portraitReviewArtifactHash = requirementHash(report);
+      }
       return report;
     });
   };
@@ -1120,16 +1130,19 @@ export function installPrdAuthorityBridge(
       check(scope);
       if (scope.system !== this || systems.get(this) !== scope) prdFail("PRD_SCOPE_CONFLICT", "G4 不是本次系统的 PRD");
       const result = verifyOutput(scope, value, schema), before = requirementHash(result);
-      if ((scope.authority.portraitReferenceSelection || scope.authority.marketingResearchProfiles) && (!scope.portraitReviewArtifactHash
+      if ((scope.authority.portraitReferenceSelection || scope.authority.marketingResearchProfiles || scope.restoredPrd) && (!scope.portraitReviewArtifactHash
         || requirementHash(content) !== scope.portraitReviewArtifactHash)) {
-        prdFail("PRD_REVIEW_CHANGED", "G4 审核材料缺少同版本的冻结定妆参考选择或研究档案");
+        prdFail("PRD_REVIEW_CHANGED", "G4 审核材料缺少同版本的完整原稿、冻结定妆参考选择或研究档案");
       }
       verifyPrdPortraitSources(scope.authority.portraitSources);
       scope.g4Decision = "pending";
-      const verdict = scope.restoredPrd
-        ? scope.restoredPrd.confirm(content, result)
-        : requirementRecord(await Reflect.apply(confirmPrd, this, [content, value]), "G4 实际确认结果");
+      // Recovered drafts undergo the same native independent review as new
+      // drafts unless the server also supplied a verified G4 decision.
+      if (scope.restoredPrd) scope.validateAuthority?.();
+      const verdict = scope.restoredPrd?.confirm(content, result)
+        ?? requirementRecord(await Reflect.apply(confirmPrd, this, [content, value]), "G4 实际确认结果");
       check(scope); verifyOutput(scope, value, schema);
+      if (scope.restoredPrd) scope.validateAuthority?.();
       verifyPrdPortraitSources(scope.authority.portraitSources);
       if (requirementHash(result) !== before || verdict.prd !== value) prdFail("PRD_REVIEW_CHANGED", "G4 审核期间 PRD 实际内容发生变化");
       if (verdict.approved === true) {
@@ -1138,11 +1151,19 @@ export function installPrdAuthorityBridge(
         scope.reviewedProjectionHash = reviewProjectionHash(result);
         scope.reviewedResult = result;
         scope.reviewedContent = scope.restoredPrd?.content ?? content;
+        // confirm() has already matched the exact native markdown against
+        // the hash-pinned G4 document. Use that boundary, never a heading
+        // search: both the customer text and the annex can quote headings.
+        if (scope.restoredPrd?.content !== undefined) {
+          if (!scope.reviewedContent.startsWith(content)) prdFail("PRD_REVIEW_CHANGED", "恢复的 G4 审核原文与原生正文不一致");
+          scope.restoredReviewInput = { markdown: content, supplement: scope.reviewedContent.slice(content.length) || undefined };
+        }
         scope.reviewedVerdict = structuredClone(Object.fromEntries(Object.entries(verdict).filter(([key]) => key !== "prd")));
         if (scope.approvedTheme) {
           scope.reviewedTheme = structuredClone(requirementRecord(scope.approvedTheme(), "本次 G2 已审主题"));
           scope.reviewedThemeHash = requirementHash(scope.reviewedTheme);
         }
+        scope.restoredPrd?.accept(verdict);
         scope.g4Decision = "approved";
       } else scope.g4Decision = "rejected";
       return verdict;
@@ -1598,7 +1619,23 @@ export function installPrdProductionBridge(deps: ProductionDependencies): () => 
   const structuredAgent = deps.structuredAgent;
   // Only the pinned native single-shot entry owns this marker. Fill and
   // semantic refinement share the receiver but cannot inherit another slot.
-  const primaryFusion = new AsyncLocalStorage<{ scope: Scope; receiver: RequirementRecord; shotId: string; started: boolean }>();
+  const primaryFusion = new AsyncLocalStorage<{
+    scope: Scope; receiver: RequirementRecord; shotId: string; started: boolean; allowBlank: boolean;
+  }>();
+  // BaseAgent checks only the outer shots array. PromptFusion immediately
+  // falls back on an absent/empty entry, but can natively fill partial fields.
+  const fusionIssue = (value: unknown, shotId: string) => {
+    const shots = (value as RequirementRecord | null)?.shots;
+    if (!Array.isArray(shots) || shots.length !== 1 || shots[0]?.shotId !== shotId) return "FUSION_SHOT_MISMATCH";
+    const data = shots[0].fields;
+    if (!data || typeof data !== "object" || Array.isArray(data)
+      || !Object.entries(data).some(([key, field]) => authoredAliases.has(key) && (
+        typeof field === "string" ? field.trim().length > 0
+          : Array.isArray(field) ? field.some(item => typeof item === "string" && item.trim())
+          : key === "timeline" && field && typeof field === "object" && hasValue((field as RequirementRecord).beats)
+      ))) return "FUSION_FIELDS_EMPTY";
+    return undefined;
+  };
   const blankCorrectionUsed = new WeakSet<Scope>(); // one blank correction per approved run
   const sceneDesignPrototype = deps.sceneDesignPrototype;
   const sceneDesignValidator = sceneDesignPrototype && Object.getOwnPropertyDescriptor(sceneDesignPrototype, "_validateSchema");
@@ -1626,18 +1663,24 @@ export function installPrdProductionBridge(deps: ProductionDependencies): () => 
   if (structuredAgent || deps.fieldConsistencyPrototype) add(fusionPrototype, "_fuseSingleShot", original => function (shotValue, ...args) {
     const scope = productionScope(this, false);
     const run = () => Reflect.apply(original, this, [shotValue, ...args]);
-    if (!scope || scope.g4Decision !== "approved" || scope.authority.profile.speechPolicy !== "none"
-      || Object.getPrototypeOf(this) !== fusionPrototype) return run();
+    if (!scope || scope.g4Decision !== "approved") return run();
+    // Phase 3 creates one run-local view with Object.create(agent). Neither
+    // its receiver nor a spoken brief qualifies for the frozen blank retry.
+    const prototype = Object.getPrototypeOf(this);
+    if (prototype !== fusionPrototype && (!prototype || Object.getPrototypeOf(prototype) !== fusionPrototype)) return run();
     return guard(scope, () => {
       check(scope);
+      const shot = requirementRecord(shotValue, "原生融合镜头");
+      const shotId = shot.shotId;
+      if (typeof shotId !== "string" || !shotId.trim()) prdFail("PRD_SCENE_UNVERIFIED", "原生融合镜头缺少镜号");
+      const fuse = (allowBlank = false) => primaryFusion.run({ scope, receiver: this, shotId, started: false, allowBlank }, run);
+      if (prototype !== fusionPrototype || scope.authority.profile.speechPolicy !== "none") return fuse();
       const cuts = frozenCuts(scope);
-      if (!cuts) return run();
-      const shot = requirementRecord(shotValue, "冻结合同原生融合镜头");
-      const approved = scope.contract?.scenes.find(scene => scene.id === shot.shotId);
-      if (!approved || shot.duration !== cuts.secondsPerSegment || approved.duration !== shot.duration) return run();
-      const fuse = () => primaryFusion.run({ scope, receiver: this, shotId: approved.id, started: false }, run);
+      if (!cuts) return fuse();
+      const approved = scope.contract?.scenes.find(scene => scene.id === shotId);
+      if (!approved || shot.duration !== cuts.secondsPerSegment || approved.duration !== shot.duration) return fuse();
       const identity = rivalIdentity(scope, shot);
-      return identity ? rivalProduction.run({ scope, receiver: this, identity }, fuse) : fuse();
+      return identity ? rivalProduction.run({ scope, receiver: this, identity }, () => fuse(true)) : fuse(true);
     });
   });
   if (structuredAgent) add(structuredAgent.prototype, "_callLLM", original => async function (prompt, schema, fallback, optionsValue = {}) {
@@ -1668,7 +1711,13 @@ export function installPrdProductionBridge(deps: ProductionDependencies): () => 
       const fullPrompt = `${systemPrompt}\n\n${prompt}${sceneDesign ? "\n\n" + SCENE_DESIGN_JSON_PRESENTATION : ""}`;
       const fusion = primaryFusion.getStore();
       const primary = fusion?.scope === scope && fusion.receiver === this && !fusion.started ? fusion : undefined;
-      if (primary) primary.started = true;
+      if (primary) {
+        primary.started = true;
+        const targets = requirementRecord(schema, "原生单镜融合结构").shots;
+        if (options.critical !== true || !Array.isArray(targets) || targets.length !== 1 || targets[0]?.shotId !== primary.shotId) {
+          prdFail("PRD_PRODUCTION_MODEL_UNVERIFIED", "原生单镜融合请求未绑定本镜号");
+        }
+      }
       const now = Date.now();
       const configuredTimeout = Number(this.llmTimeout);
       const globalDeadline = typeof this._globalDeadline === "number" ? this._globalDeadline : now + configuredTimeout;
@@ -1713,7 +1762,7 @@ export function installPrdProductionBridge(deps: ProductionDependencies): () => 
       const valid = (value: unknown) => requirementRecord(Reflect.apply(validate, this, [value, schema]), "原生制作响应校验").valid === true;
       const first = await invoke(fullPrompt);
       const completed = nativeReasonCompleted(first);
-      const blank = (primary || sceneDesign) && options.critical === true && !first.success && !completed && nativeReasonBlankJson(first);
+      const blank = (primary?.allowBlank || sceneDesign) && options.critical === true && !first.success && !completed && nativeReasonBlankJson(first);
       const sceneBlank = blank ? sceneDesign : undefined;
       if (!completed && !blank) {
         prdFail("PRD_PRODUCTION_MODEL_UNVERIFIED", `${name} 未取得已完成且有计量的原生模型回复`);
@@ -1722,8 +1771,10 @@ export function installPrdProductionBridge(deps: ProductionDependencies): () => 
         const parsed = typeof answer.content === "string" ? parseStrictSceneJsonObject(answer.content) : undefined;
         return parsed !== undefined && requirementHash(parsed) === requirementHash(answer.data);
       };
-      if (first.success && valid(first.data)) {
+      const issue = primary && first.success ? fusionIssue(first.data, primary.shotId) : undefined;
+      if (first.success && valid(first.data) && !issue) {
         if (sceneDesign && !strictObject(first)) prdFail("PRD_PRODUCTION_MODEL_UNVERIFIED", "原生场景设计正文未通过严格 JSON 校验");
+        recordMarketingFusionCompletion(first);
         return { result: first.data, degraded: false, degradeReason: null, attempts: 1 };
       }
       const used = sceneBlank ? sceneDesignBlankCorrectionUsed : blankCorrectionUsed;
@@ -1731,10 +1782,16 @@ export function installPrdProductionBridge(deps: ProductionDependencies): () => 
         prdFail("PRD_PRODUCTION_MODEL_UNVERIFIED", `${name} 的原生制作响应未通过校验`);
       }
       if (blank) used.add(scope);
-      const correction = first.success ? "原回复缺失或不符合目标字段结构。" : "原回复不是合法 JSON。";
+      const correction = issue && primary
+        ? `只返回一个镜头，shots[0].shotId 必须逐字等于 ${JSON.stringify(primary.shotId)}。按原模板在 shots[0].fields 对象内填写本镜完整内容。`
+        : first.success ? "原回复缺失或不符合目标字段结构。" : "原回复不是合法 JSON。";
       const instruction = sceneBlank ? SCENE_DESIGN_BLANK_JSON_CORRECTION : blank ? FUSION_BLANK_JSON_CORRECTION
         : `## 完整结构修正\n${correction}重新按上文完整任务和同一目标结构生成一次完整 JSON。保留每个镜头、事实与约束；不要引用原错误内容，不要缩减任务或字段。`;
       const second = await invoke(`${fullPrompt}\n\n${instruction}`, blank ? first : undefined, sceneBlank ? sceneDeadline : deadline);
+      if (primary && nativeReasonCompleted(second) && second.success) {
+        const reason = fusionIssue(second.data, primary.shotId);
+        if (reason) prdFail("PRD_PRODUCTION_MODEL_UNVERIFIED", `${name} 单镜完整结构修正失败（${reason}）`);
+      }
       if (!nativeReasonCompleted(second) || !second.success || !valid(second.data)
         || (sceneDesign && !sceneBlank && !strictObject(second))
         || (blank && primary && (!nativeBlankJsonCorrected(first, second) || !exactFusionCorrection(second.data, schema, primary.shotId)))) {
@@ -1747,6 +1804,7 @@ export function installPrdProductionBridge(deps: ProductionDependencies): () => 
           prdFail("PRD_PRODUCTION_MODEL_UNVERIFIED", "场景设计的原生空 JSON 修正未通过本次镜头合同");
         }
       }
+      recordMarketingFusionCompletion(second);
       return { result: second.data, degraded: false, degradeReason: null, attempts: 2 };
     });
   });

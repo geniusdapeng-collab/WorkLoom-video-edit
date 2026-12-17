@@ -31,10 +31,21 @@ node --import tsx scripts/tools/codex-video-workflow.mjs --continue --service-po
 | `evidence=archive` | 已按当前服务工作目录、项目、工作区、运行、轮次及原件摘要读到前期记录。`passed` 列出已有通过记录，`gate` 和 `label` 标明停止步骤。核对 `outputSha256`，勿将旧退修意见用于新版本。 |
 | `cause=rejected` | 该步审核退修。查同一项目的审核意见和镜头卡，处理对应问题。 |
 | `cause=local-preparation` | 归档的 `insightInterruption` 显示本地准备中断，`dispatchOutcome=not-dispatched` 只适用于这一步。前序调用仍按原账本结算。 |
+| `cause=provider-refused` | 服务已核对提示词融合时的余额不足拒绝，并保留原请求费用上界。G1 至 G3 的通过记录仍有效。原 G4 缺少完整审核回执，下一步要把原稿交回 G4 独立重审。 |
+| `cause=fusion-invalid` | 该次续办的文字请求已结算，服务核对了本地拦截降级镜头的记录。保留 G1 至 G3，先独立重审 G4 原稿，再按本次输入核验可沿用的单镜草稿。 |
+| `cause=continuation` | 同一来源已登记续办。`sourceGate` 指向续办起点，最新进度见下表的 `checkpoint.continuation`。保留原工作单和防重记录。 |
 | `evidence=ledger-only` | CLI 没有共享私有目录，只能定位运行与轮次。设置与受信服务相同的 `WORKLOOM_EDIT_STUDIO_ROOT` 或使用已有的绝对路径 `HR_WORK_DIR`，重新查询。 |
 | `action=inspect` 或 `evidence=unverified` | 先查原回执、前期目录、用量和运行状态。未核实、冲突、结果不明或已受理但无新退修时均不要再次派发。 |
-| `action=reconcile` | 营销片已收到该来源的接续受理回执。先等执行者结束并查原单。仅在服务已有待补交结果时执行下方补交操作。 |
+| `action=reconcile` | 营销片已收到同一来源的接续受理回执。共享目录下还须读到匹配的结果。只有台账可读时，由服务查验结果。先等执行者结束，核对原单，再按下方说明补交。 |
 | `action=verify-on-service` | 可以请求服务复核。此处没有审核放行或新增预算。 |
+
+| `checkpoint.continuation.status` | 怎样处理 |
+|---|---|
+| `result-missing` | 已登记，尚未读到结果。查原服务任务及在途调用，等待原回执，不再派发。 |
+| `exception` | 已核对异常记录，缺少 `result.json`，当前无结果可补交。保留占用记录，核对异常前的调用、费用与在途状态。命令不会自动重启。 |
+| `result-present` | 已看到与本次登记相符的结果文件。只有服务核过独立登记的摘要、原审核链和原工作单后才可补交。结果也可能是失败。 |
+
+异常时若显示 `beforeGate=G6_PROMPT`、`nativeG4Observed`、`scriptObserved` 或 `visibleFusionShots`，说明本机能读到相应快照。镜头数只统计可见的融合草稿。判断哪些步骤已通过，仍查服务绑定的 `passed`。即便快照齐全，也不能据此申报 G4 或 G6 通过。原件损坏或归属不符时先按 `inspect` 排查。余额不足和融合降级的核账条件见[档案手册](PRODUCTION-ARCHIVE.md#营销片续办异常与核账)。草稿和退修稿的区别见[逐镜恢复说明](marketing-review-context.md#营销片逐镜草稿与退修稿)。
 
 **同轮接续**需要原工作单、当前工作区写权限和对应制作授权。只有最新前期为 `failed` 且原调用结果已核实，才按下方命令申请。客户端使用服务档案中的当前摘要，禁止手填摘要、轮次和镜号。服务持有项目租约并复核原输入、作用域、已审原件、审批、退修决定及可用断点。明确重开与同轮接续互斥，不能与后期或封面参数混用。
 
@@ -57,13 +68,14 @@ node --import tsx scripts/tools/codex-video-workflow.mjs --continue --reconcile-
 node --import tsx scripts/tools/codex-video-workflow.mjs --continue --restart-preproduction --receipt "$RECEIPT"
 ```
 
-两个操作都保留原始 `studio-start.json`。客户端在发请求前独占创建 `<原工作单路径>.preproduction-<轮次>.json`，先记结果未知，再写入应答摘要。同一工作单的同一轮次共用这条初始防重记录。收到与来源摘要一致的接续受理回执后，只有同轮新的退修摘要才能产生下一条 `.after-<上一来源摘要>.json` 记录。遇到重复、回退、记录缺失或无摘要的旧回执先对账。查询继续使用原工作单。不可删除标记、换工作单或重置预算来重试。G8、逐镜真实请求、原片签名、媒体生成授权和成片验收仍独立核验。前期受理时 `delivered=false`。
+接续和重开都保留原始 `studio-start.json`。客户端在发请求前独占创建 `<原工作单路径>.preproduction-<轮次>.json`，先记结果未知，再写入应答摘要。同一工作单的同一轮次共用这条初始防重记录。收到与来源摘要一致的接续受理回执后，只有同轮出现新的可接续失败输出摘要，才能产生下一条 `.after-<上一来源摘要>.json` 记录。遇到重复、回退、记录缺失或无摘要的旧回执先对账。查询继续使用原工作单。不可删除标记、换工作单或重置预算来重试。G8、逐镜真实请求、原片签名、媒体生成授权和成片验收仍独立核验。前期受理时 `delivered=false`。
 
 | 返回状态或错误码 | 处理 |
 |---|---|
 | `preproduction_resumed` | 原运行、原轮次已受理接续。查原工作单直至看到实际审核和归档结果。 |
 | `preproduction_restarted` | 保存返回的新 `runId`，用 `sourceRunId` 和 `sourceAttempt` 核对来源。等待新轮次出现在原项目档案。 |
 | `preproduction_not_started` | 查看 `kind`。执行者忙、审批待办、来源已变或没有可执行动作时，查原项目和审批，勿自动重试。 |
+| `PREPRODUCTION_RECONCILE_UNBOUND`、`PREPRODUCTION_RESULT_UNVERIFIED` | 前者缺少与当前来源绑定的营销续办受理记录，后者表示本机无法核实可补交的结果。保留原记录，查 `checkpoint`。勿将异常文件改名为结果文件。 |
 | `preproduction_dispatch_unknown`、`preproduction_dispatch_exists`、`receipt_persistence_failed` | 保留工作单及接续记录。核对服务台账、归档、审批和扣费。断线、拒绝、应答不匹配或本地落盘失败都不能授权再次请求。 |
 | `PREPRODUCTION_CHECKPOINT_UNSUPPORTED` | 服务未声明新版绑定能力或未启用延迟渲染。用原单查状态，核对服务版本和配置，勿直调旧版重开。 |
 | `PREPRODUCTION_CHECKPOINT_UNVERIFIED`、`PREPRODUCTION_FAILED_REQUIRED` | 核对连续轮次、运行编号、未决事项与前期状态。G2 失败见[真人创意说明](narrative-speech-policy.md#真人创意的输入与失败处理)。 |

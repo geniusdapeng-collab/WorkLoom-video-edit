@@ -376,6 +376,32 @@ function resumePosition(first, result, sourceOutputSha256) {
   return { slot: seen.has(sourceOutputSha256) ? null : file, canReconcile: Boolean(last && last === sourceOutputSha256) };
 }
 
+function canReconcile(diagnosis) {
+  // In service-only mode the producer is the sole reader of the result.
+  return diagnosis.evidence === "ledger-only" || diagnosis.continuation?.status === "result-present";
+}
+
+function checkpointReason(diagnosis) {
+  const pending = diagnosis.continuation;
+  if (pending?.status === "result-present") return ["发现同轮续办结果，须由服务核对独立登记的摘要和原审核链。"];
+  if (pending) {
+    const progress = pending.beforeGate === "G6_PROMPT"
+      ? ["同轮续办留下 G4 和剧本快照，未见 G6 逐镜审核结果。"
+        + "可见 " + pending.visibleFusionShots + " 份镜头融合快照，仅供排查，不计入审核通过数。"] : [];
+    return [...progress, pending.status === "exception"
+      ? "续办异常中断，缺少 result.json，当前没有可补交的结果。不会自动启动或重新派发任务。保留原回执和占用记录，由服务核对异常前的调用、费用和在途状态。"
+      : "续办已登记，尚未见 result.json。核对原服务任务及在途调用，保留原回执等待结果。"];
+  }
+  if (diagnosis.cause === "fusion-invalid") {
+    return ["已核对本次文字调用结算。单镜融合出现降级，原 G4 制作规格须重新独立审核，草稿不计入审核通过数。"];
+  }
+  if (diagnosis.cause === "provider-refused") {
+    return ["上游拒绝已核对，保留原请求费用上界。原 G4 制作规格须重新独立审核，禁止重发原请求。"];
+  }
+  return diagnosis.gate ? [diagnosis.label + "（" + diagnosis.gate + "）"
+    + (diagnosis.cause === "local-preparation" ? "本地准备中断，此步未派发。" : "退修。")] : [];
+}
+
 async function dispatchCheckpoint({ call, service, receipt, path, result, archive, reportedAttempt, restart, reconcile }) {
   const { projectId, requestSha256, runId, currentAttempt: attempt } = result;
   const completed = result.state === "preproduction_archived";
@@ -408,6 +434,7 @@ async function dispatchCheckpoint({ call, service, receipt, path, result, archiv
   const position = resumePosition(checkpointSidecar(path, attempt), result, sourceOutputSha256);
   if (reconcile) {
     check(marketing && position?.canReconcile, "PREPRODUCTION_RECONCILE_UNBOUND");
+    check(canReconcile(checkpointDiagnosis({ service, archive, result, acknowledged: true })), "PREPRODUCTION_RESULT_UNVERIFIED");
     const data = await call("video.studio.reconcilePrompts", input);
     check(data?.kind === "reconciled" && data.stage === "preproduction" && data.projectId === projectId
       && data.runId === runId && data.attempt === attempt && data.sourceOutputSha256 === sourceOutputSha256
@@ -503,15 +530,14 @@ async function status(args) {
       const bound = marketing || service.videoStudio.narrativeCheckpoint === 1;
       const source = bound ? checkpointSource(result, archive) : null;
       const position = resumePosition(first, result, source);
-      const diagnosis = checkpointDiagnosis({ service, archive, result });
+      const diagnosis = checkpointDiagnosis({ service, archive, result, acknowledged: position?.canReconcile });
       const ambiguous = !supported || !position || (bound && !source)
         || (reportedAttempt !== undefined && reportedAttempt !== result.currentAttempt)
         || archive.stages.some(row => row?.status === "running" || row?.errorClass === "RECEIPT_UNVERIFIED");
-      const action = ambiguous ? "inspect" : marketing && position.canReconcile ? "reconcile"
+      const action = ambiguous ? "inspect" : marketing && position.canReconcile && canReconcile(diagnosis) ? "reconcile"
         : !position.slot ? "inspect" : diagnosis.action;
       result.checkpoint = { ...diagnosis, action };
-      const reason = diagnosis.gate ? [diagnosis.label + "（" + diagnosis.gate + "）"
-        + (diagnosis.cause === "local-preparation" ? "本地准备中断，此步未派发。" : "退修。")] : [];
+      const reason = checkpointReason(diagnosis);
       result.next = action === "inspect" ? [...RECONCILE, ...reason]
         : action === "reconcile" ? [...RECONCILE, ...reason, RECONCILE_ONLY]
         : [ARCHIVE, ...reason, ...CHECKPOINT_NEXT.slice(0, 2)];

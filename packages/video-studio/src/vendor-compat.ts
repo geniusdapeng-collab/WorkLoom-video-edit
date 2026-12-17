@@ -18,6 +18,7 @@ import { existsSync, readFileSync, lstatSync, realpathSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { bindSingleShotFusion } from "./single-shot-fusion.js";
+import { bindMarketingFusionCheckpoint } from "./marketing-fusion-checkpoint.js";
 import { bindNoCastFusion, missingObjectBrightness, noCastFormatView, noCastNarrative, objectLightingIssues } from "./no-cast-projection.js";
 import { bindNarrativeFusionCamera, bindNarrativeVisualPrompt } from "./narrative-camera-plan.js";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -2682,6 +2683,7 @@ export function installVendorPhase3FusionBridge(options: { log?: (line: string) 
           ...(speech ? { speechDirectionHash: evidence.speechDirectionHash } : {}),
           ...(evidence.portraitFusion ? { portraitFusion: evidence.portraitFusion } : {}),
           ...(evidence.actorRefinement ? { noCastFusion: "v3" } : {}) });
+        bindMarketingFusionCheckpoint(scoped, blueprintHash, shots);
         const pfResult = await scoped.process(this.cloneShots(shots), blueprint, { checkpointManager: this.checkpointManager, blueprintHash });
         if (remaining() <= 0) throw new CinematicSkillError("PHASE3_BUDGET_EXHAUSTED", "融合返回时阶段预算已耗尽");
         const updated = pfResult.shots;

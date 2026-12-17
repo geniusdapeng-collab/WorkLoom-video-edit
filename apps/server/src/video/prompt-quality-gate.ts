@@ -935,7 +935,7 @@ function repairPrompt(
 }
 
 function semanticReviewRequest(context: SemanticReviewContext) {
-  const options: LLMReasonOptions = { scene: "preproduction", maxTokens: 2200, temperature: 0 };
+  const options: LLMReasonOptions = { scene: "preproduction", reviewScope: "g6-semantic", maxTokens: 2200, temperature: 0 };
   return [semanticPrompt(context.contract, context.shot, context.upstreamContext), semanticSchema(context.contract.shotId), options] as const;
 }
 

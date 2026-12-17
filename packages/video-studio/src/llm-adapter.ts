@@ -72,6 +72,8 @@ export interface LLMReasonOptions {
   signal?: AbortSignal;
   /** Optional registered scene. Vendor callers may leave this unset. */
   scene?: string;
+  /** Select the approved G4 context for independent shot review only. Not a wire option. */
+  reviewScope?: "g6-semantic";
 }
 
 export interface LLMReasonResult {
@@ -441,7 +443,7 @@ export class WorkloomLLMEngine {
   }
 
   private async callChat(prompt: string, opts: LLMReasonOptions): Promise<LLMReasonResult> {
-    const input = productionModelInput(prompt);
+    const input = productionModelInput(prompt, opts.reviewScope);
     try { return await this.requestChat(input.prompt, opts); }
     finally { input.verify(); }
   }
@@ -533,7 +535,7 @@ export class WorkloomLLMEngine {
     catch { return undefined; }
     // Recheck the same private G1/G2/G4 authority as a fresh call. A failed
     // authority check propagates through the original technical retry path.
-    const input = productionModelInput(structured);
+    const input = productionModelInput(structured, opts.reviewScope);
     try {
       const route = attestableRoute(this);
       if (!route) return undefined;

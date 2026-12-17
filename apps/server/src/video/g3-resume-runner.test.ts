@@ -8,7 +8,7 @@ import { sha256Json, type StageContext } from "@hyperreality/video-studio";
 import { approvedSourceFixture, fixtureHash as sha } from "./approved-source-plan.test-support.js";
 import { canonicalRenderJson } from "./gen/compiled-request.js";
 import type { ProjectLease } from "./archive-host.js";
-import { nativeArtifacts, prepareG3Resume, reconcileG3Result, type G3ResumeContext } from "./g3-resume-runner.js";
+import { nativeArtifacts, prepareG3Resume, recordMarketingProviderRefusal, recordMarketingFusionFailure, reconcileG3Result, type G3ResumeContext } from "./g3-resume-runner.js";
 
 const { acquire, append } = vi.hoisted(() => ({ acquire: vi.fn(), append: vi.fn() }));
 vi.mock("./archive-host.js", async original => ({
@@ -224,6 +224,112 @@ async function initialFailure(target: string, local = false) {
   await update();
   return { ...f, output, gates, update };
 }
+
+describe("interrupted production after a confirmed balance refusal", () => {
+  it.each(["record", "journal", "wrong code", "operator", "changed", "existing review", "missing script", "unverified"] as const)(
+    "retains only three gates, refusing any unbound successor (%s)", async mode => {
+      const f = await initialFailure("G4_PRD"), saved = await open();
+      const dir = saved.continuationDir;
+      const task = "fixture-campaign", hash = sha("refused");
+      const failurePath = join(root, "upstream"), journalPath = join(root, "budget");
+      await expect(saved.runner.run("preproduction", f.stageInput, async () => {
+        await recordInputs(dir, "G6_PROMPT", true);
+        await save(join(dir, "G4_PRD.md"), "original");
+        if (mode !== "missing script") await snapshot(dir, "script-1", { validation: { passed: true } });
+        await snapshot(dir, "blueprint-1", { scenes: ["scene"] });
+        throw new Error("PRD_PRODUCTION_MODEL_UNVERIFIED: PromptFusionAgent missing upstream receipt");
+      })).rejects.toThrow("PRD_PRODUCTION_MODEL_UNVERIFIED");
+      await saved.lease.release();
+      const claim = await readFile(join(dir, "claim.json"), "utf8");
+      const exception = await readFile(join(dir, "exception.json"), "utf8");
+      const at = Date.parse(JSON.parse(exception).failedAt);
+      const failure = JSON.stringify({ status: mode === "wrong code" ? 503 : 402, providerErrorCode: "insufficient_balance_error",
+        code: "BUDGET_UPSTREAM_HTTP_UNVERIFIED" });
+      const wireSha256 = sha("wire");
+      const prefix = [{ type: "header", task }, { type: "reserve", hash, at, wireSha256, claim: { kind: "llm", microCny: 500 } },
+        { type: "freeze", hash, at, reason: "BUDGET_TEXT_INSUFFICIENT_BALANCE" }].map(t => JSON.stringify(t) + "\n").join("");
+      const decision = { schema: "workloom.retain-deepseek-402/v1", task, operatorUid: process.getuid?.(), hash, at,
+        balanceCny: "12.00", journalSha256: sha(prefix), wireSha256, maxMicroCny: 500, failureSha256: sha(failure) };
+      await save(journalPath, prefix + JSON.stringify({ type: "retain-deepseek-402", ...decision }) + "\n");
+      await save(failurePath, failure);
+      const proof = { ...input, expectedStageRunId: saved.stageRunId, expectedOutputSha256: saved.failure.outputSha256,
+        task, journalPath, failurePath, decisionSha256: sha(JSON.stringify(decision)), claimSha256: sha(claim),
+        exceptionSha256: sha(exception), nativeSha256: sha256Json(await nativeArtifacts(dir)), reportSha256: sha("original"), commit: false };
+      if (mode === "operator") proof.operatorId = "user-B";
+      if (mode === "changed") await save(join(dir, "G4_PRD.md"), "tampered");
+      if (mode === "unverified") proof.decisionSha256 = sha("fake decision");
+      if (mode === "journal") await save(journalPath, "truncated");
+      if (mode === "existing review") await save(join(dir, "G6_PROMPT.md"), "a real request");
+      if (mode !== "record") {
+        await expect(recordMarketingProviderRefusal(scope, { ...proof, commit: true })).rejects.toThrow();
+        expect(append).not.toHaveBeenCalled();
+        return;
+      }
+      const preview = await recordMarketingProviderRefusal(scope, proof);
+      expect(preview.committed).toBe(false);
+      expect(append).not.toHaveBeenCalled();
+      const result = await recordMarketingProviderRefusal(scope, { ...proof, commit: true });
+      expect(result).toEqual({ ...preview, committed: true });
+      const recovered = await open();
+      expect(recovered.resumeGate).toBe("G4_PRD");
+      expect(recovered.passedGates.map(g => g.gate)).toEqual(gatesInOrder.slice(0, 3));
+      expect(recovered.previousOutput.insightInterruption).toMatchObject({ dispatchOutcome: "provider-refused", refusalSha256: hash });
+      await recovered.lease.release();
+      await expect(recordMarketingProviderRefusal(scope, { ...proof, commit: true })).rejects.toThrow();
+    });
+});
+
+describe("reconcile a local rejection of degraded fusion", () => {
+  it.each(["valid", "pending", "different request", "foreign", "snapshot", "started", "no explicit failure", "wrong shot",
+    "frozen", "repeated", "late", "log changed", "wrong stage", "accounting"] as const)("does not invent G4 or G6 (%s)", async mode => {
+    const f = await initialFailure("G4_PRD"), saved = await open(), dir = saved.continuationDir;
+    await expect(saved.runner.run("preproduction", f.stageInput, async () => {
+      await recordInputs(dir, "G6_PROMPT", true);
+      await save(join(dir, "G4_PRD.md"), "original");
+      await snapshot(dir, "script-1", { validation: { passed: true } });
+      await snapshot(dir, "blueprint-1", { scenes: ["scene"] });
+      throw new Error("PHASE3_FUSION_UNVERIFIED: Phase3 未通过，拒绝规则恢复/提示词重建后的出片");
+    })).rejects.toThrow("PHASE3_FUSION_UNVERIFIED");
+    await saved.lease.release();
+    const claim = await readFile(join(dir, "claim.json"), "utf8"), exception = await readFile(join(dir, "exception.json"), "utf8");
+    const ts = JSON.parse(exception).failedAt, at = Date.parse(ts), task = "synthetic", hash = sha("a");
+    const header = { type: "open", schema: "workloom.provider-budget-wal/v2", at: at - 3600000, task };
+    const reserve = { type: "reserve", hash, at, wireSha256: sha("wire"), claim: { microCny: 40, kind: "llm" } };
+    const settle = { type: "settle", hash: mode === "different request" ? sha("b") : hash,
+      at: at + Number(mode === "late"), usage: { kind: "llm", microCny: 20 } };
+    const ledger = [header, reserve, ...(mode === "pending" ? [] : [settle]), ...(mode === "repeated" ? [reserve, settle] : []),
+      ...(mode === "frozen" ? [{ type: "freeze", at }] : [])].map(item => JSON.stringify(item) + "\n").join("");
+    const journalPath = join(root, "budget"), logPath = join(f.store.root, "logs/preproduction.jsonl");
+    const msg = "[PROMPT-FUSION-FAIL] [Phase3-PromptFusion] PHASE3_FUSION_UNVERIFIED: 融合镜头合同无效：index=0 expected=a actual="
+      + (mode === "wrong shot" ? "b" : "a") + " prompt=present degraded=true explicitDegradation=true";
+    const log = JSON.stringify({ ts, stage: "preproduction", attempt: 11, msg: mode === "no explicit failure" ? "timeout" : msg }) + "\n";
+    await save(logPath, log);
+    await save(journalPath, ledger);
+    const proof = { ...input, expectedStageRunId: saved.stageRunId, expectedOutputSha256: saved.failure.outputSha256,
+      journalPath, task, journalSha256: sha(ledger), diagnosticSha256: sha(log), nativeSha256: sha256Json(await nativeArtifacts(dir)),
+      claimSha256: sha(claim), exceptionSha256: sha(exception), reportSha256: sha("original"), commit: false };
+    if (mode === "snapshot") proof.nativeSha256 = sha("other");
+    if (mode === "started") await save(join(dir, "G6_PROMPT.md"), "existing");
+    if (mode === "foreign") proof.task = "foreign";
+    if (mode === "wrong stage") proof.expectedStageRunId = "foreign";
+    if (mode === "log changed") proof.diagnosticSha256 = sha("different");
+    if (mode === "accounting") proof.journalSha256 = sha("different");
+    if (mode !== "valid") {
+      await expect(recordMarketingFusionFailure(scope, { ...proof, commit: true })).rejects.toThrow();
+      expect(append).not.toHaveBeenCalled();
+      return;
+    }
+    const preview = await recordMarketingFusionFailure(scope, proof);
+    expect(preview).toMatchObject({ committed: false, next: "G4_PRD", settlements: 1 });
+    expect(append).not.toHaveBeenCalled();
+    expect(await recordMarketingFusionFailure(scope, { ...proof, commit: true })).toEqual({ ...preview, committed: true });
+    const next = await open();
+    expect(next.resumeGate).toBe("G4_PRD");
+    expect(next.passedGates.map(g => g.gate)).toEqual(gatesInOrder.slice(0, 3));
+    await next.lease.release();
+    await expect(recordMarketingFusionFailure(scope, { ...proof, commit: true })).rejects.toThrow();
+  });
+});
 
 describe("marketing continuation without a previous continuation", () => {
   it.each(gatesInOrder.slice(1).flatMap(key => [false, true].map(local => ({ key, local }))))(

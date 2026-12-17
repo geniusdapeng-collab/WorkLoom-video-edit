@@ -371,7 +371,37 @@ async function verifyStep(output: Row, outputSha256: string, binding: Binding, e
   const resumeGate = nextGates[reviews.filter(g => g.approved === true).length - 1];
   check(resumeGate && (!portraits.length || resumeGate === "G6_PROMPT" || resumeGate === "G7_FINAL"), "BREAKPOINT");
   let decisionId: string;
-  if (output.insightInterruption !== undefined) {
+  if (errorClass === "PRODUCTION_FUSION_INVALID") {
+    const issue = row(output.insightInterruption), recovery = row(output.fusionRecovery);
+    check(prior?.resumeGate === "G4_PRD" && resumeGate === prior.resumeGate && equal(gates, retained)
+      && !portraits.length && last.approved === true && typeof output.failureMessage === "string" && output.failureMessage.trim()
+      && equal(issue, { gate: resumeGate, dispatchOutcome: "fusion-invalid",
+        reportSha256: digest(await read(join(dir, "G4_PRD.md"))), exceptionSha256: recovery.exceptionSha256 })
+      && hash(recovery.journalSha256) && hash(recovery.diagnosticSha256)
+      && Number.isSafeInteger(recovery.settlements) && Number(recovery.settlements) > 0
+      && recovery.claimSha256 === digest(await read(join(dir, "claim.json")))
+      && recovery.exceptionSha256 === digest(await read(join(dir, "exception.json")))
+      && !snapshots.some(s => /^(?:production|g6-)/u.test(basename(s.path)))
+      && ["prd", "G4", "script", "blueprint"].every(n => snapshots.some(s => basename(s.path) === n + "-1.json")), "FUSION");
+    for (const name of ["G6_PROMPT.md", "G7_FINAL.md", "prompt-quality", "render-eligibility.json"]) await absent(join(dir, name));
+    decisionId = "fusion-" + outputSha256;
+  } else if (errorClass === "PRODUCTION_PROVIDER_REFUSED") {
+    // A finance reconciliation is never an approval. The missing G4 worker
+    // receipt requires a new independent review of the exact native draft.
+    const issue = row(output.insightInterruption), recovery = row(output.providerRecovery);
+    check(prior?.resumeGate === "G4_PRD" && resumeGate === prior.resumeGate && equal(gates, retained)
+      && !portraits.length && last.approved === true && typeof output.failureMessage === "string" && output.failureMessage.trim()
+      && hash(issue.refusalSha256) && equal(issue, { gate: resumeGate, dispatchOutcome: "provider-refused",
+        reportSha256: digest(await read(join(dir, "G4_PRD.md"))), refusalSha256: recovery.requestHash })
+      && recovery.status === 402 && recovery.code === "insufficient_balance_error" && hash(recovery.journalSha256)
+      && recovery.claimSha256 === digest(await read(join(dir, "claim.json")))
+      && recovery.exceptionSha256 === digest(await read(join(dir, "exception.json")))
+      && recovery.taskHoldPreserved === true && hash(recovery.failureSha256)
+      && !snapshots.some(s => /^(?:production|g6-)/u.test(basename(s.path)))
+      && ["prd", "G4", "script", "blueprint"].every(n => snapshots.some(s => basename(s.path) === n + "-1.json")), "REFUSAL");
+    for (const name of ["G6_PROMPT.md", "G7_FINAL.md", "prompt-quality", "render-eligibility.json"]) await absent(join(dir, name));
+    decisionId = "refused-" + outputSha256;
+  } else if (output.insightInterruption !== undefined) {
     check(last.approved === true && errorClass === "LOCAL_PREPARATION_FAILED"
       && typeof output.failureMessage === "string" && output.failureMessage.trim()
       && equal(output.insightInterruption, { gate: resumeGate, dispatchOutcome: "not-dispatched" }), "INTERRUPTION");
@@ -547,7 +577,8 @@ async function finishResult(final: Recovery, bytes: Buffer, claim: Buffer, writt
     const { status, errorClass, errorMsg } = row(result.outcome);
     check(failed && status === "failed" && !written.size && typeof errorClass === "string" && errorClass
       && errorClass !== "RECEIPT_UNVERIFIED" && typeof errorMsg === "string" && errorMsg.trim()
-      && (!output.insightInterruption || errorClass === "LOCAL_PREPARATION_FAILED"), "OUTCOME");
+      && (!output.insightInterruption || errorClass === "LOCAL_PREPARATION_FAILED" || errorClass === "PRODUCTION_PROVIDER_REFUSED"
+        || errorClass === "PRODUCTION_FUSION_INVALID"), "OUTCOME");
     failure = { errorClass, errorMsg };
     if (reconciling) await publishVerified(join(dir, "failure.json"), bytes, true);
   } else {
@@ -562,6 +593,194 @@ async function finishResult(final: Recovery, bytes: Buffer, claim: Buffer, writt
     expectedOutputSha256: prior.output_sha256, output },
     { inputSha256: final.inputSha256, sourceDecisionId: final.failure.decisionId, failure });
   return { output, receipt };
+}
+
+/** Administrative reconciliation of a billed-work interruption. The caller
+ * runs in the original private host, never over a client RPC. An independent
+ * pin must match the task journal and its exact, retained balance refusal.
+ * This path writes a FAILED result only. It cannot grant G4, G6 or dispatch. */
+export async function recordMarketingProviderRefusal(scope: Scope, input: G3ResumeInput & {
+  expectedOutputSha256: string; expectedStageRunId: string;
+  task: string; journalPath: string; decisionSha256: string; failurePath: string;
+  claimSha256: string; exceptionSha256: string; nativeSha256: string; reportSha256: string;
+  commit: boolean;
+}) {
+  const { projectId, expectedAttempt: attempt, expectedRunId: runId, operatorId, expectedOutputSha256: source } = input;
+  check(archiveEnabled() && [scope.tenantId, scope.workspaceId, projectId, runId, operatorId, input.expectedStageRunId, input.task].every(component)
+    && operatorId !== "GUEST" && Number.isSafeInteger(attempt) && attempt > 0 && [source, input.decisionSha256, input.claimSha256,
+      input.exceptionSha256, input.nativeSha256, input.reportSha256].every(hash), "INPUT");
+  const lease = await acquireProjectLease(scope, projectId);
+  check(lease, "BUSY");
+  try {
+    const identity = { scope, projectId, runId, attempt, operatorId, lease };
+    const root = await realpath(archiveWorkDir());
+    const dir = join(root, "workspaces", scope.workspaceId, "gates", projectId, "attempt-" + attempt, "g3-continuation", source);
+    const claimBytes = await read(join(dir, "claim.json")), claim = parse(claimBytes);
+    const exception = await read(join(dir, "exception.json")), error = parse(exception);
+    const report = await read(join(dir, "G4_PRD.md"));
+    const journal = await read(input.journalPath, 32 * 1024 * 1024), failure = await read(input.failurePath, 4096);
+    const raw = new TextDecoder("utf8", { fatal: true }).decode(journal);
+    const lines = raw.split("\n");
+    check(lines.pop() === "" && lines.length > 3, "REFUSAL_JOURNAL");
+    const events = lines.map(line => parse(Buffer.from(line)));
+    const { type, ...decision } = events.at(-1)!;
+    const frozen = events.at(-2)!, reserve = events.at(-3)!, code = parse(failure);
+    check(type === "retain-deepseek-402" && decision.schema === "workloom.retain-deepseek-402/v1"
+      && decision.task === input.task && events[0]?.task === input.task && decision.operatorUid === process.getuid?.()
+      && digest(Buffer.from(JSON.stringify(decision))) === input.decisionSha256
+      && decision.journalSha256 === digest(Buffer.from(lines.slice(0,-1).join("\n") + "\n"))
+      && frozen.type === "freeze" && frozen.hash === decision.hash && frozen.reason === "BUDGET_TEXT_INSUFFICIENT_BALANCE"
+      && reserve.type === "reserve" && reserve.hash === decision.hash && hash(decision.hash)
+      && reserve.wireSha256 === decision.wireSha256 && hash(decision.wireSha256)
+      && row(reserve.claim).kind === "llm" && row(reserve.claim).microCny === decision.maxMicroCny
+      && Number.isSafeInteger(decision.maxMicroCny) && Number(decision.maxMicroCny) > 0
+      && code.status === 402 && code.providerErrorCode === "insufficient_balance_error" && code.code === "BUDGET_UPSTREAM_HTTP_UNVERIFIED"
+      && decision.failureSha256 === digest(failure) && Number(decision.balanceCny) > 0, "REFUSAL_JOURNAL");
+    const old = await readG3ContinuationCandidate(identity, true);
+    const saved = await recover(identity, claimBytes);
+    check(equal(saved.prior, old) && old.output_sha256 === source && old.id === input.expectedStageRunId
+      && saved.continuationDir === dir && saved.point.resumeGate === "G4_PRD"
+      && saved.point.passedGates.length === 3 && digest(claimBytes) === input.claimSha256
+      && digest(exception) === input.exceptionSha256 && digest(report) === input.reportSha256
+      && equal(claim.previousFailure, saved.failure) && claim.resumeGate === "G4_PRD" && claim.inputSha256 === saved.inputSha256
+      && claim.tenantId === scope.tenantId && claim.workspaceId === scope.workspaceId
+      && Object.entries({ stageId: "preproduction", stageRunId: old.id, projectId, operatorId, attempt, runId, continued: true })
+        .every(([key,value]) => claim[key] === value && error[key] === value)
+      && typeof error.message === "string" && error.message.startsWith("PRD_PRODUCTION_MODEL_UNVERIFIED: PromptFusionAgent ")
+      && equal(error.artifacts, {}) && Date.parse(String(claim.claimedAt)) <= Number(reserve.at)
+      && Number(reserve.at) <= Number(frozen.at) && Number(frozen.at) <= Date.parse(String(error.failedAt))
+      && Date.parse(String(error.failedAt)) - Number(frozen.at) < 120_000
+      && Date.parse(String(error.failedAt)) <= Number(decision.at), "REFUSAL_SCOPE");
+    for (const file of ["result.json", "failure.json", "G6_PROMPT.md", "G7_FINAL.md", "prompt-quality", "render-eligibility.json"]) {
+      await absent(join(dir, file));
+    }
+    const snapshots = await nativeArtifacts(dir);
+    check(sha256Json(snapshots) === input.nativeSha256, "REFUSAL_DRAFT");
+    const errorMsg = "文字服务在提示词融合阶段明确拒绝新请求。保留该笔费用上界，原 G4 只有草稿和本机记录，须用当前原件重新独立核验制作规格后再继续。";
+    const output = {
+      success: false, degraded: false, resumed: true, failureMessage: errorMsg,
+      productionEvidence: { ...row(saved.previousOutput.productionEvidence), gates: saved.point.passedGates },
+      insightContinuation: lineage(saved.binding, saved.point), insightArtifacts: snapshots,
+      insightInterruption: { gate: "G4_PRD", dispatchOutcome: "provider-refused",
+        reportSha256: input.reportSha256, refusalSha256: decision.hash },
+      providerRecovery: { status: 402, code: code.providerErrorCode, requestHash: decision.hash,
+        taskHoldPreserved: true, journalSha256: digest(journal), failureSha256: digest(failure),
+        claimSha256: digest(claimBytes), exceptionSha256: digest(exception) },
+    };
+    const outcome = { status: "failed", errorClass: "PRODUCTION_PROVIDER_REFUSED", errorMsg };
+    const bytes = json({ output, outcome, written: {} });
+    const next = await verifyStep(output, digest(json(output)), saved.binding, outcome.errorClass, saved.point);
+    check(next?.resumeGate === "G4_PRD" && equal(next.passedGates, saved.point.passedGates), "REFUSAL_SCOPE");
+    const result = { projectId, runId, attempt, sourceOutputSha256: source, next: next.resumeGate,
+      outputSha256: next.outputSha256, previousGates: next.passedGates.map(g => g.gate) };
+    if (input.commit === false) return { ...result, committed: false };
+    check(input.commit === true && (await read(input.journalPath, 32 * 1024 * 1024)).equals(journal)
+      && (await read(input.failurePath, 4096)).equals(failure), "REFUSAL_CHANGED");
+    await bindG3Result(identity, { stageRunId: old.id, sourceOutputSha256: source, inputSha256: saved.inputSha256,
+      claimSha256: digest(claimBytes), resultSha256: digest(bytes) }, "record");
+    await publish(join(dir, "result.json"), bytes);
+    await publish(join(dir, "failure.json"), bytes);
+    const { receipt } = await finishResult(saved, bytes, claimBytes, new Map(), false);
+    check(receipt.outputSha256 === next.outputSha256, "REFUSAL_CHANGED");
+    return { ...result, committed: true };
+  } finally { await lease.release(); }
+}
+
+/** Reconcile a stopped host with fully settled model calls and an explicit
+ * local rejection of a degraded card. This never infers a review from a draft.
+ * The private operator supplies independently checked byte digests. */
+export async function recordMarketingFusionFailure(scope: Scope, input: G3ResumeInput & {
+  expectedOutputSha256: string; expectedStageRunId: string;
+  task: string; journalPath: string; journalSha256: string; diagnosticSha256: string;
+  claimSha256: string; exceptionSha256: string; nativeSha256: string; reportSha256: string; commit: boolean;
+}) {
+  const { projectId, expectedRunId: runId, expectedAttempt: attempt, operatorId, expectedOutputSha256: source } = input;
+  check(archiveEnabled() && [scope.tenantId, scope.workspaceId, projectId, runId, operatorId, input.expectedStageRunId, input.task].every(component)
+    && operatorId !== "GUEST" && Number.isSafeInteger(attempt) && attempt > 0 && [source, input.journalSha256, input.diagnosticSha256,
+      input.claimSha256, input.exceptionSha256, input.nativeSha256, input.reportSha256].every(hash), "INPUT");
+  const lease = await acquireProjectLease(scope, projectId);
+  check(lease, "BUSY");
+  try {
+    const identity = { scope, projectId, runId, attempt, operatorId, lease };
+    const root = await realpath(archiveWorkDir());
+    const dir = join(root, "workspaces", scope.workspaceId, "gates", projectId, "attempt-" + attempt, "g3-continuation", source);
+    const claimBytes = await read(join(dir, "claim.json")), claim = parse(claimBytes);
+    const exception = await read(join(dir, "exception.json")), error = parse(exception);
+    const old = await readG3ContinuationCandidate(identity, true);
+    const saved = await recover(identity, claimBytes);
+    const start = Date.parse(String(claim.claimedAt)), end = Date.parse(String(error.failedAt));
+    check(equal(saved.prior, old) && old.output_sha256 === source && old.id === input.expectedStageRunId
+      && saved.continuationDir === dir && saved.point.resumeGate === "G4_PRD" && saved.point.passedGates.length === 3
+      && digest(claimBytes) === input.claimSha256 && digest(exception) === input.exceptionSha256
+      && digest(await read(join(dir, "G4_PRD.md"))) === input.reportSha256
+      && equal(claim.previousFailure, saved.failure) && claim.resumeGate === "G4_PRD" && claim.inputSha256 === saved.inputSha256
+      && claim.tenantId === scope.tenantId && claim.workspaceId === scope.workspaceId
+      && Object.entries({ stageId: "preproduction", stageRunId: old.id, projectId, operatorId, attempt, runId, continued: true })
+        .every(([key,value]) => claim[key] === value && error[key] === value)
+      && error.message === "PHASE3_FUSION_UNVERIFIED: Phase3 未通过，拒绝规则恢复/提示词重建后的出片"
+      && equal(error.artifacts, {}) && start <= end, "FUSION_SCOPE");
+    const diagnostic = join(saved.store.root, "logs", "preproduction.jsonl");
+    const journal = await read(input.journalPath, 32 * 1024 * 1024), log = await read(diagnostic, 32 * 1024 * 1024);
+    const records = (data: Buffer) => {
+      const lines = new TextDecoder("utf8", { fatal: true }).decode(data).split("\n");
+      check(lines.pop() === "", "FUSION_LINES");
+      return lines.map(line => parse(Buffer.from(line)));
+    };
+    const match = records(log).filter(e => e.stage === "preproduction" && e.attempt === attempt
+      && start <= Date.parse(String(e.ts)) && Date.parse(String(e.ts)) <= end && typeof e.msg === "string"
+      && /^\[PROMPT-FUSION-FAIL\] \[Phase3-PromptFusion\] PHASE3_FUSION_UNVERIFIED: 融合镜头合同无效：index=\d+ expected=([\w.:-]+) actual=\1 prompt=present degraded=true explicitDegradation=true$/u.test(e.msg));
+    const ledger = records(journal);
+    check(digest(journal) === input.journalSha256 && digest(log) === input.diagnosticSha256 && match.length === 1
+      && ledger[0]?.type === "open" && ledger[0].task === input.task && ledger[0].schema === "workloom.provider-budget-wal/v2", "FUSION_LEDGER");
+    const first = ledger.findIndex(e => Number(e.at) >= start);
+    check(first > 0 && ledger.slice(0, first).every(e => Number.isSafeInteger(e.at) && Number(e.at) < start), "FUSION_LEDGER");
+    const calls = ledger.slice(first);
+    const seen = new Set<string>();
+    let time = start;
+    for (let i = 0; i < calls.length; i += 2) {
+      const reserve = calls[i]!, settle = calls[i + 1];
+      check(reserve.type === "reserve" && hash(reserve.hash) && !seen.has(reserve.hash) && hash(reserve.wireSha256)
+        && row(reserve.claim).kind === "llm" && settle?.type === "settle" && settle.hash === reserve.hash
+        && row(settle.usage).kind === "llm" && Number.isSafeInteger(row(settle.usage).microCny)
+        && Number(row(settle.usage).microCny) >= 0 && Number(row(settle.usage).microCny) <= Number(row(reserve.claim).microCny)
+        && Number.isSafeInteger(reserve.at) && Number.isSafeInteger(settle.at)
+        && time <= Number(reserve.at) && Number(reserve.at) <= Number(settle.at) && Number(settle.at) <= end, "FUSION_UNSETTLED");
+      seen.add(reserve.hash);
+      time = Number(settle.at);
+    }
+    for (const name of ["result.json", "failure.json", "G6_PROMPT.md", "G7_FINAL.md", "prompt-quality", "render-eligibility.json"]) {
+      await absent(join(dir, name));
+    }
+    const snapshots = await nativeArtifacts(dir);
+    check(sha256Json(snapshots) === input.nativeSha256 && seen.size > 0, "FUSION_DRAFT");
+    const errorMsg = "本次文字调用已结算，单镜字段缺失导致本地融合校验拒绝降级稿。保留同轮剧本及可核验的单镜草稿，重新独立审核原 G4，缺失镜头必须按原分场生成完整结构。";
+    const output = {
+      success: false, degraded: false, resumed: true, failureMessage: errorMsg,
+      productionEvidence: { ...row(saved.previousOutput.productionEvidence), gates: saved.point.passedGates },
+      insightContinuation: lineage(saved.binding, saved.point), insightArtifacts: snapshots,
+      insightInterruption: { gate: "G4_PRD", dispatchOutcome: "fusion-invalid",
+        reportSha256: input.reportSha256, exceptionSha256: input.exceptionSha256 },
+      fusionRecovery: { settlements: seen.size, journalSha256: input.journalSha256, diagnosticSha256: input.diagnosticSha256,
+        claimSha256: input.claimSha256, exceptionSha256: input.exceptionSha256 },
+    };
+    const outcome = { status: "failed", errorClass: "PRODUCTION_FUSION_INVALID", errorMsg };
+    const bytes = json({ output, outcome, written: {} });
+    const next = await verifyStep(output, digest(json(output)), saved.binding, outcome.errorClass, saved.point);
+    check(next?.resumeGate === "G4_PRD" && equal(next.passedGates, saved.point.passedGates), "FUSION_SCOPE");
+    const result = { projectId, runId, attempt, sourceOutputSha256: source, next: next.resumeGate,
+      outputSha256: next.outputSha256, previousGates: next.passedGates.map(g => g.gate), settlements: seen.size };
+    if (input.commit === false) return { ...result, committed: false };
+    check(input.commit === true && (await read(input.journalPath, 32 * 1024 * 1024)).equals(journal)
+      && (await read(diagnostic, 32 * 1024 * 1024)).equals(log) && (await read(join(dir, "claim.json"))).equals(claimBytes)
+      && equal(snapshots, await nativeArtifacts(dir)), "FUSION_CHANGED");
+    await bindG3Result(identity, { stageRunId: old.id, sourceOutputSha256: source, inputSha256: saved.inputSha256,
+      claimSha256: digest(claimBytes), resultSha256: digest(bytes) }, "record");
+    await publish(join(dir, "result.json"), bytes);
+    await publish(join(dir, "failure.json"), bytes);
+    const { receipt } = await finishResult(saved, bytes, claimBytes, new Map(), false);
+    check(receipt.outputSha256 === next.outputSha256, "FUSION_CHANGED");
+    return { ...result, committed: true };
+  } finally { await lease.release(); }
 }
 
 /** Commit-only recovery. No stage callback, model, generation, retry or new attempt. */

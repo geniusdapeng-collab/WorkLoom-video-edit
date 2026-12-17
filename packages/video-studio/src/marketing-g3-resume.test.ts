@@ -2,6 +2,8 @@ import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createRequire } from "node:module";
 import { afterEach, describe, expect, it } from "vitest";
+import { OpenAiCompatibleProvider } from "@workloom/base/model-router";
+import { WorkloomLLMEngine } from "./llm-adapter.js";
 import { installPrdAuthorityBridge, productionModelInput, withPrdAuthorityScope } from "./prd-authority-bridge.js";
 import { installMarketingResumeArchive } from "./marketing-resume-archive.js";
 import { prepareMarketingG3Resume, type MarketingResume } from "./marketing-g3-resume.js";
@@ -140,8 +142,8 @@ function followup(f: ReturnType<typeof fixture>) {
   return { dir, review, insightContinuation };
 }
 
-function prdRecovery(interrupted: boolean, retained = false) {
-  const f = fixture("工作空间预约服务");
+function prdRecovery(interrupted: boolean, retained = false, cast = 1) {
+  const f = fixture("工作空间预约服务", cast);
   const { dir, review, insightContinuation } = followup(f);
   const native = join(dir, "native");
   mkdirSync(native);
@@ -176,9 +178,13 @@ function prdRecovery(interrupted: boolean, retained = false) {
 }
 
 async function runPrd(f: ReturnType<typeof prdRecovery>, input: MarketingResume = f.input, approve = false,
-  expectedDraft?: RequirementRecord[]) {
+  expectedDraft?: RequirementRecord[], review?: {
+    check?(): Promise<void>; initialG4?: boolean; concurrent?: boolean;
+    duringReview?(markdown: string, verdict: RequirementRecord): void;
+  }) {
   const resume = prepareMarketingG3Resume(input, f.authority);
-  f.authority.marketingReviewSupplement = resume.supplement;
+  f.authority.marketingReviewSupplement = review?.initialG4 ? undefined : resume.supplement;
+  const recheck = (input.previousOutput.insightInterruption as RequirementRecord | undefined)?.dispatchOutcome === "provider-refused";
   const calls: string[] = [];
   let report = "";
   class System {
@@ -200,10 +206,13 @@ async function runPrd(f: ReturnType<typeof prdRecovery>, input: MarketingResume 
       return { ...resume.restoreApproval!(markdown), requirementList: list };
     }
     _generateMinimalPRD() { throw new Error("Unexpected fallback"); }
-    async _confirmPRD(_markdown: string, prd: unknown) {
+    async _confirmPRD(markdown: string, prd: unknown) {
       calls.push("G4");
-      return { approved: approve, suggestions: approve ? [] : ["再次退修"], prd,
-        reason: approve ? "审核通过" : "场景制作规格不符合要求", reviewedAt: "2026-10-03T08:00:00Z", waitTimeMs: 2 };
+      const verdict = { approved: approve, suggestions: approve ? [] : ["再次退修"], prd,
+        reason: approve ? recheck ? "本轮独立重审通过" : "审核通过" : "场景制作规格不符合要求",
+        reviewedAt: recheck ? "2026-10-04T08:00:00Z" : "2026-10-03T08:00:00Z", waitTimeMs: 2 };
+      review?.duringReview?.(markdown, verdict);
+      return verdict;
     }
   }
   const dispose = installPrdAuthorityBridge(System.prototype as unknown as RequirementRecord, PRDGenerator.prototype, PRDSchema);
@@ -215,7 +224,8 @@ async function runPrd(f: ReturnType<typeof prdRecovery>, input: MarketingResume 
       agent._llmEngineLoaded = true;
       agent._llmEngine = { async reasonStructured(prompt: string) {
         calls.push(key);
-        expect(prompt).toContain(input.note);
+        if (review?.initialG4) expect(prompt).not.toContain(input.note);
+        else expect(prompt).toContain(input.note);
         return { success: true, data: structuredClone(payload) };
       } };
     }
@@ -236,13 +246,24 @@ async function runPrd(f: ReturnType<typeof prdRecovery>, input: MarketingResume 
       const generator = system.prdGenerator;
       const prd = await Reflect.apply(generator.generate as (value: unknown) => Promise<RequirementRecord>, generator, [discovery]);
       report = Reflect.apply(generator.generateMarkdown as (value: unknown) => string, generator, [prd]);
-      const verdict = await system._confirmPRD(report, prd);
-      if (input.resumeGate === "G6_PROMPT") {
+      const request = system._confirmPRD(report, prd);
+      if (review?.concurrent) await Promise.all([request, system._confirmPRD(report, prd)]);
+      const verdict = await request;
+      if (review?.check) {
+        expect(verdict.approved).toBe(true);
+        await review.check();
+      }
+      if (recheck && !verdict.approved) {
+        expect(productionModelInput("任务").prompt).toBe("任务");
+        await expect(system.scriptEngine.process("任务", { _prd: prd })).rejects.toThrow("MARKETING_G3_RESUME_INVALID");
+      }
+      if (input.resumeGate === "G6_PROMPT" || recheck && verdict.approved) {
         expect(verdict.approved).toBe(true);
         expect(productionModelInput("制作任务").prompt).toContain(input.note);
         expect(productionModelInput("制作任务").prompt).toContain(report);
         const script = await system.scriptEngine.process("任务", { _prd: prd });
-        expect(script.adapted.scenes[0]!.name).toBe(calls.includes("script") ? "new" : "original");
+        const scene = requirementRecord(script.adapted.scenes[0], "恢复首场");
+        expect(scene.name ?? scene.scene_name).toBe(calls.includes("script") ? "new" : "original");
         if (resume.restorePrompts) {
           const production = await system.productionEngine.produce(script.adapted);
           const rows = production.prompts as RequirementRecord[];
@@ -260,12 +281,79 @@ async function runPrd(f: ReturnType<typeof prdRecovery>, input: MarketingResume 
       }
       return verdict;
     }, resume.verify);
-    return { calls, result, report: report + resume.supplement };
+    return { calls, result, report: report + (f.authority.marketingReviewSupplement ?? "") };
   } finally { dispose(); }
 }
 
-async function promptRecovery(stage: "script" | "production" | "rejected") {
-  const f = prdRecovery(true);
+describe("marketing G6 semantic dispatch across continuations", () => {
+  it.each([true, false])("reconstructs the approved G4 wire without inheriting new repair notes (initial=%s)", async initialG4 => {
+    const f = prdRecovery(true);
+    if (!initialG4) f.input.note += "\n\n## 同轮营销修订附录（供独立核验）\n原始来源原文𠮷";
+    const bodies: string[] = [];
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      bodies.push(String(init?.body));
+      return Response.json({ id: "fixture-" + bodies.length, model: "deepseek-flash",
+        choices: [{ finish_reason: "stop", message: { content: '{"ok":true}' } }],
+        usage: { prompt_tokens: 300, completion_tokens: 100, total_tokens: 400 } });
+    };
+    const engine = () => {
+      const config = { baseUrl: "https://review.invalid/v1", apiKey: "test-only", fetchImpl };
+      const provider = new OpenAiCompatibleProvider("deepseek-flash", config);
+      return new WorkloomLLMEngine({ ...config, model: provider.modelId, router: {
+        forceModel: provider.modelId, providers: new Map([[provider.modelId, provider]]),
+        sink: { recordModelTrace: async () => undefined, recordCircuitBreak: async () => undefined,
+          recordDegradation: async () => undefined },
+      } });
+    };
+    const base = { scene: "preproduction", temperature: 0, maxTokens: 2200 };
+    const options = { ...base, reviewScope: "g6-semantic" as const };
+    const prompt = "核验已审镜头 S02", schema = { shotId: "S02", checks: [], commonSense: [] };
+    let digestBefore: string | undefined;
+    const saved = await runPrd(f, f.input, true, undefined, { initialG4, async check() {
+      const llm = engine();
+      const { proof } = await llm.reasonStructuredWithProof(prompt, schema, options);
+      digestBefore = proof?.inputSha256;
+      expect(digestBefore).toMatch(/^[0-9a-f]{64}$/u);
+      expect(llm.structuredReviewInputSha256(prompt, schema, base)).toBe(digestBefore);
+      expect(proof?.matchesCurrent(prompt, schema, options)).toBe(true);
+      expect(JSON.parse(bodies[0]!).messages.at(-1).content.includes(f.input.note)).toBe(!initialG4);
+    } });
+    const prior = f.input.previousOutput;
+    const gates = [...f.gates, f.review("G4_PRD", saved.report, true),
+      Object.assign(f.review("G6_PROMPT", "退修镜头 S01", false), { rerun: false, decisionId: "review-1",
+        promptQuality: { mode: "enforce", decisionId: "review-1" } })];
+    const generated = JSON.parse(readFileSync(join(f.input.directory, "native/prd-1.json"), "utf8"));
+    const insightArtifacts = [...prior.insightArtifacts, f.snapshot("prd", generated), f.snapshot("G4", saved.result),
+      f.snapshot("script", { adapted: { scenes: [{ name: "original" }] },
+        report: { scenes_count: 1 }, validation: { passed: true } })];
+    const previousOutput = { ...prior, productionEvidence: { ...prior.productionEvidence, gates },
+      vendorConfirmations: { ...prior.vendorConfirmations, prd: saved.result }, insightArtifacts, insightInterruption: undefined };
+    const directory = join(dirname(f.file), "g3-continuation", digest("resume semantic"));
+    mkdirSync(directory);
+    const input: MarketingResume = { directory, previousOutput, resumeGate: "G6_PROMPT", note: "仅修复 S01 的道具接触动作" };
+    addCompletedProduction(f, input);
+    if (initialG4) initialArtifacts(f, input);
+    await runPrd(f, input, false, undefined, { async check() {
+      const next = engine();
+      expect(next.structuredReviewInputSha256(prompt, schema, options)).toBe(digestBefore);
+      expect(next.structuredReviewInputSha256(prompt + "，背景已变更", schema, options)).not.toBe(digestBefore);
+      expect(next.structuredReviewInputSha256(prompt, schema, base)).not.toBe(digestBefore);
+      expect(next.stats.totalCalls).toBe(0);
+      expect(bodies).toHaveLength(1);
+      // Deliberately exercise a fresh dispatch against the in-memory transport
+      // to check both local proof reconstruction and the actual wire bytes.
+      const fresh = await next.reasonStructuredWithProof(prompt, schema, options);
+      expect(fresh.proof?.inputSha256).toBe(digestBefore);
+      expect(fresh.proof?.matchesCurrent(prompt, schema, options)).toBe(true);
+      expect(bodies[1]).toBe(bodies[0]);
+      await next.reasonStructured(prompt, schema, base);
+      expect(JSON.parse(bodies[2]!).messages.at(-1).content).toContain(input.note);
+    } });
+  });
+});
+
+async function promptRecovery(stage: "script" | "production" | "rejected", cast = 1) {
+  const f = prdRecovery(true, false, cast);
   const saved = await runPrd(f, f.input, true);
   expect(saved.calls).toEqual(["agent2", "agent3", "G4"]);
   const { previousOutput: prior } = f.input;
@@ -286,6 +374,200 @@ async function promptRecovery(stage: "script" | "production" | "rejected") {
   if (stage === "rejected") addCompletedProduction(f, input);
   return { f, input, saved };
 }
+
+async function nativeScriptRecovery(stage: "production" | "rejected", fault = "") {
+  const withActor = fault.startsWith("actor");
+  const { f, input, saved } = await promptRecovery(stage, fault === "cast" || withActor ? 1 : 0);
+  const load = createRequire(import.meta.url);
+  const { ScriptBlueprint } = load("../../../vendor/supermickey/hyperreality-system/engines/script-engine/core/script-blueprint.js");
+  const { ScriptValidator } = load("../../../vendor/supermickey/hyperreality-system/engines/script-engine/core/script-validator.js");
+  const { ScriptBlueprintAdapter } = load("../../../vendor/supermickey/hyperreality-system/engines/script-engine/core/adapter.js");
+  const prd = structuredClone(saved.result.prd);
+  const userIntent = { intent_id: "intent-1", metadata: { ...structuredClone(f.authority.metadata), _prd: structuredClone(prd) } };
+  const scenes = f.contract.scenes.map(({ id, duration }, index) => {
+    const start = f.contract.scenes.slice(0, index).reduce((sum, scene) => sum + scene.duration, 0);
+    return { scene_id: id, scene_name: "original", scene_type: ["opening", "conflict", "resolution"][index],
+      timing: { start, duration, end: start + duration }, characters: withActor ? ["builtin-person"] : [],
+      dialogue: { has_dialogue: true, lines: [{ speaker: "旁白", text: "Observe the light." }] } };
+  });
+  const blueprint = new ScriptBlueprint({ blueprint_id: "native-1", intent_ref: userIntent.intent_id,
+    meta: { title: "合成展品", target_duration: 30, scenes_count: scenes.length, _metadata: { voiceoverAllowed: true, _prd: prd } },
+    structure: { acts: [{ act_id: "A1" }], scenes }, character_system: { characters: withActor ? [{
+      character_id: "builtin-person", name: "合成人物", role: "protagonist", visual_anchor: { reference_images: ["front.png"] },
+    }] : [] } });
+  if (fault === "extra critical") blueprint.structure.scenes[0].setting = "金属光泽";
+  if (fault === "extra warning") blueprint.structure.scenes[0].dialogue.lines[0].text = "x".repeat(51);
+  const validator = new ScriptValidator(), adapter = new ScriptBlueprintAdapter();
+  const validation = validator.validate(blueprint), adapted = adapter.adapt(blueprint);
+  expect(validation.passed).toBe(withActor);
+  expect(validation.checks.filter((c: RequirementRecord) => !c.passed)).toHaveLength(withActor ? 0 : fault.startsWith("extra ") ? 2 : 1);
+  const report = adapter.generateReport(adapted), repairPlan = validation.passed ? null : validator.generateRepairPlan(validation);
+  if (fault === "actor validation") validation.overall_score--;
+  if (fault === "actor adapted") adapted.scenes[0].scene_name = "changed";
+  if (fault === "actor PRD") userIntent.metadata._prd = {};
+  if (fault === "native character") blueprint.character_system.characters.push({ character_id: "stray" });
+  if (fault === "scene character") blueprint.structure.scenes[1].characters.push("stray");
+  if (fault === "adapted character") adapted.characters.push({ character_id: "stray" });
+  if (fault === "intent cast") Object.assign(userIntent.metadata, { builtinCharacterSelection: { ...requirementRecord(
+    f.authority.metadata.builtinCharacterSelection, "选角"), reason: "来源变更" } });
+  if (fault === "intent PRD") userIntent.metadata._prd = {};
+  if (fault === "blueprint PRD") blueprint.meta._metadata._prd = {};
+  if (fault === "issue") validation.issues = [];
+  if (fault === "truncated") validation.checks.shift();
+  if (fault === "score") validation.overall_score = 50;
+  if (fault === "other check") validation.checks.find((c: RequirementRecord) => !c.passed).name = "has_dialogue";
+  if (fault === "repair") repairPlan.repairs[0].action = "rewrite_dialogue";
+  if (fault === "report") report.adaptation_status = "failed";
+  if (fault === "duration") report.total_duration++;
+  const script = { userIntent, blueprint, validation, adapted, report, repairPlan, degraded: fault === "degraded", degradeReason: "" };
+  const refs = input.previousOutput.insightArtifacts;
+  const snapshot = f.snapshot("script", script);
+  Object.assign(refs.find(ref => ref.path.endsWith("/script-1.json"))!, snapshot);
+  if (stage === "rejected") Object.assign(refs.find(ref => ref.path.endsWith("/blueprint-1.json"))!, f.snapshot("blueprint", adapted));
+  return { f, input, snapshot };
+}
+
+async function refusedBeforePrompts(scriptFault = "") {
+  const { f, input, snapshot } = await nativeScriptRecovery("production", scriptFault);
+  const { productionEvidence, insightArtifacts, vendorConfirmations, insightContinuation } = input.previousOutput;
+  const gate = productionEvidence.gates.pop()!;
+  insightArtifacts.push(f.snapshot("theme", vendorConfirmations.creativeTheme),
+    f.snapshot("blueprint", JSON.parse(readFileSync(snapshot.path, "utf8")).adapted));
+  const report = gate.evidence[0]!;
+  const insightInterruption = { gate: "G4_PRD", dispatchOutcome: "provider-refused",
+    reportSha256: report.sha256, refusalSha256: digest("reconciled refused request") };
+  const providerRecovery = { requestHash: insightInterruption.refusalSha256, status: 402,
+    code: "insufficient_balance_error", taskHoldPreserved: true };
+  const previousOutput = { success: false, degraded: false, productionEvidence, insightArtifacts, insightContinuation,
+    insightInterruption, providerRecovery };
+  return { f, snapshot, report, gate, input: { ...input, previousOutput, resumeGate: "G4_PRD" as const,
+    note: "上游拒绝已核对，按客户原要求重新独立审核。" } };
+}
+
+describe("same-attempt marketing G4 independent recheck after a reconciled refusal", () => {
+  it.each(["settled", "unsettled", "different exception", "no journal", "no log"])("verifies a settled fusion failure: %s", async mode => {
+    const { f, input } = await refusedBeforePrompts();
+    const { providerRecovery: _prior, insightInterruption: old, ...rest } = input.previousOutput;
+    const exceptionSha256 = digest("exception");
+    const previousOutput = { ...rest, insightInterruption: { gate: "G4_PRD", reportSha256: old.reportSha256,
+        dispatchOutcome: "fusion-invalid", exceptionSha256 },
+      fusionRecovery: { settlements: mode === "unsettled" ? 0 : 5, diagnosticSha256: mode === "no log" ? "" : digest("log"),
+        journalSha256: mode === "no journal" ? "" : digest("journal"),
+        exceptionSha256: mode === "different exception" ? digest("changed") : exceptionSha256 } };
+    const prepare = () => prepareMarketingG3Resume({ ...input, previousOutput }, f.authority);
+    if (mode !== "settled") expect(prepare).toThrow();
+    else expect(prepare().fusionSource?.priorFiles).toHaveLength(rest.insightArtifacts.length);
+  });
+
+  it.each([true, false])("submits only the unchanged PRD and respects the new decision (approved=%s)", async approve => {
+    const { f, input, report, snapshot } = await refusedBeforePrompts();
+    const old = readFileSync(report.path, "utf8");
+    const { calls, result, report: submitted } = await runPrd(f, input, approve, undefined, {
+      duringReview(markdown) {
+        expect(old).toBe(markdown + f.authority.marketingReviewSupplement!.replace(input.note, f.input.note));
+        expect(productionModelInput("任务").prompt).toBe("任务");
+      },
+      ...(approve ? { async check() {
+        for (const kind of [undefined, "g6-semantic"] as const) {
+          const prompt = productionModelInput("制作任务", kind).prompt;
+          expect(prompt).toContain(input.note);
+          expect(prompt).not.toContain(f.input.note);
+          expect(prompt).toContain("本轮独立重审通过");
+          expect(prompt).not.toContain("2026-10-03T08:00:00Z");
+        }
+      } } : {}),
+    });
+    expect(calls).toEqual(["G4"]);
+    expect(result).toMatchObject({ approved: approve, reviewedAt: "2026-10-04T08:00:00Z" });
+    expect(submitted).toBe(old.replace(f.input.note, input.note));
+    expect(readFileSync(report.path, "utf8")).toBe(old);
+    const dir = join(input.directory, "native");
+    expect(JSON.parse(readFileSync(join(dir, "G4-1.json"), "utf8"))).toEqual(result);
+    expect(readdirSync(dir).includes("script-1.json")).toBe(approve);
+    if (approve) expect(digest(readFileSync(join(dir, "script-1.json"), "utf8"))).toBe(snapshot.sha256);
+  });
+
+  it.each(["receipt", "digest", "other request", "hold", "changed file", "wrong gate", "extra field", "initial", "G4", "native confirmation",
+    "script", "production", "g6-source", "g6-reviewed", "unverified", "unknown"])("blocks %s before review", async fault => {
+    const { f, input, gate, report } = await refusedBeforePrompts();
+    const prior = input.previousOutput, interruption = prior.insightInterruption;
+    if (fault === "receipt") interruption.refusalSha256 = "";
+    if (fault === "other request") interruption.refusalSha256 = digest("unrelated request");
+    if (fault === "hold") prior.providerRecovery.taskHoldPreserved = false;
+    if (fault === "digest") interruption.reportSha256 = digest("another document");
+    if (fault === "changed file") writeFileSync(report.path, "changed");
+    if (fault === "wrong gate") interruption.gate = "G6_PROMPT";
+    if (fault === "extra field") Object.assign(interruption, { approved: true });
+    if (fault === "initial") Reflect.deleteProperty(prior, "insightContinuation");
+    if (fault === "G4") prior.productionEvidence.gates.push(gate);
+    if (fault === "native confirmation") Object.assign(prior, { vendorConfirmations: { prd: { approved: true } } });
+    if (fault === "script") prior.insightArtifacts = prior.insightArtifacts.filter(ref => !ref.path.endsWith("/script-1.json"));
+    if (["production", "g6-source", "g6-reviewed"].includes(fault)) prior.insightArtifacts.push(f.snapshot(fault, {}));
+    if (fault === "unverified") Object.assign(prior, { receiptUnverified: true });
+    if (fault === "unknown") Object.assign(prior, { modelCallOutcomes: [{ dispatchOutcome: "unknown" }] });
+    expect(() => prepareMarketingG3Resume(input, f.authority)).toThrow("MARKETING_G3_RESUME_INVALID");
+  });
+
+  it.each(["actor", "actor validation", "actor PRD", "actor adapted", "extra warning", "degraded"])(
+    "reuses only a fully verified native script after fresh approval (%s)", async fault => {
+      const { f, input, snapshot } = await refusedBeforePrompts(fault);
+      const { calls } = await runPrd(f, input, true);
+      const reused = fault === "actor";
+      expect(calls).toEqual(reused ? ["G4"] : ["G4", "script"]);
+      const raw = readFileSync(join(input.directory, "native", "script-1.json"), "utf8");
+      expect(digest(raw) === snapshot.sha256).toBe(reused);
+    });
+
+  it("compares the rendered body before dispatch even with a matching archive hash", async () => {
+    const { f, input, report } = await refusedBeforePrompts();
+    const changed = "different body\n" + readFileSync(report.path, "utf8");
+    writeFileSync(report.path, changed);
+    input.previousOutput.insightInterruption.reportSha256 = digest(changed);
+    let reviews = 0;
+    await expect(runPrd(f, input, true, undefined, { duringReview() { reviews++; } }))
+      .rejects.toThrow("MARKETING_G3_RESUME_INVALID");
+    expect(reviews).toBe(0);
+  });
+
+  it("never dispatches a second review of the same PRD concurrently", async () => {
+    const { f, input } = await refusedBeforePrompts();
+    let reviews = 0;
+    await expect(runPrd(f, input, true, undefined, { concurrent: true, duringReview() { reviews++; } }))
+      .rejects.toThrow("MARKETING_G3_RESUME_INVALID");
+    expect(reviews).toBe(1);
+    expect(readdirSync(join(input.directory, "native"))).not.toContain("script-1.json");
+  });
+
+  it.each(["source", "script", "verdict", "adjustments", "fatal", "identity"])("rejects %s drift during review", async fault => {
+    const { f, input, report, snapshot } = await refusedBeforePrompts();
+    await expect(runPrd(f, input, true, undefined, { duringReview(_markdown, verdict) {
+      if (fault === "source") writeFileSync(report.path, "changed");
+      if (fault === "script") writeFileSync(snapshot.path, "{}");
+      if (fault === "verdict") verdict.suggestions = ["修改后重审"];
+      if (fault === "adjustments") verdict.adjustments = {};
+      if (fault === "fatal") verdict.fatal = "blocked";
+      if (fault === "identity") verdict.prd = structuredClone(verdict.prd);
+    } })).rejects.toThrow(/MARKETING_G3_RESUME_INVALID|PRD_REVIEW_CHANGED/u);
+    expect(readdirSync(join(input.directory, "native"))).not.toContain("script-1.json");
+  });
+});
+
+describe("same-attempt marketing G6 without on-screen characters", () => {
+  it.each(["production", "rejected"] as const)("retains the exact native report and script after %s", async stage => {
+    const { f, input, snapshot } = await nativeScriptRecovery(stage);
+    const { calls } = await runPrd(f, input);
+    expect(calls).toEqual(stage === "rejected" ? ["review"] : []);
+    const raw = readFileSync(join(input.directory, "native", "script-1.json"), "utf8");
+    expect(digest(raw)).toEqual(snapshot.sha256);
+    expect(JSON.parse(raw).validation).toMatchObject({ passed: false, issues: [{ category: "character", severity: "critical" }] });
+  });
+  it.each(["cast", "extra critical", "extra warning", "native character", "scene character", "adapted character",
+    "intent cast", "intent PRD", "blueprint PRD", "issue", "truncated", "score", "other check", "repair", "report", "duration",
+    "degraded"])("does not reuse a failed script with %s", async fault => {
+    const { f, input } = await nativeScriptRecovery("rejected", fault);
+    expect(() => prepareMarketingG3Resume(input, f.authority)).toThrow("MARKETING_G3_RESUME_INVALID");
+  });
+});
 
 describe("same-attempt marketing repair boundaries", () => {
   it.each(["便携式录音机", "自行车维修服务"])("keeps independent context separate from G1 for %s", async subject => {

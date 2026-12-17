@@ -786,6 +786,44 @@ test("narrative G6 cannot claim a second source after a mismatched acceptance or
   }
 });
 
+test("a settled fusion failure requires renewed G4 review, never an automatic render", async t => {
+  const f = await boundFixture(t, "marketing");
+  for (const settlements of [0, 3]) {
+    const { archive } = f.point("G4_PRD", {
+      insightContinuation: { sourceOutputSha256: hash("source") },
+      insightInterruption: { gate: "G4_PRD", dispatchOutcome: "fusion-invalid",
+        reportSha256: hash("report"), exceptionSha256: hash("exception") },
+      fusionRecovery: { settlements, exceptionSha256: hash("exception"), journalSha256: hash("journal"), diagnosticSha256: hash("log") },
+    }, true);
+    archive.stages[0].errorClass = "PRODUCTION_FUSION_INVALID";
+    const status = await f.run(f.status);
+    assert.equal(status.checkpoint.action, settlements ? "verify-on-service" : "inspect");
+    if (settlements) assert.match(status.next.join(" "), /单镜融合出现降级.*独立审核/u);
+  }
+  assert.deepEqual(f.mutations(), []);
+});
+
+test("accounted 402 requires independent G4 review and never presents a creative rejection", async t => {
+  const f = await boundFixture(t, "marketing");
+  for (const hold of [true, false]) {
+    const { archive } = f.point("G4_PRD", {
+      insightContinuation: { sourceOutputSha256: hash("source") },
+      insightInterruption: { gate: "G4_PRD", dispatchOutcome: "provider-refused",
+        reportSha256: hash("report"), refusalSha256: hash("refusal") },
+      providerRecovery: { requestHash: hash("refusal"), status: 402, taskHoldPreserved: hold, journalSha256: hash("journal") },
+    }, true);
+    archive.stages[0].errorClass = "PRODUCTION_PROVIDER_REFUSED";
+    const status = await f.run(f.status);
+    assert.equal(status.checkpoint.action, hold ? "verify-on-service" : "inspect");
+    if (hold) {
+      assert.equal(status.checkpoint.cause, "provider-refused");
+      assert.match(status.next.join(" "), /上游拒绝.*原 G4 制作规格须重新独立审核/u);
+      assert.doesNotMatch(status.next.join(" "), /退修|--restart-preproduction/u);
+    } else assert.doesNotMatch(status.next.join(" "), /上游拒绝已核对|--resume-preproduction/u);
+  }
+  assert.deepEqual(f.mutations(), []);
+});
+
 test("read-only marketing status derives G2/G3/G4/G6/G7 and local interruptions from pinned bytes after restart", async t => {
   const f = await boundFixture(t, "marketing");
   f.statusValue(state("failed", { currentGate: null, resultSummary: { persisted: true, attempt: 1 } }));
@@ -859,4 +897,149 @@ test("HappyWan gives distinct read-only G8, poll, ingest and reconciliation inst
     if (["reserved", "reconciliation_required"].includes(status)) assert.doesNotMatch(result.next.join(" "), /--only|--resume-g8-from/u);
   }
   assert.deepEqual(f.requests.filter(r => r.method === "POST").map(r => r.path), ["/trpc/video.studio.start"]);
+});
+
+async function continuedMarketing(t) {
+  const f = await boundFixture(t, "marketing");
+  const { proof } = f.point("G4_PRD");
+  const decisionId = hash("private-review-never-echo");
+  proof.gates.at(-1).autoApproval = { evidenceDigest: decisionId };
+  const { source, archive } = f.point("G4_PRD", { productionEvidence: proof });
+  const { tenantId, workspaceId, projectId, runId, attempt } = proof;
+  const identity = { tenantId, workspaceId, projectId, runId };
+  const scope = { ...identity, attempt };
+  const input = JSON.stringify({ stageId: "preproduction", attempt, input: { pipelineKind: "marketing",
+    isMarketing: true, resumeSnapshot: { scope: identity } } });
+  const inputFile = join(archive.archiveRoot, "stages/preproduction/attempt-1.input.json");
+  writeFileSync(inputFile, input, { mode: 0o600 });
+  const directory = join(f.root, "workspaces", workspaceId, "gates", projectId, "attempt-1", "g3-continuation", source);
+  const native = join(directory, "native");
+  assert.equal((await f.run(f.resume)).state, "preproduction_resumed");
+  mkdirSync(native, { mode: 0o700, recursive: true });
+  const write = (name, data) => {
+    const path = join(directory, name), text = JSON.stringify(data);
+    writeFileSync(path, text, { mode: 0o600 });
+    if (name.startsWith("native/")) writeFileSync(path + ".sha256", hash(text) + "\n", { mode: 0o600 });
+    return path;
+  };
+  const execution = { stageId: "preproduction", projectId, attempt, runId, operatorId: "member", stageRunId: "SR-1", continued: true };
+  const claim = { ...scope, ...execution, resumeGate: "G4_PRD", inputSha256: hash(input), claimedAt: "2026-11-01T12:30:00Z",
+    previousFailure: { outputSha256: source, decisionId, errorClass: "GATE_REJECTED", errorMsg: token } };
+  const exception = { ...execution, failedAt: "2026-11-01T12:31:00Z", errorClass: "BUG", message: "private-review-never-echo " + token };
+  const prd = { _workloomPrdAuthority: { scope } };
+  const g4 = { approved: true, prd };
+  const script = { degraded: false, adapted: { scenes: [{ description: token }] }, userIntent: { metadata: { _prd: prd } },
+    report: { scenes_count: 1, adaptation_status: "success" } };
+  const result = { output: { success: false, productionEvidence: proof, insightContinuation: {
+    runId, attempt, stageRunId: execution.stageRunId, sourceOutputSha256: source, sourceDecisionId: decisionId } } };
+  const fusion = (position, shotId) => {
+    const result = { degraded: false, prompt: token, shotId };
+    return { key: { schemaVersion: "workloom.marketing-fusion/v1", position, shotId, blueprintHash: hash("blueprint"),
+      order: hash("order"), shotSha256: hash(shotId) }, result, receipts: [hash("receipt")], resultSha256: hash(JSON.stringify(result)) };
+  };
+  write("claim.json", claim);
+  write("exception.json", exception);
+  write("native/G4-1.json", g4);
+  write("native/script-1.json", script);
+  const inspectOnly = async (args = f.status) => {
+    const status = await f.run(args);
+    assert.equal(status.checkpoint.action, "inspect");
+    assert.doesNotMatch(status.next.join(" "), /--(?:restart|resume|reconcile)-preproduction|退修/u);
+    assert.equal(status.delivered, false);
+    return status;
+  };
+  return { ...f, write, claim, exception, g4, script, result, fusion, directory, native, inspectOnly, source, inputFile,
+    reconcile: [...f.continueArgs, "--reconcile-preproduction"] };
+}
+
+test("a later native interruption supersedes G4 rejection in status without inventing an approval or a new dispatch", async t => {
+  const f = await continuedMarketing(t);
+  const receipt = readFileSync(f.sidecar);
+  for (const args of [f.status, f.continueArgs]) {
+    const status = await f.inspectOnly(args);
+    assert.equal(status.checkpoint.sourceGate, "G4_PRD");
+    assert.equal(status.checkpoint.gate, undefined);
+    assert.deepEqual(status.checkpoint.passed, ["G1_DOSSIER", "G2_THEME", "G3_INSIGHT"]);
+    assert.deepEqual(status.checkpoint.continuation, { status: "exception", resultMissing: true, beforeGate: "G6_PROMPT",
+      nativeG4Observed: true, scriptObserved: true, visibleFusionShots: 0 });
+    assert.match(status.next.join(" "), /G4.*剧本.*G6.*缺少 result\.json.*不会自动启动/u);
+  }
+  f.write("native/fusion-1.json", f.fusion(1, "S01"));
+  f.write("native/fusion-3.json", f.fusion(3, "S03"));
+  const visible = await f.inspectOnly();
+  assert.equal(visible.checkpoint.continuation.visibleFusionShots, 2);
+  assert.match(visible.next.join(" "), /2 份镜头融合快照/u);
+  assert.deepEqual(visible.checkpoint.passed, ["G1_DOSSIER", "G2_THEME", "G3_INSIGHT"]);
+  assert.equal((await f.run(f.reconcile)).code, "PREPRODUCTION_RESULT_UNVERIFIED");
+  for (const args of [f.resume, f.restart]) assert.equal((await f.run(args)).code, "PREPRODUCTION_CHECKPOINT_UNVERIFIED");
+  assert.deepEqual(receipt, readFileSync(f.sidecar));
+  assert.deepEqual(f.original, readFileSync(f.receipt));
+  rmSync(f.sidecar);
+  await f.inspectOnly();
+  assert.equal((await f.run(f.resume)).code, "PREPRODUCTION_CHECKPOINT_UNVERIFIED");
+  assert.equal((await f.run(f.reconcile)).code, "PREPRODUCTION_RECONCILE_UNBOUND");
+  assert.equal(existsSync(f.sidecar), false);
+  assert.equal(f.mutations().length, 1);
+});
+
+test("a result must be present and tied to the same claim before proposing service-only reconciliation", async t => {
+  const f = await continuedMarketing(t);
+  rmSync(join(f.directory, "exception.json"));
+  assert.equal((await f.inspectOnly()).checkpoint.continuation.status, "result-missing");
+  f.write("result.json", { output: { ...f.result.output, insightContinuation: { ...f.result.output.insightContinuation, attempt: 2 } } });
+  await f.inspectOnly();
+  assert.equal((await f.run(f.reconcile)).code, "PREPRODUCTION_RESULT_UNVERIFIED");
+  f.write("result.json", f.result);
+  const status = await f.run(f.status);
+  assert.equal(status.checkpoint.action, "reconcile");
+  assert.equal(status.checkpoint.continuation.status, "result-present");
+  assert.match(status.next.join(" "), /--reconcile-preproduction/u);
+  assert.doesNotMatch(status.next.join(" "), /--(?:resume|restart)-preproduction/u);
+  assert.equal(f.mutations().length, 1);
+});
+
+test("foreign, incomplete or unsafe local evidence never suggests reconciliation or advances an approval", async t => {
+  const f = await continuedMarketing(t);
+  const blocked = async () => {
+    const { checkpoint } = await f.inspectOnly();
+    assert.equal(checkpoint.evidence, "unverified");
+    assert.equal(checkpoint.continuation, undefined);
+  };
+  for (const patch of [{ attempt: 2 }, { runId: "foreign" }, { workspaceId: "other" }, { tenantId: "another" },
+    { previousFailure: { ...f.claim.previousFailure, outputSha256: hash("other") } }, { inputSha256: hash("stale") }]) {
+    f.write("claim.json", { ...f.claim, ...patch });
+    await blocked();
+  }
+  f.write("claim.json", f.claim);
+  f.write("exception.json", { ...f.exception, stageRunId: "another" });
+  await blocked();
+  f.write("exception.json", f.exception);
+  f.write("native/G4-1.json", { ...f.g4, approved: false });
+  await blocked();
+  f.write("native/G4-1.json", f.g4);
+  const shot = f.write("native/fusion-2.json", f.fusion(3, "S02"));
+  await blocked();
+  f.write("native/fusion-2.json", f.fusion(2, "S02"));
+  writeFileSync(shot + ".sha256", hash("bad") + "\n");
+  await blocked();
+  rmSync(shot + ".sha256");
+  await blocked();
+  rmSync(shot);
+  const script = join(f.native, "script-1.json");
+  chmodSync(script, 0o644);
+  await blocked();
+  rmSync(script);
+  symlinkSync(f.inputFile, script);
+  await blocked();
+  rmSync(script);
+  f.write("native/script-1.json", f.script);
+  symlinkSync(join(f.directory, "missing"), join(f.directory, "result.json"));
+  await blocked();
+  assert.equal((await f.run(f.reconcile)).code, "PREPRODUCTION_RESULT_UNVERIFIED");
+  rmSync(f.directory, { recursive: true });
+  await blocked();
+  symlinkSync(f.root, f.directory);
+  await blocked();
+  assert.equal((await f.run(f.reconcile)).code, "PREPRODUCTION_RESULT_UNVERIFIED");
+  assert.equal(f.mutations().length, 1);
 });
