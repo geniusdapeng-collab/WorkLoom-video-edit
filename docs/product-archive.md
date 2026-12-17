@@ -2,7 +2,7 @@
 
 > 任务卡：`T-2026-0929-0004`（档案机制）/ `T-2026-0929-0005`（多商品方案 PPT 导入）｜ 建立日期：2026-09-29 ｜ 适用包：`bundles/ai-video`
 > 事实源：`packages/video-studio/src/product-archive.ts`（档案格式/优先级/校验/提示词口径）
-> 执行器：`scripts/tools/product-archive.mts`（search / from-research / build / import-pptx / import-pdf / verify / list）
+> 执行器：`scripts/tools/product-archive.mts`（search / finalize / from-research / build / import-pptx / import-pdf / verify / list）
 > 消费方：`scripts/tools/full-chain-film.mts`（镜头 `product` 绑定 + `g-product-ref` 门）
 
 ## 1. 需求（产品所有者原话 → 设计目标）
@@ -11,7 +11,7 @@
 |---|---|
 | "这是一个销售产品视频，里面的产品一定是要真实的产品" | 涉及具体公司/品牌的片子，产品镜**必须**绑定真实产品图；没有档案就**先检索建档**，不允许 AI 编产品 |
 | "如果系统中有具体的商品档案就用商品档案里面的，或用户上传的商品图" | 档案库 `bundles/ai-video/library/products/`；客户上传档案 `priority=10` |
-| "没有就自己加一道流程，通过搜索获得真实的商品图和商品档案信息…打上一个标记…优先级低于用户上传的" | `product-archive.mts search` 自动检索 + 抓图 + 建档，标记 `source.kind=system-generated`、`priority=1`、`reviewStatus=pending-owner-review` |
+| "没有就自己加一道流程，通过搜索获得真实的商品图和商品档案信息…打上一个标记…优先级低于用户上传的" | `product-archive.mts search` 自动检索并抓取候选图，逐图核验后入档，标记 `source.kind=system-generated`、`priority=1`、`reviewStatus=pending-owner-review` |
 | "附件 PPT 是这家公司对外官方合作方案…是一个完整的多商品的系统性方案" | 档案子系统升级为**三层**：`company`（公司与品牌）/ `solution`（方案与套装）/ `product`（单个商品，可按型号点单）；官方 PPT 用 `import-pptx` 一次性拆成三层档案，并把每张图、每条参数的**幻灯片来源**登记进证据 |
 
 ## 2. 档案格式（`workloom.product-archive/v1`）
@@ -21,7 +21,7 @@
   "schemaVersion": "workloom.product-archive/v1",
   "id": "archive-id（=目录名，稳定身份）",
   "displayName": "商品名",
-  "type": "product | solution | company",   // 三层档案；缺省 product
+  "type": "product | service | solution | company",   // 三层档案；缺省 product
   "model": "DEMO-02",                       // 商品档案：型号，可用型号点单
   "variants": [{ "name": "立式机", "model": "DEMO-02" }],
   "relations": {
@@ -48,7 +48,7 @@
     "disclaimer": "系统档案必填：来自公开网页、授权与参数未核实"
   },
   "photos": [
-    { "id": "hero", "file": "photos/01-front.jpg", "role": "hero", "sha256": "…", "bytes": 812345, "width": 1600, "height": 2400 }
+    { "id": "hero", "file": "photos/01-front.jpg", "role": "hero", "angle": "front", "scene": "酒店大堂办理入住", "localSource": "原件目录/正面.jpg", "subjectEvidence": "正面铭牌与客户提供的 DEMO-02 一致", "visualHash": "…", "sha256": "…", "bytes": 812345, "width": 1600, "height": 2400 }
   ],
   "specs": {
     "appearance": "只写能核实的可见外观",
@@ -65,6 +65,7 @@
 |---|---|---|---|
 | 公司/品牌 | `company` | 品牌与别名、成员商品/方案索引、官方原件摘要（文件名 + sha256，原件不入仓） | 不强制图片 |
 | 方案/套装 | `solution` | 方案定位、`relations.includes`（成员商品 + 角色）、整方案逐页证据 | 多商品页的素材（不硬塞给单个商品） |
+| 服务 | `service` | 门店、服务操作、交付现场及可核查的服务主体 | 每项服务独立核验，禁止混用合作方和其他门店的案例 |
 | 商品 | `product` | 型号、参数（带 slide 来源）、可见外观、真实产品图 | **必须有图**（hero 主图必需），否则该商品档案不可用于出片 |
 
 出片时镜头可以按 **id / 商品名 / 别名 / 公司 / 品牌 / 型号** 任一方式点单：
@@ -85,6 +86,37 @@
 - `id`：稳定档案目录名（小写字母/数字/连字符）；`name`：商品名；
 - `keywords`：正则源码（字符串）或字符串数组（任一命中即归属）；`model` / `role` 可选；
 - 归属仍由机器按文案判定并标记 `extraction.verified=false`，投放前必须由客户抽查。
+
+## 2.3 每个商品和每项服务的实拍要求
+
+上面的 JSON 仅展示单条记录。正式新建与显式验档执行以下条件。
+
+1. 对同一商品、型号或独立服务，至少 **10 张真实且不同的图片**，其中恰好一张主图。至少覆盖 3 类视角和 3 个不同实际场景，每张的视角与场景组合都要不同。角度使用 `front/three-quarter/side/rear/detail/action/top`。在场景中具体描述地点或流程，例如围墙边采食、林坡放牧、羔羊照护。换编号、裁剪同一画面或改变色调不能产生新场景。
+2. 按主体全名、品牌和型号定位，优先官网、原种场或门店、主管部门、现场采访、实地体验。点击原页查看紧邻图注、段落、标牌或型号，再逐张辨认实物。排除页面推荐图、拼贴广告、示意渲染、拍摄对象不明或同名异物。不同品种、不同型号、原料与菜品、服务商和第三方门店不能互相补足数量。缺乏主体依据的照片只留在候选区。
+3. 从真正的文件字节核对 SHA-256、重复原图链接，并对首帧解码为 9×8 灰度图计算 64 位 dHash。相差不超过 5 位视作近重复。视觉指纹无法识别所有裁切或判真，复核者仍要检查画面和上下文。无论来源是否有明确授权，检索先按主体吻合程度和画面质量选择，正式投放权限单独记录。
+4. 确实不够时，`photoSearch` 必须列出 `queries`（至少 3 条独立的真实检索）、`sources`（至少 3 个不同站点的网址）、`rejected`（未采用候选的 `url` 和 `reason`）与 `shortfallReason`（具体缺项）。逐项绑定实际检索结果，缺口单列为 `documented-shortfall`，不能报为 `sufficient`。没有主图、零照片、混入无效证据或重复照片均不能通过。上传者不能自行填一份检索说明代替实际查询。旧商品档通过库读取接口可以带缺口提醒打开，重建或命令行验档执行新规则。
+5. A1 在原有查询上限内优先进行三类实拍检索，按畜禽、农作物、餐饮、软件、服务与一般商品调整关键词。未核实任何候选时，事实包保留空数组。A1 的来源文本审核不构成图片主体审核。仅 v5 提取记录可用 `resultSourceIds` 举证检索缺口。导入时核对原始响应、实际命中的来源、引句、原图地址及解码指纹。旧提取合同可以回读。
+
+### 候选区和逐图核查表
+
+`search` 的默认候选上限为 36，`--max-images` 和演示稿 `--max-photos-per-product` 可设为 10 至 200 的整数。未提交核查表时，`search`、`build` 和两类文档导入将候选留在 `.candidates` 并返回非零状态。核验过程可由建档代理完成，不要求客户逐张点选。每项商品在核查表中由唯一 id 绑定，逐图按原始 SHA-256 匹配。下方展示一条记录的结构。
+
+```json
+[{
+  "id": "demo-kiosk",
+  "photos": [{
+    "sha256": "替换为本次候选图片摘要",
+    "angle": "side",
+    "scene": "大堂办理入住",
+    "subjectEvidence": "柜台铭牌显示 DEMO-02，取卡口在右侧，图注与该型号一致",
+    "role": "hero",
+    "realPhoto": true,
+    "subjectMatches": true
+  }]
+}]
+```
+
+使用 `finalize --candidate <candidate.json> --review <review.json> --root <档案库>` 完成单档。也可直接向建档入口提供 `--review`。服务使用 `--type service`，文档导入规则可逐项给出 `type`。批量导入先生成各成员候选，核对后向原导入命令提供覆盖每个成员的核查表。多主体页图片不归入单品。核验通过后只复制入选原图，已有同名商品或服务目录拒绝覆盖。单品分别写入，批量操作不保证跨成员事务。核查表与本机回执可防错，不能防御拥有本机写权限的人同时篡改全部证据。
 
 ## 3. 硬纪律（与产品不变量的关系）
 
@@ -119,7 +151,7 @@ shotlist.json ──(company/brand/products/shot.product)──▶ 档案解析�
 // ↑ 自带素材时不覆盖（bound=false），但仍受 g-product-ref 记账与 G-MAT1 判据约束
 ```
 
-## 5. 真机证据（2026-09-29）
+## 5. 历史真机证据（2026-09-29，早于十图和多场景规则）
 
 | 场景 | 命令 | 结果 |
 |---|---|---|
@@ -151,12 +183,12 @@ tsx scripts/tools/product-archive.mts from-research \
 | 输入 | 必需内容与边界 |
 |---|---|
 | `prepared-research.json` | `prepareMarketingFacts` 返回的完整 `PreparedMarketingFacts`；放在其 `root` 根目录，保留当前 attempt 的 raw/text/review 文件及 Jenny dossier。来源事实不得由手写摘要或搜索摘要替代；研究有效期为 24 小时。 |
-| `archive-identity.json` | 稳定 `id`、`displayName`、`type`（product/company/solution）；可选 `category/model/brand/company/aliases/relations`。名称可以采用用户指定的规范名，型号必须匹配已审核型号；不接受手写 specs/dimensions。 |
-| `image-selection.json` | `schemaVersion=workloom.product-research-image-selection/v1`、显式绝对目录 `allowedImageRoots`、`images` 数组。逐图字段为 `id/file/pageUrl/imageUrl/sha256/bytes/angle`，可选 `role`。file 是这些目录内的真实原图，禁止 symlink 和目录逃逸；不能把任意本地文件冒充抓取图。 |
+| `archive-identity.json` | 稳定 `id`、`displayName`、`type`（product/service/company/solution）；可选 `category/model/brand/company/aliases/relations`。名称可以采用用户指定的规范名，型号必须匹配已审核型号；不接受手写 specs/dimensions。 |
+| `image-selection.json` | `schemaVersion=workloom.product-research-image-selection/v1`、显式绝对目录 `allowedImageRoots`、`images` 数组。逐图字段为 `id/file/pageUrl/imageUrl/sha256/bytes/angle/scene/subjectEvidence`，可选 `role`。subjectEvidence 取自该图片对应的已审核正文，逐字包含实际型号，未登记型号时包含完整名称。申报检索缺口时在 images 同层提交 photoSearch。file 是这些目录内的真实原图，禁止 symlink 和目录逃逸；不能把任意本地文件冒充抓取图。 |
 
-图片必须满足真实当前字节 SHA256、50KB–8MB、可探测且可完整解码的 PNG/JPEG/WebP/GIF、最长边至少 600px。`pageUrl/imageUrl` 必须精确命中本商品已独立审核的 A1.images；同一来源页中的邻近车型、推荐位或未审核图片不能仅靠网址存在入库。两项还必须在当前保存原文的真实图片属性或支持的结构化图片数据中可复核。结构化入口支持 `application/json`、`application/ld+json` 与识别出的 Nuxt hydration JSON 字符串字面量，不执行网页脚本；任意脚本、注释、template 中出现网址不视为图片来源。已有已审核角度不能被选择清单改写；未知角度可由显式选择清单登记，入库不冒称机器看图确认。重复图片字节和重复 ID 均拒收。
+图片必须满足真实当前字节 SHA256、50KB–8MB、可探测且可完整解码的 PNG/JPEG/WebP/GIF、最长边至少 600px。`pageUrl/imageUrl` 必须精确命中本商品的原始 A1.images 和对应来源索引；同一来源页中的邻近车型、推荐位或未审核图片不能仅靠网址存在入库。两项还必须在当前保存原文的真实图片属性或支持的结构化图片数据中可复核。结构化入口支持 `application/json`、`application/ld+json` 与识别出的 Nuxt hydration JSON 字符串字面量，不执行网页脚本；任意脚本、注释、template 中出现网址不视为图片来源。已有已审核角度不能被选择清单改写；未知角度可由显式选择清单登记，入库不冒称机器看图确认。重复图片字节和重复 ID 均拒收。
 
-`angle` 只允许 `front/three-quarter/side/rear/detail/action/top`。商品档案必须有真实图片和且仅一张 hero；已审核类别为机动车的商品会规范为 `category=vehicle`，不能靠省略类别绕过检查。车辆还需至少两个合法角度，以及至少两个有来源、正数、有限数值的真实尺寸。尺寸仅从已审核 A1 的确定字段和明确单位换算，例如「座高 82.5 厘米」转换为 `seatHeightMm=825`，「轴距 1.42 米」转换为 `wheelbaseMm=1420`；数字字段本身携带 `Mm/Kg` 单位时也可确定映射。不识别的格式记录 gap，缺足够尺寸、同字段冲突或型号不符则拒收；湿重、净重等不擅自当作整备质量。
+`angle` 只允许 `front/three-quarter/side/rear/detail/action/top`。商品和服务档案还要通过第 2.3 节覆盖校验且仅一张 hero；已审核类别为机动车的商品会规范为 `category=vehicle`，不能靠省略类别绕过检查。车辆还需至少两个合法角度，以及至少两个有来源、正数、有限数值的真实尺寸。尺寸仅从已审核 A1 的确定字段和明确单位换算，例如「座高 82.5 厘米」转换为 `seatHeightMm=825`，「轴距 1.42 米」转换为 `wheelbaseMm=1420`；数字字段本身携带 `Mm/Kg` 单位时也可确定映射。不识别的格式记录 gap，缺足够尺寸、同字段冲突或型号不符则拒收；湿重、净重等不擅自当作整备质量。
 
 公司档案可以无图，并用 `relations.products` 关联产品。A1 的源绑定身份、规格、价格金额/币种/价格时点、来源主张均逐叶映射到 `specs.parameters`，来源主张同时写入 notes，从而保留型号用途限制，不把限制误当作卖点。创始人等短事实随 A1 `identity.specs` 的逐项来源映射，保留 claim ID 和源正文 SHA；未核实/冲突值不登记，长于 240 字的研究段落只记 gap，不能用新闻原文充当品牌介绍。产品提示词当前不会自动读取 parameters/notes；这些资料是否用于影片仍需正式营销事实与创作流程。
 

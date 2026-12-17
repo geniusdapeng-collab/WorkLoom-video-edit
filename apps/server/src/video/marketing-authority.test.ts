@@ -68,9 +68,12 @@ async function prepare(options: { noSearch?: boolean; noAux?: boolean; badQuote?
   conflictingBrand?: string;
   mismatchedSellingPointSource?: boolean;
   thirdPartyOnly?: boolean;
+  product?: string; category?: string; searchTerms?: string[];
 } = {}): Promise<PreparedMarketingFacts> {
   let searches = 0, a1Calls = 0;
-  return prepareMarketingFacts({ scope: { ...scope, attempt: options.attempt ?? 1 }, root, intent: "做一条风扇介绍", metadata: { brief: { product: "星野 F3", brand: "星野" } }, env: { ...env, ...(options.mode ? { VM_DATA_MINING_MODE: options.mode } : {}) },
+  return prepareMarketingFacts({ scope: { ...scope, attempt: options.attempt ?? 1 }, root, intent: "做一条风扇介绍",
+    metadata: { brief: options.product ? { product: options.product, category: options.category } : { product: "星野 F3", brand: "星野" } },
+    env: { ...env, ...(options.mode ? { VM_DATA_MINING_MODE: options.mode } : {}) },
     llm: { reason: async (prompt, llmOptions) => {
       extractionOptions.push(llmOptions);
       extractionCalls.push(prompt); if (options.modelFailure) return { success: false, error: "LLM unavailable" };
@@ -105,7 +108,7 @@ async function prepare(options: { noSearch?: boolean; noAux?: boolean; badQuote?
       }
       return { success: true, data };
     } }, dependencies: {
-      search: async () => (++searches, options.noSearch || options.noAux && searches > 20 ? [] : [
+      search: async query => (options.searchTerms?.push(query), ++searches, options.noSearch || options.noAux && searches > 20 ? [] : [
         { title: "星野规格", url: sourceUrl, snippet: "故意错误摘要999档，不能当事实" },
         ...(options.mismatchedSellingPointSource ? [{ title: "星野门店", url: secondarySourceUrl, snippet: "门店导览" }] : []),
       ]),
@@ -225,7 +228,7 @@ describe("营销事实宿主完整执行", () => {
     const prepared = await prepare({ quoteIds: true, ...(repair ? { citationFault: "missing" as const } : {}) });
     const a1 = prepared.bundle.stages[0]!, attempts = await Promise.all(a1.extractions!.map(async item => JSON.parse(await readFile(path.join(root, item.ref), "utf8"))));
     const artifact = attempts.at(-1)!;
-    expect(artifact.schemaVersion).toBe("workloom.marketing-extraction/v4");
+    expect(artifact.schemaVersion).toBe("workloom.marketing-extraction/v5");
     for (const stage of prepared.bundle.stages.slice(1)) {
       const auxiliary = JSON.parse(await readFile(path.join(root, stage.extractions![0]!.ref), "utf8"));
       expect(auxiliary.schemaVersion).toBe("workloom.marketing-extraction/v3");
@@ -242,6 +245,41 @@ describe("营销事实宿主完整执行", () => {
     const saved = await finalizeMarketingFacts(prepared, shots, env);
     await expect(verifyMarketingFacts({ root, ...saved, scope, shots })).resolves.toMatchObject({ scope });
     if (repair) expect(attempts.map(item => item.status)).toEqual(["rejected", "accepted"]);
+  });
+  it.each([
+    ["蒙山黑山羊", "地方畜禽品种", ["原种场 保种场", "育幼 幼崽 采食", "山坡放养 头角 外形"]],
+    ["沂蒙黑猪", "生猪养殖", ["保种场", "育幼", "放养 外形"]],
+    ["沂蒙山土鸡", "禽类", ["保种场", "采食", "外形 正面"]],
+    ["沂蒙山花生", "农产品", ["田间", "采收", "外形 细节"]],
+    ["蒙山全羊汤", "地方美食", ["菜品", "制作过程 厨房", "上桌 用餐场景"]],
+    ["门店培训", "服务", ["服务现场", "服务流程", "交付成果"]],
+    ["订房系统", "软件", ["界面 截图", "操作流程", "部署案例"]],
+    ["星野 F3", "风扇", ["官方产品图 多角度", "使用场景 开箱", "白底图 侧面"]],
+  ] as const)("A1优先按%s的实际主体搜索多角度与场景，记录派发过的词", async (product, category, topics) => {
+    const searchTerms: string[] = [];
+    // Stop after discovery: the fixture page describes a fan, never evidence for a different product.
+    await expect(prepare({ product, category, searchTerms, noSearch: true })).rejects.toThrow("MARKETING_A1_UNVERIFIED");
+    expect(searchTerms.length).toBeLessThanOrEqual(8);
+    for (const [i, topic] of topics.entries()) {
+      expect(searchTerms[i]?.startsWith(product + " ")).toBe(true);
+      expect(searchTerms[i]).toContain(topic);
+    }
+    if (product !== "星野 F3") expect(searchTerms.join(" ")).not.toMatch(/开箱|白底图/);
+    expect(extractionCalls).toEqual([]);
+  });
+  it("A1保留空图，候选目标和实际检索记录仅进入A1，核稿不虚构图片", async () => {
+    const searchTerms: string[] = [];
+    const prepared = await prepare({ searchTerms });
+    const queries = prepared.bundle.stages[0]!.discovery.queries as Array<{ q: string; resultSourceIds?: string[] }>;
+    expect(queries.map(query => query.q)).toEqual(searchTerms.slice(0, queries.length));
+    expect(queries.slice(0, 3).every(item => item.resultSourceIds?.[0] === prepared.bundle.sources[0]!.sourceId)).toBe(true);
+    expect(extractionCalls[0]).toContain("至少10张不同的实图");
+    expect(extractionCalls[0]).toContain("至少3个角度和3个真实场景");
+    expect(extractionCalls[0]).toContain("完全没有时返回images:[]");
+    expect(extractionCalls.slice(1).every(prompt => !prompt.includes("A1实图候选"))).toBe(true);
+    expect(prepared.raw.A1.images).toEqual([]);
+    expect(prepared.bundle.cards.portrait_manifest).toMatchObject({ hero_image_id: null, needs_more_reference: true });
+    expect(modelCalls).toHaveLength(1);
   });
   it("A1要求逐条引证实质限制并区分官方归因，只有第三方事实时仍完成支持审核和复读", async () => {
     const prepared = await prepare({ quoteIds: true, thirdPartyOnly: true, specs: { 使用范围: useRestriction, 风量: "9 档" } });
@@ -302,7 +340,7 @@ describe("营销事实宿主完整执行", () => {
     const bundle = canonicalRenderJson(prepared.bundle); await writeFile(path.join(root, saved.ref), bundle);
     await expect(verifyMarketingFacts({ root, ref: saved.ref, sha256: renderSha256(bundle), scope, shots })).rejects.toThrow(/MARKETING_/);
   });
-  it.each(["v1", "v2", "v3"])("已发布的旧%s档案保留原合同和完整来源时仍可严格复读", async version => {
+  it.each(["v1", "v2", "v3", "v4"])("已发布的旧%s档案保留原合同和完整来源时仍可严格复读", async version => {
     const prepared = await prepare(), saved = await finalizeMarketingFacts(prepared, shots, env);
     // 冻结的v1三行头与原始全文sources；公共规则保持原字节，模拟升级前已接受的档案。
     const legacyHead = [
@@ -314,11 +352,12 @@ describe("营销事实宿主完整执行", () => {
       const artifact = JSON.parse(await readFile(path.join(root, reference.ref), "utf8")), marker = `当前阶段：${stage.stage}\n`;
       const split = artifact.prompt.lastIndexOf(marker), request = JSON.parse(artifact.prompt.slice(split + marker.length));
       if (version === "v1") request.sources = request.sources.map(({ textFragments, ...source }: any) => ({ ...source, text: textFragments.map((fragment: any) => fragment.text).join("") }));
-      if (version !== "v3") delete request.payloadJsonSchema;
+      if (version === "v4" && stage.stage !== "A1") continue;
+      if (version !== "v3" && version !== "v4") delete request.payloadJsonSchema;
       const header = artifact.prompt.slice(0, split + marker.length).split("\n");
-      const oldHeader = header.filter((line: string) => !line.startsWith("A1先保留会改变")
-        && !line.startsWith("official_selling_points只接受")
-        && (version === "v3" || !line.startsWith("当前阶段的payloadJsonSchema来自宿主实际严格验证器；")));
+      const oldHeader = header.filter((line: string) => !/^(A1实图候选|每张图的page_url|无法从页面判明角度)/u.test(line)
+        && (version === "v4" || !/^(A1先保留会改变|official_selling_points只接受)/u.test(line))
+        && (version === "v4" || version === "v3" || !line.startsWith("当前阶段的payloadJsonSchema来自宿主实际严格验证器；")));
       artifact.prompt = (version === "v1" ? [...legacyHead, ...oldHeader.slice(4)] : oldHeader).join("\n") + canonicalRenderJson(request);
       if (version === "v1") { delete artifact.schemaVersion; delete artifact.citationBindings; }
       else artifact.schemaVersion = `workloom.marketing-extraction/${version}`;
