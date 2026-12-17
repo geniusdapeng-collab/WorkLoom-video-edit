@@ -1,0 +1,305 @@
+{
+  "schemaVersion": "workloom.product-archive/v1",
+  "id": "yimeng-black-goat",
+  "type": "product",
+  "displayName": "沂蒙黑山羊",
+  "createdAt": "2026-12-16T18:23:29Z",
+  "source": {
+    "kind": "system-generated",
+    "priority": 1,
+    "reviewStatus": "pending-owner-review",
+    "referencePolicy": "pending-owner-review",
+    "generatedAt": "2026-12-17T02:08:39.194173+00:00",
+    "generator": "local-public-page-research/2",
+    "searchedQueries": [
+      "site:zibo.iqilu.com 沂蒙黑山羊 黑珍珠 原种场",
+      "沂蒙黑山羊 原种场 图片 放牧 山东 沂源 沂蒙黑山羊 图集",
+      "\"沂源黑山羊\" \"沂蒙黑山羊\" 图集 原种场 放牧 黑山羊",
+      "\"沂蒙黑山羊\" 淄博 沂源 规模 养殖 场 保种 纯种 图片",
+      "\"沂蒙黑山羊\" 现场 图片 \"保种场\" \"沂源县\" 沂源农场"
+    ],
+    "evidence": [
+      {
+        "query": "site:zibo.iqilu.com 沂蒙黑山羊 黑珍珠 原种场 | 沂蒙黑山羊 原种场 图片 放牧 山东 沂源 沂蒙黑山羊 图集 | \"沂源黑山羊\" \"沂蒙黑山羊\" 图集 原种场 放牧 黑山羊 | \"沂蒙黑山羊\" 淄博 沂源 规模 养殖 场 保种 纯种 图片 | \"沂蒙黑山羊\" 现场 图片 \"保种场\" \"沂源县\" 沂源农场",
+        "url": "https://www.toudeng.cc/archives/54533",
+        "site": "www.toudeng.cc",
+        "file": "photos/G01.jpg",
+        "title": "沂源“黑山羊”入选省级“十佳”！",
+        "note": "报道介绍南鲁山镇沂蒙黑山羊原种场。图为原文收尾配图，不能用来认定在售羊群。"
+      },
+      {
+        "query": "site:zibo.iqilu.com 沂蒙黑山羊 黑珍珠 原种场 | 沂蒙黑山羊 原种场 图片 放牧 山东 沂源 沂蒙黑山羊 图集 | \"沂源黑山羊\" \"沂蒙黑山羊\" 图集 原种场 放牧 黑山羊 | \"沂蒙黑山羊\" 淄博 沂源 规模 养殖 场 保种 纯种 图片 | \"沂蒙黑山羊\" 现场 图片 \"保种场\" \"沂源县\" 沂源农场",
+        "url": "https://m.sohu.com/a/861769552_695881/",
+        "site": "m.sohu.com",
+        "file": "photos/G02.jpg",
+        "title": "博览新闻｜沂蒙黑山羊“闯天涯”",
+        "note": "淄博市融媒体中心记者实地采访沂源县南鲁山镇璞邱村山东省沂蒙黑山羊原种场，正文唯一配图显示有耳标的长毛黑山羊群。"
+      },
+      {
+        "query": "site:zibo.iqilu.com 沂蒙黑山羊 黑珍珠 原种场 | 沂蒙黑山羊 原种场 图片 放牧 山东 沂源 沂蒙黑山羊 图集 | \"沂源黑山羊\" \"沂蒙黑山羊\" 图集 原种场 放牧 黑山羊 | \"沂蒙黑山羊\" 淄博 沂源 规模 养殖 场 保种 纯种 图片 | \"沂蒙黑山羊\" 现场 图片 \"保种场\" \"沂源县\" 沂源农场",
+        "url": "https://k.sina.com.cn/article_1870458911_6f7cf01f00101ilqk.html",
+        "site": "k.sina.com.cn",
+        "file": "photos/G03.jpg",
+        "title": "淄博这些美味，被“国字号” 认证！",
+        "note": "山东省文化和旅游厅好客山东官方账号在沂源黑山羊专节以该图说明品种，紧接着写明沂蒙黑山羊。图中三只耳标黑山羊，角与披毛清晰。 保留原文的地域命名，不据此认定地理标志。"
+      },
+      {
+        "query": "site:zibo.iqilu.com 沂蒙黑山羊 黑珍珠 原种场 | 沂蒙黑山羊 原种场 图片 放牧 山东 沂源 沂蒙黑山羊 图集 | \"沂源黑山羊\" \"沂蒙黑山羊\" 图集 原种场 放牧 黑山羊 | \"沂蒙黑山羊\" 淄博 沂源 规模 养殖 场 保种 纯种 图片 | \"沂蒙黑山羊\" 现场 图片 \"保种场\" \"沂源县\" 沂源农场",
+        "url": "https://zibo.iqilu.com/zbminsheng/2023/0609/5445703.shtml",
+        "site": "zibo.iqilu.com",
+        "file": "photos/G04.jpg",
+        "title": "淄博农业造“芯”记丨沂蒙黑山羊：羊中的“黑珍珠”",
+        "note": "原图说明明确为山东省沂蒙黑山羊原种场羊舍。图为场内采食，不能证明野外放牧。"
+      },
+      {
+        "query": "site:zibo.iqilu.com 沂蒙黑山羊 黑珍珠 原种场 | 沂蒙黑山羊 原种场 图片 放牧 山东 沂源 沂蒙黑山羊 图集 | \"沂源黑山羊\" \"沂蒙黑山羊\" 图集 原种场 放牧 黑山羊 | \"沂蒙黑山羊\" 淄博 沂源 规模 养殖 场 保种 纯种 图片 | \"沂蒙黑山羊\" 现场 图片 \"保种场\" \"沂源县\" 沂源农场",
+        "url": "https://sdxw.iqilu.com/share/YS0yMS0xNjMxNTYzMg%3D%3D.html",
+        "site": "sdxw.iqilu.com",
+        "file": "photos/G05.jpg",
+        "note": "原文点名平邑武台镇龙门道山庄的沂蒙黑山羊生态养殖基地。图中有饲养人，未核实供货关系。"
+      },
+      {
+        "query": "site:zibo.iqilu.com 沂蒙黑山羊 黑珍珠 原种场 | 沂蒙黑山羊 原种场 图片 放牧 山东 沂源 沂蒙黑山羊 图集 | \"沂源黑山羊\" \"沂蒙黑山羊\" 图集 原种场 放牧 黑山羊 | \"沂蒙黑山羊\" 淄博 沂源 规模 养殖 场 保种 纯种 图片 | \"沂蒙黑山羊\" 现场 图片 \"保种场\" \"沂源县\" 沂源农场",
+        "url": "https://sdxw.iqilu.com/share/YS0yMS0xNjMxNTYzMg%3D%3D.html",
+        "site": "sdxw.iqilu.com",
+        "file": "photos/G06.jpg",
+        "note": "原文点名平邑武台镇龙门道山庄的沂蒙黑山羊生态养殖基地。图中有饲养人，未核实供货关系。"
+      },
+      {
+        "query": "site:zibo.iqilu.com 沂蒙黑山羊 黑珍珠 原种场 | 沂蒙黑山羊 原种场 图片 放牧 山东 沂源 沂蒙黑山羊 图集 | \"沂源黑山羊\" \"沂蒙黑山羊\" 图集 原种场 放牧 黑山羊 | \"沂蒙黑山羊\" 淄博 沂源 规模 养殖 场 保种 纯种 图片 | \"沂蒙黑山羊\" 现场 图片 \"保种场\" \"沂源县\" 沂源农场",
+        "url": "https://bkso.baidu.com/item/%E6%B2%82%E8%92%99%E9%BB%91%E5%B1%B1%E7%BE%8A/3915387?fromModule=lemma_inlink",
+        "site": "bkso.baidu.com",
+        "file": "photos/G07.jpg",
+        "title": "沂蒙黑山羊",
+        "note": "词条图集将该图标为沂蒙黑山羊。仅作外观或动作参考，地点、摄影者及个体血统未核实。"
+      },
+      {
+        "query": "site:zibo.iqilu.com 沂蒙黑山羊 黑珍珠 原种场 | 沂蒙黑山羊 原种场 图片 放牧 山东 沂源 沂蒙黑山羊 图集 | \"沂源黑山羊\" \"沂蒙黑山羊\" 图集 原种场 放牧 黑山羊 | \"沂蒙黑山羊\" 淄博 沂源 规模 养殖 场 保种 纯种 图片 | \"沂蒙黑山羊\" 现场 图片 \"保种场\" \"沂源县\" 沂源农场",
+        "url": "https://bkso.baidu.com/item/%E6%B2%82%E8%92%99%E9%BB%91%E5%B1%B1%E7%BE%8A/3915387?fromModule=lemma_inlink",
+        "site": "bkso.baidu.com",
+        "file": "photos/G08.jpg",
+        "title": "沂蒙黑山羊",
+        "note": "词条图集将该图标为沂蒙黑山羊。仅作外观或动作参考，地点、摄影者及个体血统未核实。"
+      },
+      {
+        "query": "site:zibo.iqilu.com 沂蒙黑山羊 黑珍珠 原种场 | 沂蒙黑山羊 原种场 图片 放牧 山东 沂源 沂蒙黑山羊 图集 | \"沂源黑山羊\" \"沂蒙黑山羊\" 图集 原种场 放牧 黑山羊 | \"沂蒙黑山羊\" 淄博 沂源 规模 养殖 场 保种 纯种 图片 | \"沂蒙黑山羊\" 现场 图片 \"保种场\" \"沂源县\" 沂源农场",
+        "url": "https://bkso.baidu.com/item/%E6%B2%82%E8%92%99%E9%BB%91%E5%B1%B1%E7%BE%8A/3915387?fromModule=lemma_inlink",
+        "site": "bkso.baidu.com",
+        "file": "photos/G09.jpg",
+        "title": "沂蒙黑山羊",
+        "note": "词条图集将该图标为沂蒙黑山羊。仅作外观或动作参考，地点、摄影者及个体血统未核实。"
+      },
+      {
+        "query": "site:zibo.iqilu.com 沂蒙黑山羊 黑珍珠 原种场 | 沂蒙黑山羊 原种场 图片 放牧 山东 沂源 沂蒙黑山羊 图集 | \"沂源黑山羊\" \"沂蒙黑山羊\" 图集 原种场 放牧 黑山羊 | \"沂蒙黑山羊\" 淄博 沂源 规模 养殖 场 保种 纯种 图片 | \"沂蒙黑山羊\" 现场 图片 \"保种场\" \"沂源县\" 沂源农场",
+        "url": "https://bkso.baidu.com/item/%E6%B2%82%E8%92%99%E9%BB%91%E5%B1%B1%E7%BE%8A/3915387?fromModule=lemma_inlink",
+        "site": "bkso.baidu.com",
+        "file": "photos/G10.jpg",
+        "title": "沂蒙黑山羊",
+        "note": "词条图集将该图标为沂蒙黑山羊。仅作外观或动作参考，地点、摄影者及个体血统未核实。"
+      },
+      {
+        "query": "site:zibo.iqilu.com 沂蒙黑山羊 黑珍珠 原种场 | 沂蒙黑山羊 原种场 图片 放牧 山东 沂源 沂蒙黑山羊 图集 | \"沂源黑山羊\" \"沂蒙黑山羊\" 图集 原种场 放牧 黑山羊 | \"沂蒙黑山羊\" 淄博 沂源 规模 养殖 场 保种 纯种 图片 | \"沂蒙黑山羊\" 现场 图片 \"保种场\" \"沂源县\" 沂源农场",
+        "url": "https://bkso.baidu.com/item/%E6%B2%82%E8%92%99%E9%BB%91%E5%B1%B1%E7%BE%8A/3915387?fromModule=lemma_inlink",
+        "site": "bkso.baidu.com",
+        "file": "photos/G11.jpg",
+        "title": "沂蒙黑山羊",
+        "note": "词条图集将该图标为沂蒙黑山羊。仅作外观或动作参考，地点、摄影者及个体血统未核实。"
+      }
+    ],
+    "disclaimer": "公开检索图供商品与场景研究。图片版权、商用及再发布授权、参数和供货关系未经核实。人物出镜不代表代言。投放前另核本批商品与素材授权。"
+  },
+  "photos": [
+    {
+      "angle": "three-quarter",
+      "scene": "林坡放牧",
+      "subjectEvidence": "报道介绍南鲁山镇沂蒙黑山羊原种场。图为原文收尾配图，不能用来认定在售羊群。",
+      "sourceUrl": "https://www.toudeng.cc/archives/54533",
+      "imageUrl": "https://toudeng.oss-cn-qingdao.aliyuncs.com/202411/3add4f483d65f71.jpg",
+      "sha256": "605501df2df8caaea1a0ad0bd575bcbd43bbff6854dc4a637ef197092ca037fc",
+      "visualHash": "4d5ab1f4b79b9fa7",
+      "width": 1080,
+      "height": 779,
+      "bytes": 181315,
+      "id": "G01",
+      "file": "photos/G01.jpg",
+      "role": "hero",
+      "note": "产区报道 · 略高机位，斜向看迎面羊群。山羊分散在高低错落的绿丛间。前景的羊侧身站立，后方几只正对镜头。"
+    },
+    {
+      "angle": "side",
+      "scene": "原种场出舍",
+      "subjectEvidence": "淄博市融媒体中心记者实地采访沂源县南鲁山镇璞邱村山东省沂蒙黑山羊原种场，正文唯一配图显示有耳标的长毛黑山羊群。",
+      "sourceUrl": "https://m.sohu.com/a/861769552_695881/",
+      "imageUrl": "https://q3.itc.cn/q_70/images03/20250221/667142aade994736bfda18cd56d6c42a.jpeg",
+      "sha256": "cd5101f3b427bef90af689e6efbfa4b6c72dd13fef13a5c9c71a8031ddb5ef0b",
+      "visualHash": "36363e2fa3a68c8b",
+      "width": 1200,
+      "height": 731,
+      "bytes": 64258,
+      "id": "G02",
+      "file": "photos/G02.jpg",
+      "role": "scene",
+      "note": "产区报道 · 平视横向全身。门外日照勾出腹侧长毛的轮廓，深色门洞衬出右侧的角和耳标。"
+    },
+    {
+      "angle": "three-quarter",
+      "scene": "石墙边落叶坡",
+      "subjectEvidence": "山东省文化和旅游厅好客山东官方账号在沂源黑山羊专节以该图说明品种，紧接着写明沂蒙黑山羊。图中三只耳标黑山羊，角与披毛清晰。 保留原文的地域命名，不据此认定地理标志。",
+      "sourceUrl": "https://k.sina.com.cn/article_1870458911_6f7cf01f00101ilqk.html",
+      "imageUrl": "http://k.sinaimg.cn/n/sinakd20117/201/w640h361/20251028/9f69-0dc950abaf65d54e2336ecf695ebc2ef.jpg/w700d1q75cms.jpg?by=cms_fixed_width",
+      "sha256": "3ba75238a22297c7163c7558e3b751a220fa6a096df23a28de087357539eddd5",
+      "visualHash": "e9c8dcccd8d8f5a1",
+      "width": 640,
+      "height": 361,
+      "bytes": 274062,
+      "id": "G03",
+      "file": "photos/G03.jpg",
+      "role": "scene",
+      "note": "产区报道 · 侧前方三只成羊近景。三只带耳标的山羊停在干草与落叶间。前景山羊抬头，长毛有银灰色高光。"
+    },
+    {
+      "angle": "action",
+      "scene": "围墙边采食",
+      "subjectEvidence": "原图说明明确为山东省沂蒙黑山羊原种场羊舍。图为场内采食，不能证明野外放牧。",
+      "sourceUrl": "https://zibo.iqilu.com/zbminsheng/2023/0609/5445703.shtml",
+      "imageUrl": "https://img12.iqilu.com/10339/sucaiku/compress/202306/09/270e12e538b64272a60f653a4918c19a.png",
+      "sha256": "0ca3591de28c3ba6e5f6dbcb1b8777133ab1b889f74e2097f18b8904d67cf5dc",
+      "visualHash": "41e264484de4f9e2",
+      "width": 666,
+      "height": 500,
+      "bytes": 75584,
+      "id": "G04",
+      "file": "photos/G04.jpg",
+      "role": "scene",
+      "note": "产区报道 · 隔墙侧看抬身采食。一只羊抬身够向墙边的枝叶，同伴聚在身后。图中可见饲喂人员。"
+    },
+    {
+      "angle": "detail",
+      "scene": "舍外照护羊羔",
+      "subjectEvidence": "原文点名平邑武台镇龙门道山庄的沂蒙黑山羊生态养殖基地。图中有饲养人，未核实供货关系。",
+      "sourceUrl": "https://sdxw.iqilu.com/share/YS0yMS0xNjMxNTYzMg%3D%3D.html",
+      "imageUrl": "https://img12.litenews.cn/10135/sucaiku/compress/202503/14/1553095cc1244d1c8d88529fa1f04606.png",
+      "sha256": "292a5a7f8566d65071e1c02e3742cb40ac554865410ec4b49abea9279a018f4c",
+      "visualHash": "8c9b919331b8a4a0",
+      "width": 4608,
+      "height": 3456,
+      "bytes": 2211100,
+      "id": "G05",
+      "file": "photos/G05.jpg",
+      "role": "detail",
+      "note": "产区报道 · 低机位横拍羊羔与双手。饲养人蹲在狭长通道内，手中抱着黑色小羊，几只羊羔靠在身旁。"
+    },
+    {
+      "angle": "top",
+      "scene": "成羊与羊羔围食",
+      "subjectEvidence": "原文点名平邑武台镇龙门道山庄的沂蒙黑山羊生态养殖基地。图中有饲养人，未核实供货关系。",
+      "sourceUrl": "https://sdxw.iqilu.com/share/YS0yMS0xNjMxNTYzMg%3D%3D.html",
+      "imageUrl": "https://img12.litenews.cn/10135/sucaiku/compress/202503/14/6de61247ebce478082d5fde1c926ad49.png",
+      "sha256": "b232b547801fc6842d4ac234a91a3d907e39f0f545eb5ab18c3d030a1f539532",
+      "visualHash": "6f1d2575c5d4b038",
+      "width": 3456,
+      "height": 4608,
+      "bytes": 2253916,
+      "id": "G06",
+      "file": "photos/G06.jpg",
+      "role": "scene",
+      "note": "产区报道 · 竖幅斜俯拍成羊和羊羔。通道里一只长毛成羊低头靠近枝条，几只小羊围在它的身边。"
+    },
+    {
+      "angle": "side",
+      "scene": "草坡低头觅食",
+      "subjectEvidence": "词条图集将该图标为沂蒙黑山羊。仅作外观或动作参考，地点、摄影者及个体血统未核实。",
+      "sourceUrl": "https://bkso.baidu.com/item/%E6%B2%82%E8%92%99%E9%BB%91%E5%B1%B1%E7%BE%8A/3915387?fromModule=lemma_inlink",
+      "imageUrl": "https://bkimg.cdn.bcebos.com/pic/a6aed01b00e721a3ae5133e8",
+      "sha256": "276ccb65198c956454e45ec83a2eec8531d7955b999717eeda90037b8e24cf24",
+      "visualHash": "071f9e38e0c6949c",
+      "width": 750,
+      "height": 500,
+      "bytes": 107863,
+      "id": "G07",
+      "file": "photos/G07.jpg",
+      "role": "scene",
+      "note": "品种图集 · 沿坡横拍群体侧身。山羊沿坡面斜线散开，低头啃食青草。"
+    },
+    {
+      "angle": "rear",
+      "scene": "石径转场",
+      "subjectEvidence": "词条图集将该图标为沂蒙黑山羊。仅作外观或动作参考，地点、摄影者及个体血统未核实。",
+      "sourceUrl": "https://bkso.baidu.com/item/%E6%B2%82%E8%92%99%E9%BB%91%E5%B1%B1%E7%BE%8A/3915387?fromModule=lemma_inlink",
+      "imageUrl": "https://bkimg.cdn.bcebos.com/pic/b5ce9254371f2c463b2935e8",
+      "sha256": "94fd5b60d4268b46054267b82138a56a17a90e0fc25721a1340799e607b10d89",
+      "visualHash": "f636a57559334923",
+      "width": 400,
+      "height": 600,
+      "bytes": 71664,
+      "id": "G08",
+      "file": "photos/G08.jpg",
+      "role": "scene",
+      "note": "品种图集 · 从队尾向坡上纵深拍摄。狭长队伍沿石墙间的小路向远处延伸，后背和四肢运动清晰可见。"
+    },
+    {
+      "angle": "front",
+      "scene": "秸秆垫圈育幼",
+      "subjectEvidence": "词条图集将该图标为沂蒙黑山羊。仅作外观或动作参考，地点、摄影者及个体血统未核实。",
+      "sourceUrl": "https://bkso.baidu.com/item/%E6%B2%82%E8%92%99%E9%BB%91%E5%B1%B1%E7%BE%8A/3915387?fromModule=lemma_inlink",
+      "imageUrl": "https://bkimg.cdn.bcebos.com/pic/95afee1f9fd8f1ace1fe0be8",
+      "sha256": "0b3792dd43d86a2d8b672b940482dcd0e22ace70a0df714fccff204a48cd7b94",
+      "visualHash": "91a5c3ecec7cb85e",
+      "width": 600,
+      "height": 457,
+      "bytes": 94127,
+      "id": "G09",
+      "file": "photos/G09.jpg",
+      "role": "scene",
+      "note": "品种图集 · 圈舍内正面近景。成年羊和两只小羊站在秸秆上，石墙可用来比对体形。"
+    },
+    {
+      "angle": "detail",
+      "scene": "河滩羊群回望",
+      "subjectEvidence": "词条图集将该图标为沂蒙黑山羊。仅作外观或动作参考，地点、摄影者及个体血统未核实。",
+      "sourceUrl": "https://bkso.baidu.com/item/%E6%B2%82%E8%92%99%E9%BB%91%E5%B1%B1%E7%BE%8A/3915387?fromModule=lemma_inlink",
+      "imageUrl": "https://bkimg.cdn.bcebos.com/pic/e49cf911091eaa9fa6ef3fe8",
+      "sha256": "1908aaaa24ebf511520daacd6aa9b46de9472ee15d831f37481b22ac634cec30",
+      "visualHash": "525b9599d9abfbef",
+      "width": 750,
+      "height": 384,
+      "bytes": 243413,
+      "id": "G10",
+      "file": "photos/G10.jpg",
+      "role": "detail",
+      "note": "品种图集 · 平视羊首与角部特写。黑色个体向镜头转头，弯角宽窄各异。混色羊群中仅参考黑色个体的可见特征。"
+    },
+    {
+      "angle": "front",
+      "scene": "山道停步",
+      "subjectEvidence": "词条图集将该图标为沂蒙黑山羊。仅作外观或动作参考，地点、摄影者及个体血统未核实。",
+      "sourceUrl": "https://bkso.baidu.com/item/%E6%B2%82%E8%92%99%E9%BB%91%E5%B1%B1%E7%BE%8A/3915387?fromModule=lemma_inlink",
+      "imageUrl": "https://bkimg.cdn.bcebos.com/pic/bd7042609f5982868cb10de8",
+      "sha256": "928ff6dfb465b4cede4921444ec9e3f2fbc62e5064f0f8d1e896bb5c65857c39",
+      "visualHash": "6df1393b7160e181",
+      "width": 500,
+      "height": 374,
+      "bytes": 68430,
+      "id": "G11",
+      "file": "photos/G11.jpg",
+      "role": "scene",
+      "note": "品种图集 · 顺山道平视全身。前景小羊立在石阶边，后方成羊高出一截。用作体态参考。"
+    }
+  ],
+  "specs": {
+    "appearance": "羊群以黑色、黑褐色被毛为主，部分成羊长毛下垂，可见向后弯曲的羊角。",
+    "notes": [
+      "新闻与公开图集分别标出。图集限外形及动作比对，不推断具体拍摄地。地域别名仅用于检索外观参考图，不证明所售批次的品种。",
+      "沂蒙山山羊是地域泛称。蒙山黑山羊、沂源黑山羊另有各自名称依据，不据图推定任何批次的品种、认证或地理标志使用资格。",
+      "Yimeng Black Goat is a breed name. The photographs do not establish breed or provenance for any lot offered for sale."
+    ]
+  },
+  "updatedAt": "2026-12-17T12:34:15.988Z",
+  "aliases": [
+    "Yimeng Black Goat",
+    "沂蒙山山羊",
+    "Yimengshan goat",
+    "Yimeng Mountain goat"
+  ],
+  "category": "地方山羊品种"
+}

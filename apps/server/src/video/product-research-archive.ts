@@ -5,8 +5,13 @@ import { spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
-import { PRODUCT_ARCHIVE_SCHEMA, verifyProductArchive, type ProductArchive, type ProductArchivePhoto } from "@hyperreality/video-studio";
-import { supportReviewFacts, type PreparedMarketingFacts } from "./marketing-authority.js";
+import {
+  PRODUCT_ARCHIVE_SCHEMA, PRODUCT_PHOTO_COVERAGE_POLICY, assessProductPhotoCoverage, computeProductPhotoDHash,
+  verifyProductArchive, type ProductArchive, type ProductArchivePhoto, type ProductPhotoSearch,
+} from "@hyperreality/video-studio";
+import {
+  PRODUCT_PHOTO_QUERY_INTENT, supportReviewFacts, verifyMarketingExtractionEvidence, type PreparedMarketingFacts,
+} from "./marketing-authority.js";
 import { revalidateStageFacts } from "./marketing-facts.js";
 import { sourceDocument, sourceUrl, type SourceSnapshot } from "./marketing-source-fetcher.js";
 import { canonicalRenderJson, renderSha256 } from "./gen/compiled-request.js";
@@ -15,23 +20,30 @@ const angle = z.enum(["front", "three-quarter", "side", "rear", "detail", "actio
 const segment = z.string().regex(/^[a-z0-9][a-z0-9-]{1,63}$/);
 const label = z.string().trim().min(1).max(240);
 const metadataSchema = z.object({
-  id: segment, type: z.enum(["product", "company", "solution"]).default("product"), displayName: label,
+  id: segment, type: z.enum(["product", "service", "company", "solution"]).default("product"), displayName: label,
   category: label.optional(), model: label.optional(), brand: label.optional(), company: label.optional(),
   aliases: z.array(label).max(50).optional(),
   relations: z.object({ companyId: segment.optional(), products: z.array(segment).max(100).optional(),
     solutions: z.array(segment).max(100).optional(), includes: z.array(z.object({ id: segment, role: label.optional() }).strict()).max(100).optional() }).strict().optional(),
+}).strict();
+const photoSearchSchema = z.object({
+  queries: z.array(z.string().trim().min(1).max(1024)).min(PRODUCT_PHOTO_COVERAGE_POLICY.minQueries).max(100),
+  sources: z.array(z.string().url().max(8192)).min(PRODUCT_PHOTO_COVERAGE_POLICY.minSources).max(100),
+  rejected: z.array(z.object({ url: z.string().url().max(8192), reason: z.string().trim().min(4).max(500) }).strict()).min(1).max(500),
+  shortfallReason: z.string().trim().min(6).max(1000),
 }).strict();
 const selectionSchema = z.object({
   schemaVersion: z.literal("workloom.product-research-image-selection/v1"),
   allowedImageRoots: z.array(z.string().min(1)).min(1).max(10),
   images: z.array(z.object({ id: segment, file: z.string().min(1), pageUrl: z.string().url(), imageUrl: z.string().url(),
     sha256: z.string().regex(/^[a-f0-9]{64}$/), bytes: z.number().int().min(50_000).max(8_000_000),
-    angle, role: z.enum(["hero", "detail", "scene", "packaging"]).optional(),
+    angle, scene: label, subjectEvidence: label, role: z.enum(["hero", "detail", "scene", "packaging"]).optional(),
   }).strict()).max(100),
+  photoSearch: photoSearchSchema.optional(),
 }).strict();
 export type ProductResearchMetadata = z.input<typeof metadataSchema>;
 export type ProductResearchImageSelection = z.infer<typeof selectionSchema>;
-type CheckedSource = SourceSnapshot & { raw: string };
+
 function fail(message: string): never { throw new Error(`PRODUCT_RESEARCH_INVALID: ${message}`); }
 const same = (a: unknown, b: unknown): boolean => canonicalRenderJson(a) === canonicalRenderJson(b);
 const sha = (value: string | Buffer): string => renderSha256(value);
@@ -64,7 +76,7 @@ function readJson(file: string): unknown {
 }
 
 /** Verify current research bytes and complete review bindings; this does not grant G1 or production authority. */
-function checkedResearch(file: string): { prepared: PreparedMarketingFacts; sources: CheckedSource[]; researchSha256: string; dossierSha256: string } {
+function checkedResearch(file: string, requirePhotoDiscovery: boolean): { prepared: PreparedMarketingFacts; sources: SourceSnapshot[]; researchSha256: string; dossierSha256: string } {
   const researchPath = path.resolve(file), root = path.dirname(researchPath);
   const researchBytes = realFile(researchPath, root, 8 * 1024 * 1024);
   const prepared = JSON.parse(researchBytes.toString("utf8")) as PreparedMarketingFacts;
@@ -96,19 +108,32 @@ function checkedResearch(file: string): { prepared: PreparedMarketingFacts; sour
     const charset = /charset\s*=\s*["']?([^;\s"']+)/i.exec(source.contentType)?.[1] ?? "utf-8";
     const raw = new TextDecoder(charset, { fatal: true }).decode(rawBytes);
     const decoded = sourceDocument(raw, source.contentType, source.finalUrl);
-    if (decoded.text !== text || !source.assetUrls.every(url => decoded.assetUrls.includes(url) || hydrationImages(raw).has(url))
+    const candidates = new Set(decoded.assetUrls);
+    if (source.assetUrls.some(url => !candidates.has(url)) && /html/i.test(source.contentType)) {
+      for (const url of hydrationImages(raw)) candidates.add(url);
+    }
+    if (decoded.text !== text || !source.assetUrls.every(url => candidates.has(url))
       || source.sourceId !== `SRC-${sha(`${source.finalUrl}\n${source.textSha256}`).slice(0, 24)}`) fail("source raw/text/image-index binding changed");
     const { rawRef: _rawRef, textRef: _textRef, ...snapshot } = source;
-    return { ...snapshot, text, raw };
+    return { ...snapshot, text };
   });
   for (const stage of ["A1", "A2", "A3"] as const) {
     const records = b.stages.filter(record => record.stage === stage), record = records[0];
     if (records.length !== 1 || !record || record.facts.stage !== stage || !Array.isArray(record.sourceIds)) fail("missing or duplicate station");
-    const used = record.sourceIds.map(id => sources.find(source => source.sourceId === id));
-    if (used.some(source => !source) || new Set(record.sourceIds).size !== used.length) fail("station source binding is invalid");
-    const snapshots = used.map(source => { const { raw: _raw, ...snapshot } = source!; return snapshot; });
+    const snapshots = record.sourceIds.map(id => sources.find(source => source.sourceId === id)
+      ?? fail("station source binding is invalid"));
+    if (new Set(record.sourceIds).size !== snapshots.length) fail("station source binding is invalid");
     revalidateStageFacts(record.facts, snapshots);
     if (!same(record.facts.payload, b.rawByAgent[stage])) fail("reviewed station differs from Jenny input");
+    // The text review excludes image metadata. Bind every selected candidate to the original extraction as well.
+    if (stage === "A1" || record.extractions !== undefined) {
+      if (!Array.isArray(record.extractions) || !record.extractions.length || record.extractions.length > 2
+        || !Array.isArray(record.discovery?.queries)) fail("missing or invalid station extraction evidence");
+      const artifacts = record.extractions.map(reference => bound(root, reference.ref, reference.sha256));
+      verifyMarketingExtractionEvidence({ prefix, scope: b.scope, stage, productQuery: b.productQuery, sources: snapshots,
+        facts: record.facts, extractions: record.extractions, queries: record.discovery.queries, artifacts,
+        requirePhotoDiscovery: stage === "A1" && requirePhotoDiscovery });
+    }
     if (record.facts.claims.length || record.review) {
       const review = record.review, verdict = review?.verdict;
       if (!review || review.ref !== `${prefix}-${stage}.review.json` || !verdict || verdict.stage !== "script" || verdict.status !== "passed"
@@ -137,16 +162,62 @@ function checkedResearch(file: string): { prepared: PreparedMarketingFacts; sour
 }
 
 /** Actual decode, not a header-only size guess. Uses the same local media toolchain as the video workbench. */
-function decodeImage(bytes: Buffer): { width: number; height: number; extension: string } {
+function decodeImage(bytes: Buffer): { width: number; height: number; extension: string; visualHash: string } {
   const probe = spawnSync(process.env.WL_FFPROBE ?? "ffprobe", ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height,codec_name", "-of", "json", "pipe:0"], { input: bytes, encoding: "utf8", timeout: 30_000, maxBuffer: 1024 * 1024 });
   if (probe.error || probe.status !== 0) fail("image probe failed");
   const stream = (JSON.parse(probe.stdout) as { streams?: Array<{ width?: number; height?: number; codec_name?: string }> }).streams?.[0];
   const { width = 0, height = 0, codec_name = "" } = stream ?? {};
   const extension = ({ png: "png", mjpeg: "jpg", webp: "webp", gif: "gif" } as Record<string, string>)[codec_name];
   if (!extension || !Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0 || width * height > 40_000_000 || Math.max(width, height) < 600) fail("image format or decoded dimensions are invalid");
-  const decoded = spawnSync(process.env.WL_FFMPEG ?? "ffmpeg", ["-v", "error", "-xerror", "-nostdin", "-threads", "1", "-i", "pipe:0", "-frames:v", "1", "-f", "null", "-"], { input: bytes, timeout: 30_000, maxBuffer: 1024 * 1024 });
-  if (decoded.error || decoded.status !== 0) fail("image pixel decode failed");
-  return { width, height, extension };
+  const decoded = spawnSync(process.env.WL_FFMPEG ?? "ffmpeg", ["-v", "error", "-xerror", "-nostdin", "-threads", "1",
+    "-i", "pipe:0", "-frames:v", "1", "-vf", "scale=9:8:flags=area,format=gray", "-pix_fmt", "gray", "-f", "rawvideo", "pipe:1"],
+  { input: bytes, timeout: 30_000, maxBuffer: 1024 * 1024 });
+  if (decoded.error || decoded.status !== 0 || decoded.stdout.length !== 72) fail("image pixel decode failed");
+  return { width, height, extension, visualHash: computeProductPhotoDHash(decoded.stdout) };
+}
+
+/** Bind the exception to this A1 search, not a second list of unreviewed pages. */
+function checkedPhotoSearch(search: ProductPhotoSearch, queries: unknown[], sources: SourceSnapshot[],
+  selected: Set<string>, reviewed: Array<{ url: string }>): ProductPhotoSearch {
+  const resultSources = new Set<string>();
+  for (const query of search.queries) {
+    const record = queries.find(item => item && typeof item === "object" && "q" in item && item.q === query);
+    if (!record || typeof record !== "object" || !("intent" in record) || record.intent !== PRODUCT_PHOTO_QUERY_INTENT
+      || !("resultSourceIds" in record) || !Array.isArray(record.resultSourceIds)) fail("photoSearch query absent from completed A1 photo discovery");
+    for (const id of record.resultSourceIds) resultSources.add(id);
+  }
+  const pages = search.sources.map(raw => {
+    const url = sourceUrl(raw).href;
+    const source = sources.find(item => item.finalUrl === url || item.requestedUrl === url);
+    if (!source || !resultSources.has(source.sourceId)) fail("photoSearch source not fetched from a listed A1 photo query");
+    return source;
+  });
+  const candidates = new Set(pages.flatMap(page => page.assetUrls));
+  const rejected = new Set<string>();
+  for (const rejection of search.rejected) {
+    const url = sourceUrl(rejection.url).href;
+    if (selected.has(url) || rejected.has(url) || !candidates.has(url)) fail("photoSearch rejection must be an unselected candidate from a listed A1 page");
+    rejected.add(url);
+  }
+  if (reviewed.some(image => !selected.has(sourceUrl(image.url).href) && !rejected.has(sourceUrl(image.url).href))) {
+    fail("photoSearch missing rejection for an unused A1 candidate");
+  }
+  // Count the final hosts after redirects, never multiple aliases for a single page.
+  return { ...search, sources: pages.map(page => page.finalUrl) };
+}
+
+/** Require a short verbatim subject anchor from this image's own page, not an arbitrary selector label. */
+function subjectQuoteOffset(source: SourceSnapshot, evidence: string, identity: { name: string; model?: string }): number {
+  const offset = source.text.indexOf(evidence);
+  const token = identity.model || identity.name;
+  const escaped = token.normalize("NFKC").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const pattern = new RegExp(`(?<![a-z0-9])${escaped}(?![a-z0-9])`, "iu");
+  // The selector cannot cut the last digit off a neighbouring model to manufacture an exact quote.
+  const context = source.text.slice(Math.max(0, offset - 1), offset + evidence.length + 1);
+  if (offset < 0 || !pattern.test(evidence.normalize("NFKC")) || !pattern.test(context.normalize("NFKC"))) {
+    fail("subjectEvidence must quote the source page and identify the exact A1 subject");
+  }
+  return offset;
 }
 function hydrationImages(raw: string): Set<string> {
   const images = new Set<string>();
@@ -203,21 +274,24 @@ function dimension(key: string, value: unknown): { field: string; value: number 
 export function importProductResearchArchive(input: { researchFile: string; selectionFile: string; metadataFile: string; root: string }): { directory: string; archive: ProductArchive; summary: Record<string, unknown> } {
   const metadata = metadataSchema.parse(readJson(input.metadataFile));
   const selection = selectionSchema.parse(readJson(input.selectionFile));
-  const checked = checkedResearch(input.researchFile), { prepared, sources } = checked, b = prepared.bundle;
-  const a1 = b.stages.find(stage => stage.stage === "A1")!.facts;
+  const checked = checkedResearch(input.researchFile, Boolean(selection.photoSearch)), { prepared, sources } = checked, b = prepared.bundle;
+  const station = b.stages.find(stage => stage.stage === "A1")!, a1 = station.facts;
+  const a1Sources = station.sourceIds.map(id => sources.find(source => source.sourceId === id)!);
   const identity = a1.payload.identity as { name: string; brand?: string; model?: string; category?: string; specs: Record<string, unknown>;
     prices: Array<{ amount: number; currency: string; note?: string }>; official_selling_points: Array<{ point: string }> };
   const reviewedImages = a1.payload.images as Array<{ url: string; page_url: string; angle?: string }>;
   if (metadata.model && canonical(metadata.model) !== canonical(identity.model ?? "")) fail("requested model does not match the reviewed exact model");
   const vehicleCategory = /摩托|机车|汽车|机动车|motorcycle|vehicle|truck|\bcar\b/i;
-  const researchedVehicle = vehicleCategory.test(identity.category ?? "");
+  const researchedVehicle = vehicleCategory.test(identity.category ?? "") && !/服务|培训|\bservices?\b/iu.test(identity.category ?? "");
+  const individual = metadata.type === "product" || metadata.type === "service";
+  if (metadata.type === "service" && (researchedVehicle || metadata.category?.toLowerCase() === "vehicle")) fail("a reviewed vehicle cannot be relabelled as a service");
   const vehicle = metadata.type === "product" && (metadata.category?.toLowerCase() === "vehicle" || researchedVehicle);
   if (vehicle && (!researchedVehicle || metadata.category && !vehicleCategory.test(metadata.category))) fail("vehicle category conflicts with reviewed identity");
   const roots = selection.allowedImageRoots.map(root => {
     if (!path.isAbsolute(root) || path.resolve(root) !== realpathSync(root)) fail("allowedImageRoots must be explicit real directories");
     return path.resolve(root);
   });
-  const imageIds = new Set<string>(), imageHashes = new Set<string>();
+  const imageIds = new Set<string>(), imageHashes = new Set<string>(), selectedUrls = new Set<string>();
   const imageData = selection.images.map((item, index) => {
     const root = roots.find(root => path.resolve(item.file).startsWith(`${root}${path.sep}`));
     if (!root || imageIds.has(item.id) || imageHashes.has(item.sha256)) fail("image root, unique ID, or unique content requirement failed");
@@ -226,20 +300,23 @@ export function importProductResearchArchive(input: { researchFile: string; sele
     if (bytes.length !== item.bytes || sha(bytes) !== item.sha256) fail("selected image current bytes changed");
     const pageUrl = sourceUrl(item.pageUrl).href, imageUrl = sourceUrl(item.imageUrl).href;
     const reviewedImage = reviewedImages.find(image => sourceUrl(image.page_url).href === pageUrl && sourceUrl(image.url).href === imageUrl);
-    if (!reviewedImage) fail("selected image is not in the independently reviewed A1 image set for this exact product");
+    if (!reviewedImage) fail("selected image is not in the reviewed A1 image set for this exact product");
+    if (selectedUrls.has(imageUrl)) fail("duplicate selected image URL");
+    selectedUrls.add(imageUrl);
     if (reviewedImage.angle && reviewedImage.angle !== "unknown" && reviewedImage.angle !== item.angle) fail("selected angle contradicts the reviewed A1 angle");
-    const source = sources.find(source => source.requestedUrl === pageUrl || source.finalUrl === pageUrl);
-    const currentCandidates = source ? sourceDocument(source.raw, source.contentType, source.finalUrl).assetUrls : [];
-    if (!source || !(currentCandidates.includes(imageUrl) || hydrationImages(source.raw).has(imageUrl))) fail("image URL is not mapped to an actual reviewed source page");
+    const source = a1Sources.find(source => (source.requestedUrl === pageUrl || source.finalUrl === pageUrl) && source.assetUrls.includes(imageUrl));
+    if (!source) fail("image URL is not mapped to an actual reviewed source page");
+    const subjectOffset = subjectQuoteOffset(source, item.subjectEvidence, identity);
     const decoded = decodeImage(bytes);
     const photo: ProductArchivePhoto = { id: item.id, file: `photos/${String(index + 1).padStart(2, "0")}-${item.id}.${decoded.extension}`,
       role: item.role ?? (index === 0 ? "hero" : "detail"), angle: item.angle, sha256: item.sha256, bytes: item.bytes,
-      width: decoded.width, height: decoded.height,
+      width: decoded.width, height: decoded.height, visualHash: decoded.visualHash,
+      sourceUrl: source.finalUrl, imageUrl, scene: item.scene, subjectEvidence: item.subjectEvidence,
       note: `sourcePage=${pageUrl}; imageUrl=${imageUrl}; sourceId=${source.sourceId}; sourceRawSha256=${source.rawSha256}; reference only; authorization not confirmed`,
     };
-    return { bytes, photo, sourceId: source.sourceId, pageUrl, imageUrl };
+    return { bytes, photo, sourceId: source.sourceId, pageUrl, imageUrl, subjectOffset };
   });
-  if (metadata.type === "product" && (!imageData.length || imageData.filter(item => item.photo.role === "hero").length !== 1)) fail("product requires exactly one hero and real photos");
+  if (individual && (!imageData.length || imageData.filter(item => item.photo.role === "hero").length !== 1)) fail("product or service requires exactly one hero and real photos");
   if (vehicle && new Set(imageData.map(item => item.photo.angle)).size < 2) fail("vehicle requires at least two legal, selected image angles");
   const gaps: string[] = [];
   const dimensions: Record<string, number> = {}, dimensionClaims: Record<string, string[]> = {};
@@ -281,19 +358,27 @@ export function importProductResearchArchive(input: { researchFile: string; sele
   }
   if (vehicle && Object.keys(dimensions).length < 2) fail("vehicle requires at least two finite positive source-bound dimensions with explicit units");
   const now = new Date().toISOString();
-  const searchedQueries = [...new Set(b.stages.flatMap(stage => stage.discovery.queries).map(query => typeof query === "string" ? query : query && typeof query === "object" && "q" in query ? String(query.q) : "").filter(Boolean))];
+  const queryText = (query: unknown) => typeof query === "string" ? query : query && typeof query === "object" && "q" in query && typeof query.q === "string" ? query.q : "";
+  const searchedQueries = [...new Set(b.stages.flatMap(stage => stage.discovery.queries).map(queryText).filter(Boolean))];
   if (!searchedQueries.length) fail("research has no actual discovery queries");
+  const photoSearch = selection.photoSearch && checkedPhotoSearch(selection.photoSearch, station.discovery.queries,
+    a1Sources, selectedUrls, reviewedImages);
   const archive: ProductArchive = { schemaVersion: PRODUCT_ARCHIVE_SCHEMA, ...metadata,
     ...(vehicle ? { category: "vehicle" } : {}),
+    ...(photoSearch ? { photoSearch } : {}),
     aliases: [...new Set([...(metadata.aliases ?? []), identity.name, ...(identity.model ? [identity.model] : [])])],
     source: { kind: "system-generated", priority: 1, generatedAt: now, generator: "scripts/tools/product-archive.mts@from-research",
       reviewStatus: "pending-owner-review", searchedQueries,
       evidence: sources.map(source => ({ query: searchedQueries.join(" | "), url: source.finalUrl, site: new URL(source.finalUrl).hostname,
         note: `queryAttribution=research-matrix; sourceId=${source.sourceId}; rawSha256=${source.rawSha256}; textSha256=${source.textSha256}; facts=${a1.claims.filter(claim => claim.sourceId === source.sourceId).map(claim => claim.claimId).join(",")}` })),
-      extraction: { method: "reviewed-research-and-selected-real-images", verified: false, note: "Source-bound facts, complete-source LLM review and current Jenny dossier checked; image source mapping and pixel decode checked. No G1 human approval or production authority granted." },
+      extraction: { method: "reviewed-research-and-selected-real-images", verified: false, note: "Text facts and Jenny dossier checked. Image URLs, subject quotes and decoded pixels checked locally. Scene and angle are selection annotations. No visual identity, commercial license, G1 human approval or production authority granted." },
       disclaimer: "系统检索资料，版权、商用授权与参数未经客户确认；图片仅作真实外观参考，正式投放前须核对授权。来源正文只保留在本地研究目录。" },
     photos: imageData.map(item => item.photo), specs: { parameters, ...(Object.keys(dimensions).length ? { dimensions } : {}),
       notes: [...sourceNotes.map(note => `已审核来源条目：${note}`), ...b.restrictions, ...gaps.map(gap => `研究缺口：${gap}`), "公司与品牌名称可按用户提供的档案名称规范化；不构成人物背书或素材授权。"] }, createdAt: now, updatedAt: now };
+  const photoCoverage = assessProductPhotoCoverage(archive);
+  if (individual && (photoCoverage.status === "insufficient" || photoCoverage.count !== archive.photos.length)) {
+    fail(`invalid product photo coverage: ${photoCoverage.issues.join("；")}`);
+  }
   const outputRoot = path.resolve(input.root);
   mkdirSync(outputRoot, { recursive: true });
   if (realpathSync(outputRoot) !== outputRoot) fail("output root used a symlink");
@@ -307,15 +392,17 @@ export function importProductResearchArchive(input: { researchFile: string; sele
     jennyGapCount: Array.isArray(b.dossier.gaps) ? b.dossier.gaps.length : null,
     jennyReferenceImageCount: Array.isArray((b.dossier.visual_assets as { images?: unknown[] } | undefined)?.images)
       ? (b.dossier.visual_assets as { images: unknown[] }).images.length : null,
-    selectedImageCount: imageData.length, restrictions: b.restrictions,
+    selectedImageCount: imageData.length, photoCoverage, ...(photoSearch ? { photoSearch } : {}), restrictions: b.restrictions,
     normalization: { requested: metadata, reviewedIdentity: { name: identity.name, brand: identity.brand, model: identity.model, category: identity.category } },
     stages: b.stages.map(stage => ({ stage: stage.stage, status: stage.facts.status, claims: stage.facts.claims.length,
       ...(stage.review ? { supportReviewSha256: stage.review.sha256, model: stage.review.verdict.model, score: stage.review.verdict.score, via: stage.review.verdict.via } : {}),
       discovery: { candidates: stage.discovery.candidates, fetched: stage.discovery.fetched } })),
     sources: sources.map(({ sourceId, requestedUrl, finalUrl, rawSha256, textSha256, bytes, fetchedAt }) => ({ sourceId, requestedUrl, finalUrl, rawSha256, textSha256, bytes, fetchedAt })),
-    images: imageData.map(({ photo, sourceId, pageUrl, imageUrl }) => ({ id: photo.id, file: photo.file, sourceId, pageUrl, imageUrl,
-      sha256: photo.sha256, bytes: photo.bytes, width: photo.width, height: photo.height, angle: photo.angle })),
-    g1HumanApproved: false, productionAuthorityGranted: false, sourceTextCopied: false, originalImagesModified: false };
+    images: imageData.map(({ photo, sourceId, pageUrl, imageUrl, subjectOffset }) => ({ id: photo.id, file: photo.file, sourceId, pageUrl, imageUrl,
+      sha256: photo.sha256, bytes: photo.bytes, width: photo.width, height: photo.height, angle: photo.angle,
+      scene: photo.scene, sourceUrl: photo.sourceUrl, visualHash: photo.visualHash, subjectOffset, subjectEvidenceSha256: sha(photo.subjectEvidence!) })),
+    g1HumanApproved: false, productionAuthorityGranted: false, visualIdentityVerified: false, commercialLicenseVerified: false,
+    sourceTextCopied: false, originalImagesModified: false };
   try {
     mkdirSync(path.join(temporary, "photos"));
     for (const item of imageData) writeFileSync(path.join(temporary, item.photo.file), item.bytes, { flag: "wx" });

@@ -19,6 +19,8 @@
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
+import { assessProductPhotoCoverage, type ProductPhotoEvidence, type ProductPhotoSearch } from "./product-photo-coverage.js";
+export * from "./product-photo-coverage.js";
 
 export const PRODUCT_ARCHIVE_SCHEMA = "workloom.product-archive/v1" as const;
 export const PRODUCT_ARCHIVE_POLICY_VERSION = "workloom.product-archive-policy/v1" as const;
@@ -30,7 +32,7 @@ export const PRODUCT_ARCHIVE_SOURCE_PRIORITY = {
 } as const;
 export type ProductArchiveSourceKind = keyof typeof PRODUCT_ARCHIVE_SOURCE_PRIORITY;
 
-export interface ProductArchivePhoto {
+export interface ProductArchivePhoto extends ProductPhotoEvidence {
   id: string;
   /** 相对档案目录的路径（posix 风格，禁止绝对路径与 .. 逃逸） */
   file: string;
@@ -111,10 +113,11 @@ export interface ProductArchive {
   /**
    * 档案类型（T-2026-0929-0005，多商品方案升级）：
    *   product  = 单个商品（默认）
+   *   service  = 单个服务，逐项登记现场实拍与过程证据
    *   solution = 解决方案/套装（由多个商品组成，用 relations.includes 指向成员商品）
    *   company  = 公司/品牌档案（官方资料、品牌别名、成员商品与方案索引）
    */
-  type?: "product" | "solution" | "company";
+  type?: "product" | "service" | "solution" | "company";
   /** 商品大类（T-2026-1011-0001）：`vehicle` 触发"多角度 + 真实尺寸"硬校验与骑行规则提示词。 */
   category?: string;
   /** 商品型号（例如 DEMO-02）；产品镜可以按型号点单 */
@@ -132,6 +135,7 @@ export interface ProductArchive {
   aliases?: string[];
   source: ProductArchiveSource;
   photos: ProductArchivePhoto[];
+  photoSearch?: ProductPhotoSearch;
   specs?: ProductArchiveSpecs;
   createdAt?: string;
   updatedAt?: string;
@@ -169,7 +173,7 @@ export function sha256FileSync(file: string): string {
  */
 export function verifyProductArchive(
   archive: ProductArchive,
-  options: { dir: string; probeImage?: (file: string) => { width: number; height: number } | null }
+  options: { dir: string; legacyRead?: boolean; probeImage?: (file: string) => { width: number; height: number } | null }
 ): ProductArchiveIssue[] {
   const issues: ProductArchiveIssue[] = [];
   const push = (code: string, detail: string, hard = true): void => { issues.push({ code, detail, hard }); };
@@ -177,7 +181,7 @@ export function verifyProductArchive(
   if (!archive.id?.trim()) push("id-missing", "缺 id（档案目录名即稳定身份）");
   if (!archive.displayName?.trim()) push("name-missing", "缺 displayName（商品名称）");
   const type = archive.type ?? "product";
-  if (!["product", "solution", "company"].includes(type)) push("type-invalid", `type=${String(archive.type)}（只允许 product / solution / company）`);
+  if (!["product", "service", "solution", "company"].includes(type)) push("type-invalid", `type=${String(archive.type)}（只允许 product / service / solution / company）`);
   if (type === "solution" && !(archive.relations?.includes ?? []).length) push("solution-includes", "方案档案必须用 relations.includes 登记成员商品（含 role 更好）");
   if (type === "company" && !(archive.relations?.products ?? archive.relations?.solutions ?? []).length) push("company-relations", "公司档案必须登记成员商品或方案（relations.products / relations.solutions）", false);
   for (const [index, parameter] of (archive.specs?.parameters ?? []).entries()) {
@@ -199,13 +203,22 @@ export function verifyProductArchive(
     if (!String(archive.source.disclaimer ?? "").trim()) push("system-disclaimer", "系统生成档案必须带免责声明（disclaimer）");
     if (archive.source.reviewStatus !== "pending-owner-review") push("system-review-status", "系统生成档案的 reviewStatus 必须是 pending-owner-review（未经客户确认）", false);
   }
-  const photos = archive.photos ?? [];
-  /**
-   * 图片要求按类型分流：**商品档案**必须有真实产品图（hero 必需）；
-   * 公司/方案档案可以只挂证据与成员索引（图片来自成员商品或客户原件），没有主图不算不可用。
-   */
-  if (type === "product" && photos.length === 0) push("photos-empty", "商品档案至少需要 1 张真实产品图");
-  if (type === "product" && photos.length > 0 && !photos.some((photo) => photo.role === "hero")) push("hero-missing", "缺 hero 主图（role=hero）");
+  const photos = Array.isArray(archive.photos) ? archive.photos : [];
+  const individual = type === "product" || type === "service";
+  if (individual && !photos.length) push("photos-empty", "商品或服务没有可用的真实照片");
+  if (individual && photos.length && photos.filter(photo => photo?.role === "hero").length !== 1) {
+    push("hero-missing", "必须指定唯一 hero 主图");
+  }
+  if (individual) {
+    const coverage = assessProductPhotoCoverage(archive);
+    const legacy = options.legacyRead && type === "product" && !archive.photoSearch &&
+      !photos.some(photo => photo?.scene || photo?.subjectEvidence || photo?.visualHash || photo?.localSource);
+    if (coverage.status === "insufficient" || coverage.count !== photos.length) {
+      push("photo-coverage", coverage.issues.join("；"), !legacy);
+    } else if (coverage.status === "documented-shortfall") {
+      push("photo-shortfall", `已登记实拍缺口，${coverage.issues.join("；")}。原因：${archive.photoSearch?.shortfallReason}`, false);
+    }
+  }
   const seenIds = new Set<string>();
   for (const photo of photos) {
     if (!photo?.id?.trim()) push("photo-id", "图片缺 id");
@@ -239,7 +252,7 @@ export function verifyProductArchive(
    */
   if (String(archive.category ?? "").toLowerCase() === "vehicle") {
     const angles = [...new Set(photos.map((photo) => photo.angle).filter(Boolean))] as string[];
-    if (type === "product" && angles.length < 2) {
+    if (individual && angles.length < 2) {
       push("vehicle-angles", `机动车档案必须登记 ≥2 个不同角度的真实产品图（当前 ${angles.length} 个：${angles.join("/") || "未登记"}）；单张图无法支撑整车还原`);
     }
     const dims = archive.specs?.dimensions ?? {};
@@ -257,7 +270,7 @@ export function loadProductArchive(dir: string, options: { probeImage?: (file: s
   const file = join(dir, "profile.json");
   if (!existsSync(file)) return null;
   const archive = JSON.parse(readFileSync(file, "utf8")) as ProductArchive;
-  return { archive, dir: resolve(dir), issues: verifyProductArchive(archive, { dir: resolve(dir), probeImage: options.probeImage }) };
+  return { archive, dir: resolve(dir), issues: verifyProductArchive(archive, { dir: resolve(dir), legacyRead: true, probeImage: options.probeImage }) };
 }
 
 /** 装载整个档案库（每个子目录一个档案；缺 profile.json 的目录被忽略） */
@@ -392,7 +405,7 @@ export function productArchivePromptLines(archive: ProductArchive): string[] {
    * 缺这条 → 模型没有人车尺度参照，重型机车会被画成玩具比例（真机样本 820RR-RC）。
    */
   const dims = archive.specs?.dimensions;
-  if (dims) {
+  if (dims && vehicleProduct) {
     const parts: string[] = [];
     if (typeof dims.lengthMm === "number") parts.push(`车长约 ${(dims.lengthMm / 1000).toFixed(2)} m`);
     if (typeof dims.widthMm === "number") parts.push(`车宽约 ${(dims.widthMm / 1000).toFixed(2)} m`);
@@ -410,13 +423,18 @@ export function productArchivePromptLines(archive: ProductArchive): string[] {
    * 多角度参考（T-2026-1011-0001）：档案已登记角度时列出，供生成侧逐角度对齐车身结构。
    */
   const angles = [...new Set((archive.photos ?? []).map((photo) => photo.angle).filter(Boolean))] as string[];
-  if (angles.length > 0) {
+  if (angles.length > 0 && vehicleProduct) {
     lines.push(`已登记产品图角度：${angles.join(" / ")}（front=车头正前、three-quarter=前 3/4、side=正侧、rear=车尾、detail=细节、action=行驶）；`
       + "车身结构、轮胎与轮毂形态、导流罩开口与配色分区必须与对应角度照片一致");
   }
   /**
    * 机动车使用规则（T-2026-1011-0001）：运动镜必须有骑手与头盔，禁止无人自行行驶。
    */
+  if (!vehicleProduct) {
+    const scenes = [...new Set((archive.photos ?? []).map(photo => photo.scene?.trim()).filter(Boolean))];
+    if (angles.length) lines.push(`已登记实拍角度：${angles.join(" / ")}`);
+    if (scenes.length) lines.push(`参考场景：${scenes.join(" / ")}。按本镜内容选择相符的实拍，不混用其他商品或服务。`);
+  }
   if (vehicleProduct) {
     lines.push("使用规则（机动车硬约束）：行驶/起步/压弯等运动镜必须由画面内可见的成年骑手操控并佩戴全盔与护具；"
       + "禁止无人驾驶、禁止车辆自行启动或自行行驶；骑手姿态、重心与轮胎接地符合真实物理");
@@ -433,8 +451,12 @@ export function productArchivePromptLines(archive: ProductArchive): string[] {
       "已出现的车身标识位置",
     ];
     lines.push(`产品一致性硬约束：${visibleParts.join("、")}必须与对应角度参考照片一致；档案未登记的定风翼、翼片、尾翼、灯具、后视镜与牌照架不得补造；不得重新设计外观、不得替换为相似机型、不得新增或补造贴花文字`);
-  } else {
+  } else if (archive.type === "service") {
+    lines.push("服务一致性硬约束：现场环境、操作过程和交付结果以参考照片为准，不冒用其他服务商的场地和案例");
+  } else if (/机身|触控屏|自助机|入住机|终端|kiosk/i.test([archive.category, name, appearance].join(" "))) {
     lines.push("产品一致性硬约束：机身轮廓、屏幕比例、按键与卡口布局、品牌标识位置必须与参考照片完全一致，不得重新设计外观、不得替换为相似机型");
+  } else {
+    lines.push("产品一致性硬约束：主体形态、颜色、质感和可见细节以参考照片为准，不得换成相似商品或添加不存在的包装、标识");
   }
   if (archive.source.kind === "system-generated") {
     lines.push(archive.source.reviewStatus === "owner-confirmed"

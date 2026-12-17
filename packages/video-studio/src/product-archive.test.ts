@@ -123,10 +123,11 @@ describe("product archive（真实商品档案）", () => {
     expect(body).not.toContain("卡口布局");
   });
 
-  it("用户上传档案通过校验，缺证据的系统生成档案不通过", () => {
+  it("缺场景和角度的上传档与缺证据的系统生成档均不能新建", () => {
     const dir = directory();
     const user = archiveFixture(dir);
-    expect(verifyProductArchive(user, { dir })).toEqual([]);
+    expect(verifyProductArchive(user, { dir })).toContainEqual(expect.objectContaining({ code: "photo-coverage", hard: true }));
+    expect(verifyProductArchive(user, { dir, legacyRead: true })).toContainEqual(expect.objectContaining({ code: "photo-coverage", hard: false }));
 
     const systemDir = directory();
     const system = archiveFixture(systemDir, {
@@ -135,10 +136,10 @@ describe("product archive（真实商品档案）", () => {
     });
     const issues = verifyProductArchive(system, { dir: systemDir });
     expect(issues.filter((issue) => issue.hard).map((issue) => issue.code).sort())
-      .toEqual(["system-disclaimer", "system-evidence", "system-queries"]);
+      .toEqual(["photo-coverage", "system-disclaimer", "system-evidence", "system-queries"]);
   });
 
-  it("系统生成档案登记了检索证据/检索词/免责声明即可用（并提示未客户确认）", () => {
+  it("来源合规不能替代配图覆盖要求", () => {
     const dir = directory();
     const system = archiveFixture(dir, {
       id: "demo-kiosk-system",
@@ -150,7 +151,7 @@ describe("product archive（真实商品档案）", () => {
       }
     });
     const issues = verifyProductArchive(system, { dir });
-    expect(issues.filter((issue) => issue.hard)).toEqual([]);
+    expect(issues.filter((issue) => issue.hard).map(issue => issue.code)).toEqual(["photo-coverage"]);
     expect(issues.some((issue) => issue.code === "system-review-status")).toBe(false);
   });
 
@@ -234,6 +235,22 @@ describe("product archive（真实商品档案）", () => {
     expect(productArchivePromptLines(system).join("\n")).not.toContain("未经客户确认");
     expect(productArchivePromptLines(system).join("\n")).toContain("exact-copy");
     expect(productArchivePromptLines(system).join("\n")).toContain("原样复刻");
+  });
+
+  it.each(["product", "service"] as const)("多场景 %s 档案和提示词不混入机动车、设备用语", type => {
+    const dir = directory();
+    const archive = archiveFixture(dir, { type, displayName: "山地放牧", category: "农业", specs: { appearance: "黑色短毛" } });
+    archive.photos = Array.from({ length: 10 }, (_, i) => ({
+      ...writePhoto(dir, i + ".jpg"), id: "scene" + i, role: i === 0 ? "hero" : "scene",
+      angle: (["side", "front", "rear", "top"] as const)[i % 4]!, scene: ["林下", "水边", "山坡"][i % 3]!,
+      subjectEvidence: "客户现场照片中的放牧羊群", localSource: "照片" + i + ".jpg"
+    }));
+    expect(verifyProductArchive(archive, { dir })).toEqual([]);
+    const prompt = productArchivePromptLines(archive).join(" ");
+    expect(prompt).toContain("林下");
+    expect(prompt).not.toMatch(/轮胎|车头|屏幕比例|按键|卡口/);
+    archive.photos[0]!.scene = "";
+    expect(verifyProductArchive(archive, { dir, legacyRead: true })).toContainEqual(expect.objectContaining({ code: "photo-coverage", hard: true }));
   });
 
   it("名称归一：全角/半角、空格与分隔符不影响命中", () => {

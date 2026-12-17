@@ -4,10 +4,11 @@
  *
  * 产品口径：涉及具体公司名或品牌名的片子，默认必须用该公司的**真实产品**。
  *   系统里有档案（客户上传）→ 直接用；
- *   没有 → 先检索公开资料与产品图，**自动生成一份带来源证据的商品档案**（标记 system-generated、priority 1）。
+ *   没有 → 先检索公开资料与产品图，**按逐图核查表生成带来源证据的商品档案**（标记 system-generated、priority 1）。
  *
  * 用法：
- *   tsx scripts/tools/product-archive.mts search --name "某品牌" [--queries "a,b"] [--root <档案库>] [--max-images 6]
+ *   tsx scripts/tools/product-archive.mts search --name "某品牌" [--queries "a,b"] [--root <档案库>] [--max-images 36] [--type product|service] [--review <review.json>]
+ *   tsx scripts/tools/product-archive.mts finalize --candidate <candidate.json> --review <review.json> [--root <档案库>]
  *   tsx scripts/tools/product-archive.mts from-research --research <prepared-research.json> --selection <image-selection.json> --metadata <identity.json> [--root <档案库>]
  *   tsx scripts/tools/product-archive.mts build  --name "某品牌 自助入住机" --photo a.jpg --photo b.jpg \
  *        [--company 某公司] [--brand 某品牌] [--aliases "别名1,别名2"] [--specs specs.json] [--root <档案库>]
@@ -22,17 +23,19 @@
  *   · 检索不到产品图时**如实失败**并提示客户提供照片，不生成占位图、不用 AI 编产品。
  */
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, extname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import {
   PRODUCT_ARCHIVE_SCHEMA,
   PRODUCT_ARCHIVE_SOURCE_PRIORITY,
-  loadProductArchive,
+  assessProductPhotoCoverage,
+  computeProductPhotoDHash,
+  PRODUCT_PHOTO_COVERAGE_POLICY,
   loadProductArchives,
   productHeroPhoto,
-  selectProductArchive,
+  type ProductPhotoSearch,
   verifyProductArchive,
   type ProductArchive,
   type ProductArchiveEvidence,
@@ -48,7 +51,7 @@ const MAX_IMAGE_BYTES = 8_000_000;
 /**
  * 相关性硬闸（2026-09-29 真机事故）：检索一个中文品牌名时 Bing 返回了同名无关行业（汽车、3D 打印等）的页面，
  * 早期版本把页面里的 og:image 直接当"产品图"收进档案——**这比没有档案更危险**（会把别家的产品当客户产品）。
- * 因此：结果标题/摘要/URL 必须出现品牌或公司名的可判分子串，页面正文也必须出现，否则一律不收。
+ * 因此：只从含主体名称的页面提取候选，入档前另核每一张的主体、角度与场景。
  */
 const GENERIC_NAME_TOKENS = new Set([
   "官网", "产品图", "产品", "图片", "展示", "介绍", "价格", "型号", "酒店", "自助", "入住", "入住机", "自助入住机",
@@ -202,7 +205,7 @@ export function extractImageUrls(html: string, pageUrl: string, limit = 12): str
   }
   for (const img of html.matchAll(/<img[^>]+>/gi)) {
     const tag = img[0];
-    const src = tag.match(/(?:data-src|data-original|data-lazy-src|src)=["']([^"']+)["']/i);
+    const src = tag.match(/\s(?:data-src|data-original|data-lazy-src|lazy)=["']([^"']+)["']/i) ?? tag.match(/\ssrc=["']([^"']+)["']/i);
     if (!src) continue;
     const hint = tag.match(/(?:alt|title|class)=["']([^"']*)["']/i)?.[1] ?? "";
     if (/logo|icon|qrcode|二维码|avatar|banner-ad/i.test(`${src[1]!} ${hint}`)) continue;
@@ -235,21 +238,160 @@ async function downloadImage(url: string, outFile: string): Promise<{ ok: true; 
   }
 }
 
+function individualType(): "product" | "service" {
+  const type = arg("--type", "product");
+  if (type !== "product" && type !== "service") throw new Error("仅接受 --type product 或 service");
+  return type;
+}
+
+function candidateLimit(flag: string): number {
+  const value = Number(arg(flag, "36"));
+  if (!Number.isSafeInteger(value) || value < PRODUCT_PHOTO_COVERAGE_POLICY.minPhotos || value > 200) {
+    throw new Error(flag + " 必须是 10 至 200 之间的整数，不能用上限缩减实拍要求");
+  }
+  return value;
+}
+
+function staging(root: string): string {
+  // 候选目录在库的第二层，loadProductArchives 不会将未完成的候选集当成正式商品。
+  const container = join(root, ".candidates");
+  mkdirSync(container, { recursive: true });
+  return mkdtempSync(join(container, "review-"));
+}
+
+function fingerprint(bytes: Buffer): string {
+  const image = imageSize(bytes);
+  if (!image || !image.width || !image.height || image.width * image.height > 40_000_000 || bytes.length > MAX_IMAGE_BYTES) {
+    throw new Error("图片类型、尺寸或字节数不合规");
+  }
+  const result = spawnSync(process.env.WL_FFMPEG ?? "ffmpeg", [
+    "-v", "error", "-xerror", "-nostdin", "-threads", "1", "-i", "pipe:0", "-frames:v", "1",
+    "-vf", "scale=9:8:flags=area,format=gray", "-pix_fmt", "gray", "-f", "rawvideo", "pipe:1"
+  ], { input: bytes, timeout: 30_000, maxBuffer: 1024 * 1024 });
+  if (result.error || result.status !== 0 || result.stdout.length !== 72) {
+    throw new Error("实图解码失败：" + (result.error?.message ?? result.stderr.toString().slice(0, 150)));
+  }
+  return computeProductPhotoDHash(result.stdout);
+}
+
+interface PhotoReview {
+  id: string;
+  photos: { sha256: string; angle: ProductArchivePhoto["angle"]; scene: string; subjectEvidence: string;
+    role: NonNullable<ProductArchivePhoto["role"]>; realPhoto: boolean; subjectMatches: boolean }[];
+  photoSearch?: ProductPhotoSearch;
+}
+
+function publishReviewed(dir: string, archive: ProductArchive, root: string): void {
+  if (!/^[a-z0-9\u4e00-\u9fff-]+$/.test(archive.id) || !["product", "service"].includes(archive.type ?? "product")) {
+    throw new Error("非法商品/服务档案身份");
+  }
+  const target = join(root, archive.id);
+  if (existsSync(target)) throw new Error("目标档案已存在，请使用新目录：" + target);
+  const candidate = join(dir, "candidate.json");
+  if (!existsSync(candidate)) writeFileSync(candidate, JSON.stringify(archive, null, 2) + "\n", { flag: "wx" });
+  const reviewPath = arg("--review");
+  if (!reviewPath) throw new Error("尚未入档。请按原图逐一核对主体、角度和场景，用 finalize --candidate " + candidate + " --review <核查表> 完成建档");
+  const reviews = JSON.parse(readFileSync(resolve(reviewPath), "utf8")) as PhotoReview[];
+  if (!Array.isArray(reviews) || reviews.filter(item => item.id === archive.id).length !== 1) throw new Error("核查表缺少唯一对应条目：" + archive.id);
+  const review = reviews.find(item => item.id === archive.id)!;
+  if (!Array.isArray(review.photos) || review.photos.length === 0) throw new Error("未选中任何真实照片");
+  const selected = review.photos.map(row => {
+    const match = archive.photos.find(photo => photo.sha256 === row.sha256);
+    if (!match || row.realPhoto !== true || row.subjectMatches !== true || !["hero", "scene", "detail", "packaging"].includes(row.role)) {
+      throw new Error("缺少候选图、真实照片或主体匹配核验：" + row.sha256);
+    }
+    if (!/^photos\/[^/\\]+$/.test(match.file)) throw new Error("候选图片路径不合规");
+    const file = resolve(dir, match.file);
+    if (realpathSync(file) !== join(realpathSync(dir), match.file)) throw new Error("候选图片不允许软链接");
+    const bytes = readFileSync(file);
+    if (createHash("sha256").update(bytes).digest("hex") !== row.sha256) throw new Error("候选原图与核查表不一致");
+    const visualHash = fingerprint(bytes);
+    const size = imageSize(bytes)!;
+    if (archive.source.kind === "system-generated" && (!match.imageUrl || !match.sourceUrl ||
+      !archive.source.evidence?.some(e => e.url === match.sourceUrl))) throw new Error("系统图缺来源页和原图绑定");
+    return { ...match, role: row.role, scene: row.scene, angle: row.angle, subjectEvidence: row.subjectEvidence,
+      visualHash, bytes: bytes.length, width: size.width, height: size.height };
+  });
+  if (archive.source.kind === "system-generated") {
+    const receipt = JSON.parse(readFileSync(join(dir, "sources.json"), "utf8")) as {
+      name: string; photos: ProductArchivePhoto[]; queries: string[]; evidence: ProductArchiveEvidence[];
+    };
+    if (archive.displayName !== receipt.name || archive.id !== slug(receipt.name) ||
+        JSON.stringify(archive.photos) !== JSON.stringify(receipt.photos) ||
+        JSON.stringify(archive.source.searchedQueries) !== JSON.stringify(receipt.queries) ||
+        JSON.stringify(archive.source.evidence) !== JSON.stringify(receipt.evidence)) {
+      throw new Error("候选与原始检索来源记录不一致");
+    }
+  }
+  if (review.photoSearch && archive.source.kind === "user-upload") {
+    throw new Error("客户原件不能自填检索缺口，请用已完成真实检索的来源档案登记");
+  }
+  if (review.photoSearch && archive.source.kind === "system-generated") {
+    const search = review.photoSearch;
+    const rejected = new Set(search.rejected.map(item => item.url));
+    const unused = archive.photos.filter(photo => !selected.some(chosen => chosen.sha256 === photo.sha256));
+    if (rejected.size !== search.rejected.length || unused.length !== rejected.size ||
+        unused.some(photo => !photo.imageUrl || !rejected.has(photo.imageUrl) || !photo.sourceUrl || !search.sources.includes(photo.sourceUrl)) ||
+        search.queries.some(q => !archive.source.searchedQueries?.includes(q)) ||
+        search.sources.some(url => !archive.source.evidence?.some(e => e.url === url)) ||
+        search.rejected.some(item => !archive.photos.some(p => p.imageUrl === item.url) || selected.some(p => p.imageUrl === item.url))) {
+      throw new Error("检索例外缺少本次检索、来源或未入选图片证据");
+    }
+  }
+  const profile: ProductArchive = { ...archive, photos: selected, photoSearch: review.photoSearch, updatedAt: new Date().toISOString() };
+  const issues = verifyProductArchive(profile, { dir });
+  for (const issue of issues) log("[" + issue.code + "] " + issue.detail);
+  if (issues.some(issue => issue.hard)) throw new Error("未入档，请完善实拍核查表：" + candidate);
+  const pending = staging(root);
+  try {
+    mkdirSync(join(pending, "photos"));
+    for (const photo of profile.photos) copyFileSync(join(dir, photo.file), join(pending, photo.file));
+    if (verifyProductArchive(profile, { dir: pending }).some(issue => issue.hard)) throw new Error("复制后的实图重新校验失败");
+    writeFileSync(join(pending, "profile.json"), JSON.stringify(profile, null, 2) + "\n", { flag: "wx" });
+    renameSync(pending, target);
+  } finally {
+    if (existsSync(pending)) rmSync(pending, { recursive: true, force: true });
+  }
+  const coverage = assessProductPhotoCoverage(profile);
+  log(`已入档 ${target} · ${coverage.status} · ${coverage.count} 张 / ${coverage.angles.length} 个角度 / ${coverage.scenes.length} 个场景`);
+}
+
+function importMember(dir: string, archive: ProductArchive): void {
+  if (!arg("--review")) {
+    const candidate = join(dir, "candidate.json");
+    writeFileSync(candidate, JSON.stringify(archive, null, 2) + "\n", { flag: "wx" });
+    log(`待核验 ${archive.id} · ${archive.photos.length} 张 · ${candidate}`);
+    return;
+  }
+  writeArchive(dir, archive);
+}
+
+function requireMemberReview(ids: string[]): void {
+  if (!ids.length) throw new Error("未命中商品或服务，检查逐页识别规则");
+  if (!arg("--review")) throw new Error("已提取各成员的独立候选。核对后以 --review 核查表再次导入，尚未写入正式库");
+}
+
 function writeArchive(dir: string, archive: ProductArchive): void {
+  if (archive.type !== "company" && archive.type !== "solution") {
+    publishReviewed(dir, archive, resolve(arg("--root", DEFAULT_ROOT)));
+    return;
+  }
   mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, "profile.json"), `${JSON.stringify(archive, null, 2)}\n`, "utf8");
+  writeFileSync(join(dir, "profile.json"), JSON.stringify(archive, null, 2) + "\n", "utf8");
 }
 
 async function commandSearch(): Promise<number> {
   const name = arg("--name").trim();
   if (!name) throw new Error("search 需要 --name \"<公司/品牌/商品>\"");
   const root = resolve(arg("--root", DEFAULT_ROOT));
-  const maxImages = Number(arg("--max-images", "6"));
-  const queries = (arg("--queries") ? arg("--queries").split(",") : [`${name} 产品图`, `${name} 官网`, `${name} 酒店自助入住机`]).map((q) => q.trim()).filter(Boolean);
-  const dir = join(root, slug(name));
+  const maxImages = candidateLimit("--max-images");
+  const type = individualType();
+  mkdirSync(root, { recursive: true });
+  const queries = (arg("--queries") ? arg("--queries").split(",") : [`"${name}" 官方 实拍`, `"${name}" 正面 侧面 细节`, `"${name}" ${type === "service" ? "服务流程 现场 交付" : "生产 使用场景 展示"}`, `"${name}" 图集 现场报道`]).map((q) => q.trim()).filter(Boolean);
+  const dir = staging(root);
   log(`检索商品档案：${name}\n档案库：${root}\n检索词：${queries.join(" / ")}`);
   const tokens = relevanceTokens(name);
-  log(`相关性判据（结果标题/摘要/URL 与页面正文必须出现）：${tokens.join(" / ") || "（无可用判据：名称过泛，拒绝自动建档）"}`);
+  log(`相关性判据（正文必须提及主体，入档再核对单图）：${tokens.join(" / ") || "（无可用判据：名称过泛，拒绝自动建档）"}`);
   if (tokens.length === 0) {
     log("名称过于泛化，无法判定检索结果是否属于该品牌：请改用更具体的公司名/品牌名，或由客户提供照片后 build。");
     return 2;
@@ -257,6 +399,7 @@ async function commandSearch(): Promise<number> {
 
   const results: Array<{ query: string; title: string; url: string; snippet: string }> = [];
   let filtered = 0;
+  const searchedQueries = new Set<string>();
   for (const query of queries) {
     /**
      * 多引擎检索（2026-09-29 真机）：中文 B2B 品牌优先走百度（Bing 对这类查询会返回无关结果页），
@@ -270,6 +413,7 @@ async function commandSearch(): Promise<number> {
     for (const engine of engines) {
       const page = await fetchText(engine.url);
       if (!page.ok) { log(`  ⚠ 检索「${query}」（${engine.name}）失败：HTTP ${page.status}`); continue; }
+      searchedQueries.add(query);
       const parsed = engine.parse(page.text).slice(0, 10);
       log(`  ${engine.name}「${query}」→ ${parsed.length} 条`);
       for (const hit of parsed) if (!hits.some((item) => item.url === hit.url)) hits.push(hit);
@@ -300,14 +444,16 @@ async function commandSearch(): Promise<number> {
     const page = await fetchText(hit.url);
     if (!page.ok) { rejected.push({ url: hit.url, reason: `页面读取失败 HTTP ${page.status}` }); continue; }
     const pageTitle = page.text.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] ?? "";
-    const pageProbe = `${pageTitle} ${page.text.slice(0, 60_000)}`;
+    const body = page.text.replace(/<(script|style|template)\b[^>]*>[\s\S]*?<\/\1>/gi, " ");
+    const pageProbe = stripTags(body);
     if (!mentionsAny(pageProbe, tokens)) {
+      filtered++;
       rejected.push({ url: hit.url, reason: `页面正文未出现品牌/公司名（相关性复核未过）：${tokens.join("/")}` });
       log(`  ✗ 跳过无关页面（正文未提到 ${tokens.join("/")}）：${hit.url.slice(0, 80)}`);
       continue;
     }
     log(`  ✓ 相关页面：${(pageTitle || hit.title || page.url).replace(/\s+/g, " ").slice(0, 60)} ← ${page.url.slice(0, 80)}`);
-    const candidates = extractImageUrls(page.text, page.url, 8);
+    const candidates = extractImageUrls(body, page.url, Math.min(maxImages, 16));
     let used = false;
     for (const imageUrl of candidates) {
       if (photos.length >= maxImages) break;
@@ -315,7 +461,12 @@ async function commandSearch(): Promise<number> {
       const outFile = join(dir, "photos", `${String(index).padStart(2, "0")}-${slug(hit.title).slice(0, 24)}.${/png/i.test(imageUrl) ? "png" : "jpg"}`);
       const downloaded = await downloadImage(imageUrl, outFile);
       if (!downloaded.ok) { rejected.push({ url: imageUrl, reason: downloaded.reason }); continue; }
-      photos.push({ id: `p${index}`, role: photos.length === 0 ? "hero" : "detail", ...downloaded.photo });
+      if (photos.some(p => p.sha256 === downloaded.photo.sha256 || p.imageUrl === imageUrl)) {
+        rejected.push({ url: imageUrl, reason: "重复来源或图片字节" });
+        rmSync(outFile);
+        continue;
+      }
+      photos.push({ id: `p${index}`, sourceUrl: page.url, imageUrl, ...downloaded.photo });
       used = true;
       log(`  ✓ 收图 ${downloaded.photo.width}x${downloaded.photo.height} ${(downloaded.photo.bytes / 1024).toFixed(0)}KB ← ${imageUrl.slice(0, 90)}`);
     }
@@ -323,7 +474,7 @@ async function commandSearch(): Promise<number> {
       evidence.push({ query: hit.query, url: page.url, title: hit.title, site: (() => { try { return new URL(page.url).hostname; } catch { return undefined; } })(), note: hit.snippet.slice(0, 160) });
     }
   }
-  writeFileSync(join(dir, "sources.json"), `${JSON.stringify({ name, queries, results, rejected, photos, at: new Date().toISOString() }, null, 2)}\n`, "utf8");
+  writeFileSync(join(dir, "sources.json"), `${JSON.stringify({ name, queries: [...searchedQueries], results, rejected, photos, evidence, at: new Date().toISOString() }, null, 2)}\n`, "utf8");
   if (photos.length === 0) {
     log(`检索到 ${results.length} 条结果，但**没有抓到可用的真实产品图**（${rejected.length} 条被拒）。`);
     log("按纪律不生成占位图：请客户提供产品照片后执行 build（客户上传优先于系统检索）。");
@@ -333,6 +484,7 @@ async function commandSearch(): Promise<number> {
   const archive: ProductArchive = {
     schemaVersion: PRODUCT_ARCHIVE_SCHEMA,
     id: slug(name),
+    type: individualType(),
     displayName: name,
     brand: name,
     aliases: [name],
@@ -342,7 +494,7 @@ async function commandSearch(): Promise<number> {
       generatedAt: now,
       generator: "scripts/tools/product-archive.mts@search",
       reviewStatus: "pending-owner-review",
-      searchedQueries: queries,
+      searchedQueries: [...searchedQueries],
       evidence,
       disclaimer: "本档案由系统检索公开网页自动生成：产品图与资料来自第三方页面，**版权、商用授权与参数准确性均未由客户确认**；正式投放前必须由客户核对外观、参数与素材授权。"
     },
@@ -352,11 +504,7 @@ async function commandSearch(): Promise<number> {
     updatedAt: now
   };
   writeArchive(dir, archive);
-  const issues = verifyProductArchive(archive, { dir, probeImage: null });
-  log(`\n已生成商品档案（系统检索）：${join(dir, "profile.json")}`);
-  log(`  图片 ${photos.length} 张 · 来源 ${evidence.length} 个页面 · 校验硬问题 ${issues.filter((i) => i.hard).length} 条`);
-  log("  标记：source.kind=system-generated（priority=1，低于客户上传的 10）· reviewStatus=pending-owner-review");
-  return issues.some((issue) => issue.hard) ? 1 : 0;
+  return 0;
 }
 
 function commandBuild(): number {
@@ -364,7 +512,7 @@ function commandBuild(): number {
   const photoArgs = multi("--photo");
   if (!name || photoArgs.length === 0) throw new Error("build 需要 --name \"<商品名>\" 与至少一张 --photo <文件>");
   const root = resolve(arg("--root", DEFAULT_ROOT));
-  const dir = join(root, slug(name));
+  const dir = staging(root);
   mkdirSync(join(dir, "photos"), { recursive: true });
   const photos: ProductArchivePhoto[] = [];
   for (const [index, file] of photoArgs.entries()) {
@@ -378,6 +526,7 @@ function commandBuild(): number {
     photos.push({
       id: index === 0 ? "hero" : `p${index + 1}`,
       file: target,
+      localSource: basename(file),
       role: index === 0 ? "hero" : "detail",
       sha256: createHash("sha256").update(bytes).digest("hex"),
       bytes: bytes.length,
@@ -392,6 +541,7 @@ function commandBuild(): number {
   const archive: ProductArchive = {
     schemaVersion: PRODUCT_ARCHIVE_SCHEMA,
     id: slug(name),
+    type: individualType(),
     displayName: name,
     ...(arg("--company") ? { company: arg("--company") } : {}),
     ...(arg("--brand") ? { brand: arg("--brand") } : {}),
@@ -403,10 +553,7 @@ function commandBuild(): number {
     updatedAt: now
   };
   writeArchive(dir, archive);
-  const issues = verifyProductArchive(archive, { dir });
-  log(`\n已生成商品档案（客户上传）：${join(dir, "profile.json")}（priority=${PRODUCT_ARCHIVE_SOURCE_PRIORITY["user-upload"]}）`);
-  for (const issue of issues) log(`  ${issue.hard ? "✗" : "⚠"} [${issue.code}] ${issue.detail}`);
-  return issues.some((issue) => issue.hard) ? 1 : 0;
+  return 0;
 }
 
 function commandVerify(): number {
@@ -417,10 +564,17 @@ function commandVerify(): number {
   if (targets.length === 0) { log(`档案库 ${root} 下没有${id ? ` id=${id} 的档案` : "任何档案"}`); return 1; }
   let failed = 0;
   for (const entry of targets) {
-    const hard = entry.issues.filter((issue) => issue.hard);
+    const issues = verifyProductArchive(entry.archive, { dir: entry.dir, probeImage: file => imageSize(readFileSync(file)) });
+    if (!issues.some(issue => issue.hard) && assessProductPhotoCoverage(entry.archive).status !== "not-applicable") {
+      for (const photo of entry.archive.photos) {
+        const actual = fingerprint(readFileSync(join(entry.dir, photo.file)));
+        if (actual !== photo.visualHash) issues.push({ code: "photo-dhash", hard: true, detail: photo.file + " 缺少或不匹配实图指纹" });
+      }
+    }
+    const hard = issues.filter((issue) => issue.hard);
     failed += hard.length ? 1 : 0;
     log(`${hard.length ? "✗" : "✓"} ${entry.archive.id}（${entry.archive.source.kind}，priority=${entry.archive.source.priority}）图片 ${entry.archive.photos?.length ?? 0} 张`);
-    for (const issue of entry.issues) log(`    ${issue.hard ? "✗" : "⚠"} [${issue.code}] ${issue.detail}`);
+    for (const issue of issues) log(`    ${issue.hard ? "✗" : "⚠"} [${issue.code}] ${issue.detail}`);
   }
   return failed ? 1 : 0;
 }
@@ -451,7 +605,7 @@ interface DeckImage { file: string; rel: string; bytes: Buffer; width: number; h
 interface DeckSlide { slide: number; title: string; texts: string[]; images: DeckImage[] }
 
 /** 产品规则：一行 = 一个商品档案（id/名称/可选型号与角色 + 命中关键词正则） */
-export interface ProductRule { id: string; name: string; model?: string; keywords: RegExp; role?: string }
+export interface ProductRule { type?: "product" | "service"; id: string; name: string; model?: string; keywords: RegExp; role?: string }
 
 /**
  * 从 `--rules <file.json>` 装载产品规则（import-pptx / import-pdf 必填）。
@@ -476,7 +630,7 @@ export function loadProductRules(file: string): ProductRule[] {
   if (!Array.isArray(raw) || raw.length === 0) throw new Error(`产品规则文件必须是非空 JSON 数组：${path}`);
   const seen = new Set<string>();
   return raw.map((entry, index) => {
-    const item = entry as { id?: unknown; name?: unknown; model?: unknown; keywords?: unknown; role?: unknown };
+    const item = entry as { type?: unknown; id?: unknown; name?: unknown; model?: unknown; keywords?: unknown; role?: unknown };
     const label = `产品规则[${index}]`;
     const id = typeof item?.id === "string" ? item.id.trim() : "";
     if (!/^[a-z0-9][a-z0-9-]{1,63}$/.test(id)) throw new Error(`${label}：id 必须是小写字母/数字/连字符（2-64 位），实际 ${JSON.stringify(item?.id)}`);
@@ -493,7 +647,8 @@ export function loadProductRules(file: string): ProductRule[] {
     } catch (error) {
       throw new Error(`${label}（${id}）：keywords 不是合法正则（${error instanceof Error ? error.message : String(error)}）`);
     }
-    const rule: ProductRule = { id, name, keywords };
+    if (item.type !== undefined && item.type !== "product" && item.type !== "service") throw new Error(label + "：仅支持 product 或 service");
+    const rule: ProductRule = { id, name, keywords, type: item.type ?? "product" };
     if (typeof item?.model === "string" && item.model.trim()) rule.model = item.model.trim();
     if (typeof item?.role === "string" && item.role.trim()) rule.role = item.role.trim();
     return rule;
@@ -574,7 +729,7 @@ function commandImportPptx(): number {
   const rules = loadProductRules(arg("--rules"));
   const root = resolve(arg("--root", DEFAULT_ROOT));
   const minPx = Number(arg("--min-px", "600"));
-  const maxPhotos = Number(arg("--max-photos-per-product", "6"));
+  const maxPhotos = candidateLimit("--max-photos-per-product");
   const deckBytes = readFileSync(deckFile);
   const deckSha256 = createHash("sha256").update(deckBytes).digest("hex");
   const tmp = mkdtempSync(join(tmpdir(), "product-archive-pptx-"));
@@ -584,22 +739,12 @@ function commandImportPptx(): number {
     const slides = parseDeckSlides(tmp);
     log(`逐页解析：${slides.length} 页；开始按文案把页码归到商品/方案`);
     const matches = new Map<string, number[]>();
-    /** 每页的"主商品"：标题命中 > 正文命中最多者；判不出就留空（多商品页的图只进方案档案） */
-    const primaryOf = new Map<number, string>();
     let multiProductSlides = 0;
     for (const slide of slides) {
       const text = slide.texts.join("\n");
       const hit = rules.filter((rule) => rule.keywords.test(text));
       if (hit.length > 1) multiProductSlides += 1;
       for (const rule of hit) matches.set(rule.id, [...(matches.get(rule.id) ?? []), slide.slide]);
-      const byTitle = hit.filter((rule) => rule.keywords.test(slide.title));
-      if (byTitle.length === 1) primaryOf.set(slide.slide, byTitle[0]!.id);
-      else if (hit.length === 1) primaryOf.set(slide.slide, hit[0]!.id);
-      else if (hit.length > 1) {
-        const scored = hit.map((rule) => ({ id: rule.id, score: slide.texts.filter((line) => rule.keywords.test(line)).length }))
-          .sort((a, b) => b.score - a.score);
-        if (scored[0] && scored[1] && scored[0].score > scored[1].score) primaryOf.set(slide.slide, scored[0].id);
-      }
     }
     log(`命中商品 ${matches.size} 个（其中多商品页 ${multiProductSlides} 页：这类页面的图只进"方案档案"，不硬塞给单个商品）`);
 
@@ -625,7 +770,7 @@ function commandImportPptx(): number {
         const index = photos.length + 1;
         const target = `photos/${prefix}-${String(index).padStart(2, "0")}.png`;
         writeFileSync(join(dir, target), image.bytes);
-        photos.push({ id: `${prefix}${index}`, file: target, role: photos.length === 0 ? "hero" : "detail", sha256, bytes: image.bytes.length, width: image.width, height: image.height });
+        photos.push({ id: `${prefix}${index}`, file: target, localSource: `${basename(deckFile)} / ${basename(image.file)}`, role: photos.length === 0 ? "hero" : "detail", sha256, bytes: image.bytes.length, width: image.width, height: image.height });
       }
       return photos;
     };
@@ -639,9 +784,9 @@ function commandImportPptx(): number {
         const text = slide.texts.join("\n");
         return rules.filter((item) => item.keywords.test(text)).length === 1;
       });
-      /** 该镜的取图页 = 单商品页 ∪ 该镜作为"主商品"的多商品页（真机：型号同页时靠主商品判定） */
-      const photoPages = [...new Set([...singlePages, ...pages.filter((page) => primaryOf.get(page) === rule.id)])];
-      const dir = join(root, rule.id);
+      /** 多商品页即使标题只提到一个型号，也不自动分配图片 */
+      const photoPages = singlePages;
+      const dir = staging(root);
       const photos = writePhotos(dir, slides.filter((slide) => photoPages.includes(slide.slide)).flatMap((slide) => slide.images.filter(isPhotoLike)), rule.id);
       const evidence: ProductArchiveEvidence[] = pages.map((page) => {
         const slide = slides.find((item) => item.slide === page)!;
@@ -663,7 +808,7 @@ function commandImportPptx(): number {
         schemaVersion: PRODUCT_ARCHIVE_SCHEMA,
         id: rule.id,
         displayName: rule.name,
-        type: "product",
+        type: rule.type ?? "product",
         ...(rule.model ? { model: rule.model } : {}),
         company: company || undefined,
         brand: brand || undefined,
@@ -684,18 +829,16 @@ function commandImportPptx(): number {
         specs,
         createdAt: now, updatedAt: now
       };
-      writeArchive(dir, archive);
+      importMember(dir, archive);
       productIds.push(rule.id);
-      log(`  ✓ 商品档案 ${rule.id}：页 ${pages.join(",")}（单商品页 ${singlePages.join(",") || "无"}）· 图 ${photos.length} 张 · 参数 ${specs.parameters.length} 条`);
-      const issues = verifyProductArchive(archive, { dir, probeImage: (file) => { const bytes = readFileSync(file); const size = imageSize(bytes); return size ? { width: size.width, height: size.height } : null; } });
-      for (const issue of issues.filter((item) => item.hard)) log(`      ✗ [${issue.code}] ${issue.detail}`);
+      if (arg("--review")) log(`  ✓ 已核验商品 ${rule.id} · 参数 ${specs.parameters.length} 条`);
     }
 
+    requireMemberReview(productIds);
     /* ---- 方案档案（多商品页的图 + 成员索引，避免多商品图被错挂到单个商品） ---- */
     const solutionDir = join(root, solutionId);
-    /** 方案档案收"多商品页"的图；已被某个主商品领走的页面不重复收（同图两处挂容易造成归属混淆） */
-    const multiSlides = slides.filter((slide) => rules.filter((rule) => rule.keywords.test(slide.texts.join("\n"))).length > 1)
-      .filter((slide) => !primaryOf.has(slide.slide) || rules.filter((rule) => rule.keywords.test(slide.title + slide.texts.join("\n"))).length === 0);
+    // 多主体页面只进入整体方案，不把一张全家福分摊给多个单独商品。
+    const multiSlides = slides.filter(slide => rules.filter(rule => rule.keywords.test(slide.texts.join("\n"))).length > 1);
     const solutionPhotos = writePhotos(solutionDir, multiSlides.flatMap((slide) => slide.images.filter(isPhotoLike)), "solution");
     const solutionEvidence: ProductArchiveEvidence[] = slides.map((slide) => ({
       query: `客户方案 PPT 第 ${slide.slide} 页`, url: `pptx://${basename(deckFile)}#slide=${slide.slide}`,
@@ -796,11 +939,10 @@ function commandImportPdf(): number {
     else if (hit.length === 1) primaryOf.set(page.page, hit[0]!.id);
   }
   const productIds: string[] = [];
-  const productsDir = root;
   for (const rule of rules) {
     const pages = [...new Set(matches.get(rule.id) ?? [])].sort((a, b) => a - b);
     if (pages.length === 0) continue;
-    const dir = join(productsDir, rule.id);
+    const dir = staging(root);
     mkdirSync(join(dir, "photos"), { recursive: true });
     const photos: ProductArchivePhoto[] = [];
     const seen = new Set<string>();
@@ -814,6 +956,7 @@ function commandImportPdf(): number {
         quote: page.text.split("\n").filter((line) => rule.keywords.test(compact(line)) || rule.keywords.test(line)).slice(0, 2).join(" / ").slice(0, 200),
         note: primaryOf.get(pageNo) === rule.id ? "该页主商品（机器判定）" : "同页关联页"
       });
+      if (rules.filter(item => matches.get(item.id)?.includes(pageNo)).length !== 1) continue;
       for (const image of page.images) {
         const sha256 = createHash("sha256").update(readFileSync(join(work, image.file))).digest("hex");
         if (seen.has(sha256)) continue;
@@ -821,7 +964,7 @@ function commandImportPdf(): number {
         const ext = image.file.endsWith(".jpg") || image.file.endsWith(".jpeg") ? "jpg" : "png";
         const target = `photos/${rule.id}-${String(photos.length + 1).padStart(2, "0")}.${ext}`;
         copyFileSync(join(work, image.file), join(dir, target));
-        photos.push({ id: `p${photos.length + 1}`, file: target, role: photos.length === 0 ? "hero" : "detail", sha256, bytes: image.bytes, width: image.width, height: image.height });
+        photos.push({ id: `p${photos.length + 1}`, file: target, localSource: `${basename(file)} / 第 ${pageNo} 页 / ${basename(image.file)}`, role: photos.length === 0 ? "hero" : "detail", sha256, bytes: image.bytes, width: image.width, height: image.height });
       }
     }
     const text = pages.map((pageNo) => parsed.pages.find((item) => item.page === pageNo)!.text).join("\n");
@@ -833,7 +976,7 @@ function commandImportPdf(): number {
     const features = [...new Set(text.split("\n").map((line) => line.trim()).filter((line) => /^[•·\-]|支持|可|具备/.test(line)).map((line) => line.replace(/^[•·\-]\s*/, "")).filter((line) => line.length >= 4 && line.length <= 40))].slice(0, 10);
     const archive: ProductArchive = {
       schemaVersion: PRODUCT_ARCHIVE_SCHEMA,
-      id: rule.id, displayName: rule.name, type: "product",
+      id: rule.id, displayName: rule.name, type: rule.type ?? "product",
       ...(rule.model ? { model: rule.model } : {}),
       company, brand,
       aliases: [rule.name, ...(rule.model ? [rule.model] : []), rule.id],
@@ -849,11 +992,11 @@ function commandImportPdf(): number {
       specs: { features, parameters, notes: [] },
       createdAt: now, updatedAt: now
     };
-    writeArchive(dir, archive);
+    importMember(dir, archive);
     productIds.push(rule.id);
-    const issues = verifyProductArchive(archive, { dir, probeImage: null });
-    log(`  ✓ ${rule.id}｜${rule.name}：页 ${pages.join(",")} · 图 ${photos.length} 张 · 参数 ${parameters.length} 条${issues.some((i) => i.hard) ? ` · 硬问题 ${issues.filter((i) => i.hard).map((i) => i.code).join(",")}` : ""}`);
+    if (arg("--review")) log(`  ✓ 已核验 ${rule.id} · 参数 ${parameters.length} 条`);
   }
+  requireMemberReview(productIds);
   // 公司/方案档案：合并既有（PPT 导入的）+ 本次 PDF 解析出的成员
   const companyDir = join(root, slug(company));
   const solutionDir = join(root, slug(`${brand}-智慧酒店生态方案`));
@@ -883,13 +1026,25 @@ const run = async (): Promise<number> => {
       photos: result.archive.photos.length, summary: result.summary }, null, 2));
     return 0;
   }
+  if (command === "finalize") {
+    if (!arg("--candidate") || !arg("--review")) throw new Error("finalize 要求 --candidate 和 --review");
+    const file = resolve(arg("--candidate"));
+    const archive = JSON.parse(readFileSync(file, "utf8")) as ProductArchive;
+    if (basename(file) !== "candidate.json" || !/^scripts\/tools\/product-archive\.mts@(?:search|build|import-pptx|import-pdf)$/.test(archive.source?.generator ?? "")) {
+      throw new Error("只能使用原始 CLI 候选清单");
+    }
+    const expectedKind = archive.source.generator?.endsWith("@search") ? "system-generated" : "user-upload";
+    if (expectedKind !== archive.source.kind) throw new Error("候选来源与生成入口不一致");
+    publishReviewed(resolve(file, ".."), archive, resolve(arg("--root", DEFAULT_ROOT)));
+    return 0;
+  }
   if (command === "search") return commandSearch();
   if (command === "build") return commandBuild();
   if (command === "import-pptx") return commandImportPptx();
   if (command === "import-pdf") return commandImportPdf();
   if (command === "verify") return commandVerify();
   if (command === "list") return commandList();
-  log("用法：product-archive.mts search|from-research|build|import-pptx|import-pdf|verify|list …（详见文件头注释）");
+  log("用法：product-archive.mts search|finalize|from-research|build|import-pptx|import-pdf|verify|list …（详见文件头注释）");
   return 1;
 };
 run().then((code) => { process.exitCode = code; }).catch((error) => {
