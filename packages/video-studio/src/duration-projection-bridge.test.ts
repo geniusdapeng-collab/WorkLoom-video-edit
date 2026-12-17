@@ -319,6 +319,85 @@ describe("原生编剧与时长来源", () => {
     expect(events.at(-1)?.shots[0]!.voiceFloorSeconds).toBeGreaterThan(3);
   });
 
+  it("times the native English lines when fusion expands direction notes into the display field", async () => {
+    const engine = "vendor/supermickey/hyperreality-system/engines/production-engine/";
+    const { Phase3PromptFusion } = vendorRequire(resolvePath(repoRoot, engine, "phases/phase-3-prompt-fusion.js"));
+    const { PromptFusionAgent } = vendorRequire(resolvePath(repoRoot, engine, "agents/prompt-fusion-agent.js"));
+    const events: DurationProjectionEvent[] = [];
+    uninstall = installVendorDurationProjectionBridge({
+      speechDirection: { mode: "required", language: "en", narration: true, dialogue: false, instruction: "英文旁白" },
+      onEvent: event => events.push(event),
+    });
+    const line = "Somewhere in the Yimeng Mountains.";
+    const block = { speaker: "旁白", trigger: "晨雾升起", emotion: "calmly", line };
+    const display = "画外旁白，普通合成音色，不出现人物，声音从山谷风中缓慢响起，保持句前句尾的短暂停顿，不额外加入对白。" +
+      "旁白在开场后进入，完整读出英文原句，自然清晰，结束时仅保留风声。「" + line + "」";
+    const project = (blocks: typeof block[], text: string, suffix = "") => {
+      const prompt = "01.【场景】山脊\n02." + PromptFusionAgent.prototype._renderDialogueBlocks(blocks, 4)
+        + suffix + "\n03.【时间轴】晨雾升起";
+      const shot = { shotId: "opening", duration: 4, dialogueBlocks: blocks, dialogue: text,
+        fields: { dialogue: text }, prompt };
+      return Phase3PromptFusion.prototype._checkDialogueTiming.call({ log: () => undefined }, [shot], {
+        config: { target_duration: 4 },
+      });
+    };
+    const result = await project([block], display);
+    expect(events.at(-1)?.shots[0]).toMatchObject({ voiceFloorSeconds: 3, seconds: 4 });
+    expect(result[0]).toMatchObject({ dialogue: display, fields: { dialogue: display }, dialogueBlocks: [block] });
+    await expect(project([block], "[00s-04s] English voice-over: " + display)).resolves.toHaveLength(1);
+    await expect(project([block], display + " Extra words.".repeat(30))).rejects.toThrow("DURATION_PROJECTION_INFEASIBLE");
+    await expect(project([block], display, " More words.")).rejects.toThrow("DURATION_PROJECTION_INFEASIBLE");
+    await expect(project([block], display, "\n【台词】Extra.")).rejects.toThrow("DURATION_PROJECTION_INFEASIBLE");
+    const long = { ...block, line: "One more word. ".repeat(20) };
+    await expect(project([long], long.line)).rejects.toThrow("DURATION_PROJECTION_INFEASIBLE");
+  });
+
+  it.each(["en", "zh"])("recovers an empty compressed dialogue section only from its exact scene (%s)", async language => {
+    const engine = "vendor/supermickey/hyperreality-system/engines/production-engine/";
+    const { Phase3PromptFusion } = vendorRequire(resolvePath(repoRoot, engine, "phases/phase-3-prompt-fusion.js"));
+    const { PromptFusionAgent } = vendorRequire(resolvePath(repoRoot, engine, "agents/prompt-fusion-agent.js"));
+    const events: DurationProjectionEvent[] = [];
+    uninstall = installVendorDurationProjectionBridge({
+      speechDirection: { mode: "required", language, narration: true, dialogue: false, instruction: "旁白" },
+      onEvent: event => events.push(event),
+    });
+    const line = language === "en" ? "Morning light fills the valley." : "山谷亮了。";
+    const block = { speaker: "旁白", type: "narration", trigger: "晨雾升起", emotion: "calmly", line };
+    const display = "画外旁白（普通合成音色，非仿声，无人出镜）：0.4–2.6秒逐字念出 “" + line
+      + "”；保持停顿，不添词、不补句、不跨镜重复。";
+    const prompt = "01.【语言约束】保留原句\n02.【台词】\n03.【时间轴】晨雾升起";
+    const shot = { shotId: "opening", duration: 4, dialogueText: line, dialogueBlocks: [block],
+      dialogue: display, fields: { dialogue: display }, prompt, promptCharCount: prompt.length };
+    const source = { scene_id: shot.shotId, dialogue: { has_dialogue: true, lines: [{ speaker: block.speaker, text: line }],
+      blocks: [structuredClone(block)] } };
+    const original = structuredClone(shot);
+    const phase = (input = shot, scene = source) => Phase3PromptFusion.prototype._checkDialogueTiming.call(
+      { log: () => undefined }, [input], { config: { target_duration: 4 }, scenes: [scene] });
+    const [result] = await phase();
+    const rendered = prompt.replace("【台词】", PromptFusionAgent.prototype._renderDialogueBlocks([block], 4));
+    expect(result).toMatchObject({ ...shot, prompt: rendered, promptCharCount: rendered.length });
+    expect(events.at(-1)?.shots[0]).toMatchObject({ voiceFloorSeconds: language === "en" ? 3 : 2, seconds: 4 });
+    expect(shot).toEqual(original);
+    await expect(phase(result)).resolves.toMatchObject([{ prompt: rendered, duration: 4 }]);
+    const cue = "，画外旁白读出 “" + line + "”";
+    const withTimecode = display + " 时机 T00:00.4–T00:02.6";
+    await expect(phase({ ...shot, prompt: prompt + cue, dialogue: withTimecode,
+      fields: { dialogue: withTimecode } })).resolves.toMatchObject([{ prompt: rendered + cue, duration: 4 }]);
+    await expect(phase({ ...shot, prompt: prompt + cue + cue })).rejects.toThrow("DURATION_PROJECTION_INFEASIBLE");
+    const changed = display + (language === "en" ? " More words." : "还要多说一句。");
+    for (const other of [
+      { ...shot, prompt: prompt.replace("【台词】", "【台词】部分内容") },
+      { ...shot, prompt: prompt + "\n04.【台词】" },
+      { ...shot, dialogue: changed, fields: { dialogue: changed } },
+      { ...shot, dialogueText: "另一镜" },
+      { ...shot, dialogueBlocks: [{ ...block, speaker: "其他人" }] },
+    ]) await expect(phase(other)).rejects.toThrow("DURATION_PROJECTION_INFEASIBLE");
+    await expect(phase(shot, { ...source, scene_id: "ending" })).rejects.toThrow("DURATION_PROJECTION_INFEASIBLE");
+    await expect(phase(shot, { ...source, dialogue: { ...source.dialogue, has_dialogue: false } }))
+      .rejects.toThrow("DURATION_PROJECTION_INFEASIBLE");
+    expect(shot).toEqual(original);
+  });
+
   it("keeps English marketing narration intact from serialized production scenes through phase 3", async () => {
     if (!ProductionEngine) throw new Error("Actual vendor ProductionEngine is required");
     const { Phase3PromptFusion } = vendorRequire(resolvePath(repoRoot,

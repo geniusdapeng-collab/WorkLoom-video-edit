@@ -142,18 +142,38 @@ describe("current requirement authority and original transport", () => {
   it("pins the exact native source bodies used by the offline fixtures", () => {
     for (const [relative, hash] of [
       ["index.js", "c1b2b536f463b4bfe524e5557c09e1283d9efb67355a88e04a5e448e5e46ea47"],
-      ["engines/requirement-discovery-engine.js", "68dc59ae367e7c8b45c83f44da3f08618cdfd3cf15d44bc241820cf7bcd0a3cf"],
-      ["skills/creative-theme-generator/index.js", "f2dff1a18b0d397a8e0bab536b46563cd35990787905fe1469a1519886b83d31"],
-      ["skills/creative-theme-generator/dynamic-type-resolver.js", "65bf2ea16a8871c65c21bea0621af92b98ff5f924b753be4dc96223561c61368"]
+      ["engines/requirement-discovery-engine.js", "b362a5132b998689a6c02d9ce04934dc7714b27506cdd007a0af37c068fdd396"],
+      ["skills/creative-theme-generator/index.js", "bf586bbc4d0f057f13d5f3ce2595f1de7f3b311d3729139c95ff268f68920c2a"],
+      ["skills/creative-theme-generator/dynamic-type-resolver.js", "ae3c79d26a4808b3fba4cd06efe062577c83b3f763032ca37af57432857ea27f"]
     ]) expect(digest(readFileSync(path.join(vendor, relative!), "utf8"))).toBe(hash);
   });
 
-  it("does not seed marketing creative prompts with named directors or films", () => {
-    for (const relative of ["engines/requirement-discovery-engine.js", "engines/production-engine/agents/prompt-fusion-agent.js", "skills/creative-theme-generator/index.js"]) {
-      expect(readFileSync(path.join(vendor, relative!), "utf8")).not.toMatch(/是枝裕和|小津/u);
+  it("keeps static and dynamic defaults anonymous and checks an executable image technique", async () => {
+    const generator = new CreativeThemeGenerator();
+    const generate = (value: RequirementRecord) => Reflect.apply(generator.generate as Function, generator, [value]) as
+      Promise<{ tasks: Array<{ visual_style: string }>; quality: { checks: Array<{ name: string; pass: boolean }> } }>;
+    const input = { theme: "本片主题", description: "由本片输入确定的完整描述" };
+    for (const type of ["商业广告", "家庭温情", "社会现实", "自定义类别"]) {
+      const result = await generate({ type, ...input });
+      expect(result.tasks[0]?.visual_style).not.toMatch(/《|作品风格|发布会风格|undefined/u);
+      expect(result.quality.checks).toContainEqual(expect.objectContaining({ name: "视觉手法", pass: true }));
     }
-    expect(readFileSync(path.join(vendor, "skills/creative-theme-generator/index.js"), "utf8"))
-      .not.toContain("visual_style 必须点名可参考的影片/导演美学");
+    const customer = "客户给定的《合成参考片》自然光";
+    expect((await generate({ type: "家庭温情", ...input, visual_style: customer })).tasks[0]?.visual_style).toBe(customer);
+    const checker = requirementRecord(generator.qualityChecker, "theme checker");
+    const check = (visual_style: string) => Reflect.apply(checker.check as Function, checker, [{ ...input, visual_style }]);
+    expect(check("逆光剪影，稳定中景").checks[3].pass).toBe(true);
+    expect(check("《合成光影》").checks[3].pass).toBe(false);
+  });
+
+  it("does not reuse a film from an older cached type when the customer did not provide one", async () => {
+    const generator = new CreativeThemeGenerator();
+    const resolver = requirementRecord(generator.typeResolver, "resolver");
+    resolver.cacheEnabled = true;
+    resolver._loadFromCache = vi.fn(() => ({ typeName: "旧类型", themes: ["示例"], visualFeatures: ["侧逆光"],
+      filmReferences: ["《早期缓存样例》"] }));
+    const result = await Reflect.apply(generator.generate as Function, generator, [{ type: "旧类型", theme: "新主题" }]);
+    expect(result.tasks[0].visual_style).toBe("侧逆光");
   });
 
   it("changes only the exact appended source label, preserving identical text inside intent, product and facts", () => {

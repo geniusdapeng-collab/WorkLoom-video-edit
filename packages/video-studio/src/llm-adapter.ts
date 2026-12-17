@@ -72,6 +72,8 @@ export interface LLMReasonOptions {
   signal?: AbortSignal;
   /** Optional registered scene. Vendor callers may leave this unset. */
   scene?: string;
+  /** Select the approved G4 context for independent shot review only. Not a wire option. */
+  reviewScope?: "g6-semantic";
 }
 
 export interface LLMReasonResult {
@@ -87,6 +89,7 @@ export interface LLMReasonResult {
 // structured data. Track native failure identity outside the model payload.
 const reasonFailures = new WeakMap<object, "json-syntax" | "unavailable">();
 const nativeCompletions = new WeakSet<object>();
+const dispatchReceipts = new WeakMap<LLMReasonResult, ChatResult>();
 const nativeBlankJsonFailures = new WeakMap<object, { receipt: NativeBlankJsonReceipt; engine: WorkloomLLMEngine;
   provider: OpenAiCompatibleProvider; routeCurrent: () => boolean }>();
 const nativeChatAnswers = new WeakMap<object, ChatResult>();
@@ -120,6 +123,21 @@ export function nativeReasonFailure(value: unknown): "json-syntax" | "unavailabl
 /** True only after the canonical provider returned a measured, complete response. */
 export function nativeReasonCompleted(value: LLMReasonResult): boolean {
   return nativeCompletions.has(value);
+}
+
+/** Return only a digest of this engine's measured, unmodified response. */
+export function nativeMarketingFusionReceiptSha256(value: LLMReasonResult): string | undefined {
+  const receipt = dispatchReceipts.get(value);
+  if (!receipt || !nativeReasonCompleted(value) || dataMember(value, "success") !== true
+    || dataMember(value, "content") !== receipt.text || receipt.attempts.length !== 0
+    || !receipt.responseId?.trim() || !digestPattern.test(receipt.requestHash) || !digestPattern.test(receipt.responseHash)
+    || ![receipt.promptTokens, receipt.completionTokens].every(n => Number.isSafeInteger(n) && n >= 0)) return undefined;
+  const usage = dataMember(value, "usage");
+  if (!usage || typeof usage !== "object" || types.isProxy(usage)
+    || dataMember(usage, "promptTokens") !== receipt.promptTokens
+    || dataMember(usage, "completionTokens") !== receipt.completionTokens) return undefined;
+  return createHash("sha256").update(JSON.stringify([receipt.modelId, receipt.responseId,
+    receipt.requestHash, receipt.responseHash, receipt.promptTokens, receipt.completionTokens])).digest("hex");
 }
 
 /** Private transport evidence. Ordinary results and errors never contain this source. */
@@ -312,6 +330,7 @@ type InternalReasonOptions = LLMReasonOptions & {
   [structuredChatIdentity]?: () => string | undefined;
 };
 const nativeProviderChat = OpenAiCompatibleProvider.prototype.chat;
+const nativeProviderAuth = Object.getOwnPropertyDescriptor(OpenAiCompatibleProvider.prototype, "authHeaders")?.value;
 const nativeTransportCheck = OpenAiCompatibleProvider.prototype.matchesCurrentTransport;
 const checkChatJsonTransport = OpenAiCompatibleProvider.prototype.matchesNativeCompletedChatJson;
 const nativeMapGet = Map.prototype.get;
@@ -398,6 +417,10 @@ function structuredPromptFor(prompt: string, schema: unknown): string {
 export class WorkloomLLMEngine {
   private readonly cfg: Required<Omit<WorkloomLLMEngineConfig, "router">> & { router?: WorkloomLLMEngineConfig["router"] };
   #routerRevision = 0;
+  #pending = 0;
+  #unverified = 0;
+  readonly #responses = new Set<string>();
+  readonly #receiptHash = createHash("sha256");
   readonly stats = { totalCalls: 0, totalFailures: 0 };
 
   get model(): string {
@@ -439,10 +462,32 @@ export class WorkloomLLMEngine {
     });
   }
 
+  /** Per engine, including reasonRaw and concurrent requests. A measured answer
+   * may fail a later schema check. That never clears another call's uncertainty. */
+  marketingDispatchState() {
+    return Object.freeze({ pending: this.#pending, unverified: this.#unverified, verified: this.#responses.size,
+      receiptsSha256: this.#receiptHash.copy().digest("hex") });
+  }
+
   private async callChat(prompt: string, opts: LLMReasonOptions): Promise<LLMReasonResult> {
-    const input = productionModelInput(prompt);
-    try { return await this.requestChat(input.prompt, opts); }
-    finally { input.verify(); }
+    const input = productionModelInput(prompt, opts.reviewScope);
+    this.#pending++;
+    let verified = false;
+    try {
+      const answer = await this.requestChat(input.prompt, opts);
+      const receipt = dispatchReceipts.get(answer);
+      const sha256 = nativeMarketingFusionReceiptSha256(answer);
+      if (sha256 && !opts.signal?.aborted && receipt?.responseId && !this.#responses.has(receipt.responseId)) {
+        this.#receiptHash.update(sha256);
+        this.#responses.add(receipt.responseId);
+        verified = true;
+      } else dispatchReceipts.delete(answer);
+      return answer;
+    } finally {
+      this.#pending--;
+      if (!verified) this.#unverified++;
+      input.verify();
+    }
   }
 
   private routeTask(prompt: string, opts: LLMReasonOptions, scene: string): SmartTask {
@@ -522,27 +567,75 @@ export class WorkloomLLMEngine {
     }
   }
 
-  private reviewDispatchIsCurrent(
-    before: ReviewDispatchBinding, receipt: ChatResult, prompt: string, schema: unknown, opts: LLMReasonOptions,
-  ): boolean {
-    if (!WorkloomLLMEngine.supportsStructuredReviewProof(this) || !plainDataTree(schema) || !plainDataTree(opts)) return false;
+  private currentReviewDispatch(
+    prompt: string, schema: unknown, opts: LLMReasonOptions,
+  ): ReviewDispatchBinding | undefined {
+    if (typeof prompt !== "string" || !WorkloomLLMEngine.supportsStructuredReviewProof(this)
+      || !plainDataTree(schema) || !plainDataTree(opts)) return undefined;
     let structured: string;
     try { structured = structuredPromptFor(prompt, schema); }
-    catch { return false; }
+    catch { return undefined; }
     // Recheck the same private G1/G2/G4 authority as a fresh call. A failed
     // authority check propagates through the original technical retry path.
-    const input = productionModelInput(structured);
+    const input = productionModelInput(structured, opts.reviewScope);
     try {
       const route = attestableRoute(this);
-      if (!route) return false;
+      if (!route) return undefined;
       canonicalDeepSeekModel(opts.model ?? route.model);
       const scene = opts.scene ?? route.router.scene ?? this.cfg.scene;
       const task = WorkloomLLMEngine.nativeProofMethods.routeTask.call(this, input.prompt, { ...opts, forceJson: true }, scene);
-      return sameReviewDispatch(before, WorkloomLLMEngine.nativeProofMethods.describeReviewDispatch.call(this, task, route))
-        && nativeTransportCheck.call(before.provider, receipt, transportPath(opts));
+      return WorkloomLLMEngine.nativeProofMethods.describeReviewDispatch.call(this, task, route);
     } catch {
-      return false;
+      return undefined;
     } finally { input.verify(); }
+  }
+
+  private reviewDispatchIsCurrent(
+    before: ReviewDispatchBinding, receipt: ChatResult, prompt: string, schema: unknown, opts: LLMReasonOptions,
+  ): boolean {
+    const current = WorkloomLLMEngine.nativeProofMethods.currentReviewDispatch.call(this, prompt, schema, opts);
+    return sameReviewDispatch(before, current) && nativeTransportCheck.call(before.provider, receipt, transportPath(opts));
+  }
+
+  /**
+   * Rebuild the G6 model input locally, without a dispatch or a new proof.
+   * A persisted result still needs independent scope, receipt and digest checks.
+   * Credential values are compared in memory only and never enter the digest.
+   */
+  structuredReviewInputSha256(prompt: string, schema: unknown, opts: LLMReasonOptions): string | undefined {
+    const binding = WorkloomLLMEngine.nativeProofMethods.currentReviewDispatch.call(this, prompt, schema, opts);
+    return binding && this.verifiedTransportInput(binding);
+  }
+
+  /** Bind reusable draft fields to the worker's actual pinned route. Never persist credentials. */
+  marketingFusionRouteSha256(): string | undefined {
+    if (!WorkloomLLMEngine.supportsStructuredReviewProof(this)) return undefined;
+    const route = attestableRoute(this);
+    if (!route) return undefined;
+    const scene = route.router.scene ?? this.cfg.scene;
+    const task = this.routeTask("", { forceJson: true }, scene);
+    const binding = this.describeReviewDispatch({ ...task, messages: [] }, route);
+    if (!binding || !this.verifiedTransportInput(binding)) return undefined;
+    return createHash("sha256").update(JSON.stringify({
+      scene, dispatch: binding.inputSha256, endpoint: dataMember(binding.provider, "baseUrl"),
+    })).digest("hex");
+  }
+
+  private verifiedTransportInput(binding: ReviewDispatchBinding): string | undefined {
+    // The worker constructs its engine and pinned provider from the same settings.
+    // Refuse dynamic configuration and transport replacements without invoking them.
+    const { provider } = binding;
+    const cfg = dataMember(provider, "cfg") as object | undefined;
+    if (!cfg || !dataDescriptors(cfg, [Object.prototype]) || typeof nativeProviderAuth !== "function"
+      || dataMember(provider, "authHeaders", OpenAiCompatibleProvider.prototype) !== nativeProviderAuth
+      || dataMember(provider, "matchesCurrentTransport", OpenAiCompatibleProvider.prototype) !== nativeTransportCheck
+      || typeof this.cfg.apiKey !== "string" || !this.cfg.apiKey || dataMember(cfg, "apiKey") !== this.cfg.apiKey
+      || typeof this.cfg.baseUrl !== "string" || dataMember(cfg, "baseUrl") !== this.cfg.baseUrl
+      || dataMember(provider, "baseUrl") !== this.cfg.baseUrl.trim().replace(/\/+$/, "").replace(/\/anthropic$/i, "")
+      || (!Object.hasOwn(cfg, "fetchImpl") && "fetchImpl" in cfg)) return undefined;
+    const transport = dataMember(cfg, "fetchImpl") ?? dataMember(globalThis, "fetch");
+    return typeof transport === "function" && !types.isProxy(transport) && transport === this.cfg.fetchImpl
+      ? binding.inputSha256 : undefined;
   }
 
   private async requestChat(prompt: string, opts: InternalReasonOptions): Promise<LLMReasonResult> {
@@ -608,6 +701,7 @@ export class WorkloomLLMEngine {
           && receipt.finishReason === "stop" && receipt.responseId?.trim() && nativeProvider instanceof OpenAiCompatibleProvider
           && nativeTransportCheck.call(nativeProvider, receipt, transportPath(opts))) {
           nativeCompletions.add(answer);
+          dispatchReceipts.set(answer, receipt);
           if (transportPath(opts) === DEEPSEEK_CHAT_PATH) {
             nativeChatAnswers.set(answer, receipt);
             if (chatRoute && chatIdentity && receipt.scene === scene
@@ -781,7 +875,12 @@ export class WorkloomLLMEngine {
     requestChat: this.prototype.requestChat,
     routeTask: this.prototype.routeTask,
     describeReviewDispatch: this.prototype.describeReviewDispatch,
+    currentReviewDispatch: this.prototype.currentReviewDispatch,
     reviewDispatchIsCurrent: this.prototype.reviewDispatchIsCurrent,
+    structuredReviewInputSha256: this.prototype.structuredReviewInputSha256,
+    verifiedTransportInput: this.prototype.verifiedTransportInput,
+    marketingFusionRouteSha256: this.prototype.marketingFusionRouteSha256,
+    marketingDispatchState: this.prototype.marketingDispatchState,
     reasonStructuredWithProof: this.prototype.reasonStructuredWithProof,
   };
 

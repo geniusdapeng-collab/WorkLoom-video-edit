@@ -189,7 +189,7 @@ ${userInputSection}【上下文】
   "toneOptions": ["情绪1", "情绪2", "情绪3"],
   "dialoguePattern": "台词要求模式（如: '无对白，依靠画面叙事' 或 '根据场景需要设计对白，不超过5句'）",
   "specialNotes": "特殊技术要求（如有）",
-  "filmReferences": ["参考影片1", "参考影片2"],
+  "filmReferences": [],
   "typicalDuration": { "min": 30, "max": 120, "default": 60 },
   "targetAudience": "典型受众描述",
   "difficulty": "难度等级（简单/中等/困难/极高）"
@@ -203,7 +203,7 @@ ${userInputSection}【上下文】
    其余 themes 可为同类型拓展
 3. descriptionTemplate 中的情节要素必须来自用户输入，不得虚构无关场景
 4. themes 必须包含5个该类型的经典主题
-5. 所有字段必须存在且不为空
+5. filmReferences 固定为空数组，其余字段必须存在且不为空。visualFeatures 写具体构图、光线和镜头运动，不引入片名、人名或品牌
 6. 只输出 JSON，不要任何解释文本`;
   }
 
@@ -253,7 +253,7 @@ ${userInputSection}【上下文】
       toneOptions: ['温暖治愈', '中性客观', '诗意哀伤'],
       dialoguePattern: '根据场景需要设计对白，不超过5句',
       specialNotes: '无特殊技术要求',
-      filmReferences: ['《永恒和一日》', '《时间的风景》'],
+      filmReferences: [],
       typicalDuration: { min: 30, max: 120, default: 60 },
       targetAudience: '大众观众',
       difficulty: '中等'

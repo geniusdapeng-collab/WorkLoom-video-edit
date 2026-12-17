@@ -412,9 +412,9 @@ function pinnedReviewTransport(usage = { prompt_tokens: 300, completion_tokens: 
       model: "deepseek-flash", choices: [{ finish_reason: "stop", message: { content: '{"ok":true}' } }], usage,
     });
   });
-  const adapter = new WorkloomLLMEngine({ baseUrl: endpoint, apiKey: "fixture-only", model: "deepseek-flash" });
+  const adapter = new WorkloomLLMEngine({ baseUrl: endpoint, apiKey: "test-only", model: "deepseek-flash" });
   const providerConfig: { baseUrl: string; apiKey?: string; fetchImpl?: typeof fetch } = {
-    baseUrl: endpoint, apiKey: "fixture-only",
+    baseUrl: endpoint, apiKey: "test-only",
   };
   const provider = new OpenAiCompatibleProvider("deepseek-flash", providerConfig);
   const router = {
@@ -428,6 +428,49 @@ function pinnedReviewTransport(usage = { prompt_tokens: 300, completion_tokens: 
 }
 
 describe("G6 结构化评审的实际派发证据", () => {
+  it("重启时复算同一原生输入，既不发单也不增加计量，输入、模板、控制变化均不命中", async () => {
+    const { adapter, requests } = pinnedReviewTransport();
+    const args = ["核对镜头场景与旁白", { ok: true }, { scene: "G6-proof-current", temperature: 0 }] as const;
+    const proof = (await adapter.reasonStructuredWithProof(...args)).proof;
+    expect(proof?.inputSha256).toMatch(/^[a-f0-9]{64}$/u);
+    const next = pinnedReviewTransport();
+    expect(next.adapter.structuredReviewInputSha256(...args)).toBe(proof!.inputSha256);
+    for (const actual of [
+      next.adapter.structuredReviewInputSha256(args[0] + "。", args[1], args[2]),
+      next.adapter.structuredReviewInputSha256(args[0], { ok: false }, args[2]),
+      next.adapter.structuredReviewInputSha256(args[0], args[1], { ...args[2], systemPrompt: "另一版" }),
+      next.adapter.structuredReviewInputSha256(args[0], args[1], { ...args[2], timeoutMs: 300 }),
+    ]) expect(actual).not.toBe(proof!.inputSha256);
+    expect(next.adapter.structuredReviewInputSha256(args[0], args[1], { model: "wrong-model" })).toBeUndefined();
+    expect(next.adapter.structuredReviewInputSha256(args[0], args[1], { signal: new AbortController().signal })).toBeUndefined();
+    expect(requests).toHaveLength(1);
+    expect(next.requests).toHaveLength(0);
+    expect(next.adapter.stats).toEqual({ totalCalls: 0, totalFailures: 0 });
+  });
+
+  it.each(["schema", "route", "provider", "engine", "auth", "baseUrl", "key", "transport", "pin"] as const)(
+    "%s 替换或动态属性使本地复算不可用，不调用动态 getter", kind => {
+      const { adapter, router, providerConfig, requests } = pinnedReviewTransport();
+      const schema = { ok: true };
+      const getter = vi.fn(() => true);
+      const provider = router.providers.get("deepseek-flash")!;
+      switch (kind) {
+        case "schema": Object.defineProperty(schema, "ok", { get: getter }); break;
+        case "route": Object.defineProperty(router, "policy", { get: getter }); break;
+        case "provider": Object.defineProperty(provider, "chat", { get: getter }); break;
+        case "engine": Object.defineProperty(adapter, "reasonStructured", { get: getter }); break;
+        case "auth": Object.defineProperty(provider, "authHeaders", { value: () => ({}) }); break;
+        case "baseUrl": providerConfig.baseUrl += "/other"; break;
+        case "key": providerConfig.apiKey = "rotated-test-only"; break;
+        case "transport": Object.defineProperty(providerConfig, "fetchImpl", { get: getter }); break;
+        case "pin": Object.defineProperty(router, "forceModel", { value: undefined }); break;
+      }
+      expect(adapter.structuredReviewInputSha256("原评审", schema, {})).toBeUndefined();
+      expect(getter).not.toHaveBeenCalled();
+      expect(requests).toHaveLength(0);
+    },
+  );
+
   it.each(["router-policy", "scene-rule", "sink-method", "router-proxy"] as const)(
     "%s 动态配置只按原调度读取，实际请求不变且无证明", async (kind) => {
       const scene = "G6-proof-dynamic-policy";
@@ -487,7 +530,7 @@ describe("G6 结构化评审的实际派发证据", () => {
     expect(fresh.proof?.matchesCurrent(prompt, schema, options)).toBe(true);
     expect(replacement).toHaveBeenCalledTimes(1);
 
-    providerConfig.apiKey = "rotated-fixture-only";
+    providerConfig.apiKey = "rotated-test-only";
     expect(fresh.proof?.matchesCurrent(prompt, schema, options)).toBe(false);
     expect(requests).toHaveLength(2);
     expect(explicitTransport).toHaveBeenCalledTimes(1);
@@ -543,16 +586,19 @@ describe("G6 结构化评审的实际派发证据", () => {
         expect(actual).toContain(markdown);
         expect(proof?.matchesCurrent(prompt, schema, options)).toBe(true);
 
+        expect(adapter.structuredReviewInputSha256(prompt, schema, options)).toBe(proof!.inputSha256);
         // G5 may legitimately fill portraitPath. G4 still verifies, while the actual
         // model appendix changes. A proof bound only to the raw G6 prompt would hit.
         const characters = requirementRecord(prd.characterSystem, "characters").characters as RequirementRecord[];
         characters[0]!.portraitPath = "portrait-current.png";
         expect(proof?.matchesCurrent(prompt, schema, options)).toBe(false);
+        expect(adapter.structuredReviewInputSha256(prompt, schema, options)).not.toBe(proof!.inputSha256);
         characters[0]!.portraitPath = "";
         expect(proof?.matchesCurrent(prompt, schema, options)).toBe(true);
 
         writeFileSync(source.file, "G1 source bytes changed during repair");
         expect(() => proof?.matchesCurrent(prompt, schema, options)).toThrow("PRD_G1_CHANGED");
+        expect(() => adapter.structuredReviewInputSha256(prompt, schema, options)).toThrow("PRD_G1_CHANGED");
       }, verifyAuthority)).rejects.toThrow("PRD_G1_CHANGED");
       expect(requests).toHaveLength(1);
     } finally {

@@ -70,6 +70,46 @@ class RepairLog {
   add(action) { this.actions.push(action); }
 }
 
+// Do not turn a scene record (including a legacy serialized record) into
+// footage directions. Only authored prose is eligible for text repair.
+function readableText(value) {
+  if (typeof value !== 'string') return '';
+  const text = value.trim();
+  return /^(?:\{|\[|```)/u.test(text) ? '' : text;
+}
+
+function sceneText(scene) {
+  if (!scene || typeof scene !== 'object' || Array.isArray(scene)) return readableText(scene);
+  for (const key of ['description', 'setting', 'scene', 'purpose', 'scene_name', 'sceneName']) {
+    const text = readableText(scene[key]);
+    if (text) return text;
+  }
+  return '';
+}
+
+// Do not fall back to another identifier when an explicit reference is invalid.
+function referenceId(row, ...pairs) {
+  for (const [a, b] of pairs) {
+    if (row?.[a] === undefined && row?.[b] === undefined) continue;
+    if (row[a] !== undefined && row[b] !== undefined && row[a] !== row[b]) return '';
+    const id = row[a] !== undefined ? row[a] : row[b];
+    return typeof id === 'string' && id === id.trim() ? id : '';
+  }
+  return undefined;
+}
+
+function sceneForShot(prd, shot) {
+  if (!Array.isArray(prd?.scenes)) return '';
+  const id = referenceId(shot, ['source_scene_id', 'sourceSceneId'], ['scene_id', 'sceneId'], ['shot_id', 'shotId']);
+  // Older callers can provide one plain, unnumbered setting for the whole film.
+  const scenes = prd.scenes;
+  const ids = prd.sceneIds ?? scenes.map(scene => referenceId(scene, ['scene_id', 'sceneId']));
+  if (scenes.length === 1 && ids[0] === undefined && typeof scenes[0] === 'string') return readableText(scenes[0]);
+  if (!id) return '';
+  const index = ids.indexOf(id);
+  return index !== -1 && index === ids.lastIndexOf(id) ? sceneText(scenes[index]) : '';
+}
+
 class PRD {
   constructor({
     projectName = '',
@@ -85,17 +125,21 @@ class PRD {
   }) {
     this.projectName = projectName;
     this.videoType = videoType;
-    this.styleDirection = styleDirection;
+    this.styleDirection = readableText(styleDirection);
     this.moodTone = moodTone;
     this.characters = characters;
-    this.scenes = scenes;
+    const rows = Array.isArray(scenes) ? scenes : [];
+    // Keep slots even for unreadable rows so duplicate IDs stay ambiguous.
+    this.scenes = rows.map(sceneText);
+    this.sceneIds = rows.map(scene => typeof scene === 'string' ? undefined
+      : referenceId(scene, ['scene_id', 'sceneId']) ?? '');
     this.dialogues = dialogues;
     this.specialConstraints = specialConstraints;
     this.targetPlatform = targetPlatform;
     this.rawText = rawText;
   }
 
-  toConstraintText() {
+  toConstraintText(shot) {
     const lines = [];
     if (this.projectName) lines.push(`项目名称：${this.projectName}`);
     if (this.videoType) lines.push(`视频类型：${this.videoType}`);
@@ -106,10 +150,8 @@ class PRD {
       const charDesc = this.characters.map(c => `${c.name || ''}(${c.identity || ''})`).join('； ');
       lines.push(`角色设定：${charDesc}`);
     }
-    if (this.scenes.length) {
-      const sceneDesc = this.scenes.map(s => typeof s === 'string' ? s : s.description || '').join('； ');
-      lines.push(`场景要求：${sceneDesc}`);
-    }
+    const sceneDesc = shot ? sceneForShot(this, shot) : this.scenes.filter(Boolean).join('； ');
+    if (sceneDesc) lines.push(`场景要求：${sceneDesc}`);
     if (this.dialogues.length) {
       lines.push(`台词内容：${this.dialogues.join(' / ')}`);
     }
@@ -156,12 +198,6 @@ class PRD {
       appearance: c.appearance || c.costume || c.description || '',
     }));
 
-    // 解析场景（兼容字符串和对象格式）
-    const parsedScenes = scenes.map(s => {
-      if (typeof s === 'string') return s;
-      return s.description || s.purpose || s.scene || JSON.stringify(s);
-    }).filter(Boolean);
-
     // 解析特殊约束（多源合并）
     const specialConstraints = [];
     if (Array.isArray(meta.specialConstraints)) {
@@ -183,7 +219,7 @@ class PRD {
       styleDirection,
       moodTone,
       characters: parsedCharacters,
-      scenes: parsedScenes,
+      scenes,
       dialogues,
       specialConstraints: specialConstraints.slice(0, 10),
       targetPlatform: meta.targetPlatform || blueprint.platform || blueprint.targetPlatform || '',
@@ -457,8 +493,10 @@ class RuleRepairer {
    */
   _alignWithPrd(repaired, prd) {
     const actions = [];
-    const anchorPhrase = this._prdAnchorPhrase(prd);
-    const anchorKeywords = this._prdAnchorKeywords(prd);
+    const scene = sceneForShot(prd, repaired);
+    const scoped = { styleDirection: readableText(prd.styleDirection), scenes: scene ? [scene] : [], characters: prd.characters };
+    const anchorPhrase = this._prdAnchorPhrase(scoped);
+    const anchorKeywords = this._prdAnchorKeywords(scoped);
     const charNames = (prd.characters || []).map(c => c.name).filter(Boolean);
 
     // 风格锚定字段：与 PRD 零重叠 → 前置锚点短语
@@ -467,12 +505,11 @@ class RuleRepairer {
         const current = repaired[fieldEn];
         if (typeof current !== 'string' || !current.trim()) continue;
         const hasOverlap = anchorKeywords.some(k => current.includes(k));
-        if (!hasOverlap) {
+        if (!hasOverlap && !current.startsWith(anchorPhrase)) {
           const spec = SPEC_MAP[fieldEn];
-          let fixed = `${anchorPhrase}，${current}`;
-          if (spec && spec.charMax < 9999 && fixed.length > spec.charMax) {
-            fixed = this._smartTruncate(fixed, spec.charMax);
-          }
+          const fixed = `${anchorPhrase}，${current}`;
+          // An optional prefix must never displace existing direction.
+          if (spec && fixed.length > spec.charMax) continue;
           if (fixed !== current) {
             repaired[fieldEn] = fixed;
             actions.push(new RepairAction({
@@ -513,12 +550,14 @@ class RuleRepairer {
   }
 
   /**
-   * PRD 锚点短语：风格方向 + 首个场景（≤40字符）
+   * PRD 锚点短语：风格方向 + 本镜场景（≤40字符）
    */
   _prdAnchorPhrase(prd) {
     const parts = [];
-    if (prd.styleDirection) parts.push(prd.styleDirection);
-    if (prd.scenes?.length) parts.push(String(prd.scenes[0]).slice(0, 30));
+    const style = readableText(prd.styleDirection);
+    const scene = sceneForShot(prd);
+    if (style) parts.push(style);
+    if (scene) parts.push(scene.slice(0, 30));
     return parts.join('，').slice(0, 40);
   }
 
@@ -526,7 +565,7 @@ class RuleRepairer {
    * PRD 锚点关键词集：从风格/场景/角色名中提取 2-6 字词元
    */
   _prdAnchorKeywords(prd) {
-    const text = [prd.styleDirection || '', ...(prd.scenes || []).map(String), ...(prd.characters || []).map(c => c.name || '')].join('，');
+    const text = [readableText(prd.styleDirection), sceneForShot(prd), ...(prd.characters || []).map(c => c.name || '')].join('，');
     const tokens = text.split(/[,，、;；。\s\/（）()]+/).filter(t => t.length >= 2 && t.length <= 8);
     return [...new Set(tokens)].slice(0, 20);
   }
@@ -556,9 +595,7 @@ class RuleRepairer {
         : '好莱坞电影级超写实8K质感，画面细腻真实，情绪基调自然沉稳',
       constraint: 'Aspect ratio: 16:9, Resolution: 1920x1080, Format: MP4, Frame rate: 24fps, Color space Rec.709',
       baseline: '8K超高清，电影级调色，真实物理光照，皮肤纹理细节完整，毛发渲染自然',
-      scene: prd?.scenes?.length
-        ? String(prd.scenes[0]).substring(0, 150)
-        : '写实风格室内场景，自然光线充足，材质细节丰富，空间层次分明',
+      scene: sceneForShot(prd, shot).substring(0, 150),
       lighting: '主光源：自然光5600K柔和漫射，补光：反光板柔化阴影，光质：柔和均匀无刺眼高光',
       camera_movement: '开场固定机位2秒建立构图，中段缓慢推轨接近主体速度0.5m/s，收尾稳定定格1秒',
       character: prd?.characters?.length
@@ -691,7 +728,7 @@ class LLMRepairer {
     }).join('\n');
 
     // PRD约束文本（核心：防止修复偏离业务需求）
-    const prdConstraint = prd ? prd.toConstraintText() : '';
+    const prdConstraint = prd ? prd.toConstraintText(shot) : '';
 
     // 当前字段快照
     const currentFields = {};

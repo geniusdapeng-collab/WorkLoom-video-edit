@@ -54,6 +54,7 @@ import { mediaUrl } from "./gen/ingest.js";
 export type { PollReport } from "./render-poller.js";
 import { dealRouter } from "./deal.js";
 import { continuePromptCheckpoint, getRun, startApprovedSourceRepairRun, startResumedRun, startVideoProjectRun, summarizeWorkspaceRuns, StudioWorkerError } from "./studio-worker.js";
+import { reconcileG3Result } from "./g3-resume-runner.js";
 import { resolveScenePolicyForIntent, ScenePolicyRouteError } from "./scene-policy-routing.js";
 import { resolvePlatformForIntent } from "./platform-routing.js";
 import { BuiltinCharacterSelectionError } from "./builtin-character-selection.js";
@@ -774,11 +775,38 @@ const studioRouter = router({
 
   /** 同轮接续只认原工作单绑定，操作人来自已授权成员。 */
   continuePrompts: writeProcedure
-    .input(z.object({ projectId: checkpointId, ...checkpointBinding }).strict())
+    .input(z.object({
+      projectId: checkpointId, ...checkpointBinding,
+      expectedOutputSha256: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
+    }).strict())
     .mutation(async ({ ctx, input }) => {
       try {
-        return await continuePromptCheckpoint(scopeOf(ctx.identity), { ...input, operatorId: ctx.identity.memberNo });
+        const resumed = await continuePromptCheckpoint(scopeOf(ctx.identity), { ...input, operatorId: ctx.identity.memberNo });
+        return input.expectedOutputSha256 ? { ...resumed, sourceOutputSha256: input.expectedOutputSha256 } : resumed;
       } catch (error) { preproductionRethrow(error); }
+    }),
+
+  /** 仅补交已由服务端登记的原结果，不创建运行或调用模型。 */
+  reconcilePrompts: writeProcedure
+    .input(z.object({
+      projectId: checkpointId, ...checkpointBinding,
+      expectedOutputSha256: z.string().regex(/^[a-f0-9]{64}$/u),
+    }).strict())
+    .mutation(async ({ ctx, input }) => {
+      const scope = scopeOf(ctx.identity);
+      const result = await reconcileG3Result(scope, { ...input, operatorId: ctx.identity.memberNo });
+      // The worker may still be in this process's registry with the local
+      // commit error. Refresh that projection only from the committed row.
+      const entry = getRun(result.runId, scope.workspaceId);
+      if (entry?.status === "failed" && entry.projectId === result.projectId && !entry.pendingApprovalId) {
+        const saved = await readPersistedPreproductionRun(scope, result.runId);
+        if (saved?.projectId === result.projectId && saved.resultSummary.attempt === result.attempt
+          && saved.status === (result.success ? "finished" : "failed") && entry === getRun(result.runId, scope.workspaceId)) {
+          Object.assign(entry, { status: saved.status, finishedAt: saved.finishedAt, error: saved.error,
+            resultSummary: saved.resultSummary, currentGate: null });
+        }
+      }
+      return result;
     }),
 
   /** 默认只检查预生产断点。审批与轮询沿用原路径，启动新一轮需要显式绑定原运行与轮次。 */

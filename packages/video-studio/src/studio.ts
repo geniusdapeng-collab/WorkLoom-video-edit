@@ -52,6 +52,10 @@ import {
   normalizeMarketingPromptText,
 } from "./marketing-prompt-contract.js";
 import { configureRequirementRetryPolicy } from "./requirement-retry-policy.js";
+import { prepareMarketingG3Resume, type MarketingResume } from "./marketing-g3-resume.js";
+import { alignMarketingNarration } from "./marketing-narration-tail.js";
+import { installMarketingResumeArchive } from "./marketing-resume-archive.js";
+import { withMarketingFusionCheckpoint } from "./marketing-fusion-checkpoint.js";
 import {
   applyDurationPolicyToManager,
   installVendorAudioDisciplineBridge,
@@ -176,6 +180,12 @@ export type StudioPortraitConfig =
 
 export interface StudioConfig {
   llm: WorkloomLLMEngine;
+  /** Host-verified marketing checkpoint in this project and attempt. Never read from user metadata. */
+  marketingResume?: MarketingResume;
+  /** Private initial gate directory. Continuations always use their own exclusive directory. */
+  marketingArchiveDirectory?: string;
+  /** Host records the original decision after the native G4 snapshot, before script production. */
+  onMarketingG4Archived?: () => Promise<void>;
   /** Server-verified historical input. Never populated from HTTP metadata. */
   narrativeDraft?: NarrativeDraft;
   /** Host invocation, never inherited from a customer draft or prior attempt. */
@@ -302,6 +312,13 @@ export class VideoStudio {
     let prdAuthority: PrdAuthority | undefined;
     let validateRequirementAuthority: (() => void) | undefined;
     let approvedRequirementTheme: RequirementApprovedTheme | undefined;
+    let resume: ReturnType<typeof prepareMarketingG3Resume> | undefined;
+    let nativeArchive: ReturnType<typeof installMarketingResumeArchive> | undefined;
+    if ((cfg.marketingResume || cfg.marketingArchiveDirectory !== undefined)
+      && (!input.isMarketing || cfg.deferRender !== true || cfg.narrativeDraft
+        || (cfg.marketingResume && cfg.marketingArchiveDirectory !== undefined))) {
+      throw new Error("MARKETING_G3_RESUME_INVALID: 续办只适用于宿主接管渲染的营销前期");
+    }
     if (input.isMarketing) {
       if (!verified || verified.projectId !== input.projectId || createHash("sha256").update(verified.rawJson).digest("hex") !== verified.sha256) {
         throw new Error("MARKETING_G1_REQUIRED：营销创意只能消费本次宿主G1通过的事实回填");
@@ -326,7 +343,19 @@ export class VideoStudio {
         ...(portraitReferenceSelection ? { portraitReferenceSelection } : {}) };
       const preparedHash = requirementHash(prepared);
       const rawHash = verified.sha256, queryHash = requirementHash(verified.productQuery);
+      if (cfg.marketingResume) {
+        resume = prepareMarketingG3Resume(cfg.marketingResume, prdAuthority);
+        prdAuthority.marketingReviewSupplement = resume.supplement;
+        if (cfg.marketingResume.researchProfiles?.length) {
+          prdAuthority.marketingResearchProfiles = structuredClone(cfg.marketingResume.researchProfiles);
+        }
+        if (resume.reviseTheme) prdAuthority.reviseMarketingTheme = true;
+      } else if (cfg.marketingArchiveDirectory !== undefined
+        && cfg.marketingArchiveDirectory !== path.dirname(prepared.marketing.g1Artifact.path)) {
+        throw new Error("MARKETING_ARCHIVE_PATH: 首轮归档必须使用当前 G1 原件目录");
+      }
       validateRequirementAuthority = () => {
+        resume?.verify();
         const current = cfg.dataMining?.verifiedRaw;
         if (current !== verified || current.projectId !== input.projectId || current.sha256 !== rawHash
           || createHash("sha256").update(current.rawJson).digest("hex") !== rawHash
@@ -400,8 +429,24 @@ export class VideoStudio {
       allowedVisibleText: prdAuthority ? marketingVisibleTextFromG1(prdAuthority.marketing.g1Artifact.content) : [],
     };
 
+    let themeReviewStarted = false;
     const handler: ConfirmationHandler = async (req) => {
       const gate = resolveGate(req.type);
+      if (resume) {
+        validateRequirementAuthority?.();
+        if (resume.final) {
+          if (gate !== "G7_FINAL") throw new Error("MARKETING_G3_RESUME_INVALID: 原 G6 已通过，只能进入终审");
+        } else if (gate === "G2_THEME" && resume.reviseTheme && !themeReviewStarted && !approvedRequirementTheme) {
+          themeReviewStarted = true;
+        } else if (!approvedRequirementTheme || gate === "G1_DOSSIER" || gate === "G2_THEME") {
+          throw new Error("MARKETING_G3_RESUME_INVALID: 禁止重审既有批准或在恢复前请求审批");
+        }
+        // Restore only the bound original decision. The PRD authority bridge
+        // observes it in the ordinary native confirmation loop. A G6 resume
+        // binds the original G4 decision within that same PRD bridge.
+        if (gate === "G3_INSIGHT" && resume.restoreApproval) return resume.restoreApproval(req.content);
+      }
+      if (gate === "G6_PROMPT") nativeArchive?.beforeReview(req.structured);
       if (frozenSegments && (gate === "G6_PROMPT" || gate === "G7_FINAL")) {
         assertFrozenProductionTiming(req.structured, frozenSegments, gate, false);
       }
@@ -424,7 +469,8 @@ export class VideoStudio {
         approvedRequirementTheme = undefined;
         validateRequirementAuthority?.();
       }
-      const contentMd = themeAuthority ? requirementThemeApprovalPayload(themeAuthority, req.content) : normalizedPrompt?.value ?? req.content;
+      const contentMd = themeAuthority ? requirementThemeApprovalPayload(themeAuthority, req.content)
+        : (normalizedPrompt?.value ?? req.content) + (resume && (gate === "G3_INSIGHT" || gate === "G4_PRD") ? resume.supplement : "");
       await emit({
         kind: "pipeline.gate.requested",
         projectId: input.projectId,
@@ -440,9 +486,11 @@ export class VideoStudio {
         runId: req.runId ?? runId,
         ...(themeAuthority ? { themeDraft: req.content } : {}),
         ...(req.structured !== undefined
-          ? { structuredArtifact: gate === "G6_PROMPT" ? req.structured : structuredClone(req.structured) }
+          ? { structuredArtifact: gate === "G6_PROMPT" || resume?.final ? req.structured : structuredClone(req.structured) }
           : {})
       });
+      if (resume) validateRequirementAuthority?.();
+      if (gate === "G6_PROMPT") nativeArchive?.afterReview(req.structured);
       if (themeAuthority) {
         validateRequirementAuthority?.();
         approvedRequirementTheme = captureRequirementTheme(themeAuthority, contentMd, verdict);
@@ -462,6 +510,18 @@ export class VideoStudio {
       const keep = (dispose: () => void): void => { disposers.push(dispose); };
       let runFailure: { error: unknown } | undefined;
       try {
+        if (resume?.final) {
+          validateRequirementAuthority?.();
+          if (realPortraits) throw new Error("MARKETING_G3_RESUME_INVALID: 终审续办缺少本轮人物核验");
+          runId = prdAuthority!.marketing.scope.runId;
+          reviewedSilence = speechDirection.mode === "preferred" && approvedStorySilence(resume.final.approvedPrd);
+          await emit({ kind: "pipeline.started", projectId: input.projectId, runId });
+          const result = await resume.final.run(handler);
+          validateRequirementAuthority?.();
+          await emit({ kind: result.success ? "pipeline.finished" : "pipeline.failed",
+            projectId: input.projectId, runId, payload: { stages: Object.keys(result.stages) } });
+          return result;
+        }
         // The entry is pinned and patched in memory before any consumer obtains its
         // constructor. Its ready CJS cache is process-lived; this lease owns only a
         // run reference, and temporary prototype bridges are released first.
@@ -749,6 +809,13 @@ export class VideoStudio {
             if (realPortraits && (!index || verifiedReusedPortraitCount(index, input.projectId) !== archive?.approvedSelection.expectedPortraits)) {
               throw new Error("NARRATIVE_PORTRAIT_UNVERIFIED: 本次真人定妆照没有完整复用回执");
             }
+            resume?.restorePrompts?.(prompts);
+            if (input.isMarketing && !frozenSegments && !resume?.final && !realPortraits) {
+              for (const shot of prompts) {
+                const edits = alignMarketingNarration(shot);
+                if (edits.length) log(`[studio] G6 送审前核对旁白留白与配乐：${shot.shotId} ${edits.join(",")}`);
+              }
+            }
             const placedPortraitReferences = realPortraits && index
               ? realPortraits.bind(prompts, index) : bindApprovedPrdPortraitSelection(prompts);
             const report = this._generatePromptsReport!(prompts)
@@ -976,7 +1043,18 @@ export class VideoStudio {
           log(realPortraits ? "[studio] 按本次授权复用真人定妆照，禁止新出图"
             : `[studio] 定妆照真实出图已启用（${modelName}，产物根 ${charactersDir}）`);
         }
-        const nativeResult = await withVendorDurationProjectionScope(projectionOptions, () => withPrdAuthorityScope(prdAuthority, () => withRequirementContractScope(metadata, () => withPortraitArchivePlan(portraitRuntime, () =>
+        if (resume) {
+          validateRequirementAuthority?.();
+          createOptions.dataMiningStoreRoot = resume.createDossierStore();
+          delete createOptions.dataMiningExecutor;
+          resume.bind(system, approved => { approvedRequirementTheme = approved; });
+        }
+        const archiveDirectory = resume?.directory ?? cfg.marketingArchiveDirectory;
+        if (archiveDirectory !== undefined) {
+          const replay = cfg.marketingResume?.resumeGate === "G6_PROMPT" || cfg.marketingResume?.resumeGate === "G7_FINAL";
+          nativeArchive = installMarketingResumeArchive(system, archiveDirectory, replay ? undefined : cfg.onMarketingG4Archived);
+        }
+        const create = () => withVendorDurationProjectionScope(projectionOptions, () => withPrdAuthorityScope(prdAuthority, () => withRequirementContractScope(metadata, () => withPortraitArchivePlan(portraitRuntime, () =>
           cfg.narrativeDraft
             ? reviseNarrativeDraft({ source: cfg.narrativeDraft, projectId: input.projectId, metadata,
                 workDir: cfg.workDir, target: requestedDuration, min: minSingleShot, max: maxSingleShot, handler, system })
@@ -984,6 +1062,12 @@ export class VideoStudio {
         ), prdAuthority ? { authority: prdAuthority, validateAuthority: validateRequirementAuthority!,
           approvedTheme: () => approvedRequirementTheme && structuredClone(approvedRequirementTheme) } : undefined), validateRequirementAuthority,
           prdAuthority ? () => approvedRequirementTheme && structuredClone(approvedRequirementTheme) : undefined));
+        const nativeResult = archiveDirectory !== undefined && validateRequirementAuthority
+          ? await withMarketingFusionCheckpoint({
+            directory: archiveDirectory, scope: prdAuthority?.marketing.scope,
+            ...resume?.fusionSource, verify: validateRequirementAuthority,
+          }, create)
+          : await create();
         if (blockedTheme) throw blockedTheme.error;
         if (blockedPrd) throw blockedPrd.error;
         checkOpening?.();

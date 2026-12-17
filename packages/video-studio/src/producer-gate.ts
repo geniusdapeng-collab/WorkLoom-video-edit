@@ -222,6 +222,8 @@ export function buildProducerReviewContract(input: ProducerReviewContracts): Pro
 export interface ProducerGateOptions {
   stage: ProducerStage;
   projectId: string;
+  /** A missing native receipt stops parsing, format repair and subsequent batches. */
+  requireVerifiedReceipt?: boolean;
   artifacts: ProducerArtifact[];
   deterministic: DeterministicCheck[];
   /** Required measured checks cannot be omitted or represented by a soft score. */
@@ -525,6 +527,9 @@ export async function reviewStage(options: ProducerGateOptions): Promise<Produce
           receiptUnverified ||= !OpenAiCompatibleProvider.prototype.matchesCurrentTransport.call(provider, result)
             || result.finishReason !== "stop" || !result.responseId?.trim();
         } catch (error) { receiptUnverified = true; throw error; }
+        if (options.requireVerifiedReceipt && receiptUnverified) {
+          return reject("RECEIPT_UNVERIFIED：本次监制调用未取得完整原生回执，须先对账，禁止重试", "fallback", llm.model);
+        }
         let parsed: unknown;
         try {
           parsed = JSON.parse(result.text.trim());

@@ -2105,7 +2105,7 @@ describe("PRD private scope, receiver identity and strict restoration", () => {
   });
 });
 
-describe("bounded blank JSON correction at the actual frozen PromptFusion entry", () => {
+describe("bounded JSON correction at the native PromptFusion entry", () => {
   const scene = "preproduction";
   const templateHeading = "\n\n【硬性输出要求】";
   const correctionHeading = "\n\n## 本镜头最终 JSON 交付\n";
@@ -2123,7 +2123,9 @@ describe("bounded blank JSON correction at the actual frozen PromptFusion entry"
     output.timeline = "T00:00–T00:03 交代环境和行动起点；T00:03–T00:07 观察物件并继续移动；T00:07–T00:10 收稳并保持原方向。".repeat(5);
     return { shots: [{ shotId: id, fields: output }] };
   }
-  function fusionRun(label: string, replies: Array<unknown>, options: { frozen?: boolean; maxRetries?: number; afterFirst?: (adapter: WorkloomLLMEngine) => void } = {}) {
+  function fusionRun(label: string, replies: Array<unknown>, options: {
+    frozen?: boolean; spoken?: boolean; scoped?: boolean; maxRetries?: number; afterFirst?: (adapter: WorkloomLLMEngine) => void;
+  } = {}) {
     resetCircuit(scene);
     const value = fixture(`FUSION-BLANK-${label}`, [10, 10, 10]);
     if (options.frozen !== false) {
@@ -2132,9 +2134,16 @@ describe("bounded blank JSON correction at the actual frozen PromptFusion entry"
         intervals: Array.from({ length: 3 }, (_, i) => ({ startSec: i * 10, endSec: (i + 1) * 10, brief: `冻结动作原文 ${i + 1}` })),
       };
     }
-    declareDelivery(value, { speechPolicy: "none" });
+    if (options.spoken) refreshContract(value);
+    else declareDelivery(value, { speechPolicy: "none" });
     const h = productionHarness(true, true), run = h.make(value);
-    const fusion = new PromptFusionAgent({ llmMaxRetries: options.maxRetries ?? 2, llmTimeout: 30_000, semanticRefinement: false });
+    const agent = new PromptFusionAgent({ llmMaxRetries: options.maxRetries ?? 2, llmTimeout: 30_000, semanticRefinement: false });
+    const fusion = options.scoped ? Object.create(agent) as RequirementRecord : agent;
+    if (options.scoped) {
+      // Phase 3 forwards the native call with the per-run receiver, not its parent.
+      const call = agent._callLLM as (...args: unknown[]) => unknown;
+      fusion._callLLM = (...args: unknown[]) => Reflect.apply(call, fusion, args);
+    }
     const baseUrl = "https://native-fusion-fixture.invalid/v1";
     const requests: Array<{ url: string; body: RequirementRecord }> = [];
     const fetchImpl: typeof fetch = async (url, init) => {
@@ -2151,14 +2160,94 @@ describe("bounded blank JSON correction at the actual frozen PromptFusion entry"
         recordModelTrace: async () => undefined, recordDegradation: async () => undefined, recordCircuitBreak: async () => undefined,
       } } });
     run.system.llmEngine = adapter;
-    const shot = (index: number) => ({ shotId: value.contract.scenes[index]!.id,
+    const shot = (index: number) => ({ shotId: options.spoken ? `SC0${index + 1}` : value.contract.scenes[index]!.id,
       sceneType: index === 0 ? "opening" : "body", duration: 10, scene: `原生镜头原文 ${index + 1}，完整保留现场声音与可见动作`,
-      dialogue: "无台词", dialogueBlocks: [], dialogueText: "" });
+      dialogue: options.spoken ? "Come explore the hills." : "无台词", dialogueBlocks: [], dialogueText: "" });
     const execute = (index = 0) => invoke(fusion, "_fuseSingleShot", shot(index), "9:16", [], { config: { aspectRatio: "9:16" } }, 20_000);
     const accepted = (operation: () => unknown | Promise<unknown>) => h.accepted(run, operation);
     return { value, fusion, requests, execute, accepted, baseUrl };
   }
   const prompt = (wire: RequirementRecord) => (wire.messages as ChatMessage[]).find(message => message.role === "user")!.content as string;
+
+  const marketing = { frozen: false, spoken: true, scoped: true };
+  const invalidShot = (shotId: string, fields: unknown) => JSON.stringify({ shots: [{ shotId, fields }] });
+  it.each([
+    ["wrong-shot", invalidShot("SC01", { scene: "PRIVATE_WRONG_SHOT" })],
+    ["missing-id", JSON.stringify({ shots: [{ fields: { scene: "PRIVATE_WRONG_SHOT" } }] })],
+    ["missing-fields", invalidShot("SC02", undefined)],
+    ["empty-object", invalidShot("SC02", {})],
+    ["all-blank", invalidShot("SC02", { dialogue: "", lighting: null, scene: " \n\t ", action: [] })],
+    ["array", invalidShot("SC02", ["not a field map"])],
+    ["malformed-row", JSON.stringify({ shots: [null] })],
+  ] as const)("corrects a measured %s before spoken marketing can fall back on the scoped receiver", async (kind, bad) => {
+    const recovered = fusionOutput("SC02");
+    recovered.shots[0]!.fields.dialogue = "Come explore the hills.";
+    const h = fusionRun(kind, [providerReply(bad), providerReply(JSON.stringify(recovered), "fixture-recovered")], marketing);
+    await h.accepted(async () => {
+      expect(await h.execute(1)).toMatchObject({ shotId: "SC02", degraded: false, fields: { dialogue: "Come explore the hills." } });
+    });
+    expect(h.requests).toHaveLength(2);
+    const first = prompt(h.requests[0]!.body), second = prompt(h.requests[1]!.body);
+    const start = second.indexOf("\n\n## 完整结构修正\n");
+    expect(start).toBeGreaterThan(0);
+    expect(second.slice(0, start) + second.slice(second.indexOf(templateHeading, start))).toBe(first);
+    expect(second.slice(start, second.indexOf(templateHeading, start))).toContain("SC02");
+    expect(second).toContain(h.value.content);
+    expect(second).not.toContain("PRIVATE_WRONG_SHOT");
+    expect(second).not.toContain(correctionHeading);
+  });
+
+  it.each([
+    ["FUSION_SHOT_MISMATCH", invalidShot("SC99", { scene: "other shot" })],
+    ["FUSION_FIELDS_EMPTY", invalidShot("SC01", { action: "   ", dialogue: null })],
+  ] as const)("retains the %s diagnostic after a second bad response and prevents a third dispatch", async (reason, bad) => {
+    const h = fusionRun(reason, [providerReply(invalidShot("SC01", {})), providerReply(bad, "fixture-invalid")],
+      { ...marketing, maxRetries: 5 });
+    await expect(h.accepted(async () => {
+      await expect(Promise.resolve(h.execute())).rejects.toThrow(reason);
+      await expect(Promise.resolve().then(() => h.execute())).rejects.toThrow(reason);
+    })).rejects.toThrow(reason);
+    expect(h.requests).toHaveLength(2);
+  });
+
+  it.each(["unmeasured", "no-slot", "deadline", "blank", "scoped-frozen-blank"] as const)(
+    "preserves the dispatch and blank JSON limits for %s", async kind => {
+      const reply = providerReply(kind.endsWith("blank") ? " " : invalidShot("SC01", {}));
+      const h = fusionRun(kind, [kind === "unmeasured" ? { ...reply, usage: undefined } : reply], {
+        ...(kind === "scoped-frozen-blank" ? { scoped: true } : marketing),
+        maxRetries: kind === "no-slot" ? 1 : 2,
+        ...(kind === "deadline" ? { afterFirst: () => vi.setSystemTime(Date.now() + 18_000) } : {}),
+      });
+      await expect(h.accepted(() => h.execute())).rejects.toThrow(/PRD_PRODUCTION_MODEL_(?:UNVERIFIED|DEADLINE)/);
+      expect(h.requests).toHaveLength(1);
+    });
+
+  it("leaves a direct model call outside the native shot marker untouched", async () => {
+    const reply = { shots: [{ shotId: "SC99", fields: {} }] };
+    const h = fusionRun("direct-model", [providerReply(JSON.stringify(reply))], marketing);
+    await h.accepted(async () => {
+      const schema = { required: ["shots"], requiredArrays: ["shots"], rejectEmptyArray: true, ...fusionOutput("SC01") };
+      expect(await invoke(h.fusion, "_callLLM", "非单镜入口", schema, null, { critical: true })).toMatchObject({ result: reply });
+    });
+    expect(h.requests).toHaveLength(1);
+  });
+
+  it("keeps targeted fill separate and leaves the frozen blank allowance available for a later shot", async () => {
+    const first = fusionOutput("opening");
+    const lighting = first.shots[0]!.fields.lighting;
+    delete first.shots[0]!.fields.lighting;
+    const h = fusionRun("PARTIAL-FILL", [providerReply(invalidShot("opening", {})),
+      providerReply(JSON.stringify(first), "fixture-partial"), providerReply(JSON.stringify({ fields: { lighting } }), "fixture-fill"),
+      providerReply("   ", "fixture-next-blank"), providerReply(JSON.stringify(fusionOutput("scene-1")), "fixture-second-shot")]);
+    await h.accepted(async () => {
+      expect(await h.execute()).toMatchObject({ shotId: "opening", degraded: false });
+      expect(await h.execute(1)).toMatchObject({ shotId: "scene-1", degraded: false });
+    });
+    expect(h.requests).toHaveLength(5);
+    expect(prompt(h.requests[1]!.body)).toContain("完整结构修正");
+    expect(prompt(h.requests[2]!.body)).toContain("本次只补齐以下字段");
+    expect(prompt(h.requests[4]!.body)).toContain(correctionHeading);
+  });
 
   it("repeats the complete native shot, approved evidence and exact schema once on the same high/window Chat route", async () => {
     const h = fusionRun("CORRECTED", [providerReply("    "), providerReply(JSON.stringify(fusionOutput("opening")), "fixture-corrected")]);
@@ -2317,7 +2406,7 @@ describe("approved production authority at native technical and title seams", ()
     const fromBlueprint = (PRD as unknown as { fromBlueprint(value: RequirementRecord): RequirementRecord }).fromBlueprint;
     const prd = Reflect.apply(fromBlueprint, PRD, [{ characters: [{ name: "合成人物" }],
       scenes: nativeSceneIds.map((scene_id, index) => ({ scene_id, scene_name: `原生场景${index}`, visual: `完整的实际镜头${index}` })) }]);
-    expect((prd.scenes as string[])[0]).toContain('{"scene_id":"opening","scene_name"');
+    expect(prd.scenes).toEqual(["原生场景0", "原生场景1", "原生场景2"]);
     const run = h.make(value), rule = new RuleRepairer();
     await h.accepted(run, () => {
       for (const shotId of nativeSceneIds) {
@@ -2330,8 +2419,9 @@ describe("approved production authority at native technical and title seams", ()
           expect(repaired.scene).toBe(shot.scene);
           expect(repaired.director_instruction).toBe(shot.director_instruction);
         } else {
-          expect(repaired.scene).toMatch(/^\{"scene_id":"opening","scene_n/u);
-          expect(repaired.director_instruction).toMatch(/^\{"scene_id":"opening","scene_n/u);
+          const prefix = `原生场景${nativeSceneIds.indexOf(shotId)}，`;
+          expect(repaired.scene).toBe(prefix + shot.scene);
+          expect(repaired.director_instruction).toBe(prefix + shot.director_instruction);
         }
         expect(repaired.character).toContain("角色锚定：合成人物");
         expect(repaired.consistency).toContain("角色锚定：合成人物");

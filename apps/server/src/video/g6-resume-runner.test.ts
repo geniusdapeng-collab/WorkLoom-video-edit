@@ -5,7 +5,8 @@ import { dirname, join } from "node:path";
 import { ArchiveStore, type StageContext } from "@hyperreality/video-studio";
 import type { ProjectLease } from "./archive-host.js";
 import { rejectedG6Fixture } from "./g6-resume.test-support.js";
-import { prepareG6Resume } from "./g6-resume-runner.js";
+import { prepareG6Resume, type G6ResumeContext } from "./g6-resume-runner.js";
+import { evaluatePromptPackage, promptContractSummary, writePromptQualityEvidence } from "./prompt-quality-gate.js";
 
 const { acquire, append } = vi.hoisted(() => ({ acquire: vi.fn(), append: vi.fn() }));
 vi.mock("./archive-host.js", async importOriginal => ({
@@ -48,35 +49,72 @@ async function fixture() {
   const dir = join(dirname(f.g6.promptCheckpoint.path), "g6-continuation");
   const local = async (name: string) => JSON.parse(await readFile(join(dir, name), "utf8"));
   const one = (value: object) => ({ rowCount: 1, rows: [value] });
-  query.mockImplementation(async (sql: string) => {
+  query.mockImplementation(async (sql: string, args: string[]) => {
     if (sql.includes("FROM members")) return one({ role: "owner", permissions: {}, plan: "community" });
     if (sql.includes("pg_locks") || sql.includes("pg_advisory_xact_lock")) return one({});
-    if (sql.includes("SELECT r.id,r.input_ref")) return one(candidate);
+    if (sql.includes("SELECT r.id,r.input_ref")) return one({ ...candidate });
     if (sql.includes("SELECT p.kind")) return one({ kind: "narrative", created_at: f.projectCreatedAt });
-    if (sql.includes("SELECT r.error_class")) return one({ error_class: "GATE_REJECTED" });
-    if (sql.includes("UPDATE production_stage_runs")) return one({ finished_at: f.projectCreatedAt });
+    if (sql.includes("SELECT r.error_class")) return one({ error_class: candidate.error_class, error_msg: candidate.error_msg });
+    if (sql.includes("UPDATE production_stage_runs")) {
+      expect(args.slice(3, 8)).toEqual([candidate.id, 3, input.expectedRunId, outputRef, candidate.output_sha256]);
+      if (sql.includes("SET status='failed'")) {
+        candidate.output_sha256 = args[8]!;
+        candidate.error_class = args[9]!;
+        candidate.error_msg = args[10]!;
+      }
+      return one({ finished_at: f.projectCreatedAt });
+    }
     throw new Error("unregistered SQL");
   });
-  const passed = async (ctx: StageContext) => {
+  const passed = async (ctx: StageContext, source?: G6ResumeContext) => {
+    const target = source?.continuationDir ?? dir;
+    const decisionId = source?.failure.decisionId ?? f.g6.decisionId;
     const promptsRef = stem + ".prompts.json", cliShotlistRef = stem + ".shotlist.json";
-    const a = await ctx.writeArtifact(promptsRef, { shots: f.drafts });
-    const b = await ctx.writeArtifact(cliShotlistRef, { draft: true, shots: f.drafts });
-    const g6 = { ...f.gate("G6_PROMPT", true, dir), supersedesDecisionId: f.g6.decisionId, promptQuality: { g6Eligible: true } };
-    const g7 = { ...f.gate("G7_FINAL", true, dir), renderEligibility: { eligible: true } };
+    const shots = source?.shots ?? f.drafts;
+    const a = await ctx.writeArtifact(promptsRef, { shots });
+    const b = await ctx.writeArtifact(cliShotlistRef, { draft: true, shots });
+    const g6 = { ...f.gate("G6_PROMPT", true, target), supersedesDecisionId: decisionId, promptCheckpoint: f.g6.promptCheckpoint,
+      promptQuality: { g6Eligible: true } };
+    const g7 = { ...f.gate("G7_FINAL", true, target), renderEligibility: { eligible: true } };
     const g5 = { gate: "G5_PORTRAIT", status: "passed", approved: true, via: "archive-reuse-acceptance",
       degraded: false, archiveReuse: f.portraitProof, evidence: f.portraitEvidence };
     return { output: { success: true, promptsRef, promptsSha256: a!.sha256, cliShotlistRef, cliShotlistSha256: b!.sha256,
       productionEvidence: { ...f.output.productionEvidence, gates: [...f.previous, g6, g7, g5] },
       promptContinuation: { runId: input.expectedRunId, stageRunId: candidate.id, attempt: ctx.attempt,
-        sourceOutputSha256: candidate.output_sha256, sourceDecisionId: f.g6.decisionId } } };
+        sourceOutputSha256: candidate.output_sha256, sourceDecisionId: decisionId } } };
   };
-  return { ...f, store, dir, local, lease, candidate, original, stageInput, passed };
+  const rejected = async (saved: G6ResumeContext, scene: string) => {
+    const shots = structuredClone(saved.shots);
+    shots[0]!.fields.scene = scene;
+    const quality = await evaluatePromptPackage({ mode: "enforce", projectId: saved.projectId, runId: saved.runId,
+      stageRunId: saved.runId + ":g6", revision: saved.attempt, maxFinalPromptChars: 3000, reviewer: null,
+      shots: shots.map((source, index) => ({ source, compile: saved.cards.compileOptions[index]! })) });
+    expect(quality.decision.status).toBe("rejected");
+    const proof = writePromptQualityEvidence(join(saved.continuationDir, "prompt-quality"), quality);
+    const gate = { ...f.gate("G6_PROMPT", false, saved.continuationDir),
+      promptCheckpoint: saved.cards.checkpoint, supersedesDecisionId: saved.failure.decisionId, decisionId: quality.decision.id,
+      promptContract: promptContractSummary(proof.contracts.map(e => e.contract)),
+      promptQuality: { decisionId: quality.decision.id, mode: "enforce", status: quality.status, g6Eligible: false, evidence: proof },
+      evidence: [...proof.contracts, { path: proof.decisionPath, sha256: proof.sha256.decision },
+        { path: proof.semanticReportPath, sha256: proof.sha256.semanticReport }]
+        .map(({ path, sha256 }) => ({ path, sha256, scope: "complete-text" })) };
+    const old = saved.previousOutput.vendorConfirmations as typeof f.output.vendorConfirmations;
+    const output = { success: false, resumed: true, degraded: false, modelCallOutcomes: [{ dispatchOutcome: "verified-complete" }],
+      productionEvidence: { ...f.output.productionEvidence, gates: [...f.previous, gate] },
+      vendorConfirmations: { ...structuredClone(old), priorPrompts: old.prompts, prompts: { ...old.prompts, reason: scene } },
+      promptContinuation: { runId: saved.runId, stageRunId: saved.stageRunId, attempt: saved.attempt,
+        sourceOutputSha256: saved.failure.outputSha256, sourceDecisionId: saved.failure.decisionId } };
+    return { output, outcome: { status: "failed" as const, errorClass: "GATE_REJECTED", errorMsg: "G6 " + scene } };
+  };
+  const bound = (expectedOutputSha256 = candidate.output_sha256) => prepareG6Resume(scope, { ...input, expectedOutputSha256 });
+  return { ...f, store, dir, local, lease, candidate, original, stageInput, passed, rejected, bound };
 }
 
 describe("bound G6 stage runner", { timeout: 30_000 }, () => {
   it("rejects unsigned identifiers and an occupied lease before reading anything", async () => {
     for (const patch of [{ expectedRunId: "" }, { expectedAttempt: 0 }, { expectedAttempt: 3.5 }, { projectId: "../" },
-      { expectedAttempt: Number.MAX_SAFE_INTEGER + 1 }, { operatorId: "GUEST" }]) {
+      { expectedAttempt: Number.MAX_SAFE_INTEGER + 1 }, { operatorId: "GUEST" },
+      { expectedOutputSha256: "f".repeat(63) }, { expectedOutputSha256: "../" }]) {
       await expect(prepareG6Resume(scope, { ...input, ...patch })).rejects.toThrow("G6_RESUME_INPUT");
     }
     expect(acquire).not.toHaveBeenCalled();
@@ -145,6 +183,103 @@ describe("bound G6 stage runner", { timeout: 30_000 }, () => {
     expect(await f.store.readBytes(outputRef)).toEqual(f.original);
     await saved.lease.release();
   });
+  it("advances two verified rejections under the original attempt, then commits only the final handoff", async () => {
+    const f = await fixture(), initial = await f.bound();
+    const checkpoint = await readFile(f.g6.promptCheckpoint.path), originalDigest = initial.failure.outputSha256;
+    const first = "清晨薄雾散开。", second = "Dawn above the ridge. 🌄";
+    await initial.runner.run("preproduction", f.stageInput, () => f.rejected(initial, first));
+    await initial.lease.release();
+    const firstDigest = f.candidate.output_sha256, firstBytes = await f.store.readBytes(outputRef);
+    expect(firstDigest).not.toBe(originalDigest);
+    expect(firstBytes).not.toEqual(f.original);
+    expect(await f.store.readBytes(stem + ".failed-" + originalDigest + ".output.json")).toEqual(f.original);
+    expect(await f.store.readBytes(stem + ".prompts.json")).toBeNull();
+    expect(await f.store.readBytes(stem + ".shotlist.json")).toBeNull();
+    await expect(open()).rejects.toThrow("SOURCE_UNBOUND");
+    await expect(f.bound(originalDigest)).rejects.toThrow("STALE");
+    const next = await f.bound();
+    expect(next.failure).toMatchObject({ outputSha256: firstDigest, errorMsg: "G6 " + first });
+    expect(next.shots[0]!.fields.scene).toBe(first);
+    expect(next.cards.originalShots).toEqual(f.drafts);
+    expect(next.gates.slice(0, 3)).toEqual(f.previous);
+    expect(next.continuationDir).toBe(join(f.dir, "reviews", firstDigest));
+    await next.runner.run("preproduction", f.stageInput, () => f.rejected(next, second));
+    await next.lease.release();
+    const secondDigest = f.candidate.output_sha256, secondBytes = await f.store.readBytes(outputRef);
+    expect(secondDigest).not.toBe(firstDigest);
+    expect(await f.store.readBytes(stem + ".failed-" + firstDigest + ".output.json")).toEqual(firstBytes);
+    await expect(f.bound(firstDigest)).rejects.toThrow("STALE");
+    const last = await f.bound();
+    expect(last.shots[0]!.fields.scene).toBe(second);
+    expect(last.shots[0]!.prompt).toContain(second);
+    expect(last.cards.checkpoint).toEqual(f.g6.promptCheckpoint);
+    expect(last.cards.originalShots).toEqual(f.drafts);
+    expect(last.gates[3]!.supersedesDecisionId).toBe(next.failure.decisionId);
+    expect(last.continuationDir).toBe(join(f.dir, "reviews", secondDigest));
+    await expect(last.runner.run("preproduction", f.stageInput, ctx => f.passed(ctx, last))).resolves.toMatchObject({ success: true });
+    await last.lease.release();
+    expect(await f.store.readBytes(stem + ".failed-" + secondDigest + ".output.json")).toEqual(secondBytes);
+    expect(await f.store.readJson(stem + ".prompts.json")).toEqual({ shots: last.shots });
+    expect(await readFile(f.g6.promptCheckpoint.path)).toEqual(checkpoint);
+    expect((await f.store.readManifest())!.ledger.preproduction).toMatchObject({ status: "done", attempt: 3 });
+    expect(append).toHaveBeenCalledTimes(6);
+    expect(f.options.fetchImpl).not.toHaveBeenCalled();
+  });
+  it("preserves all prior evidence and refuses an orphan, altered claim, result, backup or superseded proof", async () => {
+    const f = await fixture(), first = await open();
+    await first.runner.run("preproduction", f.stageInput, () => f.rejected(first, "薄雾散开"));
+    await first.lease.release();
+    const prefix = join(f.store.root, stem + ".failed-" + first.failure.outputSha256);
+    const canonical = await f.store.readBytes(outputRef);
+    for (const filename of [join(f.dir, "claim.json"), join(f.dir, "result.json"), join(f.dir, "failure.json"),
+      prefix + ".receipt.json", f.semantic.path, join(f.dir, "prompt-quality", "semantic-quality-report.json")]) {
+      const original = await readFile(filename);
+      await rm(filename);
+      await writeFile(filename, "{}");
+      await expect(f.bound()).rejects.toThrow();
+      await writeFile(filename, original);
+    }
+    await mkdir(join(f.dir, "reviews", "0".repeat(64)), { recursive: true });
+    await expect(f.bound()).rejects.toThrow("ALREADY_CLAIMED");
+    expect(await f.store.readBytes(outputRef)).toEqual(canonical);
+    expect(append).toHaveBeenCalledTimes(2);
+  });
+  it("uses a fresh source digest even when two reviewers return the same deterministic decision", async () => {
+    const f = await fixture(), first = await f.bound(), same = "窗前的雨丝";
+    await first.runner.run("preproduction", f.stageInput, () => f.rejected(first, same));
+    await first.lease.release();
+    const second = await f.bound();
+    await second.runner.run("preproduction", f.stageInput, () => f.rejected(second, same));
+    await second.lease.release();
+    await expect(f.bound(second.failure.outputSha256)).rejects.toThrow("STALE");
+    const third = await f.bound();
+    expect(third.failure.decisionId).toBe(second.failure.decisionId);
+    expect(third.failure.outputSha256).not.toBe(second.failure.outputSha256);
+    expect(third.continuationDir).not.toBe(second.continuationDir);
+    expect(third.previousOutput.vendorConfirmations).toMatchObject({ priorPrompts: { reason: same }, prompts: { reason: same } });
+    expect(append).toHaveBeenCalledTimes(4);
+    await third.lease.release();
+  });
+  it.each(["unverified", "predecessor", "checkpoint", "source hash", "PRD", "prior prompts", "commit"])(
+    "archives but never promotes a rejection with a compromised %s", async fault => {
+      const f = await fixture(), saved = await f.bound();
+      await expect(saved.runner.run("preproduction", f.stageInput, async () => {
+        const result = await f.rejected(saved, "水面泛光");
+        const { output } = result;
+        if (fault === "unverified") output.modelCallOutcomes[0]!.dispatchOutcome = "unverified";
+        if (fault === "predecessor") output.productionEvidence.gates[0]!.approved = false;
+        if (fault === "checkpoint") Object.assign(output.productionEvidence.gates[3]!, { promptCheckpoint: {} });
+        if (fault === "source hash") output.promptContinuation.sourceOutputSha256 = "0".repeat(64);
+        if (fault === "PRD") output.vendorConfirmations.prd.prd.scenePlan.scenes[0]!.duration++;
+        if (fault === "prior prompts") output.vendorConfirmations.priorPrompts = { approved: true, report: "stale" };
+        if (fault === "commit") append.mockRejectedValueOnce(new Error("event unavailable"));
+        return result;
+      })).rejects.toThrow();
+      await saved.lease.release();
+      expect(await f.local("failure.json")).toMatchObject({ output: { success: false } });
+      expect(await f.store.readBytes(outputRef)).toEqual(f.original);
+      await expect(f.bound()).rejects.toThrow("ALREADY_CLAIMED");
+    });
   it("archives every failed review byte without a new stage or another try after restart", async () => {
     const f = await fixture(), saved = await open();
     const output = { success: false, feedback: "改".repeat(24000), evidence: f.output.productionEvidence };
@@ -160,7 +295,7 @@ describe("bound G6 stage runner", { timeout: 30_000 }, () => {
     await saved.lease.release();
     await expect(open()).rejects.toThrow("ALREADY_CLAIMED");
   });
-  it.each(["throw", "scope", "truncate", "changed predecessor", "missing approval", "commit",
+  it.each(["throw", "scope", "truncate", "changed predecessor", "missing approval", "commit", "unknown model receipt", "changed checkpoint",
     "G4 during review", "input during review", "claim during review", "draft during review", "handoff during review"])(
     "preserves the source and prevents a second claim on %s", async mode => {
       const f = await fixture(), saved = await open();
@@ -169,6 +304,8 @@ describe("bound G6 stage runner", { timeout: 30_000 }, () => {
         if (mode === "scope") await ctx.writeArtifact(inputRef, { changed: true });
         if (mode === "truncate") await ctx.writeArtifact(stem + ".shotlist.json", { shot: "long" }, { maxBytes: 1 });
         const result = await f.passed(ctx);
+        if (mode === "unknown model receipt") Object.assign(result.output, { modelCallOutcomes: [{ dispatchOutcome: "unverified" }] });
+        if (mode === "changed checkpoint") Object.assign(result.output.productionEvidence.gates[3]!, { promptCheckpoint: {} });
         if (mode === "changed predecessor") f.previous[1]!.approved = false;
         if (mode === "missing approval") result.output.productionEvidence.gates.pop();
         if (mode === "G4 during review") await writeFile(f.previous[2]!.evidence[0]!.path, "changed");

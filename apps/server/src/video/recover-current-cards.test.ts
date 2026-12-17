@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { compilePromptShot } from "@hyperreality/video-studio";
 import { rejectedG6Fixture } from "./g6-resume.test-support.js";
@@ -68,6 +68,20 @@ describe("same-attempt transcript recovery", { timeout: 30_000 }, () => {
     }
     vi.stubEnv("HR_REAL_PORTRAIT_TASK_ID", "not-authorized");
     expect(() => recoverCurrentCards(args)).toThrow("REAL_PORTRAIT_UNVERIFIED");
+  });
+  it("never follows a continuation pointer or reuses a stale quality file in a newer review", async () => {
+    const f = await fixture(), source = { stageRunId: "SR-1", decisionId: f.g6.decisionId,
+      outputSha256: f.args().outputSha256, continued: true };
+    const dir = dirname(f.g6.promptCheckpoint.path);
+    const review = join(dir, "g6-continuation", "reviews", source.outputSha256);
+    mkdirSync(review, { recursive: true });
+    copyFileSync(join(dir, "G6_PROMPT.md"), join(review, "G6_PROMPT.md"));
+    Object.assign(f.g6, { supersedesDecisionId: source.decisionId });
+    Object.assign(f.output, { promptContinuation: { stageRunId: source.stageRunId, runId: f.args().runId,
+      attempt: f.args().attempt, sourceOutputSha256: source.outputSha256, sourceDecisionId: source.decisionId } });
+    expect(() => recoverCurrentCards(f.args())).toThrow("LINEAGE");
+    expect(() => recoverCurrentCards({ ...f.args(), source: { ...source, stageRunId: "SR-2" } })).toThrow("LINEAGE");
+    expect(() => recoverCurrentCards({ ...f.args(), source })).toThrow("PROOF_PATH");
   });
   it("blocks stale order, duration, cast, summary or changed embedded contract even with fresh outer digests", async () => {
     const f = await fixture();

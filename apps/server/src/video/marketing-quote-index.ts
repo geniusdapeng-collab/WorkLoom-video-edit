@@ -17,7 +17,7 @@ const selectableExtraction = extractionSchema.extend({ citations: z.array(z.unio
   extractionSchema.shape.citations.element, indexedCitation,
 ])).max(200) });
 
-export function sourceQuoteFragments(source: SourceSnapshot): SourceQuoteFragment[] {
+export function sourceQuoteFragments(source: SourceSnapshot, joinHeadings = false): SourceQuoteFragment[] {
   if (!source.sourceId || !source.text || renderSha256(source.text) !== source.textSha256) throw new Error("MARKETING_SOURCE_INVALID：分段前必须验证完整原文摘要");
   const fragments: SourceQuoteFragment[] = [];
   let start = 0;
@@ -28,6 +28,18 @@ export function sourceQuoteFragments(source: SourceSnapshot): SourceQuoteFragmen
       const candidates = ["\n", "。", "！", "？", "；"].map(separator => source.text.lastIndexOf(separator, end - 1));
       const boundary = Math.max(...candidates);
       if (boundary >= start + 320) end = boundary + 1;
+      // A short heading at the tail of a window cannot identify the subject of the next paragraph.
+      // Move its actual bytes into the next window, without overlap or offset changes. v1–v5 replay uses the old split.
+      if (joinHeadings && source.text[end - 1] === "\n") {
+        const tail = source.text.slice(start, end);
+        const candidate = /(?:^|\n)([^\r\n]{1,96})\r?\n(?:[ \t]*\r?\n)*$/u.exec(tail);
+        if (candidate) {
+          const title = candidate[1]!.trim();
+          const cut = candidate.index + (tail[candidate.index] === "\n" ? 1 : 0);
+          if (cut >= 320 && /[\p{L}\p{N}]/u.test(title) && !/[。！？；.!?;]$/u.test(title)
+            && /\S/u.test(source.text.slice(end, end + 320))) end = start + cut;
+        }
+      }
       const previous = source.text.charCodeAt(end - 1), next = source.text.charCodeAt(end);
       if (previous >= 0xd800 && previous <= 0xdbff && next >= 0xdc00 && next <= 0xdfff || source.text[end - 1] === "\r" && source.text[end] === "\n") end--;
     }
@@ -39,20 +51,20 @@ export function sourceQuoteFragments(source: SourceSnapshot): SourceQuoteFragmen
   return fragments;
 }
 
-export function quoteIndexedSources(sources: SourceSnapshot[]): IndexedMarketingSource[] {
+export function quoteIndexedSources(sources: SourceSnapshot[], joinHeadings = false): IndexedMarketingSource[] {
   if (new Set(sources.map(source => source.sourceId)).size !== sources.length) throw new Error("MARKETING_SOURCE_INVALID：来源ID重复");
   return sources.map(source => {
     const { text: _text, ...metadata } = source;
-    return { ...metadata, textFragments: sourceQuoteFragments(source) };
+    return { ...metadata, textFragments: sourceQuoteFragments(source, joinHeadings) };
   });
 }
 
 /** 旧quote仍逐字核验；新quoteId只能选当前source+hash+位置指纹对应的真实片段。 */
-export function resolveMarketingExtraction(raw: unknown, sources: SourceSnapshot[]): {
+export function resolveMarketingExtraction(raw: unknown, sources: SourceSnapshot[], joinHeadings = false): {
   extraction: ReturnType<typeof extractionSchema.parse>; bindings: CitationBinding[];
 } {
   const parsed = selectableExtraction.parse(normalizeOptionalEvidenceReason(raw));
-  const indexed = quoteIndexedSources(sources), bySource = new Map(indexed.map(source => [source.sourceId, source]));
+  const indexed = quoteIndexedSources(sources, joinHeadings), bySource = new Map(indexed.map(source => [source.sourceId, source]));
   const bindings: CitationBinding[] = [];
   const citations = parsed.citations.map(citation => {
     if ("quote" in citation) return citation;

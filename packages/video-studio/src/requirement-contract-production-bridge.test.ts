@@ -473,7 +473,8 @@ describe("actual native scene prompt and strict production response", () => {
     expect(model.calls).toHaveLength(4);
     const risk = model.calls[2]!, reference = model.calls[3]!;
     expect(risk.prompt).toContain("拆分为2-3个连续特写");
-    expect(reference.prompt).toContain("Apple新春短片");
+    expect(reference.prompt).toContain("adReferences 用匿名广告类型");
+    expect(reference.prompt).not.toMatch(/Apple新春短片|影片名称必须带|品牌名称/u);
     for (const call of [risk, reference]) expect(call.prompt).not.toContain(JSON.stringify(scene));
   });
 
@@ -484,7 +485,7 @@ describe("actual native scene prompt and strict production response", () => {
     { duration: 60, feasibleMiddleCounts: [1, 2, 3, 4, 5, 6, 7, 8] }
   ])("corrects the actual $duration s native contradiction without changing identical customer literals or schema", async ({ duration, feasibleMiddleCounts }) => {
     expect(createHash("sha256").update(readFileSync(nativeDiscoveryFile)).digest("hex"))
-      .toBe("68dc59ae367e7c8b45c83f44da3f08618cdfd3cf15d44bc241820cf7bcd0a3cf");
+      .toBe("b362a5132b998689a6c02d9ce04934dc7714b27506cdd007a0af37c068fdd396");
     const input: RequirementRecord = { type: "商业广告", theme: "自主创作", duration_sec: duration, description: "最初的客户描述" };
     const original = await nativePromptParts(input), sample = JSON.parse(original.example) as RequirementRecord;
     const nodes = [sample.opening, ...(sample.scenes as unknown[]), sample.ending].map(value => requirementRecord(value, "sample node"));

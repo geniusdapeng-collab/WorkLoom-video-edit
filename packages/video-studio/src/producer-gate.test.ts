@@ -211,6 +211,15 @@ describe("AI producer evidence gate", () => {
     }
   });
 
+  it.each([good, { approved: true }])("strict receipt checks stop on missing response ID before accepting or retrying %j", async answer => {
+    const bodies: string[] = [];
+    const verdict = await reviewStage(textOptions({ requireVerifiedReceipt: true, fetchImpl: judge(answer, bodies, { id: null }) }));
+    expect(verdict).toMatchObject({ approved: false, status: "unverified", degraded: true,
+      dispatchEvidence: { invocations: 1, receiptUnverified: true } });
+    expect(verdict.reason).toContain("RECEIPT_UNVERIFIED");
+    expect(bodies).toHaveLength(1);
+  });
+
   it("invalid shape and score stay unverified after bounded repair", async () => {
     for (const answer of [
       { ...good, score: 101 },

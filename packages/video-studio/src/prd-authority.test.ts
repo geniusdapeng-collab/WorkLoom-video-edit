@@ -5,7 +5,8 @@ import {
   authoritativeDelivery, authoritativeProduct, bindPrdProvenance, effectivePrdDeliverySchema, effectivePrdModelSchema, normalizeExplicitBriefDuration, normalizePrdProductionProfile,
   preparePrdAuthority, PrdAuthorityError, prdAuthorityPrompt, validatePrdDelivery, validatePrdModelPayload, validatePrdProduction
 } from "./prd-authority.js";
-import { PRDSchema, prdFixture } from "./prd-authority.test-support.js";
+import { PRDGenerator, PRDSchema, prdFixture } from "./prd-authority.test-support.js";
+import { installPrdAuthorityBridge, withPrdAuthorityScope } from "./prd-authority-bridge.js";
 
 const fixtures: ReturnType<typeof prdFixture>[] = [];
 function fixture(...args: Parameters<typeof prdFixture>) { const value = prdFixture(...args); fixtures.push(value); return value; }
@@ -209,6 +210,100 @@ describe("PRD rule-owned delivery projection and legacy byte compatibility", () 
     const value = fixture(); Object.assign(requirementRecord(requirementRecord(value.metadata.brief, "brief").productionRequirements, "requirements"), patch);
     return normalizePrdProductionProfile(value.metadata);
   }
+  function researchAuthority() {
+    const { authority } = fixture();
+    requirementRecord(authority.metadata.brief, "brief").productId = "茶具-01";
+    authority.marketingResearchProfiles = [
+      { id: "茶具-01", photos: 12, angles: 5, scenes: 6, status: "sufficient", profileSha256: "a".repeat(64) },
+      { id: "tea-service", photos: 4, angles: 2, scenes: 2, status: "documented-shortfall", profileSha256: "b".repeat(64) },
+    ];
+    return authority;
+  }
+  it("binds each verified local archive separately even without a cover declaration", () => {
+    const authority = researchAuthority(), original = standard(), before = structuredClone(original);
+    const result = authoritativeDelivery(original, authority.profile, authority);
+    const delivery = requirementRecord(result.deliveryStandard, "delivery");
+    const items = (delivery.deliverables as RequirementRecord[]).filter(row => row.item === "product_research_archive");
+    expect(items).toHaveLength(2);
+    for (const [i, item] of items.entries()) {
+      const profile = authority.marketingResearchProfiles![i]!;
+      expect(item.priority).toBe("required");
+      for (const part of [profile.id + "/profile.json", profile.profileSha256, profile.photos + " 张实图",
+        "每张图均仅限本地研究", "禁止商用、传播、入镜、复刻或提交生成", i ? "已登记缺口" : "研究覆盖达标"]) {
+        expect(item.spec).toContain(part);
+      }
+    }
+    expect(original).toEqual(before);
+    expect(() => validatePrdDelivery(result, authority.profile, PRDSchema, authority)).not.toThrow();
+    items[0]!.spec = "已授权";
+    expect(() => validatePrdDelivery(result, authority.profile, PRDSchema, authority)).toThrow("PRD_DELIVERY_INVALID");
+  });
+  it.each(["foreign", "path", "overcount", "status", "hash", "duplicate", "rights", "missing", "extra"])(
+    "refuses an invalid research source or altered item (%s)", mode => {
+      const authority = researchAuthority(), profiles = authority.marketingResearchProfiles!, original = standard();
+      if (mode === "foreign") profiles.reverse();
+      if (mode === "path") profiles[1]!.id = "../source";
+      if (mode === "overcount") profiles[0]!.angles = 10;
+      if (mode === "status") profiles[1]!.status = "sufficient";
+      if (mode === "hash") profiles[0]!.profileSha256 = "invalid";
+      if (mode === "duplicate") profiles.push({ ...profiles[1]! });
+      if (mode === "rights") Object.assign(profiles[1]!, { licensed: true });
+      expect(() => {
+        const result = authoritativeDelivery(original, authority.profile, authority);
+        const items = requirementRecord(result.deliveryStandard, "delivery").deliverables as RequirementRecord[];
+        if (mode === "missing") items.pop();
+        if (mode === "extra") items.push(structuredClone(items.at(-1)!));
+        validatePrdDelivery(result, authority.profile, PRDSchema, authority);
+      }).toThrow();
+    });
+  it("never treats customer metadata, notes or a native template as a verified archive", () => {
+    const authority = researchAuthority(), original = standard();
+    authority.marketingReviewSupplement = JSON.stringify(authority.marketingResearchProfiles);
+    authority.metadata.marketingResearchProfiles = authority.marketingResearchProfiles;
+    delete authority.marketingResearchProfiles;
+    expect(JSON.stringify(authoritativeDelivery(original, authority.profile, authority))).not.toContain("product_research_archive");
+    original.deliveryStandard.deliverables.push({ item: "product_research_archive", spec: "未经核验", priority: "required" });
+    expect(() => authoritativeDelivery(original, authority.profile, authority)).toThrow("PRD_DELIVERY_INVALID");
+  });
+  it.each([false, true])("projects the real Agent4 and Agent5 fields without editing approved discovery (tamper=%s)", async tamper => {
+    const value = fixture("RESEARCH", [6, 12, 12], 0), authority = researchAuthority();
+    value.authority.metadata.customerOriginalIntent = "制作茶具宣传片与配图档案";
+    Object.assign(requirementRecord(value.authority.metadata.brief, "brief"),
+      { productId: "茶具-01", requirements: ["禁止把装饰图用于生成", "禁止使用漂浮镜头"] });
+    value.authority.marketingResearchProfiles = authority.marketingResearchProfiles;
+    requirementRecord(value.discovery.upstreamFields, "upstream").special_notes = "早期建议仅画平面轮廓";
+    value.discovery.referenceCases = { styleReferences: ["原方案每句停顿九秒"] };
+    const before = structuredClone(value.discovery);
+    class System {
+      prdGenerator = new PRDGenerator();
+      async _confirmRequirementList(_text: string, requirementList: unknown) { return { approved: true, requirementList }; }
+      _generateMinimalPRD() { throw new Error("unexpected fallback"); }
+      async _confirmPRD(_text: string, prd: unknown) { return { approved: false, prd }; }
+    }
+    const dispose = installPrdAuthorityBridge(System.prototype as unknown as RequirementRecord, PRDGenerator.prototype, PRDSchema);
+    try {
+      const system = new System(), generator = system.prdGenerator;
+      for (const [key, data] of [["agent2", value.creative], ["agent3", value.production]] as const) {
+        const agent = requirementRecord(generator[key], key);
+        agent._llmEngineLoaded = true;
+        agent._llmEngine = { async reasonStructured() { return { success: true, data: structuredClone(data) }; } };
+      }
+      const run = withPrdAuthorityScope(value.authority, async () => {
+        await system._confirmRequirementList("G3", value.list);
+        const prd = await Reflect.apply(generator.generate as (value: unknown) => Promise<RequirementRecord>, generator, [value.discovery]);
+        const report = Reflect.apply(generator.generateMarkdown as (value: unknown) => string, generator, [prd]);
+        expect(report).not.toMatch(/早期建议仅画平面轮廓|原方案每句停顿九秒/);
+        for (const item of ["禁止使用漂浮镜头", "禁止把装饰图用于生成", "可辨主体", "须独立审核", "茶具-01/profile.json", "tea-service/profile.json"]) {
+          expect(report).toContain(item);
+        }
+        expect(prd._workloomRequirementContract).toEqual(value.contract);
+        expect(value.discovery).toEqual(before);
+        return system._confirmPRD(tamper ? report.replace("茶具-01/profile.json", "other") : report, prd);
+      });
+      if (tamper) await expect(run).rejects.toThrow("PRD_REVIEW_CHANGED");
+      else await expect(run).resolves.toMatchObject({ approved: false });
+    } finally { dispose(); }
+  });
   function deliveryParts(schema: RequirementRecord) {
     const properties = requirementRecord(schema.properties, "projection properties"), deliverables = requirementRecord(properties.deliverables, "deliverables schema");
     const item = requirementRecord(requirementRecord(requirementRecord(deliverables.items, "deliverable item").properties, "item fields").item, "item enum");

@@ -3,6 +3,7 @@
  * vendor 索引与技法仍是内容来源；这里只修路由契约与可核验的文本边界。
  * 文本检查不代表生成画面通过摄影质量验收。
  */
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 
@@ -289,7 +290,24 @@ function operation(candidate: RankedCinematicSkill): string {
   return kind === "geometry" ? "camera" : kind ?? candidate.skill.file;
 }
 
-function parseSelection(raw: unknown, candidates: RankedCinematicSkill[]): Array<{ file: string; reason: string }> {
+type Selection = { file: string; reason: string };
+type SelectionScope = {
+  prompt: string;
+  registryHash?: string;
+  position: number;
+  allowed: Map<string, string>;
+  accepted?: { data: unknown; hash: string } | null;
+};
+const activeSelection = new AsyncLocalStorage<SelectionScope>();
+
+/** Never allow a similarly shaped fill or refinement to claim a selector result. */
+export function currentSkillSelectionHash(prompt: string): string | undefined {
+  const scope = activeSelection.getStore();
+  if (!scope?.registryHash || !/^[a-f0-9]{64}$/u.test(scope.registryHash) || scope.prompt !== prompt) return;
+  return cinematicSkillHash([scope.registryHash, scope.position, [...scope.allowed]]);
+}
+
+function parseSelection(raw: unknown, { allowed, position }: SelectionScope, verified: boolean) {
   let value = raw;
   if (typeof raw === "string") {
     const json = raw.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
@@ -300,17 +318,54 @@ function parseSelection(raw: unknown, candidates: RankedCinematicSkill[]): Array
   }
   const picks = (value as { picks: unknown[] }).picks;
   if (picks.length > 2) throw new CinematicSkillError("SKILL_SELECTION_INVALID", "每镜最多选择两个技能", "unverified");
-  const allowed = new Map(candidates.map(candidate => [candidate.skill.file, operation(candidate)]));
+  const selected: Selection[] = [];
   const seen = new Set<string>();
-  return picks.map((pick) => {
-    if (!pick || typeof pick !== "object") throw new CinematicSkillError("SKILL_SELECTION_INVALID", "技能选择条目无效", "unverified");
-    const { file, reason } = pick as Card;
-    if (typeof file !== "string" || !allowed.has(file) || seen.has(allowed.get(file)!) || typeof reason !== "string" || !reason.trim()) {
-      throw new CinematicSkillError("SKILL_SELECTION_INVALID", "技能选择包含未知/重复技能或缺依据", "unverified");
+  for (const [index, pick] of picks.entries()) {
+    if (!pick || typeof pick !== "object" || Array.isArray(pick)) {
+      throw new CinematicSkillError("SKILL_SELECTION_INVALID", `技能选择条目无效 [shot=${position} pick=${index + 1}]`, "unverified");
     }
-    seen.add(allowed.get(file)!);
-    return { file, reason: reason.trim().slice(0, 240) };
-  });
+    const { file, reason } = pick as Card;
+    // Only ordinals and a short digest cross the diagnostic boundary.
+    // Never interpolate a returned filename, shot id, reason or raw response.
+    const invalid = (issue: "unknown-file" | "missing-file" | "missing-reason" | "duplicate-file" | "duplicate-operation") => {
+      const name = typeof file === "string" ? file : "";
+      const candidate = [...allowed.keys()].indexOf(name) + 1;
+      const ref = createHash("sha256").update(name).digest("hex").slice(0, 12);
+      return new CinematicSkillError("SKILL_SELECTION_INVALID", "技能选择包含未知/重复技能或缺依据 "
+        + `[shot=${position} pick=${index + 1} candidate=${candidate} ref=${ref} issue=${issue}]`, "unverified");
+    };
+    if (typeof file !== "string" || !file.trim()) throw invalid("missing-file");
+    if (!allowed.has(file)) throw invalid("unknown-file");
+    if (typeof reason !== "string" || !reason.trim()) throw invalid("missing-reason");
+    const key = allowed.get(file)!;
+    if (seen.has(key)) {
+      // Preserve the primary choice only after checking every entry, including
+      // the duplicate. A missing reason or an unknown file is never discarded.
+      if (!verified) throw invalid(selected.some(item => item.file === file) ? "duplicate-file" : "duplicate-operation");
+      continue;
+    }
+    seen.add(key);
+    selected.push({ file, reason: reason.trim().slice(0, 240) });
+  }
+  return { selected, duplicates: picks.length - selected.length };
+}
+
+/** Called only for measured completions by the production bridge. Its existing
+ * correction limit and deadline govern a malformed selection. Never dispatch
+ * from the parser or echo rejected model text into the correction prompt. */
+export function skillSelectionIssue(prompt: string, data: unknown): string | undefined {
+  const scope = activeSelection.getStore();
+  if (!scope || scope.prompt !== prompt) return;
+  scope.accepted = null;
+  try {
+    parseSelection(data, scope, true);
+    scope.accepted = { data, hash: cinematicSkillHash(data) };
+    return;
+  } catch (error) {
+    if (!(error instanceof CinematicSkillError) || error.code !== "SKILL_SELECTION_INVALID") throw error;
+    return error.message + "。仅修正当前镜头的技能选择结构。返回一个含 picks 数组的 JSON 对象。逐字复制本镜候选的 file，"
+      + '每项填写非空 reason 说明本镜依据。最多两项，file 和 operation 均不得重复。没有适用候选时明确返回 {"picks":[]}。';
+  }
 }
 
 export async function planCinematicSkills(
@@ -368,7 +423,7 @@ export async function planCinematicSkills(
     let selected = candidates.slice(0, 2).map((candidate) => ({ file: candidate.skill.file, reason: "" }));
     if (candidates.length && options.llmCaller) {
       options.beforeExternalCall?.();
-      selected = parseSelection(await options.llmCaller([
+      const prompt = [
         "为原镜头选择最多两个摄影/表演技能。只选与主体、景别、动作、情绪、运镜相容的技法；不能新增人物、动作、道具、光源或场景。",
         "对照 evidence 中的原文、相对节拍和质检，核实 summary 的动作能否在本镜执行。原卡的故事、机位、人物、专名和示例只供比对，禁止引入。主辅互补，同一 operation 只选一次，主项节拍须兼容本镜。",
         "已有清楚的运镜或固定机位且有可兼容的 camera 操作时，优先将它与本镜最重要的主体变化配成一组。方向、速度、焦点或客户要求不合时放弃该项。禁止为了采用技法改动原机位。",
@@ -383,7 +438,17 @@ export async function planCinematicSkills(
           rhythm: candidate.adaptation?.rhythm, evidence: candidate.adaptation?.evidence,
         })))}`,
         '输出格式：{"picks":[{"file":"候选完整文件名","reason":"具体适用依据"}]}',
-      ].join("\n")), candidates);
+      ].join("\n");
+      const scope: SelectionScope = { prompt, registryHash: options.registryHash, position: plan.size + 1,
+        allowed: new Map(candidates.map(c => [c.skill.file, operation(c)])) };
+      const data = await activeSelection.run(scope, options.llmCaller, prompt);
+      const verified = !!scope.accepted && scope.accepted.data === data && scope.accepted.hash === cinematicSkillHash(data);
+      const result = parseSelection(data, scope, verified);
+      if (scope.accepted !== undefined && !verified) {
+        throw new CinematicSkillError("SKILL_SELECTION_INVALID", "精选返回与本镜已核验结果不一致", "unverified");
+      }
+      if (result.duplicates) filtered.duplicateSelection = result.duplicates;
+      selected = result.selected;
     }
     const matches = selected.map(({ file }) => candidates.find(({ skill }) => skill.file === file)!);
     // vendor 会整块舍弃超预算的第二技能；逐项取正文，确保每个 matched 真正进入融合输入。

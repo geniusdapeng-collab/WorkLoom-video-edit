@@ -55,7 +55,7 @@ test("checkpoint operations use the verified socket and require the bound protoc
   const old = await fixture(t, { ...product, videoStudio: { serviceFilm: 1 } });
   const f = await fixture(t, { ...product, videoStudio: { serviceFilm: 1, preproductionCheckpoint: 1 } });
   const binding = { projectId: "VID-1", expectedRunId: "RUN-1", expectedAttempt: 2 };
-  for (const name of ["video.studio.continuePrompts", "video.studio.resume"]) {
+  for (const name of ["video.studio.continuePrompts", "video.studio.reconcilePrompts", "video.studio.resume"]) {
     await assert.rejects(withVerifiedEditService(old.api, token, call => call(name, binding)), /CHECKPOINT_UNSUPPORTED/u);
     await assert.rejects(withVerifiedEditReadService(f.api, token, call => call(name, binding), ["workspace.profile"]),
       /STUDIO_PROCEDURE_INVALID/u);
@@ -64,10 +64,12 @@ test("checkpoint operations use the verified socket and require the bound protoc
   assert.ok(f.calls.every(c => c.path === "/health/product" && c.token === undefined));
   await withVerifiedEditService(f.api, token, async call => {
     await call("video.studio.continuePrompts", binding);
+    await call("video.studio.reconcilePrompts", { ...binding, expectedOutputSha256: "a".repeat(64) });
     await call("video.studio.resume", { ...binding, restartPreproduction: true });
   });
-  const [health, resumed, restarted] = f.calls.slice(-3);
-  assert.ok([resumed, restarted].every(c => c.socketId === health.socketId && c.method === "POST" && c.token === `Bearer ${token}`));
+  const [health, resumed, reconciled, restarted] = f.calls.slice(-4);
+  assert.ok([resumed, reconciled, restarted].every(c => c.socketId === health.socketId && c.method === "POST" && c.token === `Bearer ${token}`));
+  assert.deepEqual(reconciled.input, { ...binding, expectedOutputSha256: "a".repeat(64) });
   assert.deepEqual(resumed.input, binding);
   assert.deepEqual(restarted.input, { ...binding, restartPreproduction: true });
 });

@@ -4,7 +4,7 @@ import { Agent, request as requestHttp } from "node:http";
 const PRODUCT = "workloom-ai-video-edit";
 const REPOSITORY = "workloom-ai/WorkLoom-video-edit";
 const START = "video.studio.start";
-const CHECKPOINT_WRITES = new Set(["video.studio.continuePrompts", "video.studio.resume"]);
+const CHECKPOINT_WRITES = new Set(["video.studio.continuePrompts", "video.studio.reconcilePrompts", "video.studio.resume"]);
 const WRITE_PROCEDURES = new Set([START, "video.studio.repairPrompts", ...CHECKPOINT_WRITES]);
 const READ_PROCEDURES = new Set(["video.gen.catalog", "video.studio.status", "video.studio.archive", "video.production.serviceFilm", "video.production.shots", "video.studio.promptRepairPlan"]);
 const HTTP_TIMEOUT_MS = 30_000;

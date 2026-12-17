@@ -83,7 +83,7 @@ class ProductionSpecificationAgent extends BaseAgent {
     "colorPalette": { "dominant": "主色调", "accent": "强调色", "mood": "色彩情绪" },
     "lightingDirection": "光照描述（10-100字）",
     "cameraLanguage": "镜头语言描述（10-100字）",
-    "visualReferences": ["《影片名》", "导演名"],
+    "visualReferences": ["本片可执行的构图与镜头运动", "本片可执行的光线与色彩策略，不写人名或片名"],
     "textureQuality": "超写实8K|写实|风格化|卡通|油画|像素",
     "specialVisualEffects": ["特效1", "特效2"]
   },

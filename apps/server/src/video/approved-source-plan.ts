@@ -171,6 +171,12 @@ export interface PromptRepairUnavailable {
   projectId: string;
   code: string;
   message: string;
+  /** Ledger inventory only. Never accepted as a field-repair or replay capability. */
+  recovery?: {
+    action: "inspect-original-receipt";
+    attempts: Array<{ attempt: number; runId: string; evidence: "indexed" | "missing-index" | "reconcile" }>;
+    hasEarlierAttempts: boolean;
+  };
 }
 export type PromptRepairPlanDto = PromptRepairReady | PromptRepairUnavailable;
 export function promptRepairCapabilityForKind(pipelineKind: "marketing" | "narrative" | null) {
@@ -599,13 +605,45 @@ export function publicPromptRepairPlan(plan: VerifiedApprovedSourcePlan): Prompt
     authoringFields: plan.fieldPlan.diagnoses.map(item => ({ shotId: item.shotId, field: item.field, reason: item.reason })),
     warnings: ["执行修复会调用当前已配置的 AI；原来源有效期保持不变。", "修复后重新运行 G5、G6、G7 和最终事实审核；生成视频需要单独操作。"] };
 }
+/** Show earlier failed sources without changing which execution owns the project.
+ * The field author requires complete G6 contracts. Only the continuation worker
+ * can authenticate a pre-G6 interruption against the live ledger and lease. */
+async function repairInventory(scope: ApprovedSourceScope, projectId: string): Promise<PromptRepairUnavailable["recovery"]> {
+  const history = await scopedRows<SourceRow>(scope,
+    sourceSelect + " AND status IN ('failed','interrupted') ORDER BY attempt DESC LIMIT 21", [scope.workspaceId, projectId]);
+  const attempts: NonNullable<PromptRepairUnavailable["recovery"]>["attempts"] = [];
+  for (const row of history.slice(0, 20)) {
+    if (!Number.isSafeInteger(row.attempt) || row.attempt < 1 || !row.run_id
+      || !/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,199}$/u.test(row.run_id)) continue;
+    const stem = "stages/preproduction/attempt-" + row.attempt;
+    const indexed = row.input_ref === stem + ".input.json" && row.output_ref === stem + ".output.json"
+      && typeof row.output_sha256 === "string" && hashPattern.test(row.output_sha256);
+    attempts.push({ attempt: row.attempt, runId: row.run_id,
+      evidence: row.error_class === "RECEIPT_UNVERIFIED" || row.status !== "failed" ? "reconcile"
+        : indexed ? "indexed" : "missing-index" });
+  }
+  return { action: "inspect-original-receipt", attempts, hasEarlierAttempts: history.length > 20 };
+}
+
 export async function readPromptRepairPlan(scope: ApprovedSourceScope, projectId: string): Promise<PromptRepairPlanDto> {
   try { return publicPromptRepairPlan(await prepareApprovedSourcePlan(scope, projectId)); }
   catch (error) {
     const project = await readProjectMeta(scope, projectId).catch(() => null);
     const pipelineKind = project?.kind === "marketing" || project?.kind === "narrative" ? project.kind : null;
     const base = { kind: "unavailable" as const, ...promptRepairCapabilityForKind(pipelineKind), projectId };
-    if (error instanceof ApprovedSourcePlanError) return { ...base, code: error.code, message: error.message };
+    if (error instanceof ApprovedSourcePlanError) {
+      if (pipelineKind === "marketing" && ["SOURCE_REF_INVALID", "SOURCE_GATES_UNVERIFIED", "SOURCE_GATE_UNBOUND",
+        "SOURCE_GATES_INVALID", "SOURCE_PROMPTS_MISSING", "SOURCE_INPUT_UNVERIFIED"].includes(error.code)) {
+        const message = error.message + " 字段修复需要已审 G1–G4 和完整 G6 合同。请用原工作单 --status 核对同轮断点。"
+          + "仅当服务允许时使用 --continue --resume-preproduction。历史索引只供查证，未核账时禁止重派。";
+        try {
+          return { ...base, code: error.code, message, recovery: await repairInventory(scope, projectId) };
+        } catch {
+          return { ...base, code: error.code, message: message + " 历史尝试索引暂时无法读取。" };
+        }
+      }
+      return { ...base, code: error.code, message: error.message };
+    }
     // Missing files and rejected source helpers are source unavailability; no fallback starts work.
     return { ...base, code: "SOURCE_UNVERIFIED", message: "原始证据、有效期或图片无法核验，未启动修复。请查看制片档案。" };
   }

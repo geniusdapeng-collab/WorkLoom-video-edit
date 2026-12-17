@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { ArchiveStore } from "@hyperreality/video-studio";
 import type { ProjectLease } from "./archive-host.js";
 import { projectRunLockKey } from "./archive-host.js";
-import { commitContinuedStage, readContinuationCandidate } from "./continue-stage-commit.js";
+import { bindMarketingG4, commitContinuedStage, commitG6RejectedStage, readContinuationCandidate } from "./continue-stage-commit.js";
 
 const append = vi.hoisted(() => vi.fn());
 vi.mock("@workloom/base/workdata", () => ({ gatewayAppendOnClient: append }));
@@ -66,6 +66,67 @@ async function fixture() {
           ({ gate, status: "passed", approved: true, degraded: false, evidence: [{ scope: "complete-text" }] })) } } };
 }
 
+async function rejectionFixture(lease: ProjectLease) {
+  const evidence = { ...scope, projectId, runId, attempt, pipelineKind: "narrative",
+    issuer: "workloom.studio-worker", schemaVersion: "workloom.preproduction-authority/v1" };
+  const accepted = ["G2_THEME", "G3_INSIGHT", "G4_PRD"].map(gate => ({
+    gate, status: "passed", approved: true, degraded: false, via: "llm",
+  }));
+  const rejected = { gate: "G6_PROMPT", status: "blocked", approved: false, degraded: false, via: "llm",
+    decisionId: "PQ-1", evidence: [{ scope: "complete-text" }],
+    promptQuality: { mode: "enforce", status: "stalled", decisionId: "PQ-1", g6Eligible: false } };
+  const source = { success: false, productionEvidence: { ...evidence, gates: [...accepted, rejected] } };
+  const inputSha256 = (await store.writeJsonAtomic(stem + ".input.json", { attempt, stageId: "preproduction" })).sha256;
+  const expectedOutputSha256 = (await store.writeJsonAtomic(outputRef, source)).sha256;
+  const next = { ...rejected, supersedesDecisionId: "PQ-1", decisionId: "PQ-2",
+    promptQuality: { ...rejected.promptQuality, decisionId: "PQ-2" } };
+  const output = { success: false, productionEvidence: { ...evidence, gates: [...accepted, next] },
+    promptContinuation: { runId, stageRunId, attempt, sourceOutputSha256: expectedOutputSha256, sourceDecisionId: "PQ-1" } };
+  return { next, source, request: { lease, scope, projectId, stageRunId, runId, attempt, expectedOutputSha256,
+    operatorId: "test-worker", output }, transition: { inputSha256, sourceDecisionId: "PQ-1",
+    failure: { errorClass: "GATE_REJECTED", errorMsg: "G6 needs revision" } } };
+}
+
+describe("same-attempt narrative G6 rejection", () => {
+  it.each(["accepted", "source", "previous decision", "unverified", "input", "other gate", "earlier approval",
+    "bad status", "changed quality", "changed scope", "prompt", "unresolved call", "no evidence", "blank error"])(
+    "does not turn %s into a retryable rejection", async mode => {
+      const { request, transition, next } = await rejectionFixture((await fixture()).lease);
+      const original = await store.readBytes(outputRef);
+      if (mode === "accepted") request.output.success = true;
+      if (mode === "source") request.output.promptContinuation.sourceOutputSha256 = "0".repeat(64);
+      if (mode === "previous decision") next.supersedesDecisionId = "wrong";
+      if (mode === "unverified") transition.failure.errorClass = "RECEIPT_UNVERIFIED";
+      if (mode === "input") transition.inputSha256 = "0".repeat(64);
+      if (mode === "other gate") next.gate = "G7_FINAL";
+      if (mode === "earlier approval") request.output.productionEvidence.gates[0]!.via = "injected";
+      if (mode === "bad status") next.promptQuality.status = "unverified";
+      if (mode === "changed quality") next.promptQuality.decisionId = "wrong";
+      if (mode === "changed scope") request.output.productionEvidence.pipelineKind = "marketing";
+      if (mode === "prompt") Object.assign(request.output, { promptsRef: "partial.json" });
+      if (mode === "unresolved call") Object.assign(request.output, { modelCallOutcomes: [{ dispatchOutcome: "unknown" }] });
+      if (mode === "no evidence") next.evidence = [];
+      if (mode === "blank error") transition.failure.errorMsg = "  ";
+      await expect(commitG6RejectedStage(request, transition)).rejects.toThrow("STAGE_CONTINUATION_");
+      expect(await store.readBytes(outputRef)).toEqual(original);
+      expect(append).not.toHaveBeenCalled();
+    });
+
+  it("records a rejection without superseding its stage or authorizing a success", async () => {
+    const { request, transition } = await rejectionFixture((await fixture()).lease);
+    const original = await store.readBytes(outputRef);
+    await expect(commitContinuedStage(request)).rejects.toThrow("OUTPUT_UNVERIFIED");
+    const receipt = await commitG6RejectedStage(request, transition);
+    expect(await store.readBytes(receipt.backupRef)).toEqual(original);
+    expect(await store.readJson(outputRef)).toEqual(request.output);
+    expect((await store.readManifest())?.ledger.preproduction).toMatchObject({ attempt, status: "failed" });
+    expect(append.mock.calls.map(c => c[2].decision.action)).toEqual([
+      "video.preproduction.failure_preserved", "video.preproduction.continuation_failed",
+    ]);
+    await expect(commitG6RejectedStage(request, transition)).rejects.toThrow("FAILURE_MISMATCH");
+  });
+});
+
 describe("worker-only same attempt continuation", () => {
   it("preserves failure bytes and audit history and updates the original receipt exactly once", async () => {
     const input = await fixture(), original = await store.readBytes(outputRef);
@@ -110,7 +171,7 @@ describe("worker-only same attempt continuation", () => {
 // Only a disposable Unix socket under the dedicated test prefix is allowed.
 // Every table is connection-local; this test never uses application configuration.
 const socket = process.env.EDIT_CONTINUE_TEST_SOCKET;
-it.skipIf(!socket)("uses real PostgreSQL locks, tenant filters, latest-only CAS and submission fences", async () => {
+it.skipIf(!socket).each(["success", "G6 rejection", "marketing G4"])("real PostgreSQL locks, scope, CAS and submission fences for %s", async mode => {
   if (!socket || !/^\/tmp\/edit-continue\.[a-zA-Z0-9]+$/u.test(socket)) throw new Error("TEST_SOCKET_REQUIRED");
   const { Client } = await import("pg");
   const c = new Client({ host: socket, user: "fixture", port: 52341, database: "postgres" });
@@ -148,6 +209,38 @@ it.skipIf(!socket)("uses real PostgreSQL locks, tenant filters, latest-only CAS 
         'GATE_REJECTED','rejected',now(),100,'{}',$7)`, [stageRunId,scope.workspaceId,projectId,runId,outputRef,input.expectedOutputSha256,stem+".input.json"]);
     await expect(commitContinuedStage(input)).rejects.toThrow("LEASE_REQUIRED");
     await c.query("SELECT pg_advisory_lock(hashtext($1))", [projectRunLockKey(scope,projectId)]);
+    if (mode === "marketing G4") {
+      let counter = 100;
+      append.mockImplementation(async (client, _context, event) => {
+        expect(client).toBe(c);
+        const eventId = "E-" + ++counter;
+        await c.query("INSERT INTO biz_events VALUES($1,$2,$3,$4)", [eventId,scope.workspaceId,scope.tenantId,event]);
+        return { eventId };
+      });
+      const initial = { inputSha256: "a".repeat(64), sourceOutputSha256: null, claimSha256: null,
+        approvalSha256: "b".repeat(64), reportSha256: "c".repeat(64), nativeSha256: "d".repeat(64) };
+      const record = { record: true } as const, verify = { record: false, stageRunId } as const;
+      await c.query("UPDATE video_projects SET kind='marketing'");
+      await expect(bindMarketingG4(input, initial, record)).rejects.toThrow("G4_STALE");
+      await c.query("UPDATE production_stage_runs SET status='running',output_ref=NULL,output_sha256=NULL,finished_at=NULL");
+      expect(await bindMarketingG4(input, initial, record)).toBe(stageRunId);
+      await expect(bindMarketingG4(input, initial, record)).rejects.toThrow("G4_ALREADY_RECORDED");
+      expect(await bindMarketingG4(input, initial, verify)).toBe(stageRunId);
+      await expect(bindMarketingG4(input, { ...initial, approvalSha256: "f".repeat(64) }, verify)).rejects.toThrow("G4_UNVERIFIED");
+      const continuation = { ...initial, sourceOutputSha256: input.expectedOutputSha256, claimSha256: "e".repeat(64) };
+      const resumed = { ...record, continuation: { stageRunId, operatorId: input.operatorId } };
+      await expect(bindMarketingG4(input, continuation, resumed)).rejects.toThrow("G4_STALE");
+      await c.query("UPDATE production_stage_runs SET status='failed',output_ref=$1,output_sha256=$2,finished_at=now()",
+        [outputRef,input.expectedOutputSha256]);
+      await expect(bindMarketingG4(input, continuation, { ...record, continuation: { stageRunId, operatorId: "other" } }))
+        .rejects.toThrow("FORBIDDEN");
+      expect(await bindMarketingG4(input, continuation, resumed)).toBe(stageRunId);
+      expect(await bindMarketingG4(input, continuation, verify)).toBe(stageRunId);
+      await c.query("INSERT INTO biz_events SELECT * FROM biz_events WHERE event_id='E-102'");
+      await expect(bindMarketingG4(input, continuation, verify)).rejects.toThrow("G4_UNVERIFIED");
+      expect(append).toHaveBeenCalledTimes(2);
+      return;
+    }
     expect((await readContinuationCandidate(input)).id).toBe(stageRunId);
     await expect(readContinuationCandidate({ ...input, runId: "wrong" })).rejects.toThrow("STALE_OR_BUSY");
     await expect(readContinuationCandidate({ ...input, operatorId: "other" })).rejects.toThrow("FORBIDDEN");
@@ -170,6 +263,17 @@ it.skipIf(!socket)("uses real PostgreSQL locks, tenant filters, latest-only CAS 
     await expect(readContinuationCandidate(input)).rejects.toThrow("STALE_OR_BUSY");
     await expect(commitContinuedStage(input)).rejects.toThrow("STALE_OR_BUSY");
     await c.query("DELETE FROM pg_temp.production_stage_runs WHERE attempt=9");
+    if (mode === "G6 rejection") {
+      const { request, transition } = await rejectionFixture(input.lease);
+      await c.query("UPDATE pg_temp.production_stage_runs SET output_sha256=$1", [request.expectedOutputSha256]);
+      const receipt = await commitG6RejectedStage(request, transition);
+      const row = await c.query("SELECT id,status,output_sha256,attempt,cost,error_class,error_msg FROM pg_temp.production_stage_runs");
+      expect(row.rows).toEqual([{ id: stageRunId, status: "failed", output_sha256: receipt.outputSha256, attempt, cost: {},
+        error_class: transition.failure.errorClass, error_msg: transition.failure.errorMsg }]);
+      await expect(commitG6RejectedStage(request, transition)).rejects.toThrow("STALE_OR_BUSY");
+      expect((await readContinuationCandidate(request)).output_sha256).toBe(receipt.outputSha256);
+      return;
+    }
     const proof = await commitContinuedStage(input);
     const row = await c.query("SELECT id,status,output_sha256 FROM pg_temp.production_stage_runs");
     expect(row.rows).toEqual([{ id: stageRunId, status: "done", output_sha256: proof.outputSha256 }]);

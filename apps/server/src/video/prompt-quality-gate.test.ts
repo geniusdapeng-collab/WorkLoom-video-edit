@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   SEMANTIC_QUALITY_CHECK_IDS,
+  bindPriorPromptReview,
   createLlmSemanticQualityReviewer,
   evaluatePromptPackage,
   compilePromptPackage,
@@ -17,7 +18,8 @@ import {
 import { resolveVideoModel, WorkloomLLMEngine, type PromptCompileOptions } from "@hyperreality/video-studio";
 import { OpenAiCompatibleProvider, poolFromEnv, resetCircuit, type ModelTrace } from "@workloom/base/model-router";
 import { modelPolicyFor } from "../service/llm.js";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -190,7 +192,7 @@ const repairedCamera = "固定机位，缓慢推近一个动作";
 function workerModelFixture({ rejectDuplicates = false } = {}) {
   vi.stubEnv("LLM_PROVIDER", "deepseek");
   vi.stubEnv("LLM_BASE_URL", "http://g6-fixture.invalid/v1");
-  vi.stubEnv("LLM_API_KEY", "fixture-only");
+  vi.stubEnv("LLM_API_KEY", "test-only");
   vi.stubEnv("LLM_MODEL", "deepseek-flash");
   vi.stubEnv("LLM_FORCE_MODEL", "deepseek-flash");
   const calls: string[] = [];
@@ -250,6 +252,48 @@ function workerModelFixture({ rejectDuplicates = false } = {}) {
 }
 
 describe("G6 同次修复的真实模型路由", () => {
+  const voice = "T00:00.5–T00:04.2 画外旁白 “Listen to the wind.”。T00:04.2–T00:05.0 为停顿留白。";
+  const voiced = { ...source, fields: { ...fields, dialogue: voice } };
+  const marketing = { pipelineKind: "marketing", brief: { duration: 30, blueprint: [{ shotId: "S01", duration: 4.5 }] } };
+
+  it("营销旁白首审、修复与复验都只用本镜合同秒数，保留只读台词与声场", async () => {
+    const fixture = workerModelFixture();
+    const result = await evaluatePromptPackage({ ...input(fixture.reviewer), shots: [{ source: voiced, compile }],
+      upstreamContext: marketing });
+    expect(fixture.calls).toEqual(["review:S01", "repair:S01", "review:S01"]);
+    expect(result).toMatchObject({ g6Eligible: true, renderEligible: false });
+    expect(fixture.onReview.mock.calls.map(([context]) => context.durationSec)).toEqual([5, 5]);
+    expect(fixture.onRepair.mock.calls[0]![0]).toMatchObject({
+      durationSec: 5, allowedFields: [{ field: "camera_movement", value: fields.camera_movement }],
+      readOnlyFields: expect.arrayContaining([{ field: "dialogue", value: voice }, { field: "audio", value: fields.audio }]),
+    });
+    for (const request of fixture.requests) {
+      expect(request).toContain("相对时间 0 至 durationSec 秒");
+      expect(request).toContain("G4 投影前的小数秒不能替代本镜时长");
+      expect(request).toContain("不能截断台词");
+      expect(request).toContain("渲染期禁止镜头外配乐");
+      expect(request).toContain("弦乐、钢琴铺底");
+    }
+    expect(result.shotContracts[0]!.contract.request.technical.dialogue).toBe(voice);
+    expect(result.shotContracts[0]!.contract.request.technical.audio).toBe(fields.audio);
+  });
+
+  it.each([
+    ["无台词", source, marketing],
+    ["无声策略", voiced, { ...marketing, brief: { productionRequirements: { speechPolicy: "none" } } }],
+    ["冻结分段", voiced, { ...marketing, brief: { segmentContract: { cuts: [0, 5] } } }],
+    ["已审计划", voiced, { ...marketing, approvedProductionPlan: { scenes: [] } }],
+    ["叙事", voiced, { ...marketing, pipelineKind: "narrative" }],
+  ] as const)("%s 沿用既有时长约束和模型输入", async (_kind, current, upstreamContext) => {
+    const fixture = workerModelFixture();
+    const result = await evaluatePromptPackage({ ...input(fixture.reviewer), shots: [{ source: current, compile }], upstreamContext });
+    expect(fixture.calls).toEqual(["review:S01", "repair:S01", "review:S01"]);
+    expect(result.g6Eligible).toBe(true);
+    for (const [context] of fixture.onReview.mock.calls) expect(context).not.toHaveProperty("durationSec");
+    expect(fixture.onRepair.mock.calls[0]![0].durationSec).toBe(5);
+    for (const request of fixture.requests) expect(request).not.toContain("G4 投影前的小数秒");
+  });
+
   it("isolates a failed repair to its own shot while another failed shot is repaired", async () => {
     const repairedLighting = "左前方柔和主光，右侧水面反射补光。";
     const review = vi.fn<SemanticQualityReviewer["review"]>(async ({ contract, shot }) => {
@@ -540,7 +584,7 @@ describe("G6 同次修复的真实模型路由", () => {
     ["场景策略版本", ({ router }) => { router.policy.version += "-changed"; }],
     ["供应商身份", ({ router }) => {
       router.providers.set("deepseek-flash", new OpenAiCompatibleProvider("deepseek-flash", {
-        baseUrl: "http://g6-fixture.invalid/v1", apiKey: "fixture-only",
+        baseUrl: "http://g6-fixture.invalid/v1", apiKey: "test-only",
       }));
     }],
     ["供应商方法", ({ router }) => {
@@ -1412,4 +1456,203 @@ it("常识与最终长度同时失败时，同一轮只修已诊断的一致性�
   expect(result.g6Eligible,result.repairAttempt?.reason).toBe(true);
   expect(repair).toHaveBeenCalledOnce();
   expect(result.shotContracts[0]!.contract.request).toEqual({...before.request,technical:{...before.request.technical,consistency:replacement}});
+});
+
+describe("G6 同轮中断后逐镜再审", () => {
+  const dirs: string[] = [];
+  afterEach(() => {
+    for (const directory of dirs.splice(0)) rmSync(directory, { recursive: true, force: true });
+  });
+
+  async function archived(kind: "ordinary" | "corrected" | "review-lost" | "repair-lost" = "ordinary") {
+    const first = workerModelFixture();
+    first.evaluation.stageRunId = first.evaluation.runId + ":g6";
+    first.evaluation.upstreamContext.pipelineKind = "marketing";
+    if (kind === "corrected") {
+      first.onReview.mockImplementationOnce(() => undefined).mockReturnValueOnce("{");
+    }
+    if (kind === "review-lost") first.onReview.mockReturnValueOnce(new Response("offline", { status: 503 }));
+    first.onRepair.mockReturnValueOnce(kind === "repair-lost" ? new Response("offline", { status: 503 }) : { changes: [] });
+    const failed = await evaluatePromptPackage(first.evaluation);
+    expect(failed).toMatchObject({ g6Eligible: false, renderEligible: false, decision: { status: "rejected" } });
+    const directory = mkdtempSync(path.join(realpathSync(tmpdir()), "g6-reading-"));
+    dirs.push(directory);
+    const evidence = writePromptQualityEvidence(directory, failed);
+    const gate = {
+      gate: "G6_PROMPT", approved: false, via: "llm", degraded: false, model: failed.decision.reviewer.model,
+      decisionId: failed.decision.id, promptQuality: { mode: failed.mode, status: failed.status, decisionId: failed.decision.id, evidence },
+      evidence: [
+        ...evidence.contracts.map(({ path, sha256 }) => ({ path, sha256, scope: "complete-text" })),
+        { path: evidence.decisionPath, sha256: evidence.sha256.decision, scope: "complete-text" },
+        { path: evidence.semanticReportPath, sha256: evidence.sha256.semanticReport, scope: "complete-text" },
+      ],
+    };
+    const resume = workerModelFixture();
+    resume.evaluation.stageRunId = first.evaluation.stageRunId;
+    resume.evaluation.upstreamContext = structuredClone(first.evaluation.upstreamContext);
+    return { gate, failed, resume, evidence, runId: first.evaluation.runId };
+  }
+
+  it.each(["missing-id", "missing-shot", "duplicate-json-key"] as const)(
+    "%s 不可冻结为下一次接续的评审依据", async kind => {
+      const fixture = workerModelFixture();
+      fixture.onReview.mockImplementation(({ shotId }) => {
+        const payload = { ...passReview(), shotId };
+        if (kind === "missing-shot") return { ...payload, shotId: undefined };
+        if (kind === "duplicate-json-key") return '{"shotId":"wrong",' + JSON.stringify(payload).slice(1);
+        return Response.json({ model: "deepseek-flash", object: "chat.completion",
+          choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: JSON.stringify(payload) } }],
+          usage: { prompt_tokens: 300, completion_tokens: 100, total_tokens: 400 } });
+      });
+      const result = await evaluatePromptPackage(fixture.evaluation);
+      expect(fixture.calls).toEqual(["review:S01", "review:S02"]);
+      expect(result.semanticReports).toHaveLength(2);
+      expect(result.semanticReports.every(report => report.frozenReview === undefined)).toBe(true);
+    });
+
+  it.each(["ordinary", "corrected"] as const)("同镜 %s 重启后只给问题镜头发单，前后两次复审都保留原回执", async kind => {
+    const { gate, resume, runId, failed } = await archived(kind);
+    const previousReview = bindPriorPromptReview(gate, runId);
+    const current = await evaluatePromptPackage({ ...resume.evaluation, previousReview });
+    expect(current).toMatchObject({ status: "passed", g6Eligible: true, renderEligible: false });
+    expect(current.decision.id).not.toBe(failed.decision.id);
+    expect(resume.calls).toEqual(["review:S01", "repair:S01", "review:S01"]);
+    expect(resume.traces).toHaveLength(3);
+    const saved = failed.semanticReports[1]!.frozenReview!;
+    expect(saved.inputSha256).toMatch(/^[a-f0-9]{64}$/u);
+    expect(current.semanticReports[1]).toMatchObject({ valid: true, resumed: true, frozenReview: saved });
+    expect(current.shotOutcomes[1]).toMatchObject({ status: "accepted", technicalRetry: kind === "corrected" ? 1 : 0 });
+    expect(current.semanticReports[0]?.resumed).toBeUndefined();
+    // Never expose the object retained behind the opaque key to a caller.
+    current.semanticReports[1]!.frozenReview!.inputSha256 = "f".repeat(64);
+    const again = await evaluatePromptPackage({ ...resume.evaluation, previousReview });
+    expect(again.semanticReports[1]?.frozenReview).toEqual(saved);
+    expect(resume.calls).not.toContain("review:S02");
+  });
+
+  it.each(["shot", "brief", "model", "scene-policy", "project", "revision", "opaque-key", "review-method", "legacy",
+    "prompt-only", "duration-only", "review-input"] as const)(
+    "%s 漂移或缺少历史派发证明，走真实原生重审", async kind => {
+      const { gate, resume, runId, evidence } = await archived();
+      if (kind === "legacy" || kind === "review-input") {
+        const report = JSON.parse(readFileSync(evidence.semanticReportPath, "utf8"));
+        if (kind === "legacy") delete report.reports[1].frozenReview;
+        else report.reports[1].frozenReview.inputSha256 = "0".repeat(64);
+        const body = JSON.stringify(report);
+        writeFileSync(evidence.semanticReportPath, body);
+        evidence.sha256.semanticReport = createHash("sha256").update(body).digest("hex");
+        gate.evidence.at(-1)!.sha256 = evidence.sha256.semanticReport;
+      }
+      const previousReview = bindPriorPromptReview(gate, runId);
+      const second = resume.evaluation.shots[1]!;
+      switch (kind) {
+        case "prompt-only": second.compile = { ...compile, requiredClauses: ["禁止镜头外配乐。"] }; break;
+        case "duration-only": second.source = { ...second.source, duration: 6 }; break;
+        case "shot": second.source = { ...second.source, fields: { ...fields, mood: "暖色，宁静。" } }; break;
+        case "brief": resume.evaluation.upstreamContext.intent += "，改为特写。"; break;
+        case "model": second.compile = { ...compile, model: { ...model, providerModel: "changed-model" } }; break;
+        case "scene-policy": resume.router.policy.version += "-new"; break;
+        case "project": resume.evaluation.projectId += "-other"; break;
+        case "revision": resume.evaluation.revision += 1; break;
+        case "review-method": resume.reviewer.review = resume.reviewer.review.bind(resume.reviewer); break;
+      }
+      const current = await evaluatePromptPackage({ ...resume.evaluation,
+        previousReview: kind === "opaque-key" ? structuredClone(previousReview) : previousReview });
+      if (kind === "prompt-only" || kind === "duration-only") {
+        const before = evidence.contracts[1]!.contract, after = current.shotContracts[1]!.contract;
+        expect(after.fieldsSha256).toBe(before.fieldsSha256);
+        expect(after.promptSha256 === before.promptSha256).toBe(kind === "duration-only");
+        expect(after.requestSha256 === before.requestSha256).toBe(kind === "prompt-only");
+      }
+      expect(resume.calls).toContain("review:S02");
+      expect(current.semanticReports[1]?.resumed).toBeUndefined();
+    });
+
+  it.each(["gate", "missing", "tampered", "run", "bad-hash", "mixed", "model", "receipt", "review-lost", "repair-lost"] as const)(
+    "历史依据异常 %s 在本地拒绝，未知回执不可重发", async kind => {
+      const { gate, resume, evidence, runId, failed } = await archived(
+        kind === "review-lost" || kind === "repair-lost" ? kind : "ordinary");
+      if (kind === "gate") gate.approved = true;
+      if (kind === "missing") rmSync(evidence.semanticReportPath);
+      if (kind === "tampered") writeFileSync(evidence.decisionPath, "{}");
+      if (["bad-hash", "mixed", "model", "receipt"].includes(kind)) {
+        const report = JSON.parse(readFileSync(evidence.semanticReportPath, "utf8"));
+        const proof = report.reports[1].frozenReview;
+        if (kind === "bad-hash") proof.requestSha256 = "x";
+        if (kind === "mixed") proof.review.shotId = "S01";
+        if (kind === "model") proof.modelId = "other-model";
+        if (kind === "receipt") report.shotOutcomes[0].nextAction = "reconcile";
+        const body = JSON.stringify(report);
+        writeFileSync(evidence.semanticReportPath, body);
+        evidence.sha256.semanticReport = createHash("sha256").update(body).digest("hex");
+        gate.evidence.at(-1)!.sha256 = evidence.sha256.semanticReport;
+      }
+      if (kind === "review-lost" || kind === "repair-lost") {
+        expect(failed.shotOutcomes[0]).toMatchObject({ status: "unknown_receipt", nextAction: "reconcile" });
+      }
+      expect(() => bindPriorPromptReview(gate, kind === "run" ? "other-run" : runId)).toThrow(/G6_PRIOR_/u);
+      expect(resume.calls).toEqual([]);
+    });
+
+  it.each([
+    ["s4", 3249, "真实光学成像与自然皮肤纹理，山石颗粒、针织衫绒面与镜片薄雾的细微层次清晰可辨。",
+      "沿左后来光的方向依次读出肩背亮线、针织衫绒面纹理与背光暗部，最高亮的雾层仍能辨出层次。", "针织衫与镜片薄雾"],
+    ["S5", 3227, "细节如实呈现：湿石阶的颗粒与残留水光、针织衫绒面起伏、松针细密与露珠反光清晰可辨。",
+      "可见材质为湿石阶的残余水光、针织衫绒面与松针余露，暖金柔光只落在远脊。", "针织衫轮廓起伏"],
+  ] as const)("中文稿 %s 局部处理基础字段，保留其他请求和原稿，导演字段仍须独立修复并复审", async (shotId, length, baseline, director, expected) => {
+    const fixture = workerModelFixture();
+    const options: PromptCompileOptions = {
+      ...compile, delivery: { ...compile.delivery, resolution: "480p", fps: 24 },
+      model: { ...model, provider: "happywan", providerModel: "happywan", modelId: "happywan", resolutions: ["480p"],
+        maxPromptChars: 25_000, cameraFixedSupported: false },
+    };
+    const values = { ...fields, baseline, director_instruction: director, constraint: "9:16画幅，480p分辨率，24fps，MP4格式。",
+      color_palette: String(fields.color_palette) };
+    const shot = { source: { ...source, shotId, fields: values }, compile: options };
+    const getContract = () => compilePromptPackage({ shots: [shot] })[0]!.contract;
+    values.color_palette += "灰".repeat(length - getContract().prompt.length);
+    const before = getContract();
+    const original = structuredClone(shot.source);
+    const revised = "只在实拍尺度内表现衣物轮廓和山石反光。";
+    fixture.onRepair.mockReturnValueOnce({ changes: [
+      { field: "color_palette", value: fields.color_palette, reason: "去掉重复色彩描述" },
+      { field: "director_instruction", value: revised, reason: "保留衣物轮廓" },
+    ] });
+    const result = await evaluatePromptPackage({ ...fixture.evaluation, shots: [shot], maxFinalPromptChars: 3000 });
+    expect(fixture.calls).toEqual(["review:" + shotId, "repair:" + shotId, "review:" + shotId]);
+    expect(fixture.onRepair.mock.calls[0]![0].allowedFields.map((item: { field: string }) => item.field)).not.toContain("baseline");
+    const after = result.shotContracts[0]!.contract;
+    expect(before.prompt).toHaveLength(length);
+    expect(after.request.technical.baseline).toContain(expected);
+    expect(after.prompt).not.toContain("绒面");
+    expect(after.prompt).toContain(revised);
+    expect(after.prompt.length).toBeLessThanOrEqual(3000);
+    expect(after.request).toEqual({ ...before.request, technical: { ...before.request.technical, baseline: after.request.technical.baseline } });
+    expect(result).toMatchObject({ status: "passed", g6Eligible: true, renderEligible: false });
+    expect(shot.source).toEqual(original);
+    expect(result.baselineRepairs).toEqual([{ shotId, code: "PHYSICAL_TRAIT_UNGROUNDED",
+      before: createHash("sha256").update(baseline).digest("hex"),
+      after: createHash("sha256").update(String(after.request.technical.baseline)).digest("hex") }]);
+    const directory = mkdtempSync(path.join(realpathSync(tmpdir()), "g6-baseline-"));
+    dirs.push(directory);
+    const saved = writePromptQualityEvidence(directory, result);
+    expect(JSON.parse(readFileSync(saved.semanticReportPath, "utf8")).baselineRepairs).toEqual(result.baselineRepairs);
+    expect(verifyCurrentPromptContracts({ shots: [{ source: result.shotContracts[0]!.source, compile: options }], maxFinalPromptChars: 3000 },
+      promptContractSummary([after])).valid).toBe(true);
+  });
+
+  it.each(["shadow", "licensed", "negative", "hard-error", "in-range", "non-surface", "no-reviewer"] as const)(
+    "%s 不擅自改动基础字段", async kind => {
+      const baseline = kind === "negative" ? "花瓶没有绒毛。" : kind === "non-surface" ? "花瓶凭空多出一排齿轮。" : "花瓶带有绒毛。";
+      const draft = shotAtFinalLength(kind === "in-range" ? 2000 : 3100, "S02");
+      const shot = { ...draft, source: { ...draft.source, fields: { ...draft.source.fields, baseline,
+        ...(kind === "hard-error" ? { scene: "" } : {}) } } };
+      const result = await evaluatePromptPackage({ ...input({ review: async () => ({ ...passReview(), shotId: "S02" }) }),
+        mode: kind === "shadow" ? "shadow" : "enforce", maxFinalPromptChars: 3000, shots: [shot],
+        ...(kind === "no-reviewer" ? { reviewer: null } : {}),
+        upstreamContext: { brief: kind === "licensed" ? { description: "幻想世界的花瓶带有绒毛。" } : {} } });
+      expect(result.baselineRepairs).toBeUndefined();
+      expect(result.shotContracts[0]!.contract.request.technical.baseline).toBe(baseline);
+      expect(result.g6Eligible).toBe(false);
+    });
 });
