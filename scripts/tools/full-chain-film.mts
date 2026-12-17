@@ -127,6 +127,7 @@ import {
   type BulletTimeCapabilities,
 } from "../../packages/video-studio/src/bullet-time.js";
 import { REALISM_CLAUSE, REALISM_NEGATIVE_TERMS } from "../../packages/video-studio/src/shot-spec.js";
+import { filmCaptionText, wrapFilmCaption } from "./lib/film-caption-text.mjs";
 import { resolveFilmSpeechLanguage, dialogueLines, speechLanguageClause, exactDialogueClause, noSpeechClause, speechNegativeTerms } from "../../packages/video-studio/src/dialogue-contract.js";
 import { reviewPlausibility, applyPromptPatches, PLAUSIBILITY_POLICY_VERSION } from "../../packages/video-studio/src/plausibility-review.js";
 import { verifyServiceSources } from "./lib/service-film-receipt.mts";
@@ -3163,7 +3164,7 @@ function buildSrt(): string {
   }
   shots.forEach((shot, index) => {
     const duration = Number(shot.duration ?? 5);
-    const text = dialogueText(shot);
+    const text = filmCaptionText(shot, dialogueText);
     if (text) {
       /**
        * 时间轴口径（2026-09-25 南昌片真机修正）：字幕起点必须用**真实切点**（`CUT_GRID`，已扣逐刀转场重叠），
@@ -3177,7 +3178,7 @@ function buildSrt(): string {
       lines.push(
         String(index + 1),
         `${srtTime(start)} --> ${srtTime(end)}`,
-        wrapCue(text),
+        wrapFilmCaption(text),
         ""
       );
     }

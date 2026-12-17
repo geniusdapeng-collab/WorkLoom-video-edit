@@ -157,6 +157,76 @@ describe("完整请求指纹", () => {
   });
 });
 
+describe("HappyWan 拒收诊断与原键保护", () => {
+  const env = { DASHSCOPE_API_KEY: "offline-fixture-only", HAPPYWAN_WORKSPACE_ID: "ws-test" };
+  const uuid = "7db7e613-15dd-472b-b2a8-8cb37362f7df";
+  const privateText = "https://asset.invalid/photo?value=PERSONAL\nBearer offline-fixture-only";
+  const fixture = () => {
+    f.pool.set("happywan", buildVideoGenPool({ env }).get("happywan")!);
+    return request({ modelId: "happywan", env, params: { ...request().params, resolution: "480p", generateAudio: true } });
+  };
+  it.each([
+    { what: "分块 UTF-8", body: JSON.stringify({ code: "示例Error", request_id: uuid, message: privateText }),
+      suffix: " code_sha256=" + renderSha256("示例Error") + " request_id=" + uuid },
+    { what: "非法 UUID 与非标准错误码", body: JSON.stringify({ code: privateText, request_id: uuid + "\n" }),
+      suffix: " code_sha256=" + renderSha256(privateText) },
+    { what: "仅有规范 UUID", body: JSON.stringify({ request_id: uuid, code: [privateText] }), suffix: " request_id=" + uuid },
+    { what: "仅嵌套字段", body: JSON.stringify({ output: { code: "BAD", request_id: uuid } }), suffix: "" },
+    { what: "HTML", body: "<html>" + privateText, suffix: "" },
+    { what: "超长响应", body: JSON.stringify({ code: "BAD", request_id: uuid, message: "x".repeat(16384) }), suffix: "" },
+    { what: "流异常", body: null, suffix: "" },
+  ])("$what 不能改变拒收分类或带出原文", async ({ body, suffix }) => {
+    const send = vi.fn(async () => new Response(new ReadableStream({
+      async start(controller) {
+        if (body === null) throw new Error(privateText);
+        const bytes = new TextEncoder().encode(body);
+        controller.enqueue(bytes.slice(0, 11));
+        await Promise.resolve();
+        controller.enqueue(bytes.slice(11));
+        controller.close();
+      },
+    }), { status: 400 }));
+    vi.stubGlobal("fetch", send);
+    try {
+      const input = fixture();
+      await expect(submitGenJob(input)).rejects.toMatchObject({ kind: "BAD_REQUEST", status: 400,
+        acceptance: "not-accepted", fallbackAllowed: false, message: "参数被拒：HTTP 400 HappyWan" + suffix });
+      await expect(submitGenJob(input)).rejects.toMatchObject({ code: "SUBMISSION_UNVERIFIED" });
+      expect([...f.rows.values()]).toMatchObject([{ state: "rejected", dispatch_count: 1,
+        last_error: "ProviderError:not-accepted HappyWan HTTP 400" + suffix }]);
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(f.fallback).not.toHaveBeenCalled();
+      expect(f.events).toHaveLength(0);
+    } finally { vi.unstubAllGlobals(); }
+  });
+  it.each(["timeout", "503", "bad-json", "no-task-id"])("%s 仍须核实，拒绝把响应中的错误码当成拒收", async scenario => {
+    const send = vi.fn(async () => {
+      if (scenario === "timeout") throw new Error(privateText);
+      if (scenario === "bad-json") return new Response(privateText);
+      return Response.json({ code: "BAD", request_id: uuid, message: privateText }, { status: scenario === "503" ? 503 : 200 });
+    });
+    vi.stubGlobal("fetch", send);
+    try {
+      const input = fixture();
+      await expect(submitGenJob(input)).rejects.toMatchObject({ code: "SUBMISSION_UNKNOWN" });
+      await expect(submitGenJob(input)).rejects.toMatchObject({ code: "SUBMISSION_UNVERIFIED" });
+      expect([...f.rows.values()]).toMatchObject([{ state: "unknown", dispatch_count: 1,
+        last_error: expect.stringMatching(/^(ProviderError:unknown|provider-receipt-unknown)$/) }]);
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(f.fallback).not.toHaveBeenCalled();
+    } finally { vi.unstubAllGlobals(); }
+  });
+  it("拒绝从任意异常对象获取诊断信息", async () => {
+    const input = fixture();
+    f.pool.set("happywan", { healthy: f.healthy, submit: f.submit });
+    f.submit.mockRejectedValueOnce(Object.assign(new ProviderError("BAD_REQUEST", privateText, 400), {
+      request_id: uuid, safeSummary: privateText, code: "BAD",
+    }));
+    await expect(submitGenJob(input)).rejects.toMatchObject({ kind: "BAD_REQUEST" });
+    expect([...f.rows.values()][0]?.last_error).toBe("ProviderError:not-accepted");
+  });
+});
+
 describe("提交状态机与接受后原子记账", () => {
   it("场景提交只留图片和档案摘要，补记账不重投，版本变化不能复用原键", async () => {
     const env = { DASHSCOPE_API_KEY: "offline-fixture-only", HAPPYWAN_WORKSPACE_ID: "ws-test" };

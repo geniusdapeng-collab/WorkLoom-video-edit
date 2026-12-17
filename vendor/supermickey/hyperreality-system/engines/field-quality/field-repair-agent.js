@@ -29,7 +29,8 @@ const fs = require('fs');
 const path = require('path');
 const { BaseAgent } = require('../production-engine/agents/base-agent');
 const { deepClone } = require('../../utils/safe-clone');
-const { SPEC_MAP, Priority, Severity, IssueType, MAX_TOTAL_CHARS, FIELD_REQUIREMENTS } = require('./field-check-agent');
+const { SPEC_MAP, Priority, Severity, IssueType, MAX_TOTAL_CHARS, FIELD_REQUIREMENTS,
+  explicitlyUnoccupied, UNOCCUPIED_REQUIREMENTS } = require('./field-check-agent');
 const { extractJson } = require('./json-salvage');
 
 // 原始响应审计目录（LLM 返回无法解析时落盘，供人工复盘）
@@ -236,6 +237,9 @@ class RuleRepairer {
   repair(shot, report, prd = null) {
     const repaired = deepClone(shot);
     const actions = [];
+    // The rule pass synchronizes aliases only at the end. Inspect the original
+    // evidence consistently while applying several repairs to the same shot.
+    const context = explicitlyUnoccupied(shot) ? shot : repaired;
 
     for (const issue of report.issues) {
       const fieldEn = issue.fieldEn;
@@ -244,7 +248,7 @@ class RuleRepairer {
 
       // 【审计修复·P0】新增：MISSING 类型问题的智能默认值填充
       if (issue.issueType === IssueType.MISSING && (!current || this._isEffectivelyEmpty(current))) {
-        const defaultValue = this._generateDefault(fieldEn, prd, repaired);
+        const defaultValue = this._generateDefault(fieldEn, prd, context);
         if (defaultValue && String(defaultValue).trim()) {
           repaired[fieldEn] = defaultValue;
           actions.push(new RepairAction({
@@ -272,7 +276,7 @@ class RuleRepairer {
       }
 
       // 修复2：定妆照路径格式
-      if (fieldEn === 'portraits' && current && issue.issueType === IssueType.FORMAT_ERROR) {
+      if (fieldEn === 'portraits' && current && issue.issueType === IssueType.FORMAT_ERROR && !explicitlyUnoccupied(context)) {
         // 【P1-7 修复】portraits 可能是数组，先归一化为字符串
         const portraitsStr = Array.isArray(current)
           ? current.map(p => typeof p === 'string' ? p : (p && p.path ? p.path : JSON.stringify(p))).join(', ')
@@ -315,8 +319,9 @@ class RuleRepairer {
         }
       }
 
-      // 修复5：P2/P3字段超长规则截断
-      if (fieldEn in SPEC_MAP && issue.issueType === IssueType.OVER_LENGTH && [Priority.P2, Priority.P3].includes(SPEC_MAP[fieldEn].priority)) {
+      // 转场末尾通常是出镜方向和落点。保留完整文本供复检，超长仍由检查器报告。
+      if (fieldEn !== 'transition' && fieldEn in SPEC_MAP && issue.issueType === IssueType.OVER_LENGTH
+        && [Priority.P2, Priority.P3].includes(SPEC_MAP[fieldEn].priority)) {
         const spec = SPEC_MAP[fieldEn];
         if (current.length > spec.charMax) {
           let truncated = current.slice(0, spec.charMax);
@@ -336,9 +341,9 @@ class RuleRepairer {
 
       // 【v2.1.14-fix 故障C】修复6：INCOMPLETE 要素确定性补齐
       // 覆盖 director_instruction/constraint/lighting/camera_movement/composition/
-      // bright_constraint/character_constraint/timeline/pacing/costume/transition
+      // bright_constraint/character_constraint/timeline/pacing/costume
       if (issue.issueType === IssueType.INCOMPLETE && typeof current === 'string' && current.trim()) {
-        const completed = this._completeElements(fieldEn, current, issue, prd, repaired);
+        const completed = this._completeElements(fieldEn, current, issue, prd, context);
         if (completed && completed !== current) {
           repaired[fieldEn] = completed;
           actions.push(new RepairAction({
@@ -353,7 +358,7 @@ class RuleRepairer {
     // 对 scene/director_instruction/character/action/consistency 等语义字段，
     // 若与 PRD 完全无关键词重叠（如排练室内容混入南极冰川主题），注入 PRD 锚点短语
     if (prd) {
-      const alignActions = this._alignWithPrd(repaired, prd);
+      const alignActions = this._alignWithPrd(repaired, prd, explicitlyUnoccupied(context));
       actions.push(...alignActions);
     }
 
@@ -437,10 +442,11 @@ class RuleRepairer {
         const parts = [];
         if (miss.includes('亮度要求')) parts.push('整体明亮光线充足');
         if (miss.includes('可见性')) parts.push('画面清晰可见');
-        if (miss.includes('面部明亮')) parts.push('面部无阴影明亮清晰');
+        if (miss.includes('面部明亮') && !explicitlyUnoccupied(repaired)) parts.push('面部无阴影明亮清晰');
         return parts.length ? cap(`${current}，${parts.join('，')}`) : null;
       }
       case 'character_constraint': {
+        if (explicitlyUnoccupied(repaired)) return null;
         const parts = [];
         if (miss.includes('单角色限制')) parts.push('仅出现指定角色');
         if (miss.includes('禁止分身声明')) parts.push('禁止分身克隆重复出现');
@@ -478,9 +484,7 @@ class RuleRepairer {
         if (miss.includes('鞋履')) parts.push('鞋履：整洁鞋靴');
         return parts.length ? cap(`${current}，${parts.join('，')}`) : null;
       }
-      case 'transition': {
-        return cap(`${current}，切镜过渡（硬切）`);
-      }
+      // 缺少类型的转场仍须审核，不能自动决定硬切或裁掉作者落幅。
       default:
         return null;
     }
@@ -491,7 +495,7 @@ class RuleRepairer {
    * 场景/导演指令/角色/动作/一致性字段若与 PRD 零关键词重叠，注入锚点短语；
    * PRD 角色名未出现在角色/一致性字段时，追加角色锚定
    */
-  _alignWithPrd(repaired, prd) {
+  _alignWithPrd(repaired, prd, unoccupied = explicitlyUnoccupied(repaired)) {
     const actions = [];
     const scene = sceneForShot(prd, repaired);
     const scoped = { styleDirection: readableText(prd.styleDirection), scenes: scene ? [scene] : [], characters: prd.characters };
@@ -523,7 +527,7 @@ class RuleRepairer {
 
     // 角色名一致性锚定
     // 【v2.2-refine】空镜跳过角色锚定(原逻辑给S1/S7空镜拼上"角色锚定:李明、小周")
-    const isEmptyShot = /无角色|无人物|无指定角色|空镜|空车厢/.test(String(repaired.character || ''));
+    const isEmptyShot = unoccupied || /无角色|无人物|无指定角色|空镜|空车厢/.test(String(repaired.character || ''));
     if (!isEmptyShot && charNames.length) {
       for (const fieldEn of ['character', 'consistency']) {
         const current = repaired[fieldEn];
@@ -589,6 +593,12 @@ class RuleRepairer {
    * 【审计修复·P0】根据字段名和上下文生成智能默认值
    */
   _generateDefault(fieldEn, prd, shot) {
+    if (explicitlyUnoccupied(shot)) {
+      if (fieldEn === 'bright_constraint') return '画面主体明亮清晰，暗部保留可见层次。';
+      if (fieldEn === 'character_constraint') return '画面无人物，禁止任何人物及人体局部进入画面。';
+      if (fieldEn === 'consistency') return '本镜无人物，保持场景中物件的形状、材质、光线及位置关系前后一致。';
+      if (fieldEn === 'action') return null; // 动作须由原稿提供，不能补站姿或视线。
+    }
     const defaults = {
       director_instruction: prd?.styleDirection
         ? `${prd.styleDirection}，超写实8K电影级质感，情绪基调${prd?.moodTone || '自然沉稳'}`
@@ -750,9 +760,12 @@ class LLMRepairer {
     // 【v2.1.14-fix】字段级格式硬约束（与 RuleChecker 判定规则一一对应）
     // 解决"检查器比修复器严"导致的修复后复检永不通过
     const formatHints = [];
+    const unoccupied = explicitlyUnoccupied(shot);
+    if (unoccupied) formatHints.push(' - 本镜无人物出场，所有字段保留无人约束，不引入其他镜头的角色。');
     for (const f of batchFields) {
-      if (FIELD_REQUIREMENTS[f]) {
-        formatHints.push(` - ${f}：${FIELD_REQUIREMENTS[f]}`);
+      const hint = unoccupied && UNOCCUPIED_REQUIREMENTS[f] || FIELD_REQUIREMENTS[f];
+      if (hint) {
+        formatHints.push(` - ${f}：${hint}`);
       }
     }
     const formatText = formatHints.length
@@ -841,7 +854,7 @@ class LLMRepairer {
         // 字符数后处理
         const spec = SPEC_MAP[fieldEn] || SPEC_MAP[SNAKE_TO_CAMEL[fieldEn]];
         let finalValue = newValue;
-        if (spec && spec.charMax < 9999 && String(finalValue).length > spec.charMax) {
+        if (fieldEn !== 'transition' && spec && spec.charMax < 9999 && String(finalValue).length > spec.charMax) {
           finalValue = this._smartTruncate(String(finalValue), spec.charMax);
         }
 
@@ -859,6 +872,9 @@ class LLMRepairer {
           }
           if (CAMEL_TO_SNAKE[fieldEn]) {
             repairedShot[CAMEL_TO_SNAKE[fieldEn]] = finalValue;
+          }
+          if (fieldEn === 'transition' && repairedShot.fields && Object.hasOwn(repairedShot.fields, fieldEn)) {
+            repairedShot.fields[fieldEn] = finalValue;
           }
 
           actions.push(new RepairAction({

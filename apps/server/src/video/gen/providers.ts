@@ -17,7 +17,7 @@ import { isDeepStrictEqual } from "node:util";
 import { assertSceneProvider, HAPPY_WAN_CREATE, happyWanBase, happyWanConfigured } from "./happywan.js";
 import { happyWanReferences, verifyHappyWanMedia } from "./happywan-reference.js";
 import { ProviderError } from "./types.js";
-import { compileProviderRequest, type CompiledProviderRequest } from "./compiled-request.js";
+import { compileProviderRequest, renderSha256, type CompiledProviderRequest } from "./compiled-request.js";
 import { WhiteboardProvider } from "../whiteboard/provider.js";
 import { whiteboardEngineReady } from "../whiteboard/engine.js";
 import { RemotionProvider } from "../explainer/remotion-provider.js";
@@ -234,6 +234,45 @@ export class MuapiProvider implements GenProvider {
   }
 }
 
+// 仅信任本适配器写入的拒收摘要，不从异常的 message 或额外属性回收文本。
+const happyWanRejections = new WeakMap<ProviderError, string>();
+export function happyWanRejectionSummary(error: unknown): string | undefined {
+  return error instanceof ProviderError && error.acceptance === "not-accepted" && !error.fallbackAllowed
+    ? happyWanRejections.get(error) : undefined;
+}
+
+/** 诊断失败仍保留 HTTP 拒收事实，响应正文、原始错误码和解析异常不进入错误或账本。 */
+async function happyWanRejectionDetails(response: Response): Promise<string> {
+  try {
+    const reader = response.body?.getReader();
+    if (!reader) return "";
+    const bytes = new Uint8Array(16 * 1024);
+    let size = 0;
+    try {
+      for (;;) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        if (chunk.value.byteLength > bytes.length - size) {
+          await reader.cancel();
+          return "";
+        }
+        bytes.set(chunk.value, size);
+        size += chunk.value.byteLength;
+      }
+    } finally { reader.releaseLock(); }
+    const body = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, size))) as unknown;
+    if (!body || typeof body !== "object" || Array.isArray(body)) return "";
+    const { code, request_id: id } = body as Record<string, unknown>;
+    const hash = Object.hasOwn(body, "code") && typeof code === "string" && code.length > 0
+      ? " code_sha256=" + renderSha256(code) : "";
+    const request = Object.hasOwn(body, "request_id") && typeof id === "string"
+      && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id) ? " request_id=" + id : "";
+    return hash + request;
+  } catch {
+    return "";
+  }
+}
+
 /** Only the official workspace endpoint may receive the key. Query failures are never submission retries. */
 class HappyWanProvider implements GenProvider {
   readonly providerId = "happywan";
@@ -253,7 +292,15 @@ class HappyWanProvider implements GenProvider {
     const response = await fetch(compiled.endpoint, { method: compiled.method, redirect: "error",
       headers: { "content-type": "application/json", "X-DashScope-Async": "enable", authorization: "Bearer " + this.apiKey },
       body: compiled.bodyJson, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
-    if (!response.ok) throw classify(response.status, "HappyWan");
+    if (!response.ok) {
+      const error = classify(response.status, "HappyWan");
+      if (error.kind === "BAD_REQUEST" && error.acceptance === "not-accepted" && !error.fallbackAllowed) {
+        const details = await happyWanRejectionDetails(response);
+        error.message += details;
+        happyWanRejections.set(error, "ProviderError:not-accepted HappyWan HTTP " + response.status + details);
+      }
+      throw error;
+    }
     const data = await response.json() as { output?: { task_id?: unknown } };
     const taskId = data?.output?.task_id;
     if (typeof taskId !== "string" || !/^[\w-]{1,128}$/.test(taskId)) throw new ProviderError("PROVIDER_FAILED", "HappyWan 未返回有效任务号，禁止重投");

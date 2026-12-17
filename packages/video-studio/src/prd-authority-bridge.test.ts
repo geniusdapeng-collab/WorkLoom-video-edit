@@ -2491,7 +2491,7 @@ describe("approved production authority at native technical and title seams", ()
   });
 
   it.each(["frozen-silent", "frozen-fence", "unfrozen-silent", "frozen-voice", "wrong-shot", "wrong-duration"])(
-    "keeps complete authored and native-repaired timing and transition text only for the approved shot (%s)", async mode => {
+    "keeps complete transitions and limits timeline preservation to the approved shot (%s)", async mode => {
       const value = fixture(`FIELD-TEXT-${mode}`, [10, 10, 10]), h = productionHarness();
       if (mode !== "unfrozen-silent") requirementRecord(value.metadata.brief, "brief").segmentContract = {
         count: 3, totalSeconds: 30, secondsPerSegment: 10, hardCuts: true,
@@ -2525,7 +2525,7 @@ describe("approved production authority at native technical and title seams", ()
         const result = requirementRecord(invoke(rule, "repair", shot, { issues: legacyIssues }, prd), "native rule repair");
         const afterRule = requirementRecord(result.repaired, "after native rule");
         for (const key of ["timeline", "transition"] as const) {
-          if (preserved) expect.soft(afterRule[key], `native rule ${key}`).toBe(authored[key]);
+          if (key === "transition" || preserved) expect.soft(afterRule[key], `native rule ${key}`).toBe(authored[key]);
           else expect(String(afterRule[key]).length).toBeLessThan(authored[key].length);
         }
         const semanticIssues = ["timeline", "transition", "mood"].map(fieldEn => ({
@@ -2534,7 +2534,7 @@ describe("approved production authority at native technical and title seams", ()
         const modeled = requirementRecord(await invoke(llm, "repair", shot, { issues: semanticIssues }, prd), "native LLM repair");
         const afterModel = requirementRecord(modeled.repaired, "after native LLM");
         for (const key of ["timeline", "transition"] as const) {
-          if (preserved) expect.soft(afterModel[key], `native model ${key}`).toBe(repaired[key]);
+          if (key === "transition" || preserved) expect.soft(afterModel[key], `native model ${key}`).toBe(repaired[key]);
           else expect(String(afterModel[key]).length).toBeLessThan(repaired[key].length);
         }
         if (preserved) expect(afterModel.mood).toBe(repaired.mood);

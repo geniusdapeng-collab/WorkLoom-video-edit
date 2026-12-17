@@ -7,6 +7,8 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { submitGenJob, type SubmitGenJobInput } from "./submit.js";
 import { SubmissionLedger } from "./submission-ledger.js";
 import { ProviderError } from "./types.js";
+import { buildVideoGenPool } from "./providers.js";
+import { renderSha256 } from "./compiled-request.js";
 
 vi.mock("../production-authority.js", () => ({
   authorizeRenderSubmission: async (input: SubmitGenJobInput) => {
@@ -17,7 +19,8 @@ vi.mock("../production-authority.js", () => ({
   },
 }));
 const submit = vi.hoisted(() => vi.fn());
-vi.mock("./providers.js", () => ({ videoGenPool: () => new Map(["happywan", "seedance"].map(id =>
+vi.mock("./providers.js", async importOriginal => ({ ...await importOriginal<typeof import("./providers.js")>(),
+  videoGenPool: () => new Map(["happywan", "seedance"].map(id =>
   [id, { healthy: async () => true, submit }])) }));
 
 const adminUrl = process.env.WORKLOOM_TEST_ADMIN_URL;
@@ -157,6 +160,31 @@ describe.runIf(process.env.RUN_DB_TESTS === "1" && !!adminUrl && !!process.env.D
     expect(results.filter(result => result.status === "fulfilled")).toHaveLength(3);
     for (const result of results) if (result.status === "rejected") expect(result.reason.code).toBe("HAPPYWAN_PROJECT_CAP_EXCEEDED");
     expect(submit).toHaveBeenCalledTimes(3);
+  });
+
+  it.each([422, 503])("HTTP %i 仅确定拒收保存受限诊断，未知回执保留预占，原键均不重派", async status => {
+    const input = await request(33, "A", { DASHSCOPE_API_KEY: "offline-fixture-only" });
+    const real = buildVideoGenPool({ env: input.env }).get("happywan")!;
+    submit.mockImplementationOnce(req => real.submit(req));
+    const requestId = randomUUID();
+    const send = vi.fn(async () => Response.json({ code: "Example", request_id: requestId,
+      message: "https://asset.invalid/private?query=PERSONAL" }, { status }));
+    vi.stubGlobal("fetch", send);
+    try {
+      await expect(submitGenJob(input)).rejects.toMatchObject(status === 422
+        ? { kind: "BAD_REQUEST", status } : { code: "SUBMISSION_UNKNOWN" });
+      await expect(submitGenJob(input)).rejects.toMatchObject({ code: "SUBMISSION_UNVERIFIED" });
+      const rows = await owner.query("SELECT state,last_error,dispatch_count,task_id FROM generation_submissions");
+      expect(rows.rows).toEqual([{ state: status === 422 ? "rejected" : "unknown", dispatch_count: 1, task_id: null,
+        last_error: status === 422 ? "ProviderError:not-accepted HappyWan HTTP 422 code_sha256=" + renderSha256("Example")
+          + " request_id=" + requestId : "ProviderError:unknown" }]);
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(submit).toHaveBeenCalledTimes(1);
+      expect((await owner.query("SELECT * FROM render_jobs")).rowCount).toBe(0);
+      const next = submitGenJob(await request(2));
+      if (status === 422) await expect(next).resolves.toMatchObject({ deduped: false });
+      else await expect(next).rejects.toThrow("HAPPYWAN_PROJECT_CAP_EXCEEDED");
+    } finally { vi.unstubAllGlobals(); }
   });
 
   it("未知结果仍占用，原请求不得重发，明确拒绝才释放", async () => {
