@@ -130,13 +130,47 @@ describe.skipIf(process.platform === "win32")("private G6 image batch service", 
     expect(statSync(join(root, start)).mode & 0o077).toBe(0);
     expect(read(root, start)).toEqual({ requestSha256: sceneHash(readFileSync(join(root, "request.json"))),
       batchSha256: sceneHash(readFileSync(join(root, "ipe-batch.json"))) });
-    expect(has(failed)).toBe(false);
+    expect(has(failed) ? read(root, failed) : null).toBeNull();
     const summary = read(root, result);
     expect(summary).toMatchObject(read(root, start));
     expect(summary.results).toHaveLength(1);
     expect(read(root, summary.results[0].file)).toMatchObject({ status: "invoke-imagegen", invoke: true, tool: "image_gen" });
     expect(readdirSync(root).some(f => /^(approved|ipe-hold-|ipe-complete-|ipe-rights-|scene-v)/.test(f))).toBe(false);
   }, 16000);
+  it.each(["complete", "tampered"] as const)(
+    "verifies a %s batch on cancellation after publication but before CLI close", async state => {
+      const { root, has, create } = setup();
+      const real = await vi.importActual<typeof import("node:child_process")>("node:child_process");
+      // Run the actual CLI, holding its event loop open after the final result has been linked.
+      // This forces the race without relying on a slow runner or a particular timer ordering.
+      let closed: Promise<NodeJS.Signals | null> | undefined;
+      vi.mocked(spawn).mockImplementationOnce((command, args, options) => {
+        const hold = "data:text/javascript," + encodeURIComponent("setTimeout(() => process.exit(2), 20000)");
+        const runner = real.spawn(command, ["--import", hold, ...args], options);
+        closed = new Promise(resolve => runner.once("close", (_, signal) => resolve(signal)));
+        return runner;
+      });
+      let cancelled = false;
+      const aborted = () => {
+        if (!cancelled && has(result)) {
+          if (state === "tampered") {
+            const item = read(root, result).results[0].file;
+            writeFileSync(join(root, item), JSON.stringify({ ...read(root, item), prompt: "changed" }));
+          }
+          cancelled = true;
+        }
+        return cancelled || has(failed);
+      };
+      await expect(awaitSceneManifest(root, request, {
+        timeoutMs: 12000, heartbeat: async () => { create(); }, aborted,
+      })).rejects.toThrow("SCENE_HANDOFF_ABORTED");
+      expect(cancelled).toBe(true);
+      expect(await closed).toBe("SIGKILL");
+      expect(has(failed) ? read(root, failed) : null)
+        .toEqual(state === "complete" ? null : { code: "IPE_SERVICE_RESULT_INVALID" });
+      expect(spawn).toHaveBeenCalledOnce();
+      expect(has("approved.json")).toBe(false);
+    }, 16000);
   it.each(["disabled", "claimed", "drift", "aborted", "approved", "untrusted"] as const)(
     "never dispatches when %s", async condition => {
       const { root, has, create } = setup(condition === "disabled" ? "0" : "1");

@@ -55,6 +55,7 @@ function ipeService(root: string, requestSha256: string, deadline: number, abort
   let attempted = false;
   let child: ChildProcess | undefined;
   let monitor: NodeJS.Timeout | undefined;
+  let validateResult: (() => void) | undefined;
 
   function write(name: string, value: unknown) {
     sceneCheck(sceneInbox({ HR_SCENE_ARCHIVE_INBOX: root }) === root, "SCENE_INBOX_INVALID");
@@ -71,11 +72,20 @@ function ipeService(root: string, requestSha256: string, deadline: number, abort
     process.off("exit", stop);
     child = undefined;
   }
+  function checkPublication() {
+    try {
+      sceneCheck(validateResult, "IPE_SERVICE_RESULT_INVALID");
+      validateResult();
+    } catch { failure("IPE_SERVICE_RESULT_INVALID"); }
+  }
   function stop() {
     if (!child) return;
     const running = child;
+    const published = present(result);
     release();
-    failure("IPE_SERVICE_STOPPED");
+    // The batch commits its final receipt before Node emits 'close'. A subsequent G6
+    // cancellation still stops the process, but must not invalidate committed work.
+    if (!published) failure("IPE_SERVICE_STOPPED");
     // On POSIX the detached group includes any curl and FFmpeg processes as well.
     if (running.pid && running.exitCode === null && running.signalCode === null) {
       try { process.kill(-running.pid, "SIGKILL"); }
@@ -84,6 +94,11 @@ function ipeService(root: string, requestSha256: string, deadline: number, abort
           process.emitWarning("IPE_SERVICE_STOP_FAILED");
         }
       }
+    }
+    if (published) {
+      if (running.signalCode !== null || (running.exitCode !== null && running.exitCode !== 0)) {
+        failure("IPE_SERVICE_BATCH_FAILED");
+      } else checkPublication();
     }
   }
   function poll() {
@@ -94,12 +109,41 @@ function ipeService(root: string, requestSha256: string, deadline: number, abort
       sceneCheck(process.platform !== "win32" && sceneInbox(process.env) === root, "IPE_SERVICE_UNAVAILABLE");
       const bytes = privateFile(root, batch, 262144);
       const batchSha256 = sceneHash(bytes);
-      const plan = z.object({ requestSha256: z.literal(requestSha256),
+      const inventory = z.string().regex(/^inventory(?:-[A-Za-z0-9_-]{1,100})?\.json$/);
+      const plan = z.object({ requestSha256: z.literal(requestSha256), inventory: inventory.optional(), inventorySha256: hash,
         items: z.array(z.object({ demandId: hash })).min(1).max(20) }).parse(JSON.parse(bytes.toString("utf8")));
       const unchanged = () => sceneInbox(process.env) === root && process.env.HR_SCENE_IPE_AUTO === "1"
         && sceneHash(privateFile(root, "request.json", 4 * 1024 * 1024)) === requestSha256
         && sceneHash(privateFile(root, batch, 262144)) === batchSha256;
       const cancelled = () => Date.now() >= deadline || aborted() || present("approved.json") || present(failed);
+      validateResult = () => {
+        const read = (name: string): unknown => JSON.parse(privateFile(root, name, 262144).toString("utf8"));
+        const binding = { requestSha256: z.literal(requestSha256), batchSha256: z.literal(batchSha256) };
+        z.object(binding).parse(read(start));
+        z.object({ batchSha256: binding.batchSha256 }).parse(read("ipe-batch-claim.json"));
+        const receipt = z.object({ ...binding, inventory, inventorySha256: hash,
+          results: z.array(z.object({ demandId: hash, status: z.string().min(1), file: z.string(), sha256: hash }))
+            .length(plan.items.length) }).parse(read(result));
+        let name = plan.inventory ?? "inventory.json", digest = plan.inventorySha256;
+        const checkInventory = () => sceneCheck(sceneHash(privateFile(root, name, 4 * 1024 * 1024)) === digest,
+          "IPE_SERVICE_RESULT_INVALID");
+        checkInventory();
+        for (const [index, row] of receipt.results.entries()) {
+          sceneCheck(row.demandId === plan.items[index]?.demandId && row.file === "ipe-item-" + row.demandId + ".json",
+            "IPE_SERVICE_RESULT_INVALID");
+          const item = read(row.file);
+          sceneCheck(sceneHash(JSON.stringify(item)) === row.sha256, "IPE_SERVICE_RESULT_INVALID");
+          z.object({ status: z.literal(row.status) }).parse(item);
+          if (row.status === "reused") {
+            const next = z.object({ inventory, inventorySha256: hash }).parse(item);
+            name = next.inventory;
+            digest = next.inventorySha256;
+          }
+        }
+        checkInventory();
+        sceneCheck(unchanged() && !present(failed) && name === receipt.inventory && digest === receipt.inventorySha256,
+          "IPE_SERVICE_RESULT_INVALID");
+      };
       const cwd = fileURLToPath(new URL("../../../", import.meta.url));
       const script = join(cwd, "scripts/tools/scene-ipe.mts");
       sceneCheck(realpathSync(script) === script && statSync(script).isFile() && unchanged(), "IPE_SERVICE_UNAVAILABLE");
@@ -118,13 +162,7 @@ function ipeService(root: string, requestSha256: string, deadline: number, abort
         if (!child) return;
         release();
         if (code !== 0) return failure("IPE_SERVICE_BATCH_FAILED");
-        try {
-          const receipt = z.object({ requestSha256: z.literal(requestSha256), batchSha256: z.literal(batchSha256),
-            results: z.array(z.object({ demandId: hash })).length(plan.items.length) })
-            .parse(JSON.parse(privateFile(root, result, 262144).toString("utf8")));
-          sceneCheck(unchanged() && receipt.results.every((row, i) => row.demandId === plan.items[i]?.demandId),
-            "IPE_SERVICE_RESULT_INVALID");
-        } catch { failure("IPE_SERVICE_RESULT_INVALID"); }
+        checkPublication();
       });
       process.once("exit", stop);
       // Keep cancellation live even while the original worker awaits a heartbeat.
