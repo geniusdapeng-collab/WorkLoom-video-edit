@@ -558,7 +558,7 @@ function buildStructuredProviderProjection(
     throw new MaterialPolicyError("结构化素材镜缺少 sourceContractSha256，不能建立供应商提示词投影", "material_provider_source_unbound");
   }
   const exactCopy = productReference && (options.productExactCopy
-    ?? /exact-copy|原样复刻|原图百分百复刻/i.test(String(shot.props ?? "")));
+    ?? /exact-copy|原样复刻|原图百分百复刻/i.test(structuredField(shot, "props")));
   const motionIntent = options.motionStrength === "assertive"
     ? `${structuredField(shot, "camera_movement")}；保留原动作、运镜和节奏，不因重试擅自加大运动`
     : structuredField(shot, "camera_movement");
@@ -574,22 +574,31 @@ function buildStructuredProviderProjection(
     : "";
   const productClause = productReference
     ? exactCopy
-      ? "商品参考为唯一外观权威：参考图已有的品牌名、号码、赞助标识、尾段及油箱字符、配色分区与结构必须按原位置、原比例保留，不得删除、模糊或改写；只禁止新增参考图未见的标识或结构。"
+      ? "商品参考为唯一外观权威：参考图已有的品牌名、号码、赞助标识、字符、配色分区与结构必须按原位置、原比例保留，不得删除、模糊或改写；只禁止新增参考图未见的标识或结构。"
       : "商品参考锁定型号、结构、比例与配色；只保留参考图已见标识，不新增或改写未核实标识。"
     : "参考素材只锁真实场景要素，不新增未见于素材的物体、文字或结构。";
+  // An environment reference carries no implied cast, equipment or vehicle.
+  const cast = [
+    compactPromptText(structuredField(shot, "character"), 70),
+    compactPromptText(structuredField(shot, "costume"), 100),
+    compactPromptText(structuredField(shot, "character_constraint"), 120),
+    compactPromptText(structuredField(shot, "consistency"), 80),
+  ].filter(Boolean).join("；");
   const lines = [
     `${MATERIAL_PROVIDER_PROJECTION_MARKER}${options.aspect ?? "9:16"}｜${options.resolution ?? "1080p"}｜${duration}s｜字段合同 ${sourceContract}`,
-    `【任务与依据】以商品/人物参考为身份与外观依据、以环境素材为实景依据，构建一段 ${duration} 秒视频场景；参考图不是首帧。`,
-    `【人物与服装】${compactPromptText(structuredField(shot, "character"), 70)}；${compactPromptText(structuredField(shot, "costume"), 100)}；${compactPromptText(structuredField(shot, "character_constraint"), 120)}；${compactPromptText(structuredField(shot, "consistency"), 80)}`,
+    `【任务与依据】${productReference ? "按参考图保持商品与已指定人物外观，以镜头卡的环境描述为实景依据" : "以环境素材为实景依据，按镜头卡还原空间关系"}，构建一段 ${duration} 秒视频场景；参考图不是首帧。`,
+    cast ? `【人物与服装】${cast}` : "",
     `【场景与光线】${compactPromptText([structuredField(shot, "scene"), structuredField(shot, "lighting")].filter(Boolean).join("；"), 180)}`,
-    `【动作与速度】${compactPromptText(structuredField(shot, "action"), 180)}。主角头盔顶点、双肩、双手握把与前臂持续可见。${motionPolicy.intent === "speed-ramp" ? "持续加速、快速追近并形成速度坡道，禁止恒速巡航或平稳跟拍替代速度变化。" : "保持镜头卡声明的真实运动力度与方向。"}`,
-    `【运镜】${compactPromptText(motionIntent, 180)}；空间位移必须有真实三维视差，轮胎和车辆保持真实承重与接地。`,
+    `【动作与速度】${compactPromptText(structuredField(shot, "action"), 180)}。${motionPolicy.intent === "speed-ramp" ? "按镜头卡指定的加减速形成速度坡道。" : "保持镜头卡声明的真实运动力度与方向。"}`,
+    `【运镜】${compactPromptText(motionIntent, 180)}；固定机位保持取景稳定，有空间位移时必须有真实三维视差。`,
     `【构图与时间轴】${compactPromptText([structuredField(shot, "composition"), structuredField(shot, "timeline")].filter(Boolean).join("；"), 220)}`,
-    `【商品与参考锚点】${productClause}`,
+    `【${productReference ? "商品与参考锚点" : "实景依据"}】${productClause}`,
     `【环境与声音】${compactPromptText([structuredField(shot, "audio"), structuredField(shot, "color_palette")].filter(Boolean).join("；"), 100)}`,
-    "【视频构建纪律】不得复刻参考图的构图；禁止把参考照片平移、缩放、旋转当作镜头运动（贴图式运动），也禁止画面全程静止。参考件白底、棚光、展台、支架与拍摄水印均不入画。",
-    `【交付约束】${options.aspect ?? "9:16"} 画幅 ${options.resolution ?? "1080p"}；生成画面内无水印、无新增文字或边框；合同要求的持续提示与片尾商品名只由正式后期烧录。`,
-    `【负面】${compactPromptText(structuredField(shot, "negative"), 100)}；无人驾驶、换人、服装回落、商品删标、复刻参考图的棚拍构图/白底/摆姿、静止画面、生成帧新增文字；商品外观和既有标识不在此禁令内。`,
+    "【视频构建纪律】不得复刻参考图的构图；禁止把参考照片平移、缩放、旋转当作镜头运动（贴图式运动），也禁止画面全程静止。"
+      + (productReference ? "参考件白底、棚光、展台、支架与拍摄水印均不入画。" : ""),
+    `【交付约束】${options.aspect ?? "9:16"} 画幅 ${options.resolution ?? "1080p"}；生成画面内无水印、无新增文字或边框；合同要求的文字只由正式后期烧录。`,
+    `【负面】${compactPromptText(structuredField(shot, "negative"), 100)}；静止画面、生成帧新增文字、擅自增减主体。`
+      + (productReference ? "禁止换人、服装回落、商品删标、复刻参考图的棚拍构图/白底/摆姿；商品外观和既有标识不在此禁令内。" : ""),
     intent,
     options.title ? `【作品】${compactPromptText(options.title, 80)}` : "",
   ].filter(Boolean);

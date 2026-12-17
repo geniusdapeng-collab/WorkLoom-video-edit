@@ -115,7 +115,7 @@ describe("全链路镜头增强真实消费", () => {
     expect(run.diagnostic).toContain("PRODUCT_REFERENCE_REQUIRED");
     expect(run.diagnostic).not.toContain("Cannot access 'usePortraitRefs' before initialization");
   }, 40_000);
-  it("无人物与商品定妆照的镜头可使用场地参考回退，不访问块外变量", () => {
+  it("无人物与商品定妆照且未指定场地的镜头不自动借图", () => {
     const dir = mkdtempSync(join(tmpdir(), "video-render-fallback-")); temporary.push(dir);
     const shotsFile = join(dir, "shots.json");
     writeFileSync(shotsFile, JSON.stringify([{ shotId: "NC-01", duration: 10, scene: "无人的庭院空镜" }]));
@@ -125,7 +125,9 @@ describe("全链路镜头增强真实消费", () => {
     ], { cwd: root, encoding: "utf8", timeout: 30_000 });
     expect(result.status, `${result.error ?? ""}\n${result.stdout}\n${result.stderr}`).toBe(0);
     expect(result.stderr).not.toContain("ReferenceError");
-    expect(JSON.parse(readFileSync(join(dir, "render-summary.json"), "utf8")).shots).toHaveLength(1);
+    expect(JSON.parse(readFileSync(join(dir, "render-summary.json"), "utf8")).shots).toMatchObject([
+      { shotId: "NC-01", references: 0 }
+    ]);
   }, 40_000);
 
   it("KB之后的微动作读取当前卡片，保留景深与灯光增强", () => {
@@ -635,7 +637,8 @@ function currentSubmissionFixture(kind: "material" | "normal" | "asset", verdict
 describe("Seedance2.5当前真实CLI请求调用点（隔离假评审与假供应商，不代表生产通过）", () => {
   it("显式角色库覆盖随仓默认人物，默认库仍可解析未覆盖角色", () => {
     const fn = currentCliParts().fn("characterLibraryRoots");
-    const context = { REPO_ROOT: "/repo", LIBRARY: "/project/characters", join, resolve };
+    const context = { REPO_ROOT: "/repo", LIBRARY: "/project/characters", join, resolve,
+      activeCharacterRoot: (fallback: string) => fallback };
     expect(evaluateCurrent(`${fn}; characterLibraryRoots()`, context)).toEqual([
       "/repo/bundles/ai-video/library/characters",
       "/project/characters",
@@ -644,6 +647,9 @@ describe("Seedance2.5当前真实CLI请求调用点（隔离假评审与假供�
       ...context,
       LIBRARY: "/repo/bundles/ai-video/library/characters",
     })).toEqual(["/repo/bundles/ai-video/library/characters"]);
+    expect(evaluateCurrent(`${fn}; characterLibraryRoots()`, {
+      ...context, activeCharacterRoot: () => "/private/bundles",
+    })).toEqual(["/private/bundles/ai-video/library/characters", "/project/characters"]);
   });
   it("合成人物的服装定妆版可用字符库内当前字节锚点，不能接受真人来源或库外锚点", () => {
     const dir = mkdtempSync(join(tmpdir(), "current-portrait-source-")); temporary.push(dir);

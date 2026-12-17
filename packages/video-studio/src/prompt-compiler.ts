@@ -1,4 +1,6 @@
 import { readCinematicDirectives } from "./cinematic-skill-policy.js";
+import { isDeepStrictEqual } from "node:util";
+import { isSceneReference, type SceneReference } from "./scene-archive.js";
 import { negativePortrait } from "./no-cast-projection.js";
 import {
   PROMPT_CONTRACT_SCHEMA_VERSION,
@@ -6,6 +8,11 @@ import {
   PROMPT_CONTRACT_REQUEST_SCHEMA_VERSION,
   SHOT_FIELD_SCHEMA_V1,
   SHOT_FIELD_SCHEMA_V2,
+  SCENE_PROMPT_LABEL,
+  SCENE_NO_PORTRAIT,
+  sceneAssetBinding,
+  sceneFieldBinding,
+  sceneFieldProjection,
   promptFieldPolicy,
   promptFieldsHash,
   sha256Json,
@@ -25,7 +32,7 @@ import { FROZEN_NO_SPEECH_AUDIO_DISCIPLINE } from "./frozen-speech-policy.js";
 import { AUDIO_DISCIPLINE_CLAUSE } from "./shot-spec.js";
 
 export interface PromptCompileAsset extends PromptAssetBinding {
-  field: "portraits";
+  field: "portraits" | "sceneReferences";
 }
 
 export interface PromptCompileShot {
@@ -50,6 +57,8 @@ export interface PromptCompileDelivery {
 export interface PromptCompileOptions {
   schemaVersion?: ShotFieldSchemaVersion;
   assets?: PromptCompileAsset[];
+  /** Resolved from the pinned archive by the service, never from generated text. */
+  sceneReference?: SceneReference;
   /** Explicit production profile. An opening action does not imply a title card. */
   titleCard?: boolean;
   /** G6 only. Replace the pinned vendor's technical template using the frozen delivery. */
@@ -263,7 +272,20 @@ export function compilePromptShot(
     hardErrors.push({ code, field, detail });
   };
   const auxiliary = new Set([...DEFAULT_AUXILIARY_KEYS, ...(options.allowAuxiliaryFieldKeys ?? [])]);
+  const scene = isSceneReference(options.sceneReference) ? options.sceneReference : undefined;
+  if (shot.sceneReference !== undefined || shot.sceneReferences !== undefined) {
+    add("HARD_SCENE_PROJECTION_MISMATCH", "sceneReferences", "镜头卡不得自行指定场景图片");
+  }
+  if (options.sceneReference !== undefined && !scene) {
+    add("HARD_SCENE_REFERENCE_INVALID", "sceneReferences", "场景档案字段不完整或格式错误");
+  }
   for (const key of Object.keys(shot.fields ?? {})) {
+    if (key === "sceneReferences") {
+      if (!scene || !isDeepStrictEqual(shot.fields[key], sceneFieldProjection(scene))) {
+        add("HARD_SCENE_PROJECTION_MISMATCH", key, "场景投影与当前镜头已锁定的档案不符");
+      }
+      continue;
+    }
     if (!policy.fields.some((field) => field.key === key) && !auxiliary.has(key) && !key.startsWith("_raw")) {
       add("HARD_FIELD_UNKNOWN", key, "镜头字段不在当前 schema 中");
     }
@@ -272,6 +294,8 @@ export function compilePromptShot(
   const fieldText = new Map<string, string>();
   const nativePreview = happyWanPreview(options);
   const explicitNoPeople = shot.noPeople === true
+    || (scene !== undefined && /^(?:本镜|画面|全片)?(?:无(?:任何|人类)?(?:人物|角色)(?:出场|出镜|入镜)?|无人|NONE)(?:[，,。；;、]|$)/iu
+      .test(readable(fieldValue(shot, "character"))))
     || (nativePreview && /^(?:本镜|画面|全片)?无(?:人类)?角色出场/u.test(readable(fieldValue(shot, "character"))))
     || /全片无人|无人物|无角色|no\s+(?:people|person|characters?)|product[- ]only/i.test(
       `${readable(shot.character)} ${readable((shot.fields as Record<string, unknown> | undefined)?.character)}`,
@@ -310,7 +334,7 @@ export function compilePromptShot(
       && (value === undefined || (Array.isArray(value) && value.length === 0) || isNotApplicablePortrait(value)
         || (nativePreview && negativePortrait(value)))) {
       fieldValues.set("portraits", "NONE");
-      fieldText.set("portraits", "NONE（本镜明确无人物，不绑定参考图）");
+      fieldText.set("portraits", scene ? SCENE_NO_PORTRAIT : "NONE（本镜明确无人物，不绑定参考图）");
       continue;
     }
     if (placeholder(value)) {
@@ -333,19 +357,31 @@ export function compilePromptShot(
         "审核稿遗漏已选摄影动作 " + directive.skill_id + "，请在融合阶段调整并重审");
     }
   }
-  const assets = (options.assets ?? []).filter((asset) => asset.field === "portraits");
-  for (const asset of options.assets ?? []) {
-    if (asset.field !== "portraits") add("HARD_ASSET_FIELD_UNKNOWN", asset.field, "资产只能绑定已声明资产字段");
+  const assets = options.assets ?? [];
+  const portraitAssets = assets.filter(asset => asset.field === "portraits");
+  const sceneAssets = assets.filter(asset => asset.field === "sceneReferences");
+  for (const asset of assets) {
+    if (asset.field !== "portraits" && asset.field !== "sceneReferences") {
+      add("HARD_ASSET_FIELD_UNKNOWN", asset.field, "资产只能绑定已声明资产字段");
+    }
+  }
+  const sceneMatched = scene && sceneAssets.length === 1
+    && isDeepStrictEqual(assets.at(-1), { field: "sceneReferences", ...sceneAssetBinding(scene) });
+  if (scene || sceneAssets.length) {
+    if (!sceneMatched) {
+      add("HARD_SCENE_ASSET_MISMATCH", "sceneReferences", "场景参考图必须唯一、位于人物图之后且与场景档案一致");
+    }
+    if (assets.length > 50) add("HARD_REFERENCE_LIMIT", "sceneReferences", "参考图总数超过 50");
   }
   for (const error of validateModelCapabilities(shot, options, assets)) add(error.split(":")[0]!, null, error);
   for (const error of validateCrossFields(shot, fieldText, options)) add(error.split(":")[0]!, null, error);
 
   const portraits = fieldValues.get("portraits");
   const portraitsNotApplicable = portraits !== undefined && isNotApplicablePortrait(portraits);
-  if (!portraitsNotApplicable && fieldValues.has("portraits") && assets.length === 0) {
+  if (!portraitsNotApplicable && fieldValues.has("portraits") && portraitAssets.length === 0) {
     add("HARD_ASSET_MISSING", "portraits", "定妆照字段没有实际资产字节");
   }
-  if (portraitsNotApplicable && assets.length > 0) add("HARD_ASSET_NOTA_AMBIGUOUS", "portraits", "显式不适用却绑定了资产");
+  if (portraitsNotApplicable && portraitAssets.length > 0) add("HARD_ASSET_NOTA_AMBIGUOUS", "portraits", "显式不适用却绑定了资产");
 
   const request: PromptContractRequest = {
     schemaVersion: PROMPT_CONTRACT_REQUEST_SCHEMA_VERSION,
@@ -380,7 +416,8 @@ export function compilePromptShot(
     ...(noSpeech ? [noSpeechClause()] : []),
     "所有字段来自同一版镜头卡；禁止静默删除、截断或改写字段值。",
   ];
-  const { prompt, spans } = buildPromptText(fieldText, policy.fields, requiredClauses);
+  const { prompt: body, spans } = buildPromptText(fieldText, policy.fields, requiredClauses);
+  const prompt = scene ? body + "\n" + SCENE_PROMPT_LABEL + scene.description : body;
   if (prompt.length > options.model.maxPromptChars) {
     add("HARD_PROMPT_TOO_LONG", null, `提示词 ${prompt.length} 字符超过模型上限 ${options.model.maxPromptChars}`);
   }
@@ -398,10 +435,14 @@ export function compilePromptShot(
     };
     if (definition.key === "portraits") {
       binding.assetApplicability = portraitsNotApplicable ? "not_applicable" : "required";
-      binding.assets = portraitsNotApplicable ? [] : assets.map(({ field: _field, ...asset }) => ({ ...asset }));
+      binding.assets = portraitsNotApplicable ? [] : portraitAssets.map(({ field: _field, ...asset }) => ({ ...asset }));
     }
     return [binding];
   });
+  if (scene) {
+    fieldValues.set("sceneReferences", sceneFieldProjection(scene));
+    if (sceneMatched) bindings.push(sceneFieldBinding(scene, body.length + 1));
+  }
   const fieldsSha256 = promptFieldsHash(bindings, policy.schemaVersion);
   const contract: PromptContract = {
     schemaVersion: PROMPT_CONTRACT_SCHEMA_VERSION,
@@ -415,6 +456,7 @@ export function compilePromptShot(
     request,
     requestSha256: sha256Json(request),
     bindings,
+    ...(scene ? { sceneReference: structuredClone(scene) } : {}),
     modelCapabilities: structuredClone(options.model),
     createdAt: options.createdAt ?? new Date().toISOString(),
   };

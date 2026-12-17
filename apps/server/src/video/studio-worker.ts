@@ -59,6 +59,8 @@ import { buildServerGateRecord, withGateLedger } from "./gate-ledger-bridge.js";
 import { saveG6Checkpoint, type G6CheckpointReceipt } from "./g6-checkpoint.js";
 import { prepareG6Resume, type G6ResumeContext } from "./g6-resume-runner.js";
 import { reviewRecoveredPackage } from "./g6-resume-review.js";
+import { awaitSceneManifest, sceneInbox } from "@hyperreality/video-studio";
+import { attachSceneBindings, sceneManifest } from "./scene-binding.js";
 import { readApprovedProductionPlan } from "./approved-production-plan.js";
 import { startApprovedSourceRepairWorker } from "./approved-source-worker.js";
 import { selectNarrativeDraft } from "./narrative-revision-selection.js";
@@ -894,6 +896,21 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
   }
   // 在模型、vendor 桥、运行注册表和异步任务之前读取完整复用配置；坏 manifest 不可回退新出图。
   const effectivePolicy = effectiveVideoPolicy(process.env);
+  const inbox = sceneInbox(process.env);
+  let scenePin = inbox && !checkpoint ? undefined : sceneManifest(process.env);
+  if (checkpoint && checkpoint.gates.at(-1)?.sceneArchiveSha256 !== scenePin?.sha256) {
+    throw new Error("G6_RESUME_SCENE_CHANGED");
+  }
+  // Persist only a requirement marker in the hashed restart snapshot, never a private path or grant.
+  const sceneRequirement = inbox ? "inbox" : scenePin?.sha256;
+  if (heldLease && resumeRequest.metadata._requiredSceneArchive !== undefined
+    && resumeRequest.metadata._requiredSceneArchive !== sceneRequirement) throw new Error("SCENE_RESUME_CONFIG_CHANGED");
+  delete resumeRequest.metadata._requiredSceneArchive;
+  if (sceneRequirement) resumeRequest.metadata._requiredSceneArchive = sceneRequirement;
+  const sceneDeadline = Date.now() + TOTAL_DEADLINE_MS;
+  if ((inbox || scenePin) && (effectivePolicy.promptContract !== "enforce" || contractModelFor(resolvedMetadata).id !== "happywan")) {
+    throw new Error("SCENE_MODEL_UNSUPPORTED: 场景档案要求正式 HappyWan 提示词合同");
+  }
   const portraitOptions = portraitConfig(resolvedMetadata, selectedBuiltinCharacters, scope, effectivePolicy.promptContract === "enforce");
   const realArchive = portraitOptions.enabled && portraitOptions.archivedCharacters?.realPersonConsent
     ? portraitOptions.archivedCharacters : undefined;
@@ -1209,6 +1226,19 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
                 shots: packageShots.map(item => item.source) });
             }
           }
+          if (inbox && !scenePin) {
+            scenePin = await awaitSceneManifest(inbox, {
+              ...scope, projectId: input.projectId, modelId: promptContractModel.id,
+              aspectRatio: packageShots[0]!.compile.delivery.aspectRatio,
+              shots: packageShots.map(item => item.source),
+            }, {
+              timeoutMs: Math.min(APPROVAL_TIMEOUT_MS, sceneDeadline - Date.now()), aborted: () => entry.aborted,
+              heartbeat: async () => {
+                await runner?.currentContext()?.heartbeat({ event: "scene.selection.requested", gate });
+              },
+            });
+          }
+          attachSceneBindings(scenePin, { ...scope, projectId: input.projectId }, packageShots);
           promptQualityForGate = await evaluatePromptPackage({
             mode: promptContractMode === "enforce" ? "enforce" : "shadow",
             projectId: input.projectId,
@@ -1309,6 +1339,7 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
             if (!archiveCopies) throw new Error("PORTRAIT_REUSE_UNVERIFIED: G7 缺少真人复制证据");
             verifyRealPortraitPromptShots(archiveCopies, currentShots, runWorkDir);
           }
+          attachSceneBindings(scenePin, { ...scope, projectId: input.projectId }, currentShots);
           const currentness = verifyCurrentPromptContracts({
             shots: currentShots,
             ...(promptContractMode === "enforce" ? { maxFinalPromptChars: fieldSpec().lengths.hardMax } : {}),
@@ -1574,6 +1605,7 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
         evidence: [...(producerVerdict?.evidence ?? []), ...promptQualityEvidenceFiles.filter((item) =>
           !(producerVerdict?.evidence ?? []).some((existing) => existing.path === item.path))],
         autoApproval: auto.receipt,
+        ...(scenePin && (gate === "G6_PROMPT" || gate === "G7_FINAL") ? { sceneArchiveSha256: scenePin.sha256 } : {}),
         ...(gate === "G6_PROMPT" && promptQualityForGate ? {
           ...(promptCheckpoint ? { promptCheckpoint } : {}),
           ...(checkpoint ? { supersedesDecisionId: checkpoint.failure.decisionId } : {}),
@@ -1634,7 +1666,7 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
     onEvent,
     totalDeadlineMs: TOTAL_DEADLINE_MS,
     // 片型硬闸必须在 G8 之前审完整分镜，禁止 env 让 vendor 在审计前直接渲染。
-    deferRender: realArchive || selectedScenePolicy.policy ? true : (process.env.HR_DEFER_RENDER ?? "1") !== "0",
+    deferRender: inbox || scenePin || realArchive || selectedScenePolicy.policy ? true : (process.env.HR_DEFER_RENDER ?? "1") !== "0",
     portraits: portraitOptions,
     /** 营销路由 → 情报五站真跑（叙事路由不装配，vendor 也不会进情报层） */
     dataMining: input.isMarketing ? undefined : dataMiningConfigFor(runInput.metadata, llm, scope.workspaceId),
@@ -1899,6 +1931,7 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
                   scenePolicy: selectedScenePolicy.decision,
                   generatedAt: new Date().toISOString(),
                   shotCount: shots.length,
+                  ...(scenePin ? { sceneArchiveSha256: scenePin.sha256 } : {}),
                   totalPromptChars: shots.reduce((sum, shot) => sum + String(shot.prompt ?? "").length, 0),
                   ...(activePromptQuality ? {
                     promptContract: {

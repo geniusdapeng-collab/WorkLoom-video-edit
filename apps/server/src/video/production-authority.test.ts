@@ -8,7 +8,10 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import type pg from "pg";
 import { applyScenePolicy, auditScenePolicy, loadScenePolicies, compilePromptShot, promptFieldPolicy, type ScenePolicyShot } from "@hyperreality/video-studio";
-import { promptContractSummary } from "./prompt-quality-gate.js";
+import { sceneFixture } from "@hyperreality/video-studio/testing/scene-archive";
+import type { PromptCompileOptions, SceneManifestPin } from "@hyperreality/video-studio";
+import { attachSceneBindings } from "./scene-binding.js";
+import { promptContractSummary, verifyCurrentPromptContracts } from "./prompt-quality-gate.js";
 import { getModel } from "./gen/catalog.js";
 import { g8ApprovalBinding, g8ApprovalBindingHash, requireOrConsumeG8Approval } from "./g8-approval.js";
 import { gatewayAppendOnClient } from "@workloom/base/workdata";
@@ -732,7 +735,7 @@ describe("G8 continuation uses only the same native paid authorization", () => {
 describe("HappyWan private G5 → G6 → review → G8 images", () => {
   const enforced = { ...env, HAPPYWAN_WORKSPACE_ID: "ws-test", DASHSCOPE_API_KEY: "offline-only", PROMPT_CONTRACT_V2: "enforce" };
   const qualify = (params = {}) => issue({ modelId: "happywan", params, env: enforced });
-  async function portraitShot() {
+  async function portraitShot(pin?: SceneManifestPin, empty = false) {
     const workDir = path.join(dir, "workspaces", scope.workspaceId);
     const { proof, evidence, copies } = await realPortraitReuseFixture(workDir, "P1", scope);
     const { character, outputs, selectionReceipt } = copies;
@@ -742,31 +745,43 @@ describe("HappyWan private G5 → G6 → review → G8 images", () => {
     const fields = Object.fromEntries(promptFieldPolicy("workloom.video-shot-card/v2", false).fields.map(field => [field.key, field.label + "具体内容"]));
     Object.assign(fields, { portraits, character: character.name + "走向镜头", constraint: "16:9画幅，480p分辨率，24fps，MP4格式",
       timeline: "T00:00至T00:05", camera_movement: "缓慢侧移", dialogue: "无台词", negative: "无水印" });
-    const compiled = compilePromptShot({ shotId: "S1", duration: 5, fields }, {
+    if (empty) Object.assign(fields, { portraits: "NONE", character: "无人" });
+    const source = { shotId: "S1", duration: 5, fields };
+    const compile: PromptCompileOptions = {
       delivery: { aspectRatio: "16:9", resolution: "480p", fps: 24, format: "mp4", generateAudio: true },
       model: { modelId: "happywan", provider: "happywan", providerModel: "happywan", version: "test",
         modes: ["t2v", "r2v"], durationSec: { min: 2, max: 45 }, aspectRatios: ["16:9"], resolutions: ["480p"],
         maxReferenceImages: 50, maxPromptChars: 25000, cameraFixedSupported: false },
-      assets: outputs.map(file => ({ field: "portraits", role: "reference_image", sha256: file.sha256, bytes: file.bytes,
+      assets: empty ? [] : outputs.map(file => ({ field: "portraits", role: "reference_image", sha256: file.sha256, bytes: file.bytes,
         mediaType: "image/jpeg", sourceRef: path.relative(workDir, file.path) })),
-    });
+    };
+    attachSceneBindings(pin, { ...scope, projectId: "P1" }, [{ source, compile }]);
+    const compiled = compilePromptShot(source, compile);
     expect(compiled.hardErrors).toEqual([]);
     const file = path.join(workDir, "gates", "P1", "attempt-1", "prompt-quality", "prompt-contract-S1.json");
     await mkdir(path.dirname(file), { recursive: true });
     const bytes = JSON.stringify(compiled.contract);
     await writeFile(file, bytes);
     const gates = output.productionEvidence.gates;
-    gates[3] = { gate: "G5_PORTRAIT", status: "passed", approved: true, via: "archive-reuse-acceptance",
+    if (!empty) gates[3] = { gate: "G5_PORTRAIT", status: "passed", approved: true, via: "archive-reuse-acceptance",
       degraded: false, model: null, archiveReuse: proof, evidence };
     gates[4].evidence.push({ path: file, sha256: renderSha256(bytes), scope: "complete-text" });
     gates[4].promptContract = promptContractSummary([compiled.contract]); gates[5].promptContract = gates[4].promptContract;
     gates[5].renderEligibility = { eligible: true };
-    Object.assign(prompts.shots[0], { fields, prompt: compiled.prompt, portraits, _workloomNarrativePortrait: marker });
+    if (pin) {
+      prompts.sceneArchiveSha256 = gates[4].sceneArchiveSha256 = gates[5].sceneArchiveSha256 = pin.sha256;
+      const current = verifyCurrentPromptContracts({ shots: [{
+        source: { ...source, fields: compiled.fieldValues }, compile,
+      }] }, gates[4].promptContract);
+      expect(current.reasons).toEqual([]);
+    }
+    Object.assign(prompts.shots[0], { fields: compiled.fieldValues, prompt: compiled.prompt,
+      ...(!empty ? { portraits, _workloomNarrativePortrait: marker } : {}) });
     await persist();
     return { marker, outputs };
   }
 
-  async function grant(source: unknown) {
+  async function grant(source: unknown, pin?: SceneManifestPin) {
     const cwd = path.resolve(import.meta.dirname, "../../../..");
     const sourceFile = path.join(dir, "source.json"), scopeFile = path.join(dir, "scope.json"), decision = path.join(dir, "decision.txt");
     await writeFile(sourceFile, JSON.stringify(source)); await writeFile(decision, "Offline Test Only");
@@ -774,25 +789,39 @@ describe("HappyWan private G5 → G6 → review → G8 images", () => {
       resolution: "480p", aspectRatio: "16:9", generateAudio: true, expiresAt: new Date(Date.now() + 600_000).toISOString() }));
     const run = spawnSync(process.execPath, ["--import", "tsx", "scripts/tools/render-task-grant.mts",
       "--source", sourceFile, "--scope", scopeFile, "--decision", decision], { cwd, encoding: "utf8", timeout: 20_000,
-      env: { PATH: process.env.PATH, TMPDIR: process.env.TMPDIR, HR_WORK_DIR: dir,
+      env: { HR_SCENE_ARCHIVE_MANIFEST: pin?.path, HR_SCENE_ARCHIVE_SHA256: pin?.sha256, PATH: process.env.PATH, TMPDIR: process.env.TMPDIR, HR_WORK_DIR: dir,
         HAPPYWAN_WORKSPACE_ID: enforced.HAPPYWAN_WORKSPACE_ID, HR_PORTRAIT_REUSE_MANIFEST: process.env.HR_PORTRAIT_REUSE_MANIFEST,
         HR_REAL_PORTRAIT_TASK_ID: process.env.HR_REAL_PORTRAIT_TASK_ID, HR_REAL_PORTRAIT_MANIFEST_SHA256: process.env.HR_REAL_PORTRAIT_MANIFEST_SHA256 } });
     if (run.error) throw run.error;
     if (run.status !== 0) throw new Error(run.stderr);
     return JSON.parse(run.stdout);
   }
-  it("binds the grant hash to all ten G5 JPEGs, withholds bytes in review and on both public responses", async () => {
-    const { outputs } = await portraitShot();
-    const listed = await listProductionShots({ app: pool.asPool(), scope, projectId: "P1", workDir: dir, env: enforced });
-    const expected = outputs.map(file => file.sha256);
+  it.each(["portrait", "scene", "portrait+scene"])("binds %s to the grant, review and actual adapter POST without exposing image bytes", async kind => {
+    const pin = kind === "portrait" ? undefined : sceneFixture(dir, { ...scope, projectId: "P1", shotIds: ["S1"],
+      modelId: "happywan", aspectRatio: "16:9" });
+    const { outputs } = await portraitShot(pin, kind === "scene");
+    const runtime = { ...enforced, HR_SCENE_ARCHIVE_MANIFEST: pin?.path, HR_SCENE_ARCHIVE_SHA256: pin?.sha256 };
+    const listed = await listProductionShots({ app: pool.asPool(), scope, projectId: "P1", workDir: dir, env: runtime });
+    const expected = kind === "scene" ? [] : outputs.map(file => file.sha256);
+    if (pin) {
+      const scene = listed.shots[0]!.sceneReference!;
+      expect(listed.sceneArchiveSha256).toBe(pin.sha256);
+      expected.push(renderSha256(await readFile(path.join(path.dirname(pin.path), scene.sourceRef))));
+      expect(expected.at(-1)).toBe(scene.sha256);
+      await expect(issue({ modelId: "happywan", params: {}, env: enforced })).rejects.toThrow("SCENE_ARCHIVE_CHANGED");
+      await expect(issue({ modelId: "happywan", params: { sceneReference: { sha256: scene.sha256,
+        bindingSha256: scene.bindingSha256 } }, env: runtime })).rejects.toThrow("PROMPT_CONTRACT_REQUEST_MISMATCH");
+      expect(calls).toEqual([]);
+    }
     expect(listed.shots[0]!.happyWanReferenceImages?.map(item => item.sha256)).toEqual(expected);
-    const task = await grant(listed);
-    const first = await qualify(), second = await qualify();
+    const task = await grant(listed, pin);
+    const request = { modelId: "happywan", params: {}, env: runtime };
+    const first = await issue(request), second = await issue(request);
     expect(first).toEqual(second);
     expect(first.params).not.toHaveProperty("referenceImageUrls");
     expect(task.shots[0]).toMatchObject({ payloadHash: first.payloadHash, fen: 150 });
-    const input = { app: pool.asPool(), scope, workDir: dir, env: enforced, qualificationToken: first.qualificationToken,
-      ...await loadQualifiedRenderInput(pool.asPool(), scope, first.qualificationToken, enforced) };
+    const input = { app: pool.asPool(), scope, workDir: dir, env: runtime, qualificationToken: first.qualificationToken,
+      ...await loadQualifiedRenderInput(pool.asPool(), scope, first.qualificationToken, runtime) };
     const native = { ...input, actor: "MEM-ORIGINAL", actorRole: "owner", estimatedCny: 1.5, allowOverage: false };
     const binding = g8ApprovalBinding({ qualificationId: first.qualificationId, requestHash: first.requestHash,
       payloadHash: first.payloadHash, modelId: "happywan", shotId: "S1", durationSec: 5, estimatedCny: 1.5, allowOverage: false });
@@ -810,7 +839,7 @@ describe("HappyWan private G5 → G6 → review → G8 images", () => {
         captured = String(init.body);
         return Response.json({ output: { task_id: "offline-test" } });
       }));
-      await submitHappyWanReference(buildVideoGenPool({ env: enforced }).get("happywan")!, {
+      await submitHappyWanReference(buildVideoGenPool({ env: runtime }).get("happywan")!, {
         prompt: approved.script.md, params: { ...approved.params, providerModel: "happywan" }, estimatedUnits: 5,
       }, approved.compiled);
       expect(renderSha256(captured!)).toBe(renderSha256(approved.compiled.bodyJson));
@@ -818,19 +847,25 @@ describe("HappyWan private G5 → G6 → review → G8 images", () => {
     } finally { await approved.release(); }
     const stored = pool.qualifications[0]!.compiled_request;
     const payload = JSON.parse(stored.bodyJson);
-    expect(payload.input.prompt).toContain("图1、图2、图3、图4、图5、图6、图7、图8、图9、图10");
+    if (pin) expect(payload.input.prompt).toContain("【场景参考】@图" + expected.length + " ");
+    else expect(payload.input.prompt).toContain("图1、图2、图3、图4、图5、图6、图7、图8、图9、图10");
     expect(payload.input.prompt).not.toContain("portrait-set://");
     expect(payload.input.media.map((item: Row) => renderSha256(Buffer.from(item.url.split(",")[1], "base64")))).toEqual(expected);
     const review = JSON.parse(await readFile(path.join(root, "qualifications", first.qualificationId + ".review.json"), "utf8"));
     expect(review.compiledRequest.body.input.media.map((item: Row) => item.url.sha256)).toEqual(expected);
     expect(JSON.parse(review.compiledRequest.bodyJson).input.media.map((item: Row) => item.url.sha256)).toEqual(expected);
-    expect(review.referenceImages.count).toBe(10);
+    expect(review.referenceImages.count).toBe(expected.length);
+    if (pin) expect(review.referenceImages.scene).toMatchObject({ ordinal: expected.length, viewId: "wide" });
     expect(review.wireRequest.bodyJsonSha256).toBe(renderSha256(stored.bodyJson));
     expect(JSON.stringify([review, task, first, second, listed, calls]).includes("data:image/")).toBe(false);
     expect(calls).toHaveLength(1);
-    await expect(grant({ ...listed, shots: [{ ...listed.shots[0], happyWanReferenceImages: undefined }] })).rejects.toThrow("RENDER_TASK_INVALID");
-    listed.shots[0]!.happyWanReferenceImages!.reverse();
-    await expect(grant(listed)).rejects.toThrow("RENDER_TASK_INVALID");
+    await expect(grant({ ...listed, shots: [{ ...listed.shots[0], happyWanReferenceImages: undefined }] }, pin)).rejects.toThrow("RENDER_TASK_INVALID");
+    if (pin) {
+      await writeFile(path.join(path.dirname(pin.path), "rights.json"), "{}");
+      await expect(authorizeRenderSubmission(input)).rejects.toThrow("SCENE_RIGHTS_INVALID");
+      expect(pool.locked).toBe(false);
+    } else listed.shots[0]!.happyWanReferenceImages!.reverse();
+    await expect(grant(listed, pin)).rejects.toThrow("RENDER_TASK_INVALID");
   }, 60_000);
 
   it.each(["missing", "order", "external", "changed", "hidden"])("blocks %s before model access", async kind => {

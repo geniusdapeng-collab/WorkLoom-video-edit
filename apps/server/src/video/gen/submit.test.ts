@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { safeParseBusinessEvent } from "@workloom/shared";
 import { GenSubmissionError } from "@workloom/base/model-router";
@@ -5,6 +6,8 @@ import { ProviderError, type MediaModel, type VideoGenParams } from "./types.js"
 import type { SubmissionReceipt, SubmissionRow } from "./submission-ledger.js";
 import { submissionRequestHash } from "./submission-ledger.js";
 import { submitGenJob, type SubmitGenJobInput } from "./submit.js";
+import { buildVideoGenPool } from "./providers.js";
+import { renderSha256 } from "./compiled-request.js";
 
 const f = vi.hoisted(() => ({
   rows: new Map<string, SubmissionRow>(), pool: new Map(), events: [] as any[], jobs: [] as any[],
@@ -18,7 +21,9 @@ vi.mock("../production-authority.js", () => ({ authorizeRenderSubmission: async 
   const built = compileRenderRequest({ ...input, model: getModel(input.modelId)!, env: input.env ?? {} });
   return { compiled: built.compiled, requestHash: built.requestHash, reconciliationOnly: false, release: async () => undefined };
 } }));
-vi.mock("./providers.js", () => ({ videoGenPool: () => f.pool }));
+vi.mock("./providers.js", async importOriginal => ({
+  ...await importOriginal<typeof import("./providers.js")>(), videoGenPool: () => f.pool,
+}));
 vi.mock("@workloom/base/workdata", async (importOriginal) => ({
   ...await importOriginal<Record<string, unknown>>(),
   gatewayAppendOnClient: async (_client: unknown, _scope: unknown, event: any) => {
@@ -153,6 +158,50 @@ describe("完整请求指纹", () => {
 });
 
 describe("提交状态机与接受后原子记账", () => {
+  it("场景提交只留图片和档案摘要，补记账不重投，版本变化不能复用原键", async () => {
+    const env = { DASHSCOPE_API_KEY: "offline-fixture-only", HAPPYWAN_WORKSPACE_ID: "ws-test" };
+    f.pool.set("happywan", buildVideoGenPool({ env }).get("happywan")!);
+    const send = vi.fn(async () => Response.json({ output: { task_id: "accepted-scene" } }));
+    vi.stubGlobal("fetch", send);
+    try {
+      const image = readFileSync(new URL("../../../../site/assets/scene-bridge.jpg", import.meta.url));
+      const sha256 = renderSha256(image);
+      const description = "中间有一座拱桥，画面右侧是河岸。";
+      const sceneRequest = (bindingSha256: string) => request({
+        modelId: "happywan", env, idempotencyKey: "scene",
+        script: { ...request().script, md: "09.【定妆照】NONE\n【场景参考】" + description,
+          fields: { portraits: "NONE", sceneReferences: { description, bindingSha256 } } },
+        params: { ...request().params, resolution: "480p", sceneReference: { sha256, bindingSha256 },
+          referenceImageUrls: ["data:image/jpeg;base64," + image.toString("base64")] },
+      });
+      const input = sceneRequest(renderSha256("bridge/v1"));
+      f.failFinalize = true;
+      await expect(submitGenJob(input)).rejects.toMatchObject({ code: "SUBMISSION_FINALIZATION_PENDING" });
+      f.failFinalize = false;
+      await expect(submitGenJob(input)).resolves.toMatchObject({ deduped: true, taskId: "accepted-scene" });
+      await expect(submitGenJob(sceneRequest(renderSha256("bridge/v2")))).rejects.toThrow("IDEMPOTENCY_CONFLICT");
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(f.events.map(event => event.decision.action)).toEqual(["model.call", "render.submit"]);
+      const logged = f.events[1].decision.after.request;
+      expect(logged.sceneReference).toEqual(input.params.sceneReference);
+      expect(logged).toMatchObject({ referenceCount: 1, referenceImages: [{ sha256, bytes: image.length }],
+        payloadHash: expect.stringMatching(/^[a-f0-9]{64}$/) });
+      const receipt = JSON.stringify([...f.rows.values()][0]!.receipt);
+      for (const value of ["data:image/", "https://", "scene-bridge.jpg", description, env.DASHSCOPE_API_KEY]) {
+        expect(receipt).not.toContain(value);
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+  it("场景参数不得转投其他供应商或本地模型，预占前即拒绝", async () => {
+    const sceneReference = { sha256: "a".repeat(64), bindingSha256: "b".repeat(64) };
+    for (const modelId of ["doubao-seedance-2-5", "whiteboard-stream", "remotion-talkcraft"]) {
+      await expect(submitGenJob(request({ modelId, params: { sceneReference } }))).rejects.toThrow("SCENE_MODEL_UNSUPPORTED");
+    }
+    expect(f.rows.size).toBe(0);
+    expect(f.dispatches).toBe(0);
+  });
   it("重复相同请求只生成一次，计量与提交事件各一条，回执先于记账", async () => {
     const first = await submitGenJob(request());
     const repeated = await submitGenJob(request());

@@ -20,6 +20,47 @@ const product = (digit: string, patch: Partial<ReferenceAnchorInput> = {}): Refe
 });
 
 describe("reference anchor contract", () => {
+  const scene = {
+    spaceId: "gate", stateId: "evening", viewId: "east", description: "东门石柱；从街巷看向门楼",
+    sourceRef: "scene-" + sha("e") + ".jpg", sha256: sha("e"), bytes: 1488, bindingSha256: sha("f"),
+  };
+  const input = { purpose: "scene-reference", imageSha256: scene.sha256, bindingSha256: scene.bindingSha256 };
+  const requirement = { shotId: "S1", scene, prompt: "远景，天色渐暗。\n【场景参考】" + scene.description };
+
+  it("permits a final scene with or without cast and invalidates a changed view", () => {
+    const single = auditReferenceAnchors(requirement, [input]);
+    expect(single.ok).toBe(true);
+    expect(single.personInputs).toEqual([]);
+    expect(single.sceneInputs).toEqual([input]);
+    const person = { characterId: "actor", characterVersion: 3, wardrobeId: "w2" };
+    expect(auditReferenceAnchors({ ...requirement, person }, [portrait("front"), portrait("closeup"), input]).ok).toBe(true);
+    expect(auditReferenceAnchors({ ...requirement, person }, [input]).ok).toBe(false);
+    const changed = auditReferenceAnchors({ ...requirement, scene: { ...scene, viewId: "west" } }, [input]);
+    expect(changed.contractSha256).not.toEqual(single.contractSha256);
+  });
+
+  it("rejects absent, reordered, duplicated, relabeled and replaced scene references", () => {
+    for (const inputs of [
+      [], [input, portrait("front")], [input, input], [input, { purpose: "unknown" }],
+      [{ ...input, characterVersion: 1 }], [{ ...input, productId: "a" }], [{ ...input, purpose: "portrait-front" }],
+      [{ ...input, imageSha256: sha("d") }], [{ ...input, bindingSha256: sha("1") }],
+      [product("e"), input], [portrait("front", { bindingSha256: scene.bindingSha256 }), input],
+    ]) expect(auditReferenceAnchors(requirement, inputs).ok).toBe(false);
+    for (const prompt of ["没有场景声明", "前缀【场景参考】" + scene.description, requirement.prompt + "\n新增一句"]) {
+      expect(auditReferenceAnchors({ ...requirement, prompt }, [input]).issues.map(issue => issue.code))
+        .toContain("SCENE_PROMPT_MISMATCH");
+    }
+  });
+
+  it("does not accept an unbound scene image or prompt or modify a legacy report", () => {
+    const legacy = { shotId: "S1", prompt: "一座石桥" };
+    expect(auditReferenceAnchors(legacy, [])).not.toHaveProperty("sceneInputs");
+    expect(auditReferenceAnchors(legacy, [input]).ok).toBe(false);
+    for (const prompt of [requirement.prompt, "image://scenes/entry.jpg"]) {
+      expect(auditReferenceAnchors({ ...legacy, prompt }, []).issues.map(issue => issue.code)).toContain("SCENE_INPUT_UNBOUND");
+    }
+  });
+
   it("passes only when person, wardrobe and product requirements are all present", () => {
     const report = auditReferenceAnchors({
       shotId: "S1",

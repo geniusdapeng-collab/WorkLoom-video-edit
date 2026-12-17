@@ -9,8 +9,11 @@ import { evaluatePromptPackage, promptContractSummary, writePromptQualityEvidenc
 import { saveG6Checkpoint } from "./g6-checkpoint.js";
 import { createPreproductionResumeSnapshot } from "./archive-resume.js";
 
+import { sceneFixture } from "@hyperreality/video-studio/testing/scene-archive";
+import { attachSceneBindings } from "./scene-binding.js";
+
 const hash = (data: Uint8Array | string) => createHash("sha256").update(data).digest("hex");
-export async function rejectedG6Fixture(root: string) {
+export async function rejectedG6Fixture(root: string, withScene = false) {
   const projectId = "P1", tenantId = "test-tenant", workspaceId = "test-workspace", runId = "RUN-1", attempt = 3;
   const workDir = join(root, "workspaces", workspaceId);
   const { copies, input, options, rawIntent, metadata, proof: portraitProof, evidence: portraitEvidence } = await realPortraitReuseFixture(workDir, projectId, { tenantId, workspaceId });
@@ -78,6 +81,9 @@ export async function rejectedG6Fixture(root: string) {
   const context = { ...scope, attempt, workDir, manifest: input.manifest };
   const drafts = cuts.map(c => c.source);
   const promptCheckpoint = saveG6Checkpoint({ ...context, shots: drafts });
+  const pin = withScene ? sceneFixture(root, { ...scope, shotIds: ["S1", "S2", "S3"],
+    modelId: "happywan", aspectRatio: "16:9" }, ["S1", "S2"]) : undefined;
+  attachSceneBindings(pin, scope, cuts);
   const quality = await evaluatePromptPackage({ projectId, runId, stageRunId: runId + ":g6", revision: attempt,
     mode: "enforce", shots: cuts, maxFinalPromptChars: 3000, reviewer: null });
   expect(quality.g6Eligible).toBe(false);
@@ -86,7 +92,7 @@ export async function rejectedG6Fixture(root: string) {
   const entries = proof.contracts;
   const semantic = { path: proof.semanticReportPath, sha256: proof.sha256.semanticReport };
   const decision = { path: proof.decisionPath, sha256: proof.sha256.decision };
-  const g6 = { ...rejection, promptCheckpoint, decisionId: quality.decision.id, promptContract: promptContractSummary(entries.map(e => e.contract)),
+  const g6 = { ...rejection, ...(pin ? { sceneArchiveSha256: pin.sha256 } : {}), promptCheckpoint, decisionId: quality.decision.id, promptContract: promptContractSummary(entries.map(e => e.contract)),
     evidence: [...entries, decision, semantic].map(({ path, sha256 }) => ({ path, sha256, scope: "complete-text" })),
     promptQuality: { decisionId: quality.decision.id, mode: "enforce", status: quality.status, g6Eligible: false, evidence: proof } };
   const scenes = [{ sceneId: "opening", sequence: 1, duration: 4, contractActions: [{ actorId: "$scene" }] },
@@ -98,5 +104,5 @@ export async function rejectedG6Fixture(root: string) {
     const outputBytes = Buffer.from(JSON.stringify(output));
     return { ...context, inputSha256: stage.sha256, outputBytes, outputSha256: hash(outputBytes) };
   };
-  return { args, g6, entries, drafts, copies, options, semantic, stage, scenes, output, gate, previous, projectCreatedAt, portraitProof, portraitEvidence };
+  return { args, pin, g6, entries, drafts, copies, options, semantic, stage, scenes, output, gate, previous, projectCreatedAt, portraitProof, portraitEvidence };
 }

@@ -9,6 +9,9 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { gatewayAppend } from "@workloom/base/workdata";
 import { requireOrConsumeG8Approval } from "./g8-approval.js";
+import { sceneFixture } from "@hyperreality/video-studio/testing/scene-archive";
+import { attachSceneBindings } from "./scene-binding.js";
+import type { PromptCompileOptions } from "@hyperreality/video-studio";
 import { serviceFilmSources } from "./service-film.js";
 import { renderSigningReadiness } from "./render-signing.js";
 import { listProductionShots, productionG8Status, recoverG8Qualification, authorizeRenderSubmission, loadQualifiedRenderInput, qualifyProductionShot } from "./production-authority.js";
@@ -139,7 +142,7 @@ describe.runIf(RUN_DB)("正式生成资格活库契约", () => {
     app, scope, actor: "MEM-ORIGINAL", projectId, shotId: "S1", modelId: "happywan",
     params: { aspectRatio: "16:9", resolution: "480p" }, mode: "auto" as const, env,
   });
-  async function installWanSource(fps = 24, movement = "镜头沿水面缓慢侧移", direction?: Record<string, string>) {
+  async function installWanSource(fps = 24, movement = "镜头沿水面缓慢侧移", direction?: Record<string, string>, withScene = false) {
     env.DASHSCOPE_API_KEY = "pg-test-dashscope";
     env.HAPPYWAN_WORKSPACE_ID = "ws-pg";
     env.PROMPT_CONTRACT_V2 = "enforce";
@@ -147,13 +150,18 @@ describe.runIf(RUN_DB)("正式生成资格活库契约", () => {
     Object.assign(fields, { portraits: "NONE", character: "本镜无人类角色出场，仅有红色浮标。", constraint: `16:9画幅，480p分辨率，${fps}fps，MP4格式`,
       timeline: "T00:00至T00:05", camera_movement: movement, dialogue: "无台词", negative: "no watermark" });
     if (direction) Object.assign(fields, direction);
-    const compiled = compilePromptShot({ shotId: "S1", duration: 5, fields }, {
+    const pin = withScene ? sceneFixture(dir, { ...scope, projectId, modelId: "happywan", aspectRatio: "16:9", shotIds: ["S1"] }) : undefined;
+    if (pin) Object.assign(env, { HR_SCENE_ARCHIVE_MANIFEST: pin.path, HR_SCENE_ARCHIVE_SHA256: pin.sha256 });
+    const source = { shotId: "S1", duration: 5, fields };
+    const compile: PromptCompileOptions = {
       delivery: { aspectRatio: "16:9", resolution: "480p", fps, format: "mp4", generateAudio: true },
       model: { modelId: "happywan", provider: "happywan", providerModel: "happywan", version: "test",
-        modes: ["t2v"], durationSec: { min: 2, max: 45 }, aspectRatios: ["16:9"], resolutions: ["480p"],
-        cameraFixedSupported: false, maxReferenceImages: 0, maxPromptChars: 25000 },
+        modes: withScene ? ["t2v", "r2v"] : ["t2v"], durationSec: { min: 2, max: 45 }, aspectRatios: ["16:9"], resolutions: ["480p"],
+        cameraFixedSupported: false, maxReferenceImages: withScene ? 50 : 0, maxPromptChars: 25000 },
       assets: [],
-    });
+    };
+    attachSceneBindings(pin, { ...scope, projectId }, [{ source, compile }]);
+    const compiled = compilePromptShot(source, compile);
     expect(compiled.hardErrors).toEqual([]);
     const folder = path.join(dir, "archive", scope.workspaceId, projectId, "stages/preproduction");
     const promptsFile = path.join(folder, "attempt-1.prompts.json"), outputFile = path.join(folder, "attempt-1.output.json");
@@ -163,6 +171,8 @@ describe.runIf(RUN_DB)("正式生成资格活库契约", () => {
     await writeFile(contractFile, contract);
     const prompts = JSON.parse(await readFile(promptsFile, "utf8")), output = JSON.parse(await readFile(outputFile, "utf8"));
     Object.assign(prompts.shots[0], { fields: compiled.fieldValues, prompt: compiled.prompt });
+    if (pin) prompts.sceneArchiveSha256 = output.productionEvidence.gates[4].sceneArchiveSha256 =
+      output.productionEvidence.gates[5].sceneArchiveSha256 = pin.sha256;
     const promptBytes = JSON.stringify(prompts);
     await writeFile(promptsFile, promptBytes);
     output.promptsSha256 = renderSha256(promptBytes);
@@ -177,7 +187,7 @@ describe.runIf(RUN_DB)("正式生成资格活库契约", () => {
     return { contractFile, outputFile, output };
   }
 
-  async function attachWanSheet(movement: string, description: string | undefined, defect = "", camera = false) {
+  async function attachWanSheet(movement: string, description: string | undefined, defect = "", camera = false, withScene = false) {
     // Run the native selector and evidence reader on a local fixture. Both
     // authoring and request compilation precede qualification and submission.
     const router = createRequire(import.meta.url)(
@@ -187,7 +197,7 @@ describe.runIf(RUN_DB)("正式生成资格活库契约", () => {
       lighting: "低角度阳光透过清晨薄雾。" } };
     const plan = camera && (await planCinematicSkills([scene], {}, router, { noCast: true })).get("S1");
     const draft = plan ? applyCinematicFusion(scene, plan) : null;
-    const { output, outputFile, contractFile } = await installWanSource(24, movement, draft?.fields as Record<string, string> | undefined);
+    const { output, outputFile, contractFile } = await installWanSource(24, movement, draft?.fields as Record<string, string> | undefined, withScene);
     const { prompt } = JSON.parse(await readFile(contractFile, "utf8"));
     const card = draft ? { ...draft, prompt } : null;
     const expectedSkills = card ? readCinematicDirectives(card).map(d => ({ skillId: d.skill_id,
@@ -430,8 +440,8 @@ describe.runIf(RUN_DB)("正式生成资格活库契约", () => {
     expect(providerCalls).toBe(0);
   });
 
-  it("按项目读取正式逐镜任务，核验原始入库摘要，跨域、换片与换源均不得签发", async () => {
-    const { sha256: sheetHash, expectedSkills } = await attachWanSheet("镜头沿水面缓慢侧移", "灯塔浮标。", "", true);
+  it.each([false, true])("按项目读取正式逐镜任务，核验原始入库摘要，跨域、换片与换源均不得签发（场景图 %s）", async withScene => {
+    const { sha256: sheetHash, expectedSkills } = await attachWanSheet("镜头沿水面缓慢侧移", "灯塔浮标。", "", true, withScene);
     env.WORKLOOM_MEDIA_DIR = path.join(dir, "media");
     vi.stubEnv("WORKLOOM_MEDIA_DIR", env.WORKLOOM_MEDIA_DIR);
     const params = { app, scope, projectId, runId: `RUN-${seq}`, attempt: 1, env };
@@ -444,7 +454,7 @@ describe.runIf(RUN_DB)("正式生成资格活库契约", () => {
       renderMetrics: { approvalPending: 1, approvalConsumed: 0, dispatchStarts: 0, acceptedTasks: 0, firstPass: "unknown" } });
     await approveFixture(approvalId);
     await requireOrConsumeG8Approval({ ...native, approvalId });
-    const task = "wan-film-" + suffix;
+    const task = "wan-film-" + projectId;
     const sent = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => init?.method === "POST"
       ? Response.json({ output: { task_id: task, task_status: "PENDING" } })
       : Response.json({ output: { task_id: task, task_status: "SUCCEEDED",
@@ -462,11 +472,11 @@ describe.runIf(RUN_DB)("正式生成资格活库契约", () => {
     // The isolated database suite normally needs no codecs. Its opt-in Film
     // pass runs the exact same job with a decodable 121-frame result.
     const full = process.env.RUN_FILM_DB_TESTS === "1";
-    const original = path.join(dir, "provider.mp4");
+    const original = path.join(dir, projectId + ".mp4");
     if (full) execFileSync(process.env.WL_FFMPEG || "ffmpeg", ["-hide_banner", "-loglevel", "error", "-f", "lavfi",
       "-i", "testsrc2=s=854x480:r=24:d=5.04", "-f", "lavfi", "-i", "sine=frequency=330:duration=5.04:sample_rate=48000",
       "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-ac", "2", original]);
-    const bytes = full ? await readFile(original) : Buffer.from("opaque-provider-media-" + suffix);
+    const bytes = full ? await readFile(original) : Buffer.from("opaque-provider-media-" + projectId);
     const sha256 = renderSha256(bytes);
     const report = await pollRenderJobs(app, gateway, scope, { archive: null,
       fetchImpl: async () => new Response(new Uint8Array(bytes), { headers: { "Content-Type": "video/mp4" } }) });
@@ -481,6 +491,24 @@ describe.runIf(RUN_DB)("正式生成资格活库契约", () => {
     expect(proof.receipt?.payload).toMatchObject({ ...scope, projectId, runId: params.runId,
       stageRunId: sourceId, shotlistSha256: sheetHash, shots: [{ taskId: task, jobId: posted.jobId, sha256,
         requestHash: q.requestHash, payloadHash: q.payloadHash, bytes: Buffer.byteLength(bytes) }] });
+    if (withScene) {
+      const selected = (await listProductionShots(params)).shots[0]!.sceneReference!;
+      const postedBody = JSON.parse(String(sent.mock.calls.find(([, init]) => init?.method === "POST")![1]!.body));
+      expect(postedBody.input.media).toHaveLength(1);
+      const imageSha = renderSha256(Buffer.from(postedBody.input.media[0].url.split(",")[1], "base64"));
+      expect(imageSha).toBe(selected.sha256);
+      const event = await owner.query(`SELECT payload->'decision'->'after' AS data FROM biz_events WHERE workspace_id=$1
+        AND payload->'decision'->>'action'='render.submit' AND payload->'decision'->'after'->>'jobId'=$2`, [scope.workspaceId, posted.jobId]);
+      expect(event.rows.map(r => r.data)).toMatchObject([{ taskId: task, request: { payloadHash: q.payloadHash,
+        sceneReference: { sha256: imageSha, bindingSha256: selected.bindingSha256 } } }]);
+      expect(proof.receipt?.payload).toMatchObject({ shots: [{ taskId: task, sha256, sceneReference: {
+        sha256: imageSha, ordinal: 1, viewId: selected.viewId, bindingSha256: selected.bindingSha256, visualReview: "unverified" } }] });
+      expect(JSON.stringify([event.rows, proof])).not.toContain("data:image/");
+      // Post-only handling of an already accepted clip must not re-open model-input rights or re-dispatch.
+      await writeFile(path.join(path.dirname(env.HR_SCENE_ARCHIVE_MANIFEST!), "rights.json"), "{}");
+      expect(await inspect()).toEqual(proof);
+      expect(sent.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+    } else expect(JSON.stringify(proof)).not.toContain("sceneReference");
     expect(JSON.stringify(proof)).not.toContain(q.qualificationToken);
     expect(JSON.stringify(proof)).not.toContain("https://");
     expect(await inspect()).toEqual(proof);
@@ -532,7 +560,7 @@ describe.runIf(RUN_DB)("正式生成资格活库契约", () => {
     expect((await inspect()).receipt).toBeNull();
     await owner.query("UPDATE render_jobs SET mock=false WHERE id=$1", [posted.jobId]);
     await owner.query("INSERT INTO production_stage_runs (id,workspace_id,project_id,stage_id,attempt,status) VALUES ($1,$2,$3,'preproduction',2,'running')",
-      ["SR-new-film-" + suffix, scope.workspaceId, projectId]);
+      ["SR-new-film-" + projectId, scope.workspaceId, projectId]);
     await expect(inspect()).rejects.toThrow("PREPRODUCTION_REQUIRED");
     expect(sent.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
   });

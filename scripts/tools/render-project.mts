@@ -5,6 +5,7 @@
  * G8 人工审批后用 --resume-g8-from <原汇总> --only <单个镜头> --max-estimated-cny <上限> --summary-out <新汇总>。
  * 先用 --list-models 查询当前服务目录。WORKLOOM_API/WORKLOOM_TOKEN 提供服务地址与作用域凭据。
  * 本地预览：--dry-run --shots <shots.json> --project <preview-id>；只做文本诊断，不授予生产资格。
+ * 旧预览只认 --refs 文件池内由本镜 referenceHint 或 venueRefs 点名的图。场景档案仅由服务端验证。
  * 真实提交不再把本地文件写入CMS或夹紧服务计划；未知回执不会自动再次提交。
  */
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -93,40 +94,23 @@ export function allocateDurations(
 
 /* ================= 参考图 ================= */
 
-const VENUE_KEYWORDS: Array<{ pattern: RegExp; ref: string[] }> = [
-  { pattern: /夜|灯|月色|倒影|夜游/, ref: ["ref-01.jpg", "ref-06.jpg"] },
-  { pattern: /客房|床|民国|家具|丽夕阁|廊柱|桌椅|室内|书房|大堂/, ref: ["ref-03.jpg"] },
-  { pattern: /院落|白墙|灰瓦|明轩|园林|庭院|门楼|十全街/, ref: ["ref-04.jpg", "ref-05.jpg"] },
-  { pattern: /亭|水景|榭|湖|池/, ref: ["ref-06.jpg"] },
-  { pattern: /人|导游|住客|旗袍|服务/, ref: ["ref-02.jpg"] },
-];
-
+/** A path or filename must uniquely identify a member of the explicit preview pool. */
 export function pickVenueRefs(shot: ShotCard, refs: string[], limit: number): string[] {
-  if (refs.length === 0) return [];
-  // 镜头卡显式指定的参考图优先（人工校正脚本时最准确）
-  const hinted = Array.isArray(shot.referenceHint)
-    ? (shot.referenceHint as unknown[])
-        .map((name) => refs.find((r) => basename(r) === String(name)))
-        .filter((file): file is string => Boolean(file))
-    : [];
-  const text = `${shot.scene ?? ""} ${shot.sceneDescription ?? ""} ${shot.prompt ?? ""} ${shot.subtitle ?? ""}`;
-  const scored = new Map<string, number>();
-  for (const { pattern, ref } of VENUE_KEYWORDS) {
-    if (!pattern.test(text)) continue;
-    ref.forEach((name, idx) => {
-      const file = refs.find((r) => basename(r) === name);
-      if (file) scored.set(file, (scored.get(file) ?? 0) + (ref.length - idx));
-    });
+  const hints = shot.venueRefs === undefined ? shot.referenceHint : shot.venueRefs;
+  if (hints === undefined) return [];
+  if (!Array.isArray(hints) || (shot.venueRefs !== undefined && shot.referenceHint !== undefined)) {
+    throw new Error("PREVIEW_VENUE_INVALID: 每镜只能提供一组场景文件名");
   }
-  const ranked = [
-    ...hinted,
-    ...[...scored.entries()].sort((a, b) => b[1] - a[1]).map(([file]) => file).filter((f) => !hinted.includes(f)),
-  ];
-  for (const file of refs) {
-    if (ranked.length >= limit) break;
-    if (!ranked.includes(file)) ranked.push(file);
-  }
-  return ranked.slice(0, limit);
+  const pool = [...new Set(refs)];
+  const chosen = hints.map(name => {
+    if (typeof name !== "string" || !name.trim()) throw new Error("PREVIEW_VENUE_INVALID");
+    const matches = pool.filter(file => basename(name) === name ? basename(file) === name : resolve(REPO_ROOT, name) === file);
+    if (matches.length !== 1 || !statSync(matches[0]!).isFile()) {
+      throw new Error("PREVIEW_VENUE_UNRESOLVED: 本镜场景图须在 --refs 文件池内唯一匹配");
+    }
+    return matches[0]!;
+  });
+  return [...new Set(chosen)].slice(0, limit);
 }
 
 function loadRefFiles(spec: string): string[] {
@@ -373,7 +357,10 @@ const allowSpecFail = flag("--allow-spec-fail");
  */
 const allowMissingPortrait = flag("--allow-missing-portrait");
 const workDir = resolve(REPO_ROOT, process.env.HR_WORK_DIR ?? ".vm-work");
-const refFiles = loadRefFiles(arg("--refs", "var/media/references/suzhou-nanyuan"));
+if (Object.keys(process.env).some(key => key.startsWith("HR_SCENE_ARCHIVE_")) && flag("--refs")) {
+  throw new Error("SCENE_ARCHIVE_SERVICE_REQUIRED: 本地预览不得用 --refs 覆盖服务场景档案");
+}
+const refFiles = loadRefFiles(arg("--refs"));
 const portraitIndex = loadPortraitIndex(projectId, workDir);
 /** 人物档案库（跨项目资产；`HR_CHARACTER_LIBRARY` 可覆盖默认 var/media/characters） */
 const characterLibrary = loadCharacterLibrary(resolve(REPO_ROOT, process.env.HR_CHARACTER_LIBRARY ?? "var/media/characters"));
@@ -450,6 +437,7 @@ for (const shot of shots) {
   let portrait: string | null = null;
   let portraitPick: { file: string | null; matchedBy: string; character?: string; note?: string } = { file: null, matchedBy: "none" };
   let sourceLabel = "档案库";
+  let portraitNotApplicable = false;
 
   if (cast.characters.length > 0) {
     const dialogueLines = Array.isArray((shot as Record<string, unknown>).dialogueBlocks)
@@ -476,10 +464,10 @@ for (const shot of shots) {
   } else {
     sourceLabel = "项目索引";
     const pick = pickCharacterPortraitFromIndex(portraitIndex, shot);
+    portraitNotApplicable = pick.status === "not_applicable";
     portraitPick = pick;
     portrait = pick.file;
-    const venue = pickVenueRefs(shot, refFiles, portrait ? 3 : 4);
-    const composed = composeShotReferences({ portrait, venueRefs: venue, maxRefs: 4 });
+    const composed = composeShotReferences({ portrait, venueRefs: venuePool, maxRefs: 4 });
     references = composed.references;
     planNote = composed.note;
     usedCharacters = portrait ? [{ id: pick.character ?? "unknown", name: pick.character ?? "未命名", angle: "front" }] : [];
@@ -512,7 +500,7 @@ for (const shot of shots) {
    * fail-closed：项目登记了角色却没有可下发的人物参考图 → 拒绝提交。
    * 历史事故：静默按"纯场景"提交，成片主角完全由文字生成，与真人和定妆照都无关。
    */
-  if ((declaresCharacter || characterCount > 0) && !portrait && !allowMissingPortrait) {
+  if (!portraitNotApplicable && (declaresCharacter || characterCount > 0) && !portrait && !allowMissingPortrait) {
     row.error = `本镜需要人物出镜（${declaresCharacter ? "镜头卡声明了角色" : `项目登记了 ${characterCount} 个角色`}），`
       + `但拿不到人物定妆照（命中方式：${portraitPick.matchedBy}`
       + `${portraitPick.note ? `；${portraitPick.note}` : ""}）→ 默认拒绝提交，避免生成"主角不存在"的镜头`;
@@ -520,42 +508,11 @@ for (const shot of shots) {
     continue;
   }
 
-  /**
-   * 定妆照字段回填（机械修复）：vendor 的 25 字段含 `portraits`，但管线里该字段常为空
-   * （portrait-resolver 只写 `prompt.portraitBindings`）。这里用定妆照索引把**真实产物**
-   * 回填进镜头卡：既满足交付闸的【定妆照】字段，也让渲染拿到同一批锚点图。
-   */
+  // The local diagnostic must not label venues, products or an unrelated first actor as portraits.
   const cardWithPortraits: ShotCard = { ...shot };
-  if (!Array.isArray(cardWithPortraits.portraits) || (cardWithPortraits.portraits as unknown[]).length === 0) {
-    /**
-     * 定妆照绑定优先级（2026-09-22 真人出镜场景）：
-     *   ① 角色定妆照（镜头文本命中角色 id/name）→ ② 商品/场所定妆照 → ③ 实拍参考图。
-     * 角色 4 角度齐备时按 front/threeQuarter/closeup/side 全绑（作为【定妆照】锚点）。
-     */
-    const characterEntry = portraitIndex?.characters
-      ? Object.values(portraitIndex.characters).find((entry) =>
-          [entry.id, entry.name]
-            .filter((t): t is string => Boolean(t))
-            .some((token) => `${shot.character ?? ""} ${shot.characters ?? ""} ${shot.prompt ?? ""}`.includes(token))
-        ) ?? Object.values(portraitIndex.characters)[0]
-      : undefined;
-    const characterPortraits = characterEntry?.files
-      ? ["front", "threeQuarter", "closeup", "side"]
-          .map((angle) => characterEntry.files?.[angle])
-          .filter((file): file is string => Boolean(file))
-      : [];
-    const productPortraits = portraitIndex?.products
-      ? Object.values(portraitIndex.products)
-          .map((entry) => entry.files?.front ?? Object.values(entry.files ?? {})[0])
-          .filter((file): file is string => Boolean(file))
-          .slice(0, 2)
-      : [];
-    const fallback = characterPortraits.length > 0
-      ? characterPortraits
-      : productPortraits.length > 0
-        ? productPortraits
-        : venuePool;
-    if (fallback.length > 0) cardWithPortraits.portraits = fallback;
+  if (usedCharacters.length && (cardWithPortraits.portraits === undefined
+    || (Array.isArray(cardWithPortraits.portraits) && !cardWithPortraits.portraits.length))) {
+    cardWithPortraits.portraits = references.slice(0, usedCharacters.length);
   }
 
   /**

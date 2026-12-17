@@ -141,6 +141,18 @@ jobs:
           packages/video-studio/src/prd-portrait-source.test.ts
           packages/video-studio/src/production-structured-native.test.ts
           packages/video-studio/src/scene-design-source.test.ts
+          packages/video-studio/src/scene-archive.test.ts
+          packages/video-studio/src/scene-handoff.test.ts
+          packages/video-studio/src/scene-media.test.ts
+          packages/video-studio/src/prompt-contract.test.ts
+          packages/video-studio/src/reference-anchor-contract.test.ts
+          packages/video-studio/src/material-policy.test.ts
+          apps/server/src/video/media/scene-export.test.ts
+          apps/server/src/video/recover-current-cards.test.ts
+          apps/server/src/video/g6-resume-review.test.ts
+          scripts/tools/scene-board.test.ts
+          scripts/tools/scene-routing.test.ts
+          scripts/tools/scene-supply.test.ts
           packages/video-studio/src/studio.test.ts
           packages/video-studio/src/builtin-character-library.test.ts
           packages/video-studio/src/studio-portrait-reuse.test.ts

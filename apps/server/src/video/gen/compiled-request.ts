@@ -1,12 +1,13 @@
 /** 最终供应商请求的唯一编译器：监制看到的 JSON 字节就是适配器 POST 的字节。 */
 import { createHash } from "node:crypto";
 import type { GenRequest } from "@workloom/base/model-router";
-import { providerRejectsCameraFixed } from "@hyperreality/video-studio";
+import { providerRejectsCameraFixed, SCENE_PROMPT_LABEL } from "@hyperreality/video-studio";
 import type { MediaModel, VideoGenParams } from "./types.js";
 import type { Scope } from "./db.js";
 import type { RenderScriptLike } from "./submit.js";
 import { SubmissionError, submissionRequestHash } from "./submission-ledger.js";
-import { HAPPY_WAN_CREATE, happyWanWirePrompt, happyWanBase, happyWanBody } from "./happywan.js";
+import { assertSceneProvider, HAPPY_WAN_CREATE, happyWanWirePrompt, happyWanBase, happyWanBody, verifyScenePurpose } from "./happywan.js";
+import { happyWanReferences } from "./happywan-reference.js";
 import { resolveProviderModel } from "./catalog.js";
 
 export interface CompiledProviderRequest {
@@ -17,6 +18,8 @@ export interface CompiledProviderRequest {
   method: "POST";
   body: Record<string, unknown>;
   bodyJson: string;
+  /** Authorization only. Identical wire bytes can belong to different scene revisions. */
+  sceneReference?: VideoGenParams["sceneReference"];
   payloadHash: string;
 }
 export interface ProviderEndpointOptions { workspaceId?: string; baseUrl?: string; webhookUrl?: string }
@@ -42,10 +45,10 @@ export function renderSha256(value: string | Buffer): string { return createHash
 export function supportsCompiledRequest(provider: string): boolean { return ["happywan", "seedance", "seedream", "higgsfield", "muapi"].includes(provider); }
 
 function providerPayloadHash(
-  { provider, providerModel, endpoint, method }: Pick<CompiledProviderRequest, "provider" | "providerModel" | "endpoint" | "method">,
+  { provider, providerModel, endpoint, method, sceneReference }: Pick<CompiledProviderRequest, "provider" | "providerModel" | "endpoint" | "method" | "sceneReference">,
   body: Record<string, unknown>,
 ): string {
-  return renderSha256(canonicalRenderJson({ provider, providerModel, endpoint, method, body }));
+  return renderSha256(canonicalRenderJson({ provider, providerModel, endpoint, method, body, sceneReference }));
 }
 
 /** Read the prompt actually in the POST, not a script label or a negative
@@ -56,7 +59,19 @@ export function verifiedProviderPrompt(request: CompiledProviderRequest, payload
     : request.provider === "seedance" ? (Array.isArray(body.content) && body.content[0]?.type === "text" ? body.content[0].text : null)
     : body.prompt;
   const media = (body.input as { media?: unknown } | undefined)?.media;
-  const expected = request.provider === "happywan" ? happyWanWirePrompt(source, Array.isArray(media) ? media.length : 0) : source;
+  const scene = request.sceneReference;
+  assertSceneProvider(request.provider, source, { sceneReference: scene });
+  if (scene !== undefined) {
+    if (request.providerModel !== "happywan" || body.model !== "happywan" || !Array.isArray(media)
+      || (body.parameters as { reference_task_type?: unknown })?.reference_task_type !== "reference"
+      || Object.hasOwn(body, "sceneReference") || Object.hasOwn(body.input as object, "sceneReference")) {
+      throw new SubmissionError("HAPPYWAN_REFERENCE_INVALID", "场景请求缺少受审图片或模型不符");
+    }
+    const refs = happyWanReferences(media.map(item =>
+      item?.type === "reference_image" && Object.keys(item).length === 2 ? item.url : undefined));
+    verifyScenePurpose(scene, refs.at(-1)?.sha256);
+  }
+  const expected = request.provider === "happywan" ? happyWanWirePrompt(source, Array.isArray(media) ? media.length : 0, scene) : source;
   if (!expected || text !== expected || request.method !== "POST" || request.schemaVersion !== "workloom.provider-request/v1"
     || request.payloadHash !== payloadHash || request.bodyJson !== canonicalRenderJson(body)
     || providerPayloadHash(request, body) !== payloadHash) {
@@ -84,6 +99,7 @@ export function providerEndpointOptions(provider: string, env: NodeJS.ProcessEnv
 export function compileProviderRequest(provider: string, req: GenRequest, options: ProviderEndpointOptions = {}): CompiledProviderRequest {
   submissionRequestHash({ prompt: req.prompt, params: req.params ?? {} });
   const p = (req.params ?? {}) as VideoGenParams & { providerModel?: string };
+  assertSceneProvider(provider, req.prompt, p);
   const model = p.providerModel?.trim();
   if (!model) throw new SubmissionError("REQUEST_INVALID", "缺少供应商模型标识");
   let endpoint: string;
@@ -151,7 +167,8 @@ export function compileProviderRequest(provider: string, req: GenRequest, option
   const target = new URL(endpoint);
   if (!["https:", "http:"].includes(target.protocol) || target.username || target.password || target.hash) throw new SubmissionError("REQUEST_INVALID", "供应商地址非法或含秘密");
   const bodyJson = canonicalRenderJson(body);
-  const targetRequest = { provider, providerModel: model, endpoint, method: "POST" as const };
+  const targetRequest = { provider, providerModel: model, endpoint, method: "POST" as const,
+    ...(p.sceneReference ? { sceneReference: { ...p.sceneReference } } : {}) };
   const canonicalBody = JSON.parse(bodyJson) as Record<string, unknown>;
   return { schemaVersion: "workloom.provider-request/v1", ...targetRequest, body: canonicalBody, bodyJson,
     payloadHash: providerPayloadHash(targetRequest, canonicalBody) };
@@ -168,6 +185,9 @@ export function buildRenderPrompt(script: Pick<RenderScriptLike, "md">, model: M
 /** 正式参数不得用 extra 替换源提示词、模型、素材或渲染身份。所有剩余值仍进入完整审核。 */
 export function validateProductionParams(params: VideoGenParams): void {
   submissionRequestHash(params);
+  if (params.extra?.sceneReference !== undefined || params.extra?.sceneReferences !== undefined) {
+    throw new SubmissionError("REQUEST_INVALID", "extra 不能声明场景参考图");
+  }
   if (params.prompt !== undefined) throw new SubmissionError("REQUEST_INVALID", "正式提示词只能来自服务预生产档案");
   const reserved = new Set(["model", "prompt", "content", "duration", "frames", "ratio", "aspect_ratio", "resolution", "size", "seed", "generate_audio", "image_url", "reference_images", "image", "video", "audio", "providerModel", "jobDir", "__proto__", "constructor", "prototype"]);
   if (params.extra) for (const key of Object.keys(params.extra)) {
@@ -185,6 +205,20 @@ export function compileRenderRequest(input: {
 }): { compiled: CompiledProviderRequest; requestHash: string; prompt: string } {
   validateProductionParams(input.params);
   const prompt = buildRenderPrompt(input.script, input.model);
+  const scene = input.params.sceneReference;
+  const fields = input.script.fields;
+  if (fields?.sceneReferences !== undefined && !scene) {
+    throw new SubmissionError("HAPPYWAN_REFERENCE_INVALID", "镜头已绑定场景，不得移除参考图");
+  }
+  if (scene && fields) {
+    const count = input.params.referenceImageUrls?.length ?? 0;
+    const portraits = count === 1 ? "NONE" : /^09\.【定妆照】([^\n]+)$/mu.exec(prompt)?.[1]?.split(/[,，；;]/u).map(name => name.trim());
+    const description = prompt.slice(prompt.lastIndexOf("\n") + 1 + SCENE_PROMPT_LABEL.length);
+    if ((fields.portraits !== undefined && canonicalRenderJson(fields.portraits) !== canonicalRenderJson(portraits ?? null))
+      || (fields.sceneReferences !== undefined && canonicalRenderJson(fields.sceneReferences) !== canonicalRenderJson({ description, bindingSha256: scene.bindingSha256 }))) {
+      throw new SubmissionError("HAPPYWAN_REFERENCE_INVALID", "人物或场景声明与镜头字段不一致");
+    }
+  }
   const compiled = compileProviderRequest(input.model.provider, {
     prompt, estimatedUnits: input.params.durationSec ?? 5, refId: input.script.id,
     params: { ...input.params, providerModel: resolveProviderModel(input.model, input.env) },
