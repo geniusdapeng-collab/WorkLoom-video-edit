@@ -59,6 +59,7 @@ import { buildServerGateRecord, withGateLedger } from "./gate-ledger-bridge.js";
 import { saveG6Checkpoint, type G6CheckpointReceipt } from "./g6-checkpoint.js";
 import { prepareG6Resume, type G6ResumeContext } from "./g6-resume-runner.js";
 import { nativeArtifacts, prepareG3Resume, saveMarketingG4Approval, type G3ResumeContext } from "./g3-resume-runner.js";
+import { verifyMarketingPortraitResume } from "./marketing-portrait-resume.js";
 import { regionalSourceContext, regionalSourceNote } from "./g3-regional-source.js";
 import { composeG3Repair, interruptedMarketingGate, individualCheckStatus } from "./g3-repair.js";
 import { reviewRecoveredPackage } from "./g6-resume-review.js";
@@ -941,12 +942,16 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
   const portraitOptions = portraitConfig(resolvedMetadata, selectedBuiltinCharacters, scope, effectivePolicy.promptContract === "enforce");
   const realArchive = portraitOptions.enabled && portraitOptions.archivedCharacters?.realPersonConsent
     ? portraitOptions.archivedCharacters : undefined;
-  if (insight && (!input.isMarketing || realArchive || portraitOptions.enabled || selectedBuiltinCharacters.mode !== "none"
+  const runWorkDir = path.join(WORK_DIR, "workspaces", scope.workspaceId);
+  const portraitProject = { ...scope, workDir: runWorkDir, projectId: input.projectId };
+  const marketingCast = Boolean(realArchive) || (!portraitOptions.enabled && selectedBuiltinCharacters.mode === "none");
+  if (insight && (!input.isMarketing || !marketingCast
     || jsonRecord(runInput.metadata?.brief)?.segmentContract !== undefined
     || effectivePolicy.promptContract !== "enforce" || PRODUCER_MODE !== "review" || !systemAutoApprovalEnabled()
     || process.env.HR_PRODUCER_FALLBACK_APPROVE === "1" || process.env.HR_DEFER_RENDER === "0"
     || insight.projectId !== input.projectId || heldLease !== insight.lease
     || contractModelFor(runInput.metadata).availability !== "wired")) throw new Error("G3_RESUME_CONFIGURATION_CHANGED");
+  if (insight && realArchive) verifyMarketingPortraitResume(insight, realArchive, portraitProject);
   if (checkpoint && !insight && (!realArchive || input.isMarketing || effectivePolicy.promptContract !== "enforce"
     || PRODUCER_MODE !== "review" || !systemAutoApprovalEnabled() || process.env.HR_PRODUCER_FALLBACK_APPROVE === "1"
     || checkpoint.projectId !== input.projectId || heldLease !== checkpoint.lease
@@ -982,7 +987,6 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
    * vendor 只写 portraitBindings，渲染侧读 characterRef，中间断线 → 出了图也报
    * BINDING_MANIFEST_INVALID）。索引跑完预生产才落盘，故用惰性读取。
    */
-  const runWorkDir = path.join(WORK_DIR, "workspaces", scope.workspaceId);
   const portraitIndexPath = path.join(runWorkDir, "characters", input.projectId, "portrait-index.json");
   const promptContractMode = effectivePolicy.promptContract;
   const promptContractModel = promptContractMode === "off" ? null : contractModelFor(runInput.metadata);
@@ -1072,8 +1076,7 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
     scope: { tenantId: scope.tenantId, workspaceId: scope.workspaceId, projectId: input.projectId, runId: entry.runId },
   }) : undefined;
   const brief = jsonRecord(runInput.metadata?.brief);
-  const resumableMarketing = pipelineKind === "marketing" && !portraitOptions.enabled
-    && selectedBuiltinCharacters.mode === "none" && brief?.segmentContract === undefined
+  const resumableMarketing = pipelineKind === "marketing" && marketingCast && brief?.segmentContract === undefined
     && promptContractMode === "enforce" && PRODUCER_MODE === "review";
   const usesApprovedProductionPlan = promptContractMode === "enforce" && input.isMarketing
     && brief?.segmentContract !== undefined && jsonRecord(brief.productionRequirements)?.speechPolicy === "none";
@@ -1778,9 +1781,11 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
       projectMeta = await readProjectMeta(scope, input.projectId);
       if (!projectMeta) throw new Error(`PROJECT_NOT_FOUND: 项目 ${input.projectId} 不存在或不属于当前工作区`);
       if (projectMeta.kind !== pipelineKind) throw new Error("PIPELINE_KIND_MISMATCH：预生产管线与服务项目类型不一致");
-      if (realArchive) {
+      if (insight && realArchive) {
+        verifyMarketingPortraitResume(insight, realArchive, portraitProject);
+      } else if (realArchive) {
         mkdirSync(runWorkDir, { recursive: true, mode: 0o700 });
-        bindRealPortraitProject(realArchive, { ...scope, workDir: runWorkDir, projectId: input.projectId });
+        bindRealPortraitProject(realArchive, portraitProject);
       }
       await archive.ensure({ kind: projectMeta.kind, title: projectMeta.title, createdAt: projectMeta.createdAt });
       // 既有项目补跑可能改用新的明确片型；manifest 保存当前决策，旧值留在追加事件中。

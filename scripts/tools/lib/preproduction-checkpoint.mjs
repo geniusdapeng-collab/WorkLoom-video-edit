@@ -1,7 +1,7 @@
 /** Read-only, local projection. Only the producer checks the full review chain and grants a continuation. */
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, realpathSync } from "node:fs";
-import { isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
 const sha = bytes => createHash("sha256").update(bytes).digest("hex");
@@ -122,7 +122,8 @@ function continuationStatus({ root, archive, stage, output, info, acknowledged }
   const claim = parse(read(join(dir, "claim.json"), 8_000_000));
   const previous = claim?.previousFailure;
   const rejected = output.productionEvidence.gates.find(g => !g.approved);
-  const decision = output.insightInterruption?.dispatchOutcome === "provider-refused" ? "refused-" + source
+  const decision = info.cause === "report" ? "report-" + source
+    : output.insightInterruption?.dispatchOutcome === "provider-refused" ? "refused-" + source
     : stage.errorClass === "PRODUCTION_FUSION_INVALID" ? "fusion-" + source
     : output.insightInterruption ? "local-" + source : rejected?.decisionId ?? rejected?.autoApproval?.evidenceDigest;
   check(id(decision) && claim?.stageId === "preproduction" && claim.continued === true && claim.resumeGate === info.gate
@@ -176,6 +177,75 @@ function uncertainReview(gate, gateDir) {
     report.shotOutcomes.some(shot => !shot || shot.status === "unknown_receipt" || shot.nextAction === "reconcile");
 }
 
+// Local hints must not encourage a POST for missing or replaced originals.
+// Studio still verifies the independently registered result and full review chain.
+function checkReportOriginals(output, gateDir) {
+  // Keep this read-only projection usable without a TypeScript loader.
+  // Match the specific legacy writer failure in isMarketingReportInterruption.
+  const { projectId, runId, attempt, gates } = output.productionEvidence;
+  const message = "Cannot read properties of undefined (reading 'title')";
+  const failure = output.failures?.[0], confirmation = output.vendorConfirmations?.preproduction;
+  check(output.degraded === false && output.resumed === true && !output.receiptUnverified && !output.promptContinuation
+    && !output.promptsRef && !output.cliShotlistRef && !output.marketingFactsRef && !output.shotlistRef && !output.scenePolicyReportRef
+    && Array.isArray(output.modelCallOutcomes) && output.modelCallOutcomes.every(c => c?.dispatchOutcome === "verified-complete")
+    && Array.isArray(output.failures) && output.failures.length === 1 && failure?.stage === "HYPERREALITY_SYSTEM"
+    && output.failureMessage === message && failure.message === message && typeof failure.stack === "string");
+  const [error, frame] = failure.stack.split(/\r?\n/u, 3);
+  check(error === "TypeError: " + message && typeof frame === "string"
+    && /^\s+at HyperrealitySystem\._generateFinalReport \(.+\/vendor\/supermickey\/hyperreality-system\/index\.js:\d+:\d+\)$/u.test(frame));
+  check(gates.length === 7 && gates[4].gate === "G5_PORTRAIT" && gates.every((gate, i) =>
+    gate.approved && gate.degraded === false && (i === 4
+      ? gate.status === "not_applicable" && gate.via === "deterministic" && gate.basis === "no-characters-or-products"
+      : gate.status === "passed" && gate.autoApproval?.outcome === "passed")));
+  const prior = output.insightContinuation;
+  check(prior.runId === runId && prior.attempt === attempt && id(prior.stageRunId)
+    && id(prior.sourceDecisionId) && hash(prior.sourceOutputSha256));
+  const dir = join(gateDir, "g3-continuation", prior.sourceOutputSha256);
+  const [g6, g7] = gates.slice(5);
+  check(g6.promptQuality?.g6Eligible === true && g7.via === "deterministic" && g7.renderEligibility?.eligible === true
+    && confirmation?.approved === true && !confirmation.fatal && typeof confirmation.report === "string"
+    && confirmation.report.trim() && sha(confirmation.report) === g7.autoApproval.artifactSha256);
+  const quality = g6.promptQuality.evidence;
+  // G6 may have been retained from the initial attempt or a prior continuation.
+  const g6Dir = dirname(dirname(quality.decisionPath));
+  check(g6Dir === gateDir || (dirname(g6Dir) === join(gateDir, "g3-continuation") && hash(basename(g6Dir))));
+  const qualityDir = join(g6Dir, "prompt-quality");
+  for (const [gate, parent] of [[g6, g6Dir], [g7, dir]]) {
+    const { artifactSha256, factHash, expectedFactHash } = gate.autoApproval;
+    check(artifactSha256 === factHash && artifactSha256 === expectedFactHash
+      && sha(read(join(parent, gate.gate + ".md"), 8_000_000, false)) === artifactSha256);
+  }
+  check(quality.decisionPath === join(qualityDir, "prompt-quality-decision.json")
+    && quality.semanticReportPath === join(qualityDir, "semantic-quality-report.json"));
+  const decision = pinnedJson(quality.decisionPath, quality.sha256.decision);
+  check(id(g6.decisionId) && decision.id === g6.decisionId && decision.runId === runId && decision.status === "passed"
+    && decision.stageRunId === runId + ":g6" && decision.gateId === g6.gate);
+  const cards = join(dir, "native/g6-reviewed-1.json");
+  const [original, duplicate] = output.insightArtifacts.filter(item => item.path === cards);
+  check(original && !duplicate && hash(original.sha256));
+  const bytes = read(cards, 32 * 1024 * 1024, false);
+  check(bytes.length === original.bytes && sha(bytes) === original.sha256
+    && read(cards + ".sha256", 128, false).toString("utf8").trim() === original.sha256);
+  const reviewed = parse(bytes);
+  check(Array.isArray(reviewed) && reviewed.length && Array.isArray(quality.contracts)
+    && quality.contracts.length === reviewed.length && Array.isArray(g6.promptContract)
+    && g6.promptContract.length === reviewed.length);
+  for (const [i, ref] of quality.contracts.entries()) {
+    const card = reviewed[i];
+    check(id(ref.shotId) && (card.shotId ?? card.shot_id) === ref.shotId
+      && ref.path === join(qualityDir, "prompt-contract-" + ref.shotId.slice(0, 120) + ".json")
+      && isDeepStrictEqual(pinnedJson(ref.path, ref.sha256), ref.contract)
+      && ref.contract.shotId === ref.shotId && ref.contract.prompt === card.prompt);
+  }
+  const eligibility = g7.renderEligibility;
+  check(eligibility.path === join(dir, "render-eligibility.json")
+    && g7.evidence.some(item => item.path === eligibility.path && item.sha256 === eligibility.sha256));
+  const report = pinnedJson(eligibility.path, eligibility.sha256);
+  check(report.schemaVersion === "workloom.video-render-eligibility/v2" && report.current === true && report.eligible === true
+    && report.projectId === projectId && report.runId === runId && report.attempt === attempt
+    && report.g6DecisionId === g6.decisionId && isDeepStrictEqual(report.promptContracts, g6.promptContract));
+}
+
 export function checkpointDiagnosis({ service, archive, result, acknowledged = false, env = process.env }) {
   const { projectId, currentAttempt: attempt, runId, pipeline } = result;
   const stage = archive?.stages?.find(row => row?.stageId === "preproduction" && row.attempt === attempt);
@@ -202,6 +272,7 @@ export function checkpointDiagnosis({ service, archive, result, acknowledged = f
         !labels.has(row?.gate) || typeof row.approved !== "boolean") ||
         new Set(proof.gates.map(g => g.gate)).size !== proof.gates.length) return blocked;
     const rejected = proof.gates.filter(g => !g.approved);
+    const gateDir = join(root, "workspaces", workspace, "gates", projectId, "attempt-" + attempt);
     const interruption = output.insightInterruption;
     const sequence = pipeline === "marketing" ? ordered : ordered.slice(1);
     const reviews = proof.gates.filter(g => g.gate !== "G5_PORTRAIT");
@@ -242,13 +313,14 @@ export function checkpointDiagnosis({ service, archive, result, acknowledged = f
         if (calls?.pending !== 0 || calls.unverified !== 0 || !hash(calls.receiptsSha256)
           || !Number.isSafeInteger(calls.verified) || calls.verified < 0) return blocked;
       }
+    } else if (!rejected.length && pipeline === "marketing" && stage.errorClass === "BUG") {
+      checkReportOriginals(output, gateDir);
     } else if (rejected.length !== 1 || (rejected[0].gate !== "G5_PORTRAIT" && rejected[0] !== reviews.at(-1))) return blocked;
-    const gate = interruption?.gate ?? rejected[0].gate;
+    const gate = interruption?.gate ?? rejected[0]?.gate ?? "G7_FINAL";
     const info = { evidence: "archive", gate, label: labels.get(gate), outputSha256: stage.outputSha256,
-      cause: signedFusion ? "fusion-recovered" : fusion ? "fusion-invalid" : refused ? "provider-refused" : interruption ? "local-preparation" : "rejected",
+      cause: !interruption && !rejected.length ? "report" : signedFusion ? "fusion-recovered" : fusion ? "fusion-invalid" : refused ? "provider-refused" : interruption ? "local-preparation" : "rejected",
       ...(interruption ? { dispatchOutcome: interruption.dispatchOutcome } : {}),
       passed: proof.gates.filter(g => g.approved).map(g => g.gate) };
-    const gateDir = join(root, "workspaces", workspace, "gates", projectId, "attempt-" + attempt);
     if (output.receiptUnverified === true || output.degraded === true || output.promptsRef || output.cliShotlistRef
       || (output.modelCallOutcomes !== undefined && (!Array.isArray(output.modelCallOutcomes)
         || output.modelCallOutcomes.some(call => call?.dispatchOutcome !== "verified-complete")))

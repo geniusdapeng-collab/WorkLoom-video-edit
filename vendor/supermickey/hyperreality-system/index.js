@@ -9,7 +9,7 @@ require('../systems/env-aliases'); // 【v2.2.8】SUPERMICKEY_* → STORMAXE_* �
 
 const { isOpeningShot } = require('./engines/field-standardizer');
 
-const { ScriptEngine } = require('./engines/script-engine');
+const { ScriptEngine, ScriptBlueprint } = require('./engines/script-engine');
 const { ProductionEngine } = require('./engines/production-engine/production-engine');
 const { RenderingEngine } = require('./engines/rendering-engine/rendering-engine');
 const { PostProductionEngine } = require('./engines/post-production-engine/post-production-engine');
@@ -88,6 +88,24 @@ function log(level, ...args) {
     else if (level === 'warn') console.warn(prefix, ...args);
     else console.log(prefix, ...args);
   }
+}
+
+// ScriptBlueprint.toJSON() returns text. A restored script still contains
+// that text after the outer archive has been parsed. Rehydrate only a local
+// view and reject any change caused by defaults or discarded fields.
+function scriptWithNativeBlueprint(script) {
+  if (typeof script?.blueprint !== 'string') return script;
+  let blueprint;
+  try {
+    blueprint = ScriptBlueprint.fromJSON(script.blueprint);
+  } catch {
+    // Parser errors can include a fragment of the private script.
+    throw Object.assign(new Error('SCRIPT_BLUEPRINT_ARCHIVE_INVALID'), { code: ErrorCodes.PARSE_ERROR });
+  }
+  if (blueprint.toJSON() !== script.blueprint) {
+    throw Object.assign(new Error('SCRIPT_BLUEPRINT_ARCHIVE_INVALID'), { code: ErrorCodes.SCHEMA_MISMATCH });
+  }
+  return { ...script, blueprint };
 }
 
 class HyperrealitySystem {
@@ -1098,7 +1116,7 @@ class HyperrealitySystem {
           }
         }
 
-        scriptResult = await this.scriptEngine.process(intent, metadata);
+        scriptResult = scriptWithNativeBlueprint(await this.scriptEngine.process(intent, metadata));
 
         // 【审计修复·P0】校验 adapted 存在且非空
         if (!scriptResult || !scriptResult.adapted) {
@@ -3488,12 +3506,13 @@ ${line('动作', actions, '（动作以镜头卡 action 字段为准）')}
   }
 
   _generatePreproductionReport(productionResult, scriptResult, timing, confirmations) {
+    const blueprint = scriptWithNativeBlueprint(scriptResult)?.blueprint;
     const lines = [];
     lines.push('# 🎬 预生产结果报告');
     lines.push('');
     lines.push(`**镜头总数**: ${productionResult.shots?.length || 0}`);
     lines.push(`**总时长**: ${productionResult.shots?.reduce((s, sh) => s + (sh.duration || 0), 0) || 0} 秒`);
-    lines.push(`**角色数**: ${scriptResult?.blueprint?.character_system?.characters?.length || scriptResult?.blueprint?.characters?.length || 0}`);
+    lines.push(`**角色数**: ${blueprint?.character_system?.characters?.length || blueprint?.characters?.length || 0}`);
     lines.push(`**提示词数**: ${productionResult.prompts?.length || 0}`);
     lines.push(`**有效处理时间**: ${Math.round((timing?.effective || 0) / 60000)} 分钟`);
     lines.push('');
@@ -3701,7 +3720,7 @@ ${line('动作', actions, '（动作以镜头卡 action 字段为准）')}
    * 生成最终报告(含确认环节 + 渲染结果 + 后期制作)
    */
   _generateFinalReport(scriptResult, productionResult, renderResult, postResult, totalTime, confirmations) {
-    const blueprint = scriptResult.blueprint;
+    const blueprint = scriptWithNativeBlueprint(scriptResult).blueprint;
     const validation = scriptResult.validation;
     const report = scriptResult.report;
     const production = productionResult;

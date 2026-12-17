@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
 import { buildStudioInput } from "./codex-video-workflow.mjs";
+import { checkpointDiagnosis } from "./lib/preproduction-checkpoint.mjs";
 
 const execute = promisify(execFile);
 const token = randomUUID();
@@ -784,6 +785,159 @@ test("narrative G6 cannot claim a second source after a mismatched acceptance or
     assert.equal((await f.run(f.status)).checkpoint.action, "inspect");
     assert.equal(f.mutations().length, 1);
   }
+});
+
+async function interruptedReport(t) {
+  const f = await boundFixture(t, "marketing");
+  const { proof } = f.point("G7_FINAL");
+  const { runId, attempt, projectId } = proof;
+  const sourceOutputSha256 = hash("prior G6 rejection");
+  const base = join(f.root, "workspaces", "ws", "gates", projectId, "attempt-1", "g3-continuation");
+  const prior = join(base, sourceOutputSha256), quality = join(prior, "prompt-quality");
+  mkdirSync(quality, { recursive: true, mode: 0o700 });
+  mkdirSync(join(prior, "native"), { mode: 0o700 });
+  const save = (path, value) => {
+    const text = typeof value === "string" ? value : JSON.stringify(value);
+    writeFileSync(path, text, { mode: 0o600 });
+    return { path, sha256: hash(text), bytes: Buffer.byteLength(text) };
+  };
+  const report = "# 原件𠮷\n\nprivate-review-never-echo\n";
+  for (const gate of proof.gates) {
+    const ref = save(join(prior, gate.gate + ".md"), gate.gate === "G7_FINAL" ? report : gate.gate);
+    Object.assign(gate, { approved: true, status: "passed", degraded: false,
+      autoApproval: { outcome: "passed", artifactSha256: ref.sha256, factHash: ref.sha256, expectedFactHash: ref.sha256 } });
+  }
+  proof.gates.splice(4, 0, { gate: "G5_PORTRAIT", approved: true, degraded: false, status: "not_applicable",
+    basis: "no-characters-or-products", via: "deterministic", evidence: [] });
+  const [g6, g7] = proof.gates.slice(5);
+  const shotId = "S1", prompt = "private-review-never-echo", decisionId = "PQ-1";
+  const reviewed = save(join(prior, "native/g6-reviewed-1.json"), [{ shotId, duration: 5, prompt, fields: { scene: prompt } }]);
+  save(reviewed.path + ".sha256", reviewed.sha256 + "\n");
+  const body = { shotId, prompt, promptSha256: hash(prompt) };
+  const contract = save(join(quality, "prompt-contract-S1.json"), body);
+  const decision = save(join(quality, "prompt-quality-decision.json"), {
+    id: decisionId, runId, stageRunId: runId + ":g6", status: "passed", gateId: g6.gate });
+  const semantic = save(join(quality, "semantic-quality-report.json"), {
+    shotOutcomes: [{ shotId, status: "accepted", nextAction: "continue" }] });
+  const promptContract = [{ shotId, promptSha256: body.promptSha256 }];
+  Object.assign(g6, { via: "llm", decisionId, promptContract, evidence: [contract, decision, semantic],
+    promptQuality: { mode: "enforce", status: "passed", g6Eligible: true, decisionId, evidence: {
+      mode: "enforce", status: "passed", contracts: [{ ...contract, shotId, contract: body }],
+      decisionPath: decision.path, semanticReportPath: semantic.path,
+      sha256: { decision: decision.sha256, semanticReport: semantic.sha256 } } } });
+  const eligibility = { schemaVersion: "workloom.video-render-eligibility/v2", current: true, eligible: true,
+    projectId, runId, attempt, g6DecisionId: decisionId, promptContracts: promptContract };
+  const ref = save(join(prior, "render-eligibility.json"), eligibility);
+  Object.assign(g7, { via: "deterministic", promptContract, evidence: [ref], renderEligibility: { ...ref, eligible: true } });
+  const message = "Cannot read properties of undefined (reading 'title')";
+  const stack = "TypeError: " + message + "\n    at HyperrealitySystem._generateFinalReport ("
+    + f.root + "/vendor/supermickey/hyperreality-system/index.js:3730:41)";
+  const output = { resumed: true, degraded: false, productionEvidence: proof, failureMessage: message,
+    failures: [{ stage: "HYPERREALITY_SYSTEM", message, stack }], insightArtifacts: [reviewed],
+    modelCallOutcomes: [{ dispatchOutcome: "verified-complete" }],
+    vendorConfirmations: { preproduction: { approved: true, report } },
+    insightContinuation: { runId, attempt, stageRunId: "SR-1", sourceOutputSha256, sourceDecisionId: "previous-G6" } };
+  const issue = (data = output, errorClass = "BUG") => {
+    const point = f.point("G7_FINAL", data);
+    point.archive.stages[0].errorClass = errorClass;
+    return point;
+  };
+  return { ...f, issue, output, prior, base, eligibility, save, reviewed, contract, decision, semantic, ref };
+}
+
+test("marketing report interruption needs the exact crash, complete approvals, same attempt and current G7 eligibility", async t => {
+  const f = await interruptedReport(t);
+  const diagnosis = ({ archive }) => checkpointDiagnosis({ service: f.product, archive,
+    result: { ...normalStart, currentAttempt: 1 }, env: { WORKLOOM_EDIT_STUDIO_ROOT: f.root } });
+  assert.equal(diagnosis(f.issue()).action, "verify-on-service");
+  assert.equal(diagnosis(f.issue(f.output, "OTHER")).action, "inspect");
+  for (const mutate of [
+    o => { o.failures[0].stack = o.failures[0].stack.replace("index.js", "other.js"); },
+    o => { o.failures[0].stack = o.failures[0].stack.replace("TypeError", "Error"); },
+    o => { o.insightContinuation.attempt++; },
+    o => { o.insightContinuation.sourceOutputSha256 = hash("foreign"); },
+    o => { o.productionEvidence.gates[4].basis = "portrait"; },
+    o => { o.productionEvidence.gates[5].promptQuality.g6Eligible = false; },
+    o => { o.productionEvidence.gates[6].autoApproval.factHash = hash("changed"); },
+    o => { o.vendorConfirmations.preproduction.report += "changed"; },
+    o => { o.vendorConfirmations.preproduction.fatal = true; },
+    o => { o.modelCallOutcomes = undefined; },
+    o => { o.modelCallOutcomes[0].dispatchOutcome = "unknown"; },
+    o => { o.marketingFactsRef = "already-handed-off.json"; },
+  ]) {
+    const output = structuredClone(f.output);
+    mutate(output);
+    assert.equal(diagnosis(f.issue(output)).action, "inspect", mutate.toString());
+  }
+  for (const change of [{ current: false }, { attempt: 2 }, { g6DecisionId: "other" }, { promptContracts: [] }]) {
+    const output = structuredClone(f.output), g7 = output.productionEvidence.gates.at(-1);
+    const ref = f.save(f.ref.path, { ...f.eligibility, ...change });
+    g7.evidence = [ref];
+    Object.assign(g7.renderEligibility, ref);
+    assert.equal(diagnosis(f.issue(output)).action, "inspect", JSON.stringify(change));
+  }
+  assert.deepEqual(f.mutations(), []);
+});
+
+test("marketing report interruption rejects changed originals before POST and permits one bound G7 continuation", async t => {
+  const f = await interruptedReport(t);
+  const { source } = f.issue();
+  for (const file of [f.file, f.contract.path, f.decision.path, f.semantic.path, f.reviewed.path, f.ref.path,
+    join(f.prior, "G6_PROMPT.md"), join(f.prior, "G7_FINAL.md")]) {
+    const original = readFileSync(file);
+    writeFileSync(file, Buffer.concat([original, Buffer.from(" ")]));
+    const status = await f.run(f.status);
+    assert.equal(status.checkpoint.action, "inspect", file);
+    assert.doesNotMatch(status.next.join(" "), /--(?:resume|restart|reconcile)-preproduction/u);
+    assert.equal((await f.run(f.resume)).code, "PREPRODUCTION_CHECKPOINT_UNVERIFIED");
+    writeFileSync(file, original);
+  }
+  assert.deepEqual(f.mutations(), []);
+  assert.equal(existsSync(f.sidecar), false);
+  const status = await f.run(f.status);
+  assert.equal(status.checkpoint.gate, "G7_FINAL");
+  assert.equal(status.checkpoint.cause, "report");
+  assert.equal(status.checkpoint.outputSha256, source);
+  assert.match(status.next.join(" "), /G7 已通过.*生成报告.*--resume-preproduction/u);
+  assert.doesNotMatch(status.next.join(" "), /退修|--restart-preproduction/u);
+  const results = await Promise.all([f.run(f.resume), f.run(f.resume)]);
+  assert.deepEqual(results.map(row => row.state).sort(), ["preproduction_dispatch_exists", "preproduction_resumed"]);
+  assert.deepEqual(f.mutations(), [{ path: "/trpc/video.studio.continuePrompts", method: "POST", auth: true,
+    input: { projectId: normalStart.projectId, expectedRunId: normalStart.runId, expectedAttempt: 1, expectedOutputSha256: source } }]);
+  assert.equal(hash(readFileSync(f.file)), source);
+  assert.deepEqual(readFileSync(f.receipt), f.original);
+});
+
+test("marketing report interruption can only reconcile a result from the same report claim", async t => {
+  const f = await interruptedReport(t);
+  const { source, archive } = f.issue();
+  const proof = f.output.productionEvidence;
+  const { tenantId, workspaceId, projectId, runId, attempt } = proof;
+  const scope = { tenantId, workspaceId, projectId, runId };
+  const input = f.save(join(archive.archiveRoot, "stages/preproduction/attempt-1.input.json"), {
+    stageId: "preproduction", attempt, input: { isMarketing: true, pipelineKind: "marketing", resumeSnapshot: { scope } } });
+  assert.equal((await f.run(f.resume)).state, "preproduction_resumed");
+  const dir = join(f.base, source);
+  mkdirSync(dir, { mode: 0o700 });
+  const stageRunId = f.output.insightContinuation.stageRunId;
+  const decisionId = "report-" + source;
+  const claim = { ...scope, stageRunId, stageId: "preproduction", operatorId: "operator", attempt, continued: true,
+    resumeGate: "G7_FINAL", inputSha256: input.sha256, previousFailure: { outputSha256: source, errorClass: "BUG", decisionId } };
+  const result = { output: { success: true, productionEvidence: proof, insightContinuation: {
+    runId, attempt, stageRunId, sourceOutputSha256: source, sourceDecisionId: decisionId } } };
+  const claimFile = join(dir, "claim.json");
+  f.save(claimFile, { ...claim, previousFailure: { ...claim.previousFailure, decisionId: hash("other") } });
+  f.save(join(dir, "result.json"), result);
+  assert.equal((await f.run(f.status)).checkpoint.action, "inspect");
+  assert.equal((await f.run([...f.continueArgs, "--reconcile-preproduction"])).code, "PREPRODUCTION_RESULT_UNVERIFIED");
+  f.save(claimFile, claim);
+  const status = await f.run(f.status);
+  assert.equal(status.checkpoint.action, "reconcile");
+  assert.equal(status.checkpoint.sourceGate, "G7_FINAL");
+  assert.match(status.next.join(" "), /--reconcile-preproduction/u);
+  assert.doesNotMatch(status.next.join(" "), /--(?:resume|restart)-preproduction/u);
+  assert.equal((await f.run(f.resume)).code, "PREPRODUCTION_CHECKPOINT_UNVERIFIED");
+  assert.equal(f.mutations().length, 1);
 });
 
 test("a settled fusion failure requires renewed G4 review, never an automatic render", async t => {

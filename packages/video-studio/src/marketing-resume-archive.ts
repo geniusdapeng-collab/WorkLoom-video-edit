@@ -1,20 +1,48 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import type { ArchivedPortraitCharacters } from "./portrait-runtime.js";
 
 type Obj = Record<string, unknown>;
-const hash = (s: string) => createHash("sha256").update(s).digest("hex");
+const hash = (s: string | Buffer) => createHash("sha256").update(s).digest("hex");
 
-function createArchiveWriter(directory: string) {
+// The character's consent field participates in the approved cast digest.
+// Keep only the exact profile value on that actor. HTTP authorization headers
+// and any unrecognized or altered authorization fields are still discarded.
+function portraitConsent(archive?: ArchivedPortraitCharacters) {
+  if (!archive?.realPersonConsent) return;
+  const actor = archive.characters[0];
+  if (!actor || archive.characters.length !== 1 || realpathSync(actor.profile.path) !== actor.profile.path) {
+    throw new Error("MARKETING_ARCHIVE_PORTRAIT");
+  }
+  const bytes = readFileSync(actor.profile.path);
+  if (hash(bytes) !== actor.profile.sha256) throw new Error("MARKETING_ARCHIVE_PORTRAIT");
+  const profile = JSON.parse(bytes.toString("utf8")) as Obj;
+  if (profile.kind !== "authorized-real" || profile.id !== actor.id || profile.name !== actor.name
+    || (profile.authorization as Obj | undefined)?.status !== "real-authorized") {
+    throw new Error("MARKETING_ARCHIVE_PORTRAIT");
+  }
+  return (holder: Obj, value: unknown) => {
+    const source = holder.builtinCharacterSource as Obj | undefined;
+    return holder.kind === profile.kind && holder.id === profile.id && holder.name === profile.name
+      && source?.profilePath === actor.profile.path && source.profileSha256 === actor.profile.sha256
+      && isDeepStrictEqual(value, profile.authorization);
+  };
+}
+
+function createArchiveWriter(directory: string, archive?: ArchivedPortraitCharacters) {
   if (realpathSync(directory) !== directory) throw new Error("MARKETING_ARCHIVE_PATH");
+  const matchesConsent = portraitConsent(archive);
   const root = join(directory, "native");
   mkdirSync(root, { mode: 0o700 });
   const counters = new Map<string, number>();
   return function save(step: string, value: unknown) {
     const n = 1 + (counters.get(step) ?? 0);
     counters.set(step, n);
-    const body = JSON.stringify(value, (key, v: unknown) => {
-      if (/^(api_?key|authorization|authToken|access_?token|secret|password|cookie|agentConfig|llmConfig|engineConfig|credentials)$/i.test(key)) return undefined;
+    const body = JSON.stringify(value, function(this: Obj, key, v: unknown) {
+      if (key === "authorization" && matchesConsent?.(this, v)) return v;
+      if (/^(api_?key|authorization|auth_?token|access_?token|refresh_?token|secret|password|cookie|agentConfig|llmConfig|engineConfig|credentials)$/i.test(key)) return undefined;
       if (typeof v === "string" && /(?:Bearer\s+[A-Za-z0-9._-]{8,}|(?:gh[pousr]_|sk-)[a-zA-Z0-9_-]{18,})/i.test(v)) return "[redacted]";
       return typeof v === "bigint" ? String(v) : v;
     });
@@ -34,8 +62,9 @@ export function archiveReviewedMarketingPrompts(directory: string, prompts: unkn
 }
 
 /** Archive the native data returned at each transition. No engine configuration or request arguments. */
-export function installMarketingResumeArchive(system: object, directory: string, onG4Archived?: () => Promise<void>) {
-  const save = createArchiveWriter(directory);
+export function installMarketingResumeArchive(system: object, directory: string, onG4Archived?: () => Promise<void>,
+  archive?: ArchivedPortraitCharacters) {
+  const save = createArchiveWriter(directory, archive);
   const source = system as Obj;
   // The native generator continues to mutate the confirmed theme until the
   // truth check. Archive that exact object, including its injected dossier.

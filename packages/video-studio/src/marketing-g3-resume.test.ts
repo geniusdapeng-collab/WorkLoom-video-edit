@@ -9,6 +9,7 @@ import { installMarketingResumeArchive } from "./marketing-resume-archive.js";
 import { withMarketingFusionCheckpoint } from "./marketing-fusion-checkpoint.js";
 import { legacyG6DraftProjection } from "./marketing-g6-draft.js";
 import { prepareMarketingG3Resume, type MarketingResume } from "./marketing-g3-resume.js";
+import { isMarketingReportInterruption } from "./marketing-report-interruption.js";
 import { prdAuthorityPrompt } from "./prd-authority.js";
 import { requirementAuthorityPrompt, requirementThemeApprovalPayload, type RequirementApprovedTheme } from "./requirement-authority.js";
 import { bindRequirementContract, requirementCast, requirementHash, requirementRecord, renderRequirementContract, type RequirementContract, type RequirementRecord } from "./requirement-contract.js";
@@ -1090,11 +1091,12 @@ describe("marketing G6 rejected drafts", () => {
 
 /** Use the real compiler, native guard, accepted G1 boundary and Studio entry,
  * with only local files and a failing model double. */
-function finalFixture(kind: "local" | "rejected" | "retained" = "rejected", withAnchor = false) {
+function finalFixture(kind: "local" | "rejected" | "retained" | "report" = "rejected", withAnchor = false) {
   const f = fixture("合成展示服务", 0), root = dirname(f.file);
   const { dir, insightContinuation, review } = followup(f);
-  const prior = kind === "retained" ? dir : root;
-  const qualityDir = join(root, "prompt-quality"), native = join(prior, "native");
+  const prior = kind === "retained" || kind === "report" ? dir : root;
+  const g6Dir = kind === "report" ? prior : root;
+  const qualityDir = join(g6Dir, "prompt-quality"), native = join(prior, "native");
   mkdirSync(qualityDir);
   mkdirSync(native);
   const write = (path: string, data: unknown) => {
@@ -1136,12 +1138,12 @@ function finalFixture(kind: "local" | "rejected" | "retained" = "rejected", with
   const decisionId = "PQ-test", decision = write(join(qualityDir, "prompt-quality-decision.json"),
     { id: decisionId, runId: f.scope.runId, stageRunId: f.scope.runId + ":g6", gateId: "G6_PROMPT", status: "passed",
       artifactManifestHash: promptContractManifestHash(cards.map(c => c.contract)) });
-  const g6 = { ...review("G6_PROMPT", "原始待审文本", true, root), decisionId, promptContract,
+  const g6 = { ...review("G6_PROMPT", "原始待审文本", true, g6Dir), decisionId, promptContract,
     promptQuality: { mode: "enforce", status: "passed", decisionId, g6Eligible: true, renderEligible: false,
       evidence: { mode: "enforce", status: "passed", contracts, decisionPath: decision.path, sha256: { decision: decision.sha256 } } } };
   const gates = [f.gates[0]!, f.gates[1]!, review("G3_INSIGHT", "原始已审需求", true, root),
     review("G4_PRD", "原始已审计划", true, root), g6];
-  if (kind !== "local") {
+  if (kind === "retained" || kind === "rejected") {
     const eligibility = write(join(prior, "render-eligibility.json"), { schemaVersion: "workloom.video-render-eligibility/v2",
       ...f.scope, g6DecisionId: decisionId, promptContracts: promptContract, eligible: false, current: false });
     gates.push({ ...review("G7_FINAL", "先前未通过的终审稿", false, prior), via: "deterministic",
@@ -1151,7 +1153,7 @@ function finalFixture(kind: "local" | "rejected" | "retained" = "rejected", with
   mkdirSync(directory);
   const previousOutput = { success: false, degraded: false, insightArtifacts: [reviewed],
     productionEvidence: { ...f.input.previousOutput.productionEvidence, gates },
-    ...(kind === "retained" ? { insightContinuation } : {}),
+    ...(kind === "retained" || kind === "report" ? { insightContinuation } : {}),
     ...(kind === "local" ? { insightInterruption: { gate: "G7_FINAL", dispatchOutcome: "not-dispatched" },
       failureMessage: "local preparation failed" } : { vendorConfirmations: { prompts: { approved: true },
         preproduction: { approved: false, reason: "old decision" } } }),
@@ -1175,6 +1177,7 @@ function finalFixture(kind: "local" | "rejected" | "retained" = "rejected", with
       metadata: f.authority.metadata });
   };
   return { run, events, requests, reviewed, prompts, rewrite, contracts, g6, gates, previousOutput, directory,
+    prior, review, write, scope: f.scope, authority: f.authority, marketingResume,
     production(data: unknown) {
       const ref = write(join(native, "production-1.json"), data);
       writeFileSync(ref.path + ".sha256", ref.sha256 + "\n");
@@ -1182,6 +1185,144 @@ function finalFixture(kind: "local" | "rejected" | "retained" = "rejected", with
       return ref;
     } };
 }
+
+/** The prior G7 was approved, but the local writer failed before the worker
+ * produced any handoff. Its report, eligibility file and G6 contracts are
+ * separate artifacts, each with its own binding. */
+function interruptedFinalReport() {
+  const f = finalFixture("report");
+  const message = "Cannot read properties of undefined (reading 'title')";
+  const stack = "TypeError: " + message
+    + "\n    at HyperrealitySystem._generateFinalReport (/fixture/edit/vendor/supermickey/hyperreality-system/index.js:3730:41)"
+    + "\n    at HyperrealitySystem.create (/fixture/edit/vendor/supermickey/hyperreality-system/index.js:2284:33)";
+  const failure = { stage: "HYPERREALITY_SYSTEM", message, stack };
+  const report = "# 预生产结果报告\n\n原终审稿，合成测试𠮷\n";
+  const eligibility = { schemaVersion: "workloom.video-render-eligibility/v2", ...f.scope,
+    g6DecisionId: f.g6.decisionId, promptContracts: structuredClone(f.g6.promptContract), current: true, eligible: true };
+  const { gate, approved, status, degraded, autoApproval } = f.review("G7_FINAL", report, true, f.prior);
+  const renderEligibility = { ...f.write(join(f.prior, "render-eligibility.json"), eligibility),
+    scope: "complete-text", eligible: true };
+  const g7 = { gate, approved, status, degraded, autoApproval, via: "deterministic",
+    evidence: [renderEligibility], renderEligibility, promptContract: structuredClone(f.g6.promptContract) };
+  const g5 = { gate: "G5_PORTRAIT", approved: true, degraded: false, via: "deterministic",
+    status: "not_applicable", basis: "no-characters-or-products", evidence: [] };
+  const gates = [...f.gates.slice(0, 4), g5, f.g6, g7];
+  const confirmation = { approved: true, report, reason: "原审批通过", reviewedAt: "2026-10-04T08:00:00Z" };
+  const previous = { ...f.previousOutput, resumed: true, failureMessage: message, failures: [failure],
+    insightContinuation: { ...f.previousOutput.insightContinuation!, stageRunId: "SR-synthetic", sourceDecisionId: "prior-G6" },
+    modelCallOutcomes: [{ dispatchOutcome: "verified-complete" }],
+    vendorConfirmations: { prompts: { approved: true }, preproduction: confirmation },
+    productionEvidence: { ...f.previousOutput.productionEvidence, gates } };
+  f.marketingResume.previousOutput = previous;
+  return { ...f, previous, gates, g5, g7, confirmation, failure, eligibility,
+    reportPath: join(f.prior, "G7_FINAL.md") };
+}
+
+describe("marketing continuation interrupted after G7 by the native report writer", () => {
+  it.each([true, false])("runs G7 alone using the approved cards and respects its new decision (%s)", async approved => {
+    const f = interruptedFinalReport();
+    const original = structuredClone(f.previous);
+    expect(isMarketingReportInterruption(f.previous)).toBe(true);
+    const result = await f.run(async () => ({ approved, reason: "本次终审", suggestions: [] }));
+    expect(f.requests.map(r => r.gate)).toEqual(["G7_FINAL"]);
+    expect(f.requests[0]).toMatchObject({ vendorType: "preproduction", runId: f.scope.runId, structuredArtifact: f.prompts });
+    expect(f.requests[0]!.contentMd).toContain("G6 决定 " + f.g6.decisionId);
+    expect(f.requests[0]!.contentMd).toContain("合同摘要 " + sha256Json(f.g6.promptContract));
+    expect(f.requests[0]!.contentMd).not.toContain("原终审稿");
+    expect(result).toMatchObject({ success: approved, resumed: true, degraded: false,
+      confirmations: { preproduction: { approved, reason: "本次终审", report: f.requests[0]!.contentMd } } });
+    expect(result.shots).toEqual(approved ? f.prompts : undefined);
+    expect(result.prompts).toEqual(approved ? f.prompts : undefined);
+    expect(f.events.at(-1)).toBe(approved ? "pipeline.finished" : "pipeline.failed");
+    expect(f.previous).toEqual(original);
+    expect(readFileSync(f.reportPath, "utf8")).toBe(f.confirmation.report);
+    expect(readFileSync(join(f.directory, "native/g6-reviewed-1.json"))).toEqual(readFileSync(f.reviewed.path));
+    await expect(f.run(async () => ({ approved: true }))).rejects.toThrow();
+    expect(f.requests).toHaveLength(1);
+  });
+
+  it("prevents two concurrent final reviews from sharing a recovery", async () => {
+    const f = interruptedFinalReport();
+    const final = prepareMarketingG3Resume(f.marketingResume, f.authority).final!;
+    const calls: string[] = [];
+    const review = async () => { calls.push("G7"); return { approved: true }; };
+    const first = final.run(review);
+    await expect(final.run(review)).rejects.toThrow("禁止重复进入终审");
+    expect((await first).success).toBe(true);
+    expect(calls).toEqual(["G7"]);
+  });
+
+  it.each(["initial", "source hash", "not resumed", "mixed failures", "other stage", "other error", "different message",
+    "different caller", "not top frame", "other file", "unverified", "no outcomes", "unknown transport", "other interruption",
+    "handoff", "missing G5", "G5 order", "G6 order", "portrait", "degraded", "G6 ineligible", "G7 rejected",
+    "fatal", "confirmation changed", "report hash"])("does not classify %s as a report interruption", async fault => {
+    const f = interruptedFinalReport();
+    const { previous, failure, gates, g5, g6, g7, confirmation } = f;
+    if (fault === "initial") Reflect.deleteProperty(previous, "insightContinuation");
+    if (fault === "source hash") previous.insightContinuation.sourceOutputSha256 = "invalid";
+    if (fault === "not resumed") previous.resumed = false;
+    if (fault === "mixed failures") previous.failures.push({ ...failure, stage: "PipelineGuard" });
+    if (fault === "other stage") failure.stage = "PipelineGuard";
+    if (fault === "other error") failure.message = "Cannot read properties of undefined (reading 'meta')";
+    if (fault === "different message") previous.failureMessage += " unrelated";
+    if (fault === "different caller") failure.stack = failure.stack.replace("_generateFinalReport", "_generatePreproductionReport");
+    if (fault === "not top frame") failure.stack = failure.stack.replace("\n", "\n    at other (/fixture/other.js:1:1)\n");
+    if (fault === "other file") failure.stack = failure.stack.replace("index.js", "other.js");
+    if (fault === "unverified") Object.assign(previous, { receiptUnverified: true });
+    if (fault === "no outcomes") Reflect.deleteProperty(previous, "modelCallOutcomes");
+    if (fault === "unknown transport") previous.modelCallOutcomes.push({ dispatchOutcome: "unknown" });
+    if (fault === "other interruption") Object.assign(previous, { insightInterruption: { gate: "G7_FINAL", dispatchOutcome: "not-dispatched" } });
+    if (fault === "handoff") Object.assign(previous, { promptsRef: "already-issued.json" });
+    if (fault === "missing G5") gates.splice(4, 1);
+    if (fault === "G5 order") gates.splice(4, 2, g6, g5);
+    if (fault === "G6 order") gates.splice(5, 2, g7, g6);
+    if (fault === "portrait") g5.basis = "other";
+    if (fault === "degraded") g7.degraded = true;
+    if (fault === "G6 ineligible") g6.promptQuality.g6Eligible = false;
+    if (fault === "G7 rejected") confirmation.approved = false;
+    if (fault === "fatal") Object.assign(confirmation, { fatal: "refused" });
+    if (fault === "confirmation changed") confirmation.report += "changed";
+    if (fault === "report hash") g7.autoApproval.artifactSha256 = digest("different");
+    expect(isMarketingReportInterruption(previous)).toBe(false);
+    // Swapping G6 and G7 leaves the G6 slot without a quality decision.
+    const expected = fault === "G6 order" ? "REQUIREMENT_CONTRACT_INVALID: G6 质量决定" : "MARKETING_G3_RESUME_INVALID";
+    await expect(f.run(async () => ({ approved: true }))).rejects.toThrow(expected);
+    expect(f.requests).toHaveLength(0);
+  });
+
+  it.each(["report bytes", "receipt", "unverified G3", "G6 contract", "cards reordered", "eligibility hash", "stale",
+    "ineligible", "other decision", "other attempt", "manifest"])("checks the authenticated originals for %s", async fault => {
+    const f = interruptedFinalReport();
+    const { eligibility, g7 } = f;
+    if (fault === "report bytes") writeFileSync(f.reportPath, f.confirmation.report + " ");
+    if (fault === "receipt") g7.autoApproval.expectedFactHash = digest("changed");
+    if (fault === "unverified G3") f.previous.productionEvidence.gates.forEach(gate => {
+      if (gate.gate === "G3_INSIGHT" && "dispatchEvidence" in gate) gate.dispatchEvidence.receiptUnverified = true;
+    });
+    if (fault === "G6 contract") writeFileSync(f.contracts[0]!.path, "{}");
+    if (fault === "cards reordered") { f.prompts.reverse(); f.rewrite(); }
+    if (fault === "stale") eligibility.current = false;
+    if (fault === "ineligible") eligibility.eligible = false;
+    if (fault === "other decision") eligibility.g6DecisionId += "-other";
+    if (fault === "other attempt") eligibility.attempt++;
+    if (fault === "manifest") eligibility.promptContracts[0]!.fieldsSha256 = digest("unreviewed");
+    const ref = g7.renderEligibility;
+    Object.assign(ref, f.write(ref.path, eligibility));
+    if (fault === "eligibility hash") ref.sha256 = digest("other");
+    await expect(f.run(async () => ({ approved: true }))).rejects.toThrow("MARKETING_G3_RESUME_INVALID");
+    expect(f.requests).toHaveLength(0);
+  });
+
+  it.each(["G7_FINAL.md", "render-eligibility.json"])("rejects %s drift while G7 is running", async file => {
+    const f = interruptedFinalReport();
+    await expect(f.run(async () => {
+      writeFileSync(join(f.prior, file), "tampered");
+      return { approved: true };
+    })).rejects.toThrow("MARKETING_G3_RESUME_INVALID");
+    expect(f.requests.map(r => r.gate)).toEqual(["G7_FINAL"]);
+    expect(f.events.at(-1)).toBe("pipeline.failed");
+  });
+});
 
 describe("marketing G7 through VideoStudio without repeated G6 calls", () => {
   it("keeps even an exact legacy fragment byte-for-byte after G6 approval", async () => {

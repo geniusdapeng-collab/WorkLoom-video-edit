@@ -395,6 +395,9 @@ function checkpointReason(diagnosis) {
   if (diagnosis.cause === "fusion-recovered") {
     return ["已有 G4 签收和本次调用核账记录。服务将核对原件并接续 G6 准备，镜头草稿仍须通过逐镜审核和终审。"];
   }
+  if (diagnosis.cause === "report") {
+    return ["G7 已通过，生成报告时中断。由服务复核同轮 G6 合同与 G7 原件，重新执行终审和交接。"];
+  }
   if (diagnosis.cause === "fusion-invalid") {
     return ["已核对本次文字调用结算。提示词融合校验未通过，原 G4 制作规格须重新独立审核，草稿不计入审核通过数。"];
   }

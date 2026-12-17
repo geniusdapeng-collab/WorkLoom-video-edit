@@ -33,6 +33,8 @@ node --import tsx scripts/tools/codex-video-workflow.mjs --continue --service-po
 | `cause=local-preparation` | 归档的 `insightInterruption` 显示本地准备中断，`dispatchOutcome=not-dispatched` 只适用于这一步。前序调用仍按原账本结算。 |
 | `cause=provider-refused` | 服务已核对提示词融合时的余额不足拒绝，并保留原请求费用上界。G1 至 G3 的通过记录仍有效。原 G4 缺少完整审核回执，下一步要把原稿交回 G4 独立重审。 |
 | `cause=fusion-invalid` | 该次续办的文字请求已结算，服务核对了本地拦截降级镜头或无效技能选择的记录。保留 G1 至 G3，先独立重审 G4 原稿，再按本次输入核验可沿用的单镜草稿。 |
+| `cause=fusion-recovered` | 已签收 G4，融合中断的文字调用已核账。核对来源和已通过的四步，按原单申请继续准备 G6。 |
+| `cause=report` | 无人营销片在终审通过后读取报告标题时中断。服务须独立核验原结果、全部审批和报告摘要。核验通过后，沿用已审 G6 包，重新执行 G7 和交接。 |
 | `cause=continuation` | 同一来源已登记续办。`sourceGate` 指向续办起点，最新进度见下表的 `checkpoint.continuation`。保留原工作单和防重记录。 |
 | `evidence=ledger-only` | CLI 没有共享私有目录，只能定位运行与轮次。设置与受信服务相同的 `WORKLOOM_EDIT_STUDIO_ROOT` 或使用已有的绝对路径 `HR_WORK_DIR`，重新查询。 |
 | `action=inspect` 或 `evidence=unverified` | 先查原回执、前期目录、用量和运行状态。未核实、冲突、结果不明或已受理但无新退修时均不要再次派发。 |
@@ -50,7 +52,8 @@ node --import tsx scripts/tools/codex-video-workflow.mjs --continue --service-po
 **同轮接续**需要原工作单、当前工作区写权限和对应制作授权。只有最新前期为 `failed` 且原调用结果已核实，才按下方命令申请。客户端使用服务档案中的当前摘要，禁止手填摘要、轮次和镜号。服务持有项目租约并复核原输入、作用域、已审原件、审批、退修决定及可用断点。明确重开与同轮接续互斥，不能与后期或封面参数混用。
 
 - **叙事片 G6** 沿用本次已核验的定妆照、人物清单及镜头卡。新版服务公布 `videoStudio.narrativeCheckpoint=1` 时，每次新退修均按新的原件摘要申请一次，保留运行和轮次。旧版仅首次兼容，不得补造历史摘要。接续后仍须通过 G6 与 G7。
-- **营销片** 按服务验证的断点接续。G2 复用已审 G1，G3 核对需求，G4 核对制作规格，G6 核对提示词，G7 复核同轮已审 G6 原件。缺少原件、来源冲突或上次请求结果不明时停止。G7 不得用临时拼接的镜头卡替代已审包。
+- **无人营销片** 按服务验证的断点接续。G2 复用已审 G1，G3 核对需求，G4 核对制作规格，G6 核对提示词，G7 复核同轮已审 G6 原件。缺少原件、来源冲突或上次请求结果不明时停止。G7 不得用临时拼接的镜头卡替代已审包。
+- **单人实名营销片** 仅适用已绑定 HappyWan 原图的项目。原服务须保有本次 G4 独立签收、剧本和蓝图，G5 尚未验收，G6 尚未送审。沿用原任务、原话、角色版本和选图顺序，按[实名接续条件](PRODUCTION-ARCHIVE.md#实名营销片的接续条件)核验。缺少授权或项目绑定时停止，不补办绑定或生成替代图片。
 
 ```sh
 node --import tsx scripts/tools/codex-video-workflow.mjs --continue --resume-preproduction --receipt "$RECEIPT"

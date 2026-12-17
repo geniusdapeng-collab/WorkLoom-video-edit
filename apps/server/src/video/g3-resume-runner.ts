@@ -6,11 +6,14 @@ import { basename, dirname, join, relative } from "node:path";
 import { isDeepStrictEqual as equal } from "node:util";
 import { assertSystemAutoApprovalReceipt } from "@workloom/pipeline-control";
 import { VIDEO_SYSTEM_AUTO_APPROVAL_POLICY as policy } from "@hyperreality/video-pipeline";
-import { ARCHIVE_SCHEMA_VERSION, ArchiveStore, classifyError, sha256Json, type StageContext, type StageRunner } from "@hyperreality/video-studio";
+import { isMarketingReportInterruption, ARCHIVE_SCHEMA_VERSION, ArchiveStore, classifyError, sha256Json, type StageContext, type StageRunner } from "@hyperreality/video-studio";
 import { acquireProjectLease, archiveEnabled, archiveWorkDir, type ProjectLease } from "./archive-host.js";
 import { verifiedResumeRequest, type PreproductionResumeRequest } from "./archive-resume.js";
 import { bindG3Result, bindMarketingG4, readG3ContinuationCandidate, commitG3ContinuedStage } from "./continue-stage-commit.js";
 import { restoreApprovedMarketingFactsSource, verifyMarketingFacts, type PreparedMarketingFacts } from "./marketing-authority.js";
+import { verifyMarketingPortraitResume } from "./marketing-portrait-resume.js";
+import { marketingPortraitBinding, marketingPortraitScenes, verifyMarketingPortraitGate,
+  verifyMarketingPortraitHandoff, type MarketingPortraitBinding } from "./marketing-portrait-handoff.js";
 
 type Row = Record<string, unknown>;
 type Scope = { tenantId: string; workspaceId: string };
@@ -111,6 +114,7 @@ const boundScope = ({ scope, projectId, runId, attempt }: GateScope) =>
 
 interface Binding {
   identity: Identity;
+  portrait?: MarketingPortraitBinding;
   workDir: string;
   gateDir: string;
   stageRunId: string;
@@ -128,10 +132,11 @@ function verifyDispatch(gate: Row) {
 
 /** Never follow paths outside the directory of this exact decision. G1 is the
  * only external input to G2–G4 and stays pinned to the original attempt. */
-async function verifyGate(gate: Row, dir: string, binding: { identity: GateScope; workDir: string; gateDir: string }, g6?: Row) {
+async function verifyGate(gate: Row, dir: string, binding: { identity: GateScope; workDir: string; gateDir: string; portrait?: MarketingPortraitBinding }, g6?: Row) {
   const { identity, workDir, gateDir } = binding;
   const key = gate.gate, passed = gate.approved === true;
   if (key === "G5_PORTRAIT") {
+    if (binding.portrait) return verifyMarketingPortraitGate(binding.portrait, gate);
     check(passed && gate.degraded === false && gate.via === "deterministic" && gate.status === "not_applicable"
       && gate.basis === "no-characters-or-products" && equal(gate.evidence, []), "PORTRAITS");
     return;
@@ -441,6 +446,12 @@ async function verifyStep(output: Row, outputSha256: string, binding: Binding, e
   const gates = evidence.gates.map(row);
   const reviews = gates.filter(g => g.gate !== "G5_PORTRAIT");
   const portraits = gates.filter(g => g.gate === "G5_PORTRAIT");
+  if (binding.portrait && portraits.length) {
+    // Real G5 is issued by this execution after G6 and G7. Never retain a
+    // predecessor G5 or consume a deterministic no-cast waiver for this route.
+    check(prior?.g4ApprovalSha256 && prior.passedGates.length === 4 && output.success === true
+      && gates.at(-1)?.gate === "G5_PORTRAIT", "PORTRAITS");
+  }
   check(portraits.length <= 1 && reviews.length <= ordered.length && reviews[0]?.approved === true
     && reviews.every((g,i) => g.gate === ordered[i] && (g.approved === true || i === reviews.length - 1)), "GATES");
   const dir = prior ? directory(binding, prior) : binding.gateDir;
@@ -469,6 +480,14 @@ async function verifyStep(output: Row, outputSha256: string, binding: Binding, e
   }
   check(output.success === false && !output.promptsRef && !output.cliShotlistRef && !output.marketingFactsRef
     && !output.shotlistRef && !output.scenePolicyReportRef, "OUTCOME");
+  if (!binding.portrait && errorClass === "BUG" && prior && isMarketingReportInterruption(output)) {
+    // Preserve the approved G7 in history. Only G1–G6 are inherited by
+    // the successor, which must audit the actual handoff again.
+    await verifyNativeInputs("G7_FINAL", snapshots, output, reviews[4]);
+    return { gates, passedGates: gates.slice(0, -1), resumeGate: "G7_FINAL",
+      decisionId: "report-" + outputSha256, outputSha256,
+      ...(hash(g4ApprovalSha256) ? { g4ApprovalSha256 } : {}) };
+  }
   const passedGates = gates.filter(g => g.approved === true);
   const resumeGate = nextGates[reviews.filter(g => g.approved === true).length - 1];
   check(resumeGate && (!portraits.length || resumeGate === "G6_PROMPT" || resumeGate === "G7_FINAL"), "BREAKPOINT");
@@ -582,6 +601,8 @@ async function recover(identity: Identity, expectedClaim?: Buffer, published?: M
   });
   const stageInput = row(envelope.input);
   check(request && stageInput.pipelineKind === "marketing" && stageInput.isMarketing === true, "SNAPSHOT");
+  const project = { ...scope, projectId, workDir };
+  binding.portrait = marketingPortraitBinding(request, project);
   await absent(join(gateDir, "g6-continuation"));
   for (const suffix of ["meta", "prompts", "shotlist", "scene-policy-report"]) {
     if (!published?.has(stem + "." + suffix + ".json")) await absent(main + "." + suffix + ".json");
@@ -652,9 +673,20 @@ async function recover(identity: Identity, expectedClaim?: Buffer, published?: M
     g1Content: original.toString("utf8"), g1ContentSha256: digest(original), g1ArtifactPath, proof: g1 });
   const failure = { errorClass: prior.error_class, errorMsg: prior.error_msg, decisionId: point.decisionId,
     outputSha256: prior.output_sha256 };
+  let portraitScenes: ReturnType<typeof marketingPortraitScenes> | undefined;
+  if (binding.portrait) {
+    verifyMarketingPortraitResume({ ...point, projectId, previousOutput, failure }, binding.portrait.archive, project);
+    const files = previousOutput.insightArtifacts as NativeFiles;
+    check(["script", "blueprint"].every(step => files.some(file => basename(file.path) === step + "-1.json"))
+      && !files.some(file => /^(?:production|g6-)/u.test(basename(file.path))), "PORTRAITS");
+    const g4 = point.passedGates[3]!;
+    const report = await read(join(reportDirectory(g4, gateDir), "G4_PRD.md"));
+    check(digest(report) === row(g4.autoApproval).artifactSha256, "G4_REPORT");
+    portraitScenes = marketingPortraitScenes(binding.portrait, report.toString("utf8"));
+  }
   const history = await fusionHistory(chain.map(item => item.output).reverse());
   return { store, stem, binding, prior, request, marketing, point, previousOutput, failure, continuationDir, stageInput, inputSha256,
-    fusionHistory: history };
+    fusionHistory: history, portraitScenes };
 }
 type Recovery = Awaited<ReturnType<typeof recover>>;
 
@@ -676,11 +708,16 @@ async function handoff(output: Row, saved: Recovery, written: Map<string, string
   const scope = boundScope(binding.identity);
   check(promptPack.pipelineKind === "marketing" && promptPack.attempt === scope.attempt
     && shotlist.schemaVersion === "workloom.preproduction-cli-handoff/v1" && shotlist.draft === true
-    && shotlist.projectId === scope.projectId && equal(shotlist.characters, [])
+    && shotlist.projectId === scope.projectId && equal(shotlist.characters, binding.portrait?.characters ?? [])
     && Object.entries(scope).every(([k,v]) => row(shotlist.source)[k] === v)
     && Array.isArray(promptPack.shots) && promptPack.shots.length && Array.isArray(shotlist.shots)
     && promptPack.shots.length === shotlist.shots.length, "HANDOFF");
   const cards = shotlist.shots.map(row);
+  if (binding.portrait) {
+    check(saved.portraitScenes, "PORTRAITS");
+    const gates = row(output.productionEvidence).gates as Row[];
+    verifyMarketingPortraitHandoff(binding.portrait, saved.portraitScenes, gates, shotlist, promptPack);
+  }
   const shots = promptPack.shots.map(row).map(({ shotId, prompt, fields }, index) => {
     const card = cards[index]!;
     check(typeof shotId === "string" && shotId && typeof prompt === "string" && prompt.trim() && fields
