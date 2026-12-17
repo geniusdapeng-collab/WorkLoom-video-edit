@@ -153,6 +153,12 @@ jobs:
           scripts/tools/scene-board.test.ts
           scripts/tools/scene-routing.test.ts
           scripts/tools/scene-supply.test.ts
+          scripts/tools/ipe-search.test.ts
+          scripts/tools/ipe-aliyun.test.ts
+          scripts/tools/ipe-intake.test.ts
+          scripts/tools/ipe-generation.test.ts
+          scripts/tools/ipe-acquire.test.ts
+          scripts/tools/ipe-batch.test.ts
           packages/video-studio/src/studio.test.ts
           packages/video-studio/src/builtin-character-library.test.ts
           packages/video-studio/src/studio-portrait-reuse.test.ts

@@ -6,6 +6,8 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { sceneInventoryFixture } from "../../packages/video-studio/src/scene-archive.fixture.js";
 import { inspectSceneInventory, lockSceneArchive } from "../../packages/video-studio/src/scene-archive.js";
+import { inspectIpeInventory, listIpeDemands, ingestIpeCandidate, reuseIpeCandidate } from "../../packages/video-studio/src/index.js";
+import * as legacy from "./lib/ipe-intake.mjs";
 import { sceneHash } from "../../packages/video-studio/src/scene-image.js";
 
 const file = fileURLToPath(new URL("./scene-supply.mts", import.meta.url));
@@ -40,6 +42,35 @@ function fixture() {
 }
 
 describe("场景补采、查询和修订", () => {
+  it("公共场景档案与旧入口复用相同实现，计划只读且绑定同一组需求和原始选择摘要", () => {
+    const f = fixture();
+    expect(legacy.listIpeDemands).toBe(listIpeDemands);
+    expect(legacy.ingestIpeCandidate).toBe(ingestIpeCandidate);
+    expect(legacy.reuseIpeCandidate).toBe(reuseIpeCandidate);
+    const input = f.save();
+    const name = "inventory-next.json";
+    const next = { ...f.draft, revision: 2, shots: [...f.draft.shots] };
+    next.shots[2] = { ...f.target, shotId: "S03", need: "required" };
+    next.shots[3] = { shotId: "S04", need: "unassigned" };
+    writeFileSync(join(f.root, name), JSON.stringify(next));
+    const before = readdirSync(f.root);
+    const current = f.run(0, "plan");
+    expect(current.ipe.ready).toBe(true);
+    expect(current.ipe.demands).toEqual([]);
+    expect(current.ipe.selectionSha256).toBe(inspectSceneInventory(input).selectionSha256);
+    const plan = f.run(2, "plan", "--inventory", name);
+    const pinned = inspectIpeInventory({ root: f.root, inventory: name });
+    expect(plan.ipe).toEqual({ ...pinned.ipe, entrypoint: "scripts/tools/scene-ipe.mts",
+      command: "needs", inventory: name, description: expect.stringContaining("不联网") });
+    expect(plan.ipe.selectionSha256).toBe(plan.selectionSha256);
+    expect(plan.ipe.inventorySha256).toBe(plan.inventorySha256);
+    expect(plan.ipe.requestSha256).toBe(plan.requestSha256);
+    expect(plan.ipe.demands[0].shotIds).toEqual(["S03"]);
+    expect(plan.ipe.unassigned).toEqual(["S04"]);
+    expect(plan.providerSubmissions).toBe(0);
+    expect(readdirSync(f.root)).toEqual(before);
+  });
+
   it("按机位列出缺口，只给必需视图安排补采，结果与锁版预检一致", () => {
     const f = fixture();
     f.draft.views[0]!.viewId = "__proto__";

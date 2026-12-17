@@ -57,6 +57,10 @@ export * from "./archive/index.js";
 export * from "./scene-bible.js";
 export * from "./scene-archive.js";
 export * from "./scene-handoff.js";
+export {
+  inspectIpeInventory, listIpeDemands, ingestIpeCandidate, reuseIpeCandidate, type IpeInbox, type IpeDemand, type IpeReview,
+  type IpeIntakeInput, type IpeIntakeReceipt, type SceneRect,
+} from "./scene-ipe.js";
 export * from "./scene-media.js";
 export * from "./scene-policy.js";
 export * from "./opening-hook.js";
