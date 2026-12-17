@@ -11,6 +11,7 @@ import type { PrdAuthority } from "./prd-authority.js";
 import type { ConfirmationHandler } from "./confirmation.js";
 import { promptContractManifestHash, sha256Json, validatePromptContract, type PromptContract } from "./prompt-contract.js";
 import { archiveReviewedMarketingPrompts } from "./marketing-resume-archive.js";
+import { legacyG6DraftProjection } from "./marketing-g6-draft.js";
 
 /** Private server input. The server verifies the source output digest before handing it to Studio. */
 export interface MarketingResume {
@@ -360,6 +361,12 @@ function completedProduction(previous: RequirementRecord, dir: string, rejection
   const verifyRepairs = revision && source && rejection && requirementHash(revision.data) !== requirementHash(source.data)
     ? repairedPrompts(dir, rejection, source.data as RequirementRecord[], revision.data as RequirementRecord[]) : undefined;
   const draft = verifyRepairs ? revision : source;
+  // An approved package belongs exclusively to finalReview. No editing or
+  // reusing a contradictory native approval on a rejected/interrupted G6.
+  const confirmed = requirementRecord(previous.vendorConfirmations ?? {}, "原始确认记录").prompts;
+  if (confirmed != null && requirementRecord(confirmed, "G6 原始决定").approved === true
+    || rejection?.quality.g6Eligible === true || rejection?.quality.status === "passed") fail("不得重送已批准的 G6 镜头");
+  const project = source && legacyG6DraftProjection(blueprint.data, source.data as RequirementRecord[]);
   const verify = () => { blueprint.verify(); production.verify(); source?.verify(); revision?.verify(); verifyRepairs?.(); };
   let reused = false, reviewed = false;
   const bind = (system: RequirementRecord, ready: () => unknown) => {
@@ -370,7 +377,11 @@ function completedProduction(previous: RequirementRecord, dir: string, rejection
       if (this !== engine || reused || !actual || actual !== ready()
         || requirementHash(actual) !== requirementHash(blueprint.data)) fail("制作蓝图与本轮已审剧本不一致或重复进入");
       reused = true;
-      return structuredClone(result);
+      const copy = structuredClone(result);
+      // Native shot metadata and the prompt array travel separately to G7.
+      project?.(copy.shots as RequirementRecord[]);
+      project?.(copy.prompts as RequirementRecord[]);
+      return copy;
     };
     // A complete source package includes the result of the title optimizer.
     // Do not re-dispatch that model to reconstruct the same input.
@@ -388,7 +399,11 @@ function completedProduction(previous: RequirementRecord, dir: string, rejection
     if (!reused || reviewed || requirementHash(identity(prompts)) !== ids) fail("G6 镜头顺序、数量或恢复状态不一致");
     // Keep the exact array used by the vendor through G7. Discard newly
     // derived presentation fields in favor of the hash-bound G6 input.
-    if (draft) prompts.splice(0, prompts.length, ...structuredClone(draft.data as RequirementRecord[]));
+    if (draft) {
+      const copy = structuredClone(draft.data as RequirementRecord[]);
+      project?.(copy);
+      prompts.splice(0, prompts.length, ...copy);
+    }
     reviewed = true;
   };
   return { bind, verify, restorePrompts };

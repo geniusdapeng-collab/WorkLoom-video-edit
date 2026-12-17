@@ -7,6 +7,7 @@ import { WorkloomLLMEngine } from "./llm-adapter.js";
 import { installPrdAuthorityBridge, productionModelInput, withPrdAuthorityScope } from "./prd-authority-bridge.js";
 import { installMarketingResumeArchive } from "./marketing-resume-archive.js";
 import { withMarketingFusionCheckpoint } from "./marketing-fusion-checkpoint.js";
+import { legacyG6DraftProjection } from "./marketing-g6-draft.js";
 import { prepareMarketingG3Resume, type MarketingResume } from "./marketing-g3-resume.js";
 import { prdAuthorityPrompt } from "./prd-authority.js";
 import { requirementAuthorityPrompt, requirementThemeApprovalPayload, type RequirementApprovedTheme } from "./requirement-authority.js";
@@ -885,7 +886,18 @@ describe("first G4/G6 rejection and local fault", () => {
   });
 });
 
-async function rejectedDraft(kind: "mixed" | "legacy" | "complete" = "mixed") {
+const nativeScene = { scene_id: "first-𠮷", scene_name: "original", setting: "室内展厅" };
+const oldPrefix = JSON.stringify(nativeScene).slice(0, 30) + "，";
+function oldCard() {
+  const scene = oldPrefix + "晨光洒入，保留其余文字。",
+    director = oldPrefix + "靠近后停住。";
+  const prompt = "02.【导演意图】" + director + " 05.【场景】" + oldPrefix + "晨光洒入， 06.【灯光设计】自然光";
+  return { scene, director_instruction: director, directorInstruction: director, fusionText: scene,
+    _promptLengthSyncedBy: "FieldRepairAgent", prompt, promptCharCount: prompt.length,
+    _qualityDegraded: { remainingMinor: ["原始审核引用 " + oldPrefix] } };
+}
+
+async function rejectedDraft(kind: "mixed" | "legacy" | "complete" = "mixed", withAnchor = false) {
   const { f, input, saved } = await promptRecovery("rejected");
   const { insightArtifacts, productionEvidence } = input.previousOutput;
   const gate = productionEvidence.gates.at(-1)!;
@@ -905,6 +917,21 @@ async function rejectedDraft(kind: "mixed" | "legacy" | "complete" = "mixed") {
     if (shotId === "S02" && kind === "mixed") delete fields.mood;
     return { shotId, fields, duration: 15, prompt: "实际送审文本", promptCharCount: 6, noPeople: true, sceneId: "native-" + shotId };
   });
+  if (withAnchor) {
+    const card = oldCard();
+    const shot = source[1]!;
+    Object.assign(shot, card);
+    Object.assign(shot.fields, { scene: card.scene, director_instruction: card.director_instruction });
+    const replace = (step: string, data: unknown) => {
+      const file = insightArtifacts.find(ref => ref.path.endsWith("/" + step + "-1.json"))!;
+      Object.assign(file, f.snapshot(step, data));
+    };
+    const adapted = { scenes: [nativeScene] };
+    replace("script", { adapted, report: { scenes_count: 1 }, validation: { passed: true } });
+    replace("blueprint", adapted);
+    const shots = [{ shotId: "S01", prompt: "原生完整制作" }, shot];
+    replace("production", { success: true, degraded: false, shots, prompts: shots, stages: {} });
+  }
   const reviewed = structuredClone(source);
   const contracts = source.map((row, i) => {
     const fields = { ...row.fields, action: "光斑沿边缘从左移向右，停在表面。" };
@@ -939,6 +966,81 @@ async function rejectedDraft(kind: "mixed" | "legacy" | "complete" = "mixed") {
 }
 
 describe("marketing G6 rejected drafts", () => {
+  it.each(["legacy", "complete", "mixed"] as const)("reissues a %s draft after verifying and removing the exact native fragment", async kind => {
+    const { f, input, reviewed, contracts } = await rejectedDraft(kind, true);
+    const saved = input.previousOutput.insightArtifacts.map(ref => [ref.path, readFileSync(ref.path)] as const);
+    const expected = structuredClone(reviewed);
+    const shots = expected[1]!;
+    const clean = { scene: "晨光洒入，保留其余文字。", director_instruction: "靠近后停住。" };
+    Object.assign(shots.fields, clean);
+    Object.assign(shots, clean, { directorInstruction: clean.director_instruction, fusionText: clean.scene });
+    shots.prompt = shots.prompt.replaceAll(oldPrefix, "");
+    shots.promptCharCount = shots.prompt.length;
+    const { calls } = await runPrd(f, input, false, expected);
+    expect(calls).toEqual(["review"]);
+    const read = (key: string) => JSON.parse(readFileSync(join(input.directory, "native", key + "-1.json"), "utf8"));
+    const production = read("production");
+    for (const list of [production.prompts, production.shots, read("g6-source")]) {
+      expect(list[1]).toMatchObject({ ...clean, fields: clean, directorInstruction: clean.director_instruction,
+        _qualityDegraded: oldCard()._qualityDegraded });
+      expect(list[1].prompt).not.toContain(oldPrefix);
+      expect(list[1].promptCharCount).toBe(list[1].prompt.length);
+    }
+    for (const [file, bytes] of saved) expect(readFileSync(file)).toEqual(bytes);
+    if (kind === "complete") {
+      const old = contracts[1]!.contract;
+      const current = compilePromptShot(shots, {
+        delivery: { fps: 30, aspectRatio: "9:16", resolution: "1080p", format: "mp4", generateAudio: true },
+        model: old.modelCapabilities,
+      });
+      expect(current.hardErrors).toEqual([]);
+      expect(current.prompt).toBe(shots.prompt);
+      expect(current.contract.fieldsSha256).not.toBe(old.fieldsSha256);
+      expect(promptContractManifestHash([current.contract])).not.toBe(promptContractManifestHash([old]));
+    }
+  });
+
+  it("does not accept an approved prompt confirmation as a draft", async () => {
+    const { f, input } = await rejectedDraft("legacy", true);
+    Object.assign(input.previousOutput.vendorConfirmations, { prompts: { approved: true } });
+    expect(() => prepareMarketingG3Resume(input, f.authority)).toThrow("不得重送已批准");
+  });
+
+  it.each(["blueprint", "g6-source"])("rejects changed %s bytes before projecting old field prefixes", async step => {
+    const { f, input } = await rejectedDraft("complete", true);
+    const file = input.previousOutput.insightArtifacts.find(ref => ref.path.endsWith("/" + step + "-1.json"))!;
+    const replacement = readFileSync(file.path, "utf8") + " ";
+    writeFileSync(file.path, replacement);
+    writeFileSync(file.path + ".sha256", digest(replacement) + "\n");
+    expect(() => prepareMarketingG3Resume(input, f.authority)).toThrow("原件字节或引用发生变化");
+    expect(readdirSync(input.directory)).toEqual([]);
+  });
+
+  it("preserves unrelated text, diagnostics, unrecognized sources and ambiguous serializations", () => {
+    const card = oldCard();
+    const source = { ...card, fields: { scene: card.scene, director_instruction: card.director_instruction } };
+    for (const blueprint of [
+      { scenes: [{ ...nativeScene, purpose: "原有文案" }] }, { scenes: [{ ...nativeScene, description: "晨光" }] },
+      { scenes: [{ ...nativeScene, scene: "晨光" }] }, { scenes: [{ name: "short" }] },
+      { scenes: [JSON.stringify(nativeScene)] }, { scenes: [Object.fromEntries(Object.entries(nativeScene).reverse())] },
+      { scenes: [nativeScene], _metadata: { styleDirection: "轻松" } }, { scenes: [nativeScene], style: { primary: "轻松" } },
+    ]) expect(legacyG6DraftProjection(blueprint, [source])).toBeUndefined();
+    const untouched = { ...source, _promptLengthSyncedBy: "other" };
+    const changed = { ...source, prompt: card.prompt + " 07.【备注】" + oldPrefix + "原文" };
+    const ordinary = { ...source, fields: { scene: "前景" + card.scene, director_instruction: oldPrefix } };
+    const input = [source, untouched, changed, ordinary];
+    const draft = input.map(row => structuredClone(row));
+    const project = legacyG6DraftProjection({ scenes: [nativeScene] }, input)!;
+    project(draft);
+    expect(draft[0]!.prompt).toBe(card.prompt.replaceAll(oldPrefix, ""));
+    expect(draft[1]).toEqual(untouched);
+    expect(draft[2]!.prompt).toBe(draft[0]!.prompt + " 07.【备注】" + oldPrefix + "原文");
+    expect(draft[3]).toEqual(ordinary);
+    const once = structuredClone(draft);
+    project(draft);
+    expect(draft).toEqual(once);
+  });
+
   it.each(["mixed", "legacy", "complete"] as const)("retains only contract-bound changes in a %s package", async kind => {
     const { f, input, saved, source, reviewed } = await rejectedDraft(kind);
     const expected = kind === "legacy" ? source : reviewed;
@@ -988,7 +1090,7 @@ describe("marketing G6 rejected drafts", () => {
 
 /** Use the real compiler, native guard, accepted G1 boundary and Studio entry,
  * with only local files and a failing model double. */
-function finalFixture(kind: "local" | "rejected" | "retained" = "rejected") {
+function finalFixture(kind: "local" | "rejected" | "retained" = "rejected", withAnchor = false) {
   const f = fixture("合成展示服务", 0), root = dirname(f.file);
   const { dir, insightContinuation, review } = followup(f);
   const prior = kind === "retained" ? dir : root;
@@ -1005,6 +1107,7 @@ function finalFixture(kind: "local" | "rejected" | "retained" = "rejected") {
       [key, "实景细节和动作清楚可见"]));
     Object.assign(fields, { dialogue: "Watch the light change.", character: "全片无人", portraits: "NONE",
       costume: "本片无角色，服装字段不适用", constraint: "9:16画幅，1080p分辨率，30fps，MP4格式" });
+    if (withAnchor) fields.scene = oldCard().scene;
     const item = compilePromptShot({ shotId, duration: 15, fields, noPeople: true }, {
       delivery: { fps: 30, aspectRatio: "9:16", resolution: "1080p", format: "mp4", generateAudio: true },
       model: { modelId: "offline", provider: "offline", providerModel: "offline", version: "fixture",
@@ -1016,6 +1119,7 @@ function finalFixture(kind: "local" | "rejected" | "retained" = "rejected") {
   });
   const prompts = cards.map(({ contract, fieldValues }) => ({
     shotId: contract.shotId, fields: fieldValues, duration: 15, prompt: contract.prompt, noPeople: true,
+    ...(withAnchor ? { scene: oldCard().scene, _promptLengthSyncedBy: "FieldRepairAgent" } : {}),
   }));
   const reviewed = write(join(native, "g6-reviewed-1.json"), prompts);
   const rewrite = () => {
@@ -1052,6 +1156,7 @@ function finalFixture(kind: "local" | "rejected" | "retained" = "rejected") {
       failureMessage: "local preparation failed" } : { vendorConfirmations: { prompts: { approved: true },
         preproduction: { approved: false, reason: "old decision" } } }),
   };
+  if (withAnchor) previousOutput.insightArtifacts.push(write(join(native, "blueprint-1.json"), { scenes: [nativeScene] }));
   const marketingResume: MarketingResume = { previousOutput, resumeGate: "G7_FINAL", note: "只对原件执行终审核验", directory };
   const rawJson = JSON.stringify({ A1: {}, A2: {}, A3: {} });
   const projectId = f.scope.projectId;
@@ -1079,6 +1184,15 @@ function finalFixture(kind: "local" | "rejected" | "retained" = "rejected") {
 }
 
 describe("marketing G7 through VideoStudio without repeated G6 calls", () => {
+  it("keeps even an exact legacy fragment byte-for-byte after G6 approval", async () => {
+    const f = finalFixture("rejected", true);
+    const result = await f.run(async () => ({ approved: true, reason: "current", suggestions: [] }));
+    expect(f.requests.map(r => r.gate)).toEqual(["G7_FINAL"]);
+    expect(result.success).toBe(true);
+    expect(f.requests[0]!.contentMd).toContain(oldPrefix);
+    expect(readFileSync(join(f.directory, "native/g6-reviewed-1.json"))).toEqual(readFileSync(f.reviewed.path));
+  });
+
   it.each(["local", "rejected", "retained"] as const)("only submits the approved post-repair array on %s", async kind => {
     const f = finalFixture(kind);
     const result = await f.run(async () => ({ approved: true, reason: "current", suggestions: [] }));
