@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { customerRestrictionLines, normalizeMarketingDossierPresentation } from "./marketing-dossier-normalization.js";
+import { customerImageUseWaiver, customerRestrictionLines, normalizeMarketingDossierPresentation } from "./marketing-dossier-normalization.js";
 
 describe("marketing dossier host presentation", () => {
   it("does not relabel verified software claims as zero evidence or a physical product", () => {
@@ -97,5 +97,47 @@ describe("marketing dossier host presentation", () => {
     expect((result.cards as any).portrait_manifest.handoff_note).toContain("不得生成或声称已有定妆照");
     expect((result.cards as any).prd_card.compliance_redlines).toEqual(restrictions);
     expect((result.cards as any).theme_card.avoid_pits).toEqual(restrictions);
+  });
+});
+
+
+describe("customer image-rights waiver", () => {
+  const quote = "所有的商品图以及其他的图，暂不考虑版权问题，你直接使用";
+
+  it("detects only the explicit customer instruction", () => {
+    expect(customerImageUseWaiver(`用户补充明确授权：${quote}。`)).toBe(quote);
+    expect(customerImageUseWaiver("不得使用未授权图片")).toBe("");
+    expect(customerImageUseWaiver("请留意版权问题")).toBe("");
+  });
+
+  it("keeps the source risk but stops the customer-waived image gate from blocking", () => {
+    const waived = customerImageUseWaiver(`用户补充：${quote}。`);
+    const dossier = {
+      identity: { name: "商品" },
+      visual_assets: { images: [{ id: "IMG-1", license_risk: "high" }, { id: "IMG-2", license_risk: "high" }] },
+      gaps: [],
+    };
+    const cards = { portrait_manifest: {}, prd_card: { compliance_redlines: [] } };
+    const result = normalizeMarketingDossierPresentation(dossier, cards, { name: "商品" },
+      { customerImageUseWaiver: waived });
+    const outputCards = result.cards as any, outputDossier = result.dossier as any;
+    expect(outputCards.portrait_manifest.handoff_note).toContain(quote);
+    expect(outputCards.portrait_manifest.handoff_note).not.toContain("未取得明确商用授权前禁止");
+    expect(outputCards.portrait_manifest.needs_more_reference).toBe(false);
+    expect(outputCards.prd_card.compliance_redlines.join(" ")).toContain(quote);
+    expect(outputCards.prd_card.compliance_redlines.join(" ")).not.toContain("未取得明确商用授权前禁止");
+    expect(outputDossier.restrictions.join(" ")).toContain("版权风险客户承担");
+    expect(outputDossier.visual_assets.images.map((image: any) => image.license_risk)).toEqual(["high", "high"]);
+    expect(result.changes).toContain("image-license-customer-waiver-recorded");
+  });
+
+  it("does not truthfully claim enough references when fewer than two are supplied", () => {
+    const result = normalizeMarketingDossierPresentation(
+      { identity: { name: "商品" }, visual_assets: { images: [{ id: "IMG-1", license_risk: "high" }] }, gaps: [] },
+      { portrait_manifest: {}, prd_card: {} }, { name: "商品" },
+      { customerImageUseWaiver: quote },
+    );
+    expect((result.cards as any).portrait_manifest.needs_more_reference).toBe(true);
+    expect((result.dossier as any).restrictions.join(" ")).toContain(quote);
   });
 });

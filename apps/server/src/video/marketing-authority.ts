@@ -24,7 +24,7 @@ import {
   type ValidatedStageFacts,
 } from "./marketing-facts.js";
 import { quoteIndexedSources, resolveMarketingExtraction, type CitationBinding } from "./marketing-quote-index.js";
-import { customerRestrictionLines, normalizeMarketingDossierPresentation } from "./marketing-dossier-normalization.js";
+import { customerImageUseWaiver, customerRestrictionLines, normalizeMarketingDossierPresentation } from "./marketing-dossier-normalization.js";
 import { canonicalRenderJson, renderSha256 } from "./gen/compiled-request.js";
 import { SubmissionError } from "./gen/submission-ledger.js";
 import { reviewMarketingSupportWithRetry } from "./marketing-review-retry.js";
@@ -546,6 +546,7 @@ export async function prepareMarketingFacts(input: {
         sourceUrl: sources.find((source) => source.sourceId === claim.sourceId)?.finalUrl ?? null,
       })),
     customerRestrictions: customerRestrictionLines(input.intent),
+    customerImageUseWaiver: customerImageUseWaiver(input.intent),
   });
   if (typeof presentation.dossier.product_id !== "string" || !presentation.dossier.product_id.trim()) {
     fail("MARKETING_DOSSIER_UNVERIFIED", "情报档案缺少有效商品ID");
