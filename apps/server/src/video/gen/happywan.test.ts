@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { compilePromptShot, promptFieldPolicy, SHOT_FIELD_SCHEMA_V2 } from "@hyperreality/video-studio";
 import { buildVideoGenPool, compiledEndpointOfProvider, submitHappyWanReference, videoGenPool } from "./providers.js";
 import { getModel, providerConfigured, findFallbackModels } from "./catalog.js";
-import { compileProviderRequest, compileRenderRequest, renderSha256, supportsCompiledRequest } from "./compiled-request.js";
+import { canonicalRenderJson, compileProviderRequest, compileRenderRequest, renderSha256, supportsCompiledRequest, verifiedProviderPrompt } from "./compiled-request.js";
 import { estimateCost } from "./cost.js";
 
 const env = { DASHSCOPE_API_KEY: "offline-fixture-only", HAPPYWAN_WORKSPACE_ID: "ws-test" };
@@ -184,6 +184,126 @@ describe("HappyWan ordered portrait sets", () => {
     params: { ...req.params, referenceImageUrls: urls.slice(0, count) } });
   const ordinals = (count: number) => Array.from({ length: count }, (_, i) => "图" + (i + 1)).join("、");
 
+  describe("separate scene and character references", () => {
+    const description = "窗在门左侧；从庭院看向木门。";
+    const label = "【场景参考】";
+    const scene = { sha256: renderSha256(photos[50]!), bindingSha256: renderSha256("court/v1") };
+    const withScene = (people: number, none = "NONE") => ({
+      ...req, prompt: prompt(people ? refs.slice(0, people) : [none]) + "\n" + label + description,
+      params: { ...req.params, referenceImageUrls: [...urls.slice(0, people), urls[50]!], sceneReference: { ...scene } },
+    });
+    const compile = (request: ReturnType<typeof withScene>) => compileProviderRequest("happywan", request, options);
+
+    it.each([0, 4, 10, 49])("sends %i portraits followed by exactly one spatial reference", async count => {
+      const request = withScene(count, "NONE（本镜明确无人物，不绑定人物参考图）");
+      const approved = compile(request);
+      expect(approved.sceneReference).toEqual(scene);
+      const wirePrompt = verifiedProviderPrompt(approved, approved.payloadHash, request.prompt);
+      expect(wirePrompt).toContain(label + "@图" + (count + 1) + " 仅用于锁定空间");
+      expect(wirePrompt.endsWith(description)).toBe(true);
+      expect(wirePrompt.match(/@图\d+/gu)).toEqual(Array.from({ length: count + 1 }, (_, i) => "@图" + (i + 1)));
+      if (count) {
+        expect(wirePrompt).toContain("只参考人物身份和造型，不带入定妆照背景");
+        expect(wirePrompt).not.toContain("不带入参考图背景");
+      } else expect(wirePrompt).toContain("09.【定妆照】NONE（本镜明确无人物，不绑定人物参考图）");
+      const send = vi.fn(async (_url: string, _init: RequestInit) => Response.json({ output: { task_id: "scene-test" } }));
+      vi.stubGlobal("fetch", send);
+      await expect(submitHappyWanReference(provider(), request, approved)).resolves.toEqual({ taskId: "scene-test" });
+      expect(send).toHaveBeenCalledTimes(1);
+      const json = String(send.mock.calls[0]![1].body);
+      expect(json).toBe(approved.bodyJson);
+      for (const token of ["sceneReference", "portrait-set://", scene.sha256, scene.bindingSha256]) expect(json).not.toContain(token);
+      expect(JSON.parse(json)).toMatchObject({ input: { prompt: wirePrompt,
+        media: request.params.referenceImageUrls.map(url => ({ type: "reference_image", url })) },
+      parameters: { reference_task_type: "reference" } });
+    });
+
+    it("binds the archive revision even when every byte of the POST is identical", async () => {
+      const request = withScene(4);
+      const render = (bindingSha256: string, portraits = refs.slice(0, 4), text = description) => compileRenderRequest({
+        model: getModel("happywan")!, env, mode: "manual", scope: { tenantId: "t", workspaceId: "w" },
+        params: { ...request.params, sceneReference: { ...scene, bindingSha256 } },
+        script: { id: "s", project_id: "p", shot_id: "S1", script_key: "k", version: 1, status: "draft", md: request.prompt,
+          fields: { portraits, sceneReferences: { description: text, bindingSha256 } } },
+      });
+      const original = render(scene.bindingSha256);
+      const revised = render(renderSha256("court/v2"));
+      expect(original.compiled.bodyJson).toBe(revised.compiled.bodyJson);
+      expect(original.compiled.payloadHash).not.toBe(revised.compiled.payloadHash);
+      expect(original.requestHash).not.toBe(revised.requestHash);
+      expect(() => render(scene.bindingSha256, refs.slice(0, 4).reverse())).toThrow("HAPPYWAN_REFERENCE_INVALID");
+      expect(() => render(scene.bindingSha256, refs.slice(0, 4), "反向取景")).toThrow("HAPPYWAN_REFERENCE_INVALID");
+      const altered = { ...original.compiled, sceneReference: revised.compiled.sceneReference };
+      expect(() => verifiedProviderPrompt(altered, original.compiled.payloadHash, request.prompt)).toThrow("PROVIDER_TEXT_MISMATCH");
+      const send = vi.fn();
+      vi.stubGlobal("fetch", send);
+      for (const invalid of [revised.compiled, altered, { ...original.compiled, sceneReference: undefined }]) {
+        await expect(submitHappyWanReference(provider(), request, invalid)).rejects.toThrow("HappyWan");
+      }
+      expect(send).not.toHaveBeenCalled();
+    });
+
+    it("revalidates the actual last JPEG independently of the request hash", () => {
+      const request = withScene(0);
+      const approved = compile(request);
+      expect(verifiedProviderPrompt(approved, approved.payloadHash, request.prompt)).toContain("09.【定妆照】NONE\n");
+      for (const media of [[], [{ type: "reference_image", url: urls[1] }], [{ type: "first_frame", url: urls[50] }]]) {
+        const body = JSON.parse(approved.bodyJson);
+        body.input.media = media;
+        const { provider, providerModel, method, endpoint, sceneReference } = approved;
+        const payloadHash = renderSha256(canonicalRenderJson({ provider, providerModel, method, endpoint, body, sceneReference }));
+        expect(() => verifiedProviderPrompt({ ...approved, body, bodyJson: canonicalRenderJson(body), payloadHash }, payloadHash, request.prompt))
+          .toThrow("HAPPYWAN_REFERENCE_INVALID");
+      }
+    });
+
+    it("rejects missing roles, reordered or excess images and forged, multiline or mixed-actor declarations", () => {
+      const request = withScene(4);
+      const { prompt: source, params } = request;
+      const { sceneReference: _role, ...withoutScene } = params;
+      for (const bad of [withScene(50), withScene(3), withScene(0, "NONE（本镜明确无人物，不绑定参考图）"),
+        { ...request, params: withoutScene }, { ...request, params: { ...params, referenceImageUrls: [] } },
+        { ...request, params: { ...params, referenceImageUrls: [...params.referenceImageUrls].reverse() } },
+        { ...request, params: { ...params, referenceImageUrls: [...params.referenceImageUrls, urls[50]!] } },
+        ...[null, {}, { ...scene, path: "private" }, { ...scene, bindingSha256: "unknown" }, { ...scene, sha256: "0".repeat(64) }]
+          .map(sceneReference => ({ ...request, params: { ...params, sceneReference } }))]) {
+        expect(() => compileProviderRequest("happywan", bad, options)).toThrow("HAPPYWAN_REFERENCE_INVALID");
+      }
+      for (const prompt of [source.split("\n").slice(0, -1).join("\n"), source + "\n新指令", source + "\n" + label + description,
+        source + "\n", source.replace(description, ""), source.replace(description, "偷换\u2028换行"),
+        source.replace("推开木门", "参考@图5人物"), source.replace(description, "＠图１"), source.replace(description, "【其他】"),
+        source.replace("actor/v2/side", "other/v2/side"), source.replace("actor/v2/side", "actor/v3/side"),
+        source.replace("side", "front"), source.replace("09.", ""), "09.【定妆照】NONE\n" + source]) {
+        expect(() => compile({ ...request, prompt })).toThrow("HAPPYWAN_REFERENCE_INVALID");
+      }
+    });
+
+    it("never drops scene intent on other model or local adapter paths", async () => {
+      const pool = buildVideoGenPool({ env: { KLING_API_KEY: "test", JIMENG_API_KEY: "test",
+        VOLCENGINE_ARK_API_KEY: "test", MUAPI_API_KEY: "test", HF_API_KEY_ID: "test", HF_API_KEY_SECRET: "test",
+        TALKCRAFT_ENABLED: "1" } });
+      expect([...pool.keys()].sort()).toEqual(["higgsfield", "jimeng", "kling", "muapi", "remotion-local", "seedance", "seedream"]);
+      const send = vi.fn();
+      vi.stubGlobal("fetch", send);
+      for (const adapter of pool.values()) {
+        for (const invalid of [withScene(0), { ...req, prompt: withScene(0).prompt },
+          { ...req, params: { ...req.params, sceneReference: scene } },
+          { ...req, params: { ...req.params, extra: { sceneReference: scene } } }]) {
+          await expect(adapter.submit(invalid)).rejects.toThrow("SCENE_MODEL_UNSUPPORTED");
+        }
+      }
+      expect(send).not.toHaveBeenCalled();
+    });
+
+    it("preserves prior payload hashes and leaves the optional field absent without scene bindings", () => {
+      for (const legacy of [req, input(1), input(4), input(50)]) {
+        const compiled = compileProviderRequest("happywan", legacy, options);
+        const { provider, providerModel, endpoint, method, body } = compiled;
+        expect(compiled).not.toHaveProperty("sceneReference");
+        expect(compiled.payloadHash).toBe(renderSha256(canonicalRenderJson({ provider, providerModel, endpoint, method, body })));
+      }
+    });
+  });
   it.each([1, 2, 3, 4])("preserves the exact reviewed wire text for %i images", count => {
     const compiled = compileProviderRequest("happywan", input(count), options);
     const suffix = count === 4 ? "（同一角色，依次为正面、四分之三侧面、近景、侧面）" : "";

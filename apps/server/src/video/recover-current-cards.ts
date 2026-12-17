@@ -3,6 +3,7 @@ import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual as same } from "node:util";
 import { compilePromptShot, promptContractManifestHash, sha256Json, type PromptCompileShot } from "@hyperreality/video-studio";
+import { sceneBindings, sceneManifest } from "./scene-binding.js";
 import { recoverContractFields } from "./approved-source-fields.js";
 import { readCurrentPortraitArchiveCopies, verifyRealPortraitPromptShots } from "./portrait-reuse-acceptance.js";
 import { readG6Checkpoint, type G6CheckpointScope } from "./g6-checkpoint.js";
@@ -88,6 +89,11 @@ export function recoverCurrentCards(input: CurrentCardsInput) {
   check(originalShots.length === entries.length && new Set(scenes.map(s => s.sceneId)).size === scenes.length, "CHECKPOINT");
   const copies = readCurrentPortraitArchiveCopies({ workDir, projectId, manifest });
   check(copies.realPersonConsent?.tenantId === tenantId && copies.realPersonConsent.workspaceId === workspaceId, "CONSENT");
+  const archivePin = sceneManifest(process.env);
+  check(g6.sceneArchiveSha256 === archivePin?.sha256, "SCENE_ARCHIVE_CHANGED");
+  const scenesByShot = archivePin ? sceneBindings(archivePin, { tenantId, workspaceId, projectId },
+    originalShots.map(s => ({ shotId: s.shotId })),
+    String(row(row(row(entries[0]!.contract).request).parameters).aspect_ratio), "happywan") : undefined;
   const actor = copies.character;
   let elapsed = 0, previousScene = -1;
   const originals = structuredClone(originalShots).map((draft, i) => {
@@ -113,18 +119,20 @@ export function recoverCurrentCards(input: CurrentCardsInput) {
     const file = artifact("prompt-contract-" + fileId + ".json", entry.path, entry.sha256);
     check(typeof entry.sha256 === "string", "CONTRACT_HASH");
     const recovered = recoverContractFields({ contractBytes: file.bytes, expectedSha256: entry.sha256,
-      archivedFields: row(draft.fields), sceneMetadata: { sceneId: scene.sceneId, sceneType: draft.sceneType, noPeople: !visible } });
+      verifiedScene: scenesByShot?.get(shotId), archivedFields: row(draft.fields), sceneMetadata: { sceneId: scene.sceneId, sceneType: draft.sceneType, noPeople: !visible } });
     const { sourceContract: contract, compileOptions, fields, duration, prompt } = recovered;
     check(contract.shotId === shotId && same(entry.contract, contract)
       && !recovered.unboundFields.length && same(fields.portraits, draft.portraits), "CONTRACT");
     check(duration === draft.duration && (draft.timing === undefined || (row(draft.timing).start === elapsed
       && row(draft.timing).duration === duration && row(draft.timing).end === elapsed + duration)), "TIMING");
     elapsed += duration;
-    const source: PromptCompileShot = { ...draft, ...fields, shotId, duration, fields, sceneId: scene.sceneId,
+    // Keep the scene projection inside fields. Only the host supplies a scene asset.
+    const { sceneReferences: _projection, ...numbered } = fields;
+    const source: PromptCompileShot = { ...draft, ...numbered, shotId, duration, fields, sceneId: scene.sceneId,
       sceneType: draft.sceneType, noPeople: !visible, prompt, promptCharCount: prompt.length,
       directorInstruction: fields.director_instruction };
     const assets = resolvePromptAssets({ source, workDir, charactersDir: join(workDir, "characters", projectId), archiveCopies: copies });
-    check(same(assets, compileOptions.assets), "PORTRAIT_ASSETS");
+    check(same(assets, compileOptions.assets?.filter(asset => asset.field === "portraits")), "PORTRAIT_ASSETS");
     const compiled = compilePromptShot(source, compileOptions);
     check(!compiled.hardErrors.length && same(compiled.fieldValues, fields)
       && same(compiled.contract, contract) && source.prompt === contract.prompt, "RECOMPILE");
@@ -134,7 +142,9 @@ export function recoverCurrentCards(input: CurrentCardsInput) {
   const sourceContracts = originals.map(item => item.contract);
   check(same(g6.promptContract, promptContractSummary(sourceContracts))
     && decision.artifactManifestHash === promptContractManifestHash(sourceContracts), "G6_SUMMARY");
-  verifyRealPortraitPromptShots(copies, originals, workDir);
+  verifyRealPortraitPromptShots(copies, originals.map(({ source, compile }) => ({ source,
+    compile: { ...compile, assets: compile.assets?.filter(asset => asset.field === "portraits") },
+  })), workDir);
   return { shots: originals.map(item => item.source), sourceContracts, sourceContractBytes: originals.map(item => item.contractBytes),
     compileOptions: originals.map(item => item.compile), placements: originals.map(item => item.placement), copies,
     originalShots, checkpoint, changes: [] as never[] };

@@ -5,7 +5,8 @@ import { constants } from "node:fs";
 import { open, realpath } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { cinematicDelivery } from "./gen/cinematography-evidence.js";
-import type { CompiledProviderRequest } from "./gen/compiled-request.js";
+import { verifiedProviderPrompt, type CompiledProviderRequest } from "./gen/compiled-request.js";
+import { verifyHappyWanMedia } from "./gen/happywan-reference.js";
 import { archiveWorkDir } from "./archive-host.js";
 import { scopedQuery, type AppPool, type Scope } from "./gen/db.js";
 import { mediaRoot } from "./gen/ingest.js";
@@ -230,7 +231,9 @@ async function projectFrames(input: Input) {
     }
     const { size } = await checkedFile(join(media, row.local_path), row.sha256);
     requireProof(size === Number(row.ingested_bytes));
-    if (Array.isArray(stages?.directorSkills?.details)) {
+    const scene = card.sceneReference;
+    const hasDirectives = Array.isArray(stages?.directorSkills?.details);
+    if (scene || hasDirectives) {
       // Read one request at a time: reference media can make a body large.
       // Neither the prompt nor provider details cross the status boundary.
       const [stored] = await scopedQuery<{ compiled_request: CompiledProviderRequest }>(app, scope,
@@ -239,10 +242,21 @@ async function projectFrames(input: Input) {
             AND id=$5 AND payload_hash=$6 AND request_hash=$7`,
         [scope.tenantId, scope.workspaceId, projectId, stageRunId, row.id, row.payload_hash, row.request_hash]);
       requireProof(stored);
-      cinematography.push(cinematicDelivery(stages, shotId, card.prompt, stored.compiled_request, row.payload_hash));
+      if (scene) {
+        const request = stored.compiled_request;
+        requireProof(row.provider === "happywan" && request.provider === row.provider
+          && scene.bindingSha256 === request.sceneReference?.bindingSha256 && scene.sha256 === request.sceneReference.sha256
+          && card.happyWanReferenceImages?.at(-1)?.sha256 === scene.sha256);
+        verifiedProviderPrompt(request, row.payload_hash, card.prompt);
+        verifyHappyWanMedia(request.body, card.happyWanReferenceImages!);
+      }
+      if (hasDirectives) cinematography.push(cinematicDelivery(stages, shotId, card.prompt, stored.compiled_request, row.payload_hash));
     }
     shots.push({ shotId, durationSec, promptSha256, sha256: row.sha256, bytes: size, taskId: row.task_id,
       jobId: row.job_id, assetId: row.asset_id, scriptId: row.script_id, qualificationId: row.id,
+      ...(scene ? { sceneReference: { spaceId: scene.spaceId, stateId: scene.stateId, viewId: scene.viewId,
+        bindingSha256: scene.bindingSha256, sha256: scene.sha256, ordinal: card.happyWanReferenceImages!.length,
+        visualReview: "unverified" } } : {}),
       provider: row.provider, modelId: row.model_id, requestHash: row.request_hash, payloadHash: row.payload_hash });
   }
   requireProof(await current(input, stageRunId) === outputSha256);

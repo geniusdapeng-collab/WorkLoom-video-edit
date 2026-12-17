@@ -6,6 +6,8 @@
  * to the provider request's actual reference-image evidence.
  */
 import { createHash } from "node:crypto";
+import { isSceneReference, type SceneReference } from "./scene-archive.js";
+import { SCENE_PROMPT_LABEL } from "./prompt-contract.js";
 
 export interface ReferenceAnchorInput {
   purpose: string;
@@ -15,6 +17,7 @@ export interface ReferenceAnchorInput {
   productId?: string;
   angle?: string;
   imageSha256?: string;
+  bindingSha256?: string;
 }
 
 export interface PersonReferenceRequirement {
@@ -35,6 +38,7 @@ export interface ReferenceAnchorRequirement {
   prompt: string;
   person?: PersonReferenceRequirement;
   products?: ProductReferenceRequirement[];
+  scene?: SceneReference;
 }
 
 export interface ReferenceAnchorIssue {
@@ -47,6 +51,10 @@ export interface ReferenceAnchorIssue {
     | "PRODUCT_ID_MISMATCH"
     | "PRODUCT_INPUT_COUNT_MISMATCH"
     | "PRODUCT_BYTES_MISSING"
+    | "SCENE_DECLARED_WITHOUT_INPUT"
+    | "SCENE_INPUT_MISMATCH"
+    | "SCENE_INPUT_UNBOUND"
+    | "SCENE_PROMPT_MISMATCH"
     | "PROMPT_DECLARES_UNBOUND_CHARACTER"
     | "PROMPT_DECLARES_UNBOUND_PRODUCT";
   detail: string;
@@ -60,10 +68,11 @@ export interface ReferenceAnchorReport {
   personInputs: ReferenceAnchorInput[];
   productInputs: ReferenceAnchorInput[];
   wardrobeInputs: ReferenceAnchorInput[];
+  sceneInputs?: ReferenceAnchorInput[];
   contractSha256: string;
 }
 
-const REFERENCE_PURPOSE = /^portrait-|^wardrobe-|^product-reference$|^authorized-person-reference$/;
+const REFERENCE_PURPOSE = /^portrait-|^wardrobe-|^product-reference$|^authorized-person-reference$|^scene-reference$/;
 const promptCharacter = /image:\/\/characters\//i;
 const promptProduct = /image:\/\/(?:products?|materials?)\//i;
 const sha256 = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
@@ -93,7 +102,29 @@ export function auditReferenceAnchors(
   const wardrobeInputs = references.filter((input) => input.characterId && input.wardrobeId
     && /^wardrobe-|^portrait-/.test(input.purpose));
   const productInputs = references.filter((input) => input.productId && input.purpose === "product-reference");
+  const sceneInputs = references.filter(input => input.purpose === "scene-reference");
   const issues: ReferenceAnchorIssue[] = [];
+
+  const scene = requirement.scene;
+  const marker = requirement.prompt.indexOf(SCENE_PROMPT_LABEL);
+  if (scene !== undefined) {
+    const image = sceneInputs[0];
+    if (!image) {
+      issues.push({ code: "SCENE_DECLARED_WITHOUT_INPUT", detail: "场景声明缺少实际场景参考图" });
+    } else if (!isSceneReference(scene) || sceneInputs.length !== 1 || inputs.at(-1) !== image
+      || Object.keys(image).some(key => !["purpose", "imageSha256", "bindingSha256"].includes(key))
+      || image.imageSha256 !== scene.sha256 || image.bindingSha256 !== scene.bindingSha256
+      || inputs.some(other => other !== image && (other.imageSha256 === scene.sha256 || other.bindingSha256 !== undefined))) {
+      issues.push({ code: "SCENE_INPUT_MISMATCH", detail: "场景参考图的数量、顺序、用途或字节与镜头档案不符" });
+    }
+    if (marker < 0 || (marker > 0 && requirement.prompt[marker - 1] !== "\n")
+      || requirement.prompt.slice(marker) !== SCENE_PROMPT_LABEL + scene?.description) {
+      issues.push({ code: "SCENE_PROMPT_MISMATCH", detail: "场景参考说明缺失或已变化" });
+    }
+  } else if (sceneInputs.length || marker >= 0 || inputs.some(input => input.bindingSha256 !== undefined)
+    || /image:\/\/scenes?\//i.test(requirement.prompt)) {
+    issues.push({ code: "SCENE_INPUT_UNBOUND", detail: "场景图或提示词声明没有对应的场景档案" });
+  }
 
   if (promptCharacter.test(requirement.prompt) && !requirement.person) {
     issues.push({
@@ -182,6 +213,7 @@ export function auditReferenceAnchors(
     shotId: requirement.shotId,
     person: requirement.person ?? null,
     products: requirement.products ?? [],
+    ...(scene !== undefined ? { scene } : {}),
     inputs: references,
   })).digest("hex");
   return {
@@ -192,6 +224,7 @@ export function auditReferenceAnchors(
     personInputs,
     productInputs,
     wardrobeInputs,
+    ...(scene !== undefined || sceneInputs.length ? { sceneInputs } : {}),
     contractSha256,
   };
 }

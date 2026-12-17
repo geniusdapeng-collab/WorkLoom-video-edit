@@ -44,6 +44,22 @@ describe("same-attempt transcript recovery", { timeout: 30_000 }, () => {
     expect(f.entries.map(e => readFileSync(e.path))).toEqual(originals);
     expect(f.options.fetchImpl).not.toHaveBeenCalled();
   });
+  it("recovers an environment-only shot, ten portraits plus the environment, and a portrait-only shot without new dispatch", async () => {
+    const f = await rejectedG6Fixture(root, true);
+    const args = f.args(), pin = f.pin!;
+    expect(() => recoverCurrentCards(args)).toThrow("SCENE_ARCHIVE_CHANGED");
+    vi.stubEnv("HR_SCENE_ARCHIVE_MANIFEST", pin.path);
+    vi.stubEnv("HR_SCENE_ARCHIVE_SHA256", pin.sha256);
+    const recovered = recoverCurrentCards(args);
+    expect(recovered.compileOptions.map(c => c.assets?.length)).toEqual([1, 11, 10]);
+    for (const [i, shot] of recovered.shots.entries()) {
+      expect(compilePromptShot(shot, recovered.compileOptions[i]!).contract).toEqual(f.entries[i]!.contract);
+      expect(Boolean(shot.fields?.sceneReferences)).toBe(i < 2);
+    }
+    writeFileSync(join(pin.path, "..", "rights.json"), "{}");
+    expect(() => recoverCurrentCards(args)).toThrow("SCENE_RIGHTS_INVALID");
+    expect(f.options.fetchImpl).not.toHaveBeenCalled();
+  });
   it("rejects wrong identity or byte pins and missing service authorization", async () => {
     const f = await fixture(), args = f.args();
     for (const patch of [{ runId: "different" }, { attempt: 1 }, { tenantId: "another" }, { projectId: "../P1" },

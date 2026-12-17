@@ -6,7 +6,7 @@
 
 1. 保留实际授权依据。先扣除同一制作任务的其他使用、在途和未核实费用，确定可用渲染上限。服务端既有项目、日、月和套餐上限继续独立执行。任务配置中的金额单位为人民币分，不能把总制作费再次全部分配给渲染。
 2. 从同一正式项目获取当前 `video.production.shots` 回执，支持直接对象或 `result` 包装。核对 G6、G7、需求、镜头、源稿、报价和账户。指定受信任的作用域 JSON 文件，必填字段为 `tenantId`、`workspaceId`、`memberNo`、`projectId`、`modelId`、`capFen`、`expiresAt`。成员须为当前有效所有者，且为本次资格签发请求人。时间使用 UTC 的 ISO 格式，剩余有效期至多 24 小时。一个配置只覆盖一个项目，最多 256 镜。原渲染工具仍按每批最多 100 镜执行。
-3. 北京 HappyWan 标准版须额外写出 `aspectRatio`、`resolution`、`generateAudio`。当前入口支持标准文生视频和经授权的单人多图参考视频，均为 480p、MP4。服务准备进程使用相同业务空间及正式编译器计算各镜供应商请求摘要。若已按具体请求批准，必须在作用域文件中提供 `payloads` 按顺序逐镜绑定原有的 `shotId` 和 `payloadHash`。其他模型须提供固定载荷摘要，依旧受对应供应商、资格和报价限制。更改模型或规格需重新核对需求与实际权限。
+3. 北京 HappyWan 标准版须额外写出 `aspectRatio`、`resolution`、`generateAudio`。当前入口支持标准文生视频、经授权的单人多图参考和场景参考视频，均为 480p、MP4。服务准备进程使用相同业务空间及正式编译器计算各镜供应商请求摘要。若已按具体请求批准，必须在作用域文件中提供 `payloads` 按顺序逐镜绑定原有的 `shotId` 和 `payloadHash`。其他模型须提供固定载荷摘要，依旧受对应供应商、资格和报价限制。更改模型或规格需重新核对需求与实际权限。
 4. 在受信任的服务启动环境生成配置。以下变量指向本任务的只读回执、作用域和授权依据。不要输出环境配置，不把配置写进仓库。工具不联网、不发单，授权依据的真实性由服务操作者负责，摘要用于审计关联，不能代替身份验证。
 
 ```sh
@@ -37,8 +37,15 @@ node --import tsx scripts/tools/happywan-portrait-manifest.mts \
 3. 真人参考必须在 Brief 中提供返回的 `constraints.portraitReuseSha256`。用户点名时将返回的角色 ID 写入 `character`。用户未点名时可省略 `character`，保留原话，由服务按原始需求和 `registry.json#defaultModel` 解析，再与本次清单核对。全片无人时跳过真人清单流程，设置 `character=none`，不得携带清单摘要。
 
    受信服务设置 `HR_PORTRAIT_ENABLED=1`、`HR_DEFER_RENDER=1`、`HR_PORTRAIT_REUSE_MANIFEST` 指向输出文件，`HR_REAL_PORTRAIT_MANIFEST_SHA256` 使用返回的摘要，`HR_REAL_PORTRAIT_TASK_ID` 使用同一 taskId。服务按工作区和首次项目独占绑定。只复用已核实的真人原图，不能切换到出图模型。原任务续办保留清单与项目绑定。
-4. 核对 G5 项目副本和 G6 逐镜出镜表。实名角色在当前版本用 `happyWanAngles` 选择 4–50 张 JPEG。前四张依次为 front、threeQuarter、closeup、side，缺省只选这四张。其余按档案声明顺序传入，同一人、同一版本、同一服装，不自动补图。当前李大鹏 v2 每次出镜绑定十张，避免传入带特定道具或姿势的其他四张。Edit 另有单图 25 MiB 和生产资格请求 24,000,000 字节限制。逐张核对 `video.production.shots` 的 `happyWanReferenceImages` 长度、字节数和 SHA-256。明确空镜的 `fields.portraits` 是 `NONE`，不得携图。漏图、重复、重排、改图、角色版本变化或关联不明均停止，回到对应源记录排查。
+4. 核对 G5 项目副本和 G6 逐镜出镜表。实名角色在当前版本用 `happyWanAngles` 选择 4–50 张 JPEG。前四张依次为 front、threeQuarter、closeup、side，缺省只选这四张。其余按档案声明顺序传入，同一人、同一版本、同一服装，不自动补图。当前李大鹏 v2 每次出镜绑定十张，避免传入带特定道具或姿势的其他四张。Edit 另有单图 25 MiB 和生产资格请求 24,000,000 字节限制。逐张核对 `video.production.shots` 的 `happyWanReferenceImages` 长度、字节数和 SHA-256。明确空镜的 `fields.portraits` 是 `NONE`，不得携带人物图。场景图按下节另行核实。漏图、重复、重排、改图、角色版本变化或关联不明均停止，回到对应源记录排查。
 5. G7 后在同一服务环境签发任务配置，沿用 `HR_WORK_DIR`、授权清单和业务空间。签发、正式编译和提交分别核对每镜请求。实际发送的 `input.media` 按本次选图清单逐项包含 `type=reference_image`、`url=data:image/jpeg;base64,…` 的条目，`parameters.reference_task_type=reference`。调用方不得自行拼 URL、传文件路径或补首帧。核对[北京 HappyWan API 文档](https://help.aliyun.com/zh/model-studio/happywan-video-generation-api-reference)。审核只展示摘要，完整请求和图片限定在本地受控服务路径。成功后回查镜头与供应商任务、原片、用量，逐镜检查人物连续性。字节匹配不能代替成片检查。
+
+## 场景参考图随任务授权
+
+1. 先按[场景档案](scene-archive.md)建立项目私有库存。在专用服务进程启用 `PROMPT_CONTRACT_V2=enforce`。新项目用 `HR_SCENE_ARCHIVE_INBOX`，已知作用域与镜号可用锁定的清单路径和摘要。服务、授权工具及恢复进程沿用同一档案。旧版项目不设这些变量。
+2. 核对 `video.production.shots` 的 `sceneArchiveSha256`。每镜选图后，`sceneReference` 保存空间、状态、视图、用途绑定摘要和 JPEG 摘要。只有一张场景图，永远在 `happyWanReferenceImages` 最后。人物图上限随之变为 49，总数上限仍为 50。空镜可以只用场景图。原有预算、帧率、时长、输入大小和审核限制继续生效。
+3. 按上文生成配置。服务用原始图、许可、裁切图、G6/G7 摘要和真实请求复核。参考图只能由服务读取。图片、备注、图序或用途变化时重新走本任务的前期核验。对已受理或结果不明的订单只核查原回执。
+4. 在受控记录里将 `render.submit` 的任务号、请求摘要、`request.sceneReference` 和最后一张参考图摘要对齐。模拟执行、审核通过、本地预检和供应商受理分别记录。画面是否符合指定环境要另看实际成片。
 
 ## 验证和恢复
 

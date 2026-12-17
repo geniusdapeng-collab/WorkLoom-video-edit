@@ -47,7 +47,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
   accessSync, appendFileSync, closeSync, constants as fsConstants, copyFileSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, readSync, readdirSync,
-  renameSync, rmSync, statSync, writeFileSync
+  lstatSync, renameSync, rmSync, statSync, writeFileSync
 } from "node:fs";
 import { activeCharacterRoot } from "./edit-character-root.mjs";
 import { homedir } from "node:os";
@@ -737,6 +737,13 @@ function loadEnv(): Record<string, string> {
   return out;
 }
 const ENV = loadEnv();
+// The local generator has no access to the service's per-shot archive grants.
+// Preserve signed post-only delivery, including its original frozen cards.
+if (!POST_ONLY_ASSEMBLY && ["plates", "material-gen", "videos", "revise"].some(stage => STAGES.has(stage))) {
+  const usesArchive = Object.keys(ENV).some(key => key.startsWith("HR_SCENE_ARCHIVE_"))
+    || /"(?:sceneReferences?|sceneArchiveSha256)"\s*:|【场景参考】/u.test(JSON.stringify(sourceDocument));
+  if (usesArchive) throw new Error("SCENE_ARCHIVE_SERVICE_REQUIRED: 场景档案仅由 Edit 服务逐镜核验，请使用 render-project.mts 的服务入口");
+}
 const REQUESTED_NATIVE_AUDIO = arg("--native-audio");
 if (REQUESTED_NATIVE_AUDIO) {
   if (!["0", "1"].includes(REQUESTED_NATIVE_AUDIO)) throw new Error("NATIVE_AUDIO_OPTION_INVALID");
@@ -2651,20 +2658,36 @@ if (needsNewRender && !DRY_RUN) {
 
 /* ================= 关键帧 / 视频 出图出片 ================= */
 
-function dataUrl(file: string): string {
+function dataUrl(file: string, expectedSha256?: string): string {
   /** 方舟授权真人素材（`asset://<asset ID>`）不是本地文件：**原样透传**给平台，不能 base64 编码 */
   if (isAssetRefLocal(file)) return file;
   if (WORKER_RUNTIME) return `film-ref:${WORKER_RUNTIME.reference(file)}`;
   const ext = file.toLowerCase().endsWith(".png") ? "png" : file.toLowerCase().endsWith(".webp") ? "webp" : "jpeg";
-  return `data:image/${ext};base64,${readFileSync(file).toString("base64")}`;
+  const bytes = readFileSync(file);
+  if (expectedSha256 && createHash("sha256").update(bytes).digest("hex") !== expectedSha256) {
+    throw new Error("KEYFRAME_REFERENCE_CHANGED");
+  }
+  return `data:image/${ext};base64,${bytes.toString("base64")}`;
 }
 
-async function arkImage(prompt: string, anchors: string[], size: string, shotId: string, target: string): Promise<string> {
+/** One explicitly selected venue for a legacy plate. Never borrow from another shot, even on --only. */
+function legacyPlateVenue(shot: ShotCard): string | undefined {
+  const refs = sourceDocument.shots!.find(item => item.shotId === shot.shotId)?.venueRefs;
+  if (refs === undefined || (Array.isArray(refs) && !refs.length)) return undefined;
+  const name = Array.isArray(refs) && typeof refs[0] === "string" ? refs[0] : "";
+  const file = abs(name);
+  if (!/\.(?:jpe?g|png|webp)$/iu.test(name) || !existsSync(file) || !lstatSync(file).isFile()) {
+    throw new Error(`KEYFRAME_VENUE_INVALID: ${shot.shotId}`);
+  }
+  return file;
+}
+
+async function arkImage(prompt: string, anchors: string[], hashes: string[], size: string, shotId: string, target: string): Promise<string> {
   if (!WORKER_RUNTIME && !ARK_KEY.trim()) throw new Error("ARK_KEY_REQUIRED_FOR_NEW_GENERATION");
   if (WORKER_RUNTIME) return WORKER_RUNTIME.image(prompt, anchors, size, shotId, target);
   const payload: Record<string, unknown> = {
     model: IMAGE_MODEL, prompt, size, response_format: "url", watermark: false,
-    ...(anchors.length > 0 ? { image: anchors.length === 1 ? dataUrl(anchors[0]!) : anchors.slice(0, 4).map(dataUrl) } : {})
+    ...(anchors.length > 0 ? { image: anchors.length === 1 ? dataUrl(anchors[0]!, hashes[0]) : anchors.slice(0, 4).map((file, i) => dataUrl(file, hashes[i])) } : {})
   };
   const res = await fetch(`${ARK_BASE}/images/generations`, {
     method: "POST",
@@ -4319,9 +4342,6 @@ if (STAGES.has("plates")) {
    * 只适合定妆照/角色档案资产与本地渲染。要两者兼得必须先把真人授权进 Ark 私域人像库（asset://）。
    */
   const plateAnchorMode = arg("--plate-anchor-mode", "none");
-  const venueRefs = shots.length > 0 && Array.isArray((shots[0] as Record<string, unknown>).venueRefs)
-    ? ((shots[0] as Record<string, unknown>).venueRefs as string[]).map(abs).filter(existsSync)
-    : [];
   for (const shot of preRenderShots) {
     const plate = join(PLATE_DIR, `${shot.shotId}-plate.png`);
     /** 素材镜没有文生关键帧（首帧就是真实素材本身），但仍要有"素材准备件"与提示词 */
@@ -4364,15 +4384,17 @@ if (STAGES.has("plates")) {
     const actor = subject.hasPerson && subject.count === 1 && leadVisibleInShot(shot) ? lead : undefined;
     const portraitRefs = actor ? ["closeup", "front", "threeQuarter", "side"].map(a => actor.files[a]).filter(Boolean) as string[] : [];
     const basePlatePrompt = platePrompt(shot, actor?.name ?? "", actor?.appearanceText ?? "");
-    const anchors = plateAnchorMode === "real"
-      ? ([portraitRefs[0], portraitRefs[1], venueRefs[0]].filter(Boolean) as string[])
-      : venueRefs.slice(0, 1);
+    const venue = legacyPlateVenue(shot);
+    const anchors = plateAnchorMode === "real" ? portraitRefs.slice(0, 2) : [];
+    if (venue) anchors.push(venue);
     const imageSize = ENV.SEEDREAM_SIZE ?? "2K";
     const currentPromptSha = createHash("sha256").update(basePlatePrompt).digest("hex");
     rememberInputs("keyframe", [join(PROMPT_DIR, `${shot.shotId}.txt`), ...anchors], shot.shotId);
+    const referenceSha256 = anchors.map(file => sha256FileSync(file));
+    const venueSha256 = venue ? referenceSha256.at(-1) : null;
     const currentRequestSha = plateRequestSha256({
       prompt: basePlatePrompt, model: IMAGE_MODEL, anchorMode: plateAnchorMode, size: imageSize,
-      referenceSha256: anchors.map((file) => createHash("sha256").update(readFileSync(file)).digest("hex"))
+      referenceSha256
     });
     const cacheDecision = decidePlateCache({
       exists: cachedPlateExists,
@@ -4389,7 +4411,7 @@ if (STAGES.has("plates")) {
       const probeInfo = probe(plate);
       record({
         stage: "keyframe", shotId: shot.shotId, invoked: true, ok: true, cached: true, degraded: false, attempt: 1, ms: 0,
-        artifact: plate, evidence: { ...probeInfo, promptSha256: currentPromptSha, anchorMode: plateAnchorMode }, verdict: null,
+        artifact: plate, evidence: { ...probeInfo, promptSha256: currentPromptSha, anchorMode: plateAnchorMode, venueSha256 }, verdict: null,
         note: `复用已有产物（${cacheDecision.reason}）`
       });
       continue;
@@ -4404,7 +4426,7 @@ if (STAGES.has("plates")) {
       });
     }
     if (DRY_RUN) {
-      record({ stage: "keyframe", shotId: shot.shotId, invoked: false, ok: true, cached: false, degraded: false, attempt: 0, ms: 0, artifact: null, evidence: { dryRun: true, prompt: basePlatePrompt, eraProfile: authorContext.eraProfile }, verdict: null });
+      record({ stage: "keyframe", shotId: shot.shotId, invoked: false, ok: true, cached: false, degraded: false, attempt: 0, ms: 0, artifact: null, evidence: { dryRun: true, venueSha256, prompt: basePlatePrompt, eraProfile: authorContext.eraProfile }, verdict: null });
       continue;
     }
     let approved = false;
@@ -4421,7 +4443,7 @@ if (STAGES.has("plates")) {
         if (plateAnchorMode === "real" && attempt === 1) {
           log(`  ⚠ ${shot.shotId} 关键帧挂了真人锚点：产物会被 Seedance 隐私校验拒（仅适合做档案资产）`);
         }
-        const url = await arkImage(prompt, anchors, imageSize, shot.shotId, plate);
+        const url = await arkImage(prompt, anchors, referenceSha256, imageSize, shot.shotId, plate);
         saveHostedUrl(shot.shotId, url);
         await download(url, plate);
         const info = probe(plate);
@@ -4443,7 +4465,7 @@ if (STAGES.has("plates")) {
         });
         record({
           stage: "keyframe", shotId: shot.shotId, invoked: true, ok: verdict.approved, cached: false, degraded: verdict.degraded,
-          attempt, ms: Date.now() - started, artifact: plate, evidence: info, verdict
+          attempt, ms: Date.now() - started, artifact: plate, evidence: { ...info, venueSha256 }, verdict
         });
         /** 放行才写指纹：被驳回的图不写元文件，下一轮必然重出（缓存失效判据 ② 的物证） */
         if (verdict.approved) writePlateMeta(shot.shotId, prompt, plateAnchorMode, basePlatePrompt, currentRequestSha, plate);

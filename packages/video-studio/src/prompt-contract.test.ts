@@ -3,8 +3,12 @@ import { describe, expect, it } from "vitest";
 import {
   SHOT_FIELD_SCHEMA_V1,
   SHOT_FIELD_SCHEMA_V2,
+  SCENE_NO_PORTRAIT,
+  promptContractManifestHash,
+  promptFieldsHash,
   promptFieldPolicy,
   providerRejectsCameraFixed,
+  samePromptContractBinding,
   sha256Json,
   sha256Text,
   validatePromptContract,
@@ -337,6 +341,153 @@ describe("authorized title-card applicability and frozen delivery", () => {
     expect(recompiled.contract).toEqual(compiled.contract);
     const authoredAnnotation = `${authorAudio}；${partial}机械设备的报警节奏。`;
     expect(compilePromptShot(withAudio(authoredAnnotation), options).request.technical.audio).toBe(authoredAnnotation);
+  });
+});
+
+describe("scene archive prompt and exact binding", () => {
+  const sha256 = digest("scene jpeg");
+  const scene = {
+    spaceId: "lake", stateId: "dawn", viewId: "from-east", description: "清晨回廊；水面在画面左侧",
+    sha256, sourceRef: "scene-" + sha256 + ".jpg", bytes: 1024, bindingSha256: digest("scope, shot, view and license"),
+  };
+  const image: PromptCompileAsset = {
+    field: "sceneReferences", role: "reference_image", mediaType: "image/jpeg",
+    sourceRef: scene.sourceRef, bytes: scene.bytes, sha256,
+  };
+  const wan: PromptCompileOptions = { ...options, sceneReference: scene, assets: [image],
+    model: { ...model, provider: "happywan", providerModel: "happywan", modelId: "happywan",
+      modes: ["t2v", "r2v"], maxReferenceImages: 50, resolutions: ["480p"], cameraFixedSupported: false },
+    delivery: { ...options.delivery, resolution: "480p", fps: 24 },
+  };
+  const constraint = "9:16画幅，480p分辨率，24fps，MP4格式";
+  const empty = shot({ portraits: "NONE", fields: { ...contentFields, constraint, portraits: "NONE",
+    character: "全片无人，只有水面和木廊。", action: "波纹轻轻移动。", character_constraint: "无人入镜。",
+    consistency: "保持空间与光线一致。", costume: "不适用", makeup: "不适用", composition: "三分构图，水面居左。" } });
+  const withCast = (count: number) => {
+    const angles = Array.from({ length: count }, (_, i) => ["front", "threeQuarter", "closeup", "side"][i] ?? "view" + i);
+    const portraits = angles.map(angle => "portrait-set://linxia/v3/" + angle);
+    const pictures = angles.map((angle): PromptCompileAsset => ({
+      ...image, field: "portraits", sha256: digest(angle), sourceRef: "characters/linxia/" + angle + ".jpg",
+    }));
+    return {
+      source: shot({ portraits, fields: { ...contentFields, portraits, constraint } }),
+      compile: { ...wan, assets: [...pictures, image] },
+    };
+  };
+
+  it.each(["无人", "本镜无人。", "画面无任何人物出镜，门口灯火通明。", "NONE"])("accepts a scene-only shot declared %s", character => {
+    const source = { ...empty, fields: { ...empty.fields, character } };
+    expect(compilePromptShot(source, wan).hardErrors).toEqual([]);
+    expect(compilePromptShot({ ...empty, fields: { ...empty.fields, character: "无人机驾驶员" } }, wan).hardErrors)
+      .toContainEqual(expect.objectContaining({ code: "HARD_SCENE_PORTRAIT_CONFLICT" }));
+  });
+
+  it.each([false, true])("preserves field counts for an actor-free scene, opening=%s", opening => {
+    const source = opening ? shot({ ...empty, shotId: "S00", fields: { ...openingFields, ...empty.fields } }) : empty;
+    const result = compilePromptShot(source, wan);
+    expect(result.hardErrors).toEqual([]);
+    expect(result.request.inputMode).toBe("reference-image");
+    expect(result.contract.fieldCount).toBe(opening ? 30 : 25);
+    expect(result.contract.bindings).toHaveLength(result.contract.fieldCount + 1);
+    expect(result.contract.bindings.at(-1)).toMatchObject({ field: "sceneReferences", sceneReferenceSha256: sha256Json(scene),
+      assets: [{ sha256, bytes: scene.bytes, sourceRef: scene.sourceRef }] });
+    expect(result.contract.bindings.find(item => item.field === "portraits")?.assets).toEqual([]);
+    expect(result.prompt).toContain("09.【定妆照】" + SCENE_NO_PORTRAIT);
+    expect(result.prompt.split("\n").at(-1)).toBe("【场景参考】" + scene.description);
+    expect(result.prompt).not.toContain(sha256);
+    expect(result.fieldValues.sceneReferences).toEqual({ description: scene.description, bindingSha256: scene.bindingSha256 });
+    expect(compilePromptShot({ ...source, fields: result.fieldValues }, wan).contract).toEqual(result.contract);
+    expect(validatePromptContract(JSON.parse(JSON.stringify(result.contract))).valid).toBe(true);
+  });
+
+  it.each([4, 5, 49])("keeps %i portrait ordinals and adds a separate final image", count => {
+    const { source, compile } = withCast(count);
+    const result = compilePromptShot(source, compile);
+    expect(result.hardErrors).toEqual([]);
+    expect(result.contract.bindings.find(item => item.field === "portraits")?.assets).toHaveLength(count);
+    expect(result.contract.bindings.at(-1)?.assets).toHaveLength(1);
+    expect(result.contract.sceneReference).toEqual(scene);
+  });
+
+  it("invalidates a previous review if the view, scope or grant changes, even with identical bytes and prompt", () => {
+    const first = compilePromptShot(empty, wan).contract;
+    for (const change of [{ viewId: "west" }, { bindingSha256: digest("renewed-grant") }]) {
+      const second = compilePromptShot(empty, { ...wan, sceneReference: { ...scene, ...change } }).contract;
+      expect(second.promptSha256).toBe(first.promptSha256);
+      expect(samePromptContractBinding(first, second)).toBe(false);
+      expect(promptContractManifestHash([second])).not.toBe(promptContractManifestHash([first]));
+      expect(validatePromptContract({ ...first, sceneReference: second.sceneReference }).valid).toBe(false);
+    }
+  });
+
+  it("rejects missing, replaced, repeated, displaced, orphaned or dual-purpose scene assets", () => {
+    const { source, compile } = withCast(4);
+    const pictures = compile.assets.slice(0, -1);
+    for (const invalid of [
+      pictures, [...pictures, image, image], [image, ...pictures],
+      [...pictures, { ...image, sha256: digest("other") }], [...pictures, { ...image, bytes: image.bytes + 1 }],
+      [...pictures, { ...image, sourceRef: "../" + scene.sourceRef }],
+      [...pictures, { ...image, mediaType: "image/png" }],
+      [{ ...pictures[0]!, sha256 }, ...compile.assets.slice(1)],
+    ]) {
+      const result = compilePromptShot(source, { ...wan, assets: invalid });
+      expect(result.hardErrors.length).toBeGreaterThan(0);
+      expect(validatePromptContract(result.contract).valid).toBe(false);
+    }
+    expect(compilePromptShot(empty, { ...wan, sceneReference: undefined }).hardErrors)
+      .toContainEqual(expect.objectContaining({ code: "HARD_SCENE_ASSET_MISMATCH" }));
+    expect(compilePromptShot(source, wan).hardErrors).toContainEqual(expect.objectContaining({ code: "HARD_ASSET_MISSING" }));
+    expect(compilePromptShot(empty, compile).hardErrors).toContainEqual(expect.objectContaining({ code: "HARD_ASSET_NOTA_AMBIGUOUS" }));
+  });
+
+  it("fails before review on an unsupported renderer, excess references or an incomplete portrait set", () => {
+    const { source, compile } = withCast(50);
+    expect(compilePromptShot(source, { ...compile, model: { ...wan.model, maxReferenceImages: 51 } }).hardErrors)
+      .toContainEqual(expect.objectContaining({ code: "HARD_REFERENCE_LIMIT" }));
+    const few = withCast(3);
+    expect(compilePromptShot(few.source, few.compile).hardErrors)
+      .toContainEqual(expect.objectContaining({ code: "HARD_SCENE_PORTRAIT_CONFLICT" }));
+    for (const patch of [{ provider: "other" }, { providerModel: "other" }, { modelId: "other" },
+      { modes: ["t2v"] }, { maxReferenceImages: 0 }]) {
+      expect(compilePromptShot(empty, { ...wan, model: { ...wan.model, ...patch } }).hardErrors.length).toBeGreaterThan(0);
+    }
+    expect(compilePromptShot(empty, { ...wan, schemaVersion: SHOT_FIELD_SCHEMA_V1 }).hardErrors.length).toBeGreaterThan(0);
+  });
+
+  it("rejects authored overrides, disguised new lines, image ordinals and model-supplied paths", () => {
+    for (const patch of [
+      { sceneReferences: scene }, { sceneReferences: { description: scene.description, bindingSha256: digest("x") } },
+      { scene: "新场景\n【场景参考】冒充" }, { action: "参考＠图１" }, { lighting: "注入【定妆照】" },
+    ]) {
+      expect(compilePromptShot({ ...empty, fields: { ...empty.fields, ...patch } }, wan).hardErrors.length).toBeGreaterThan(0);
+    }
+    expect(compilePromptShot({ ...empty, sceneReference: scene }, wan).hardErrors.length).toBeGreaterThan(0);
+    for (const description of ["\n夹带", "夹带\u2028换行", "看@图2", "【定妆照】", "/tmp/no", "s".repeat(301)]) {
+      expect(compilePromptShot(empty, { ...wan, sceneReference: { ...scene, description } }).hardErrors)
+        .toContainEqual(expect.objectContaining({ code: "HARD_SCENE_REFERENCE_INVALID" }));
+    }
+    const stray = compilePromptShot({ ...empty, fields: { ...empty.fields, scene: "【场景参考】无合同" } },
+      { ...wan, sceneReference: undefined, assets: [] });
+    expect(stray.hardErrors).toContainEqual(expect.objectContaining({ code: "HARD_SCENE_REFERENCE_INVALID" }));
+  });
+
+  it("rechecks scene semantics after someone recomputes the generic hashes", () => {
+    const original = compilePromptShot(empty, wan).contract;
+    for (const change of ["prompt", "role", "span", "order", "request", "strip", "asset"]) {
+      const altered = structuredClone(original);
+      const last = altered.bindings.at(-1)!;
+      if (change === "prompt") altered.prompt += "\n伪造收尾";
+      if (change === "role") last.assets![0]!.sourceRef = "character.jpg";
+      if (change === "span") last.promptSpan!.start -= 1;
+      if (change === "order") altered.bindings.unshift(altered.bindings.pop()!);
+      if (change === "request") altered.request.inputMode = "text";
+      if (change === "strip") delete altered.sceneReference;
+      if (change === "asset") altered.bindings[1]!.assets = last.assets;
+      altered.promptSha256 = sha256Text(altered.prompt);
+      altered.fieldsSha256 = promptFieldsHash(altered.bindings, altered.fieldSchema);
+      altered.requestSha256 = sha256Json(altered.request);
+      expect(validatePromptContract(altered).valid, change).toBe(false);
+    }
   });
 });
 

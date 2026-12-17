@@ -19,6 +19,7 @@ import {
 import { verifyMarketingFacts } from "./marketing-authority.js";
 import { verifyApprovedSourceAdoption } from "./approved-source-plan.js";
 import { archiveWorkDir, projectRunLockKey } from "./archive-host.js";
+import { sceneManifest, sceneMedia, verifiedScene } from "./scene-binding.js";
 import { ScenePolicyRenderGateError, verifyScenePolicyProductionSource, type ScenePolicySourceDecision } from "./scene-policy-render-gate.js";
 import { verifyHappyWanMedia, type HappyWanReference } from "./gen/happywan-reference.js";
 import { getModel, providerConfigured, resolveProviderModel } from "./gen/catalog.js";
@@ -187,6 +188,7 @@ async function sourceForShot(
   shotId: string | null,
   workDir: string,
   env: NodeJS.ProcessEnv = process.env,
+  purpose: "model-input" | "archive-read" = "model-input",
 ): Promise<Source> {
   const { row, decision } = await currentSource(app, scope, projectId);
   const root = await archiveRoot(scope, projectId, workDir);
@@ -355,6 +357,21 @@ async function sourceForShot(
   const happyWanReferenceImages = promptContract?.request.provider === "happywan"
     ? happyWanPortraitBinding(promptContract, shot, g5, path.join(await realpath(workDir), "workspaces", component(scope.workspaceId)))
     : undefined;
+  if (prompts.sceneArchiveSha256 !== undefined || promptContract?.sceneReference || shotFields.sceneReferences !== undefined) {
+    const digest = prompts.sceneArchiveSha256;
+    if (typeof digest !== "string" || !/^[0-9a-f]{64}$/.test(digest) || !promptContract || !happyWanReferenceImages
+      || ["G6_PROMPT", "G7_FINAL"].some(id => gates.find(g => g.gate === id)?.sceneArchiveSha256 !== digest)) {
+      fail("PROMPT_CONTRACT_ASSET_INVALID", "场景清单缺少 G6/G7 摘要或正式镜头合同");
+    }
+    // Metadata/status reads and post-only delivery use the signed historical contract.
+    // Every path that can issue or use a qualification must instead re-read the live grant and image.
+    const scene = purpose === "archive-read" ? promptContract.sceneReference : verifiedScene({
+      pin: sceneManifest(env), digest, scope: { tenantId: scope.tenantId, workspaceId: scope.workspaceId, projectId },
+      shots: shots.map(s => ({ shotId: s.shotId })), shotId: String(shot.shotId), modelId: promptContract.request.modelId,
+      aspectRatio: String(promptContract.request.parameters.aspect_ratio), scene: promptContract.sceneReference, field: shotFields.sceneReferences,
+    });
+    if (scene) happyWanReferenceImages.push({ role: "reference_image", mediaType: "image/jpeg", bytes: scene.bytes, sha256: scene.sha256 });
+  }
   let policies: ReturnType<typeof loadScenePolicies>;
   try {
     policies = loadScenePolicies(SCENE_POLICY_DIR);
@@ -413,7 +430,7 @@ function happyWanPortraitBinding(contract: PromptContract, shot: JsonRecord, g5:
   const character = String(fields.character ?? "").trim();
   const empty = /^(?:本镜|画面|全片)?(?:无(?:任何|人类)?(?:人物|角色)(?:出场|出镜|入镜)?|无人|NONE)(?:[，,。；;、]|$)/iu.test(character);
   if (!visible) {
-    if (binding?.assetApplicability !== "not_applicable" || contract.request.inputMode !== "text"
+    if (binding?.assetApplicability !== "not_applicable" || contract.request.inputMode !== (contract.sceneReference ? "reference-image" : "text")
       || fields.portraits !== "NONE" || !empty || (shot.portraits !== undefined && shot.portraits !== "NONE")) {
       fail("PROMPT_CONTRACT_ASSET_INVALID", "角色镜头不得缺图或改为纯文生");
     }
@@ -498,6 +515,15 @@ async function bindContractParams(source: Source, scope: Scope, workDir: string,
     ...(typeof p.format === "string" ? { outputFormat: p.format } : {}),
   };
   const urls = await contractAssetUrls(source, scope, workDir);
+  if (contract.sceneReference) {
+    const pin = sceneManifest(env);
+    if (!pin || pin.sha256 !== source.prompts.sceneArchiveSha256 || model.provider !== "happywan") {
+      fail("PROMPT_CONTRACT_ASSET_INVALID", "场景图来源或投递渠道已改变");
+    }
+    const media = sceneMedia(pin, contract.sceneReference);
+    urls.push(media.url);
+    expected.sceneReference = media.purpose;
+  } else if (supplied.sceneReference !== undefined) fail("PROMPT_CONTRACT_REQUEST_MISMATCH", "不得追加未审核的场景图");
   if (contract.request.inputMode === "first-frame") {
     if (urls.length !== 1 || !model.modes.includes("i2v")) fail("PROMPT_CONTRACT_ASSET_INVALID", "首帧合同缺少唯一可用首帧或模型不支持");
     expected.firstFrameUrl = urls[0]; expected.referenceImageUrls = [];
@@ -611,9 +637,10 @@ export async function listProductionShots(input: {
   app: AppPool; scope: Scope; projectId: string; env?: NodeJS.ProcessEnv; workDir?: string;
 }): Promise<{ projectId: string; sourceStageRunId: string; sourceAttempt: number; promptsSha256: string;
   approvedSourceRepair?: ApprovedSourceRepairDescriptor;
+  sceneArchiveSha256?: string;
   shots: Array<{ shotId: string; durationSec: number; prompt: string; fields: JsonRecord; promptSha256: string;
-    happyWanReferenceImages?: HappyWanReference[] }> }> {
-  const source = await sourceForShot(input.app, input.scope, input.projectId, null, input.workDir ?? archiveWorkDir(input.env), input.env);
+    sceneReference?: PromptContract["sceneReference"]; happyWanReferenceImages?: HappyWanReference[] }> }> {
+  const source = await sourceForShot(input.app, input.scope, input.projectId, null, input.workDir ?? archiveWorkDir(input.env), input.env, "archive-read");
   const seen = new Set<string>();
   const shots = [];
   for (const shot of source.prompts.shots as JsonRecord[]) {
@@ -624,7 +651,7 @@ export async function listProductionShots(input: {
     let current = source;
     if (source.happyWanReferenceImages && shot !== source.shot) {
       current = await sourceForShot(input.app, input.scope, input.projectId, shot.shotId,
-        input.workDir ?? archiveWorkDir(input.env), input.env);
+        input.workDir ?? archiveWorkDir(input.env), input.env, "archive-read");
       if (current.row.id !== source.row.id || current.row.output_sha256 !== source.row.output_sha256
         || current.promptsHash !== source.promptsHash || !current.happyWanReferenceImages) {
         fail("SOURCE_CHANGED", "获取逐镜图片清单时来源或模型发生变化");
@@ -632,9 +659,11 @@ export async function listProductionShots(input: {
     }
     shots.push({ shotId: shot.shotId, durationSec: shot.durationSec, prompt: shot.prompt,
       fields: record(shot.fields, "镜头字段缺失"), promptSha256: renderSha256(shot.prompt),
+      ...(current.promptContract?.sceneReference ? { sceneReference: current.promptContract.sceneReference } : {}),
       ...(current.happyWanReferenceImages?.length ? { happyWanReferenceImages: current.happyWanReferenceImages } : {}) });
   }
   return { projectId: input.projectId, sourceStageRunId: source.row.id, sourceAttempt: source.row.attempt, promptsSha256: source.promptsHash, shots,
+    ...(typeof source.prompts.sceneArchiveSha256 === "string" ? { sceneArchiveSha256: source.prompts.sceneArchiveSha256 } : {}),
     ...(source.approvedSourceRepair ? { approvedSourceRepair: { ...source.approvedSourceRepair } } : {}) };
 }
 
@@ -751,7 +780,7 @@ export async function productionG8Status(input: { app: AppPool; scope: Scope; pr
   env?: NodeJS.ProcessEnv; workDir?: string }) {
   const env = input.env ?? process.env;
   if (loadPipelineFeatureFlags(env).promptContract !== "enforce") return { contract: null, ticket: null };
-  const source = await sourceForShot(input.app, input.scope, input.projectId, input.shotId, input.workDir ?? archiveWorkDir(env), env);
+  const source = await sourceForShot(input.app, input.scope, input.projectId, input.shotId, input.workDir ?? archiveWorkDir(env), env, "archive-read");
   const request = source.promptContract!.request;
   const contract = { modelId: request.modelId, aspectRatio: String(request.parameters.aspect_ratio),
     resolution: String(request.parameters.resolution), generateAudio: request.parameters.generate_audio === true };
@@ -825,21 +854,21 @@ export async function qualifyProductionShot(input: QualificationInput & { respon
     if (!model || model.availability !== "wired" || !supportsCompiledRequest(model.provider) || !providerConfigured(model.provider, env)) fail("MODEL_UNAVAILABLE", "正式生成模型未配置或不支持完整请求资格");
     const existingWan = model.provider === "happywan"
       ? await currentHappyWanQualification(leased.app, scope, source, input.shotId) : undefined;
-    const portraitAssets = source.promptContract?.bindings.find(binding => binding.field === "portraits")?.assets ?? [];
+    const boundAssets = source.promptContract?.bindings.flatMap(binding => binding.assets ?? []) ?? [];
     const privateReferences = model.provider === "happywan" && Boolean(source.happyWanReferenceImages?.length);
-    if (model.provider === "happywan" && input.params.referenceImageUrls !== undefined) {
+    if (input.params.sceneReference !== undefined || (model.provider === "happywan" && input.params.referenceImageUrls !== undefined)) {
       fail("PROMPT_CONTRACT_REQUEST_MISMATCH", "HappyWan 参考图只能由服务从 G6 已审资产读取");
     }
     const publicParams = (values: VideoGenParams) => {
       if (!privateReferences) return values;
-      const { referenceImageUrls: _privateImages, ...safe } = values;
+      const { referenceImageUrls: _privateImages, sceneReference: _scene, ...safe } = values;
       return safe;
     };
     const wireLimit = privateReferences ? QUALIFICATION_REQUEST_MAX_BYTES : SEEDANCE_WIRE_MAX_BYTES;
     const canSplit = (privateReferences || (receiptOnly && model.provider === "seedance"))
-      && source.promptContract?.request.inputMode === "reference-image" && portraitAssets.length > 0
-      && portraitAssets.every(asset => asset.role === "reference_image" && Boolean(asset.sourceRef) && asset.sourceRef !== "inline-image");
-    if (canSplit && portraitAssets.reduce((bytes, asset) => bytes + 4 * Math.ceil(asset.bytes / 3), 0) >= wireLimit) {
+      && source.promptContract?.request.inputMode === "reference-image" && boundAssets.length > 0
+      && boundAssets.every(asset => asset.role === "reference_image" && Boolean(asset.sourceRef) && asset.sourceRef !== "inline-image");
+    if (canSplit && boundAssets.reduce((bytes, asset) => bytes + 4 * Math.ceil(asset.bytes / 3), 0) >= wireLimit) {
       fail("QUALIFICATION_REQUEST_TOO_LARGE", "参考图超出当前请求体上限");
     }
     const params = await bindContractParams(source, scope, workDir, model, input.params, env);
@@ -913,7 +942,12 @@ export async function qualifyProductionShot(input: QualificationInput & { respon
       if (narrativeContext) reviewView.narrativeContext = narrativeContext;
       if (source.happyWanReferenceImages?.length) {
         reviewView.referenceImages = { count: source.happyWanReferenceImages.length, images: source.happyWanReferenceImages,
-          verification: "G5 已验原件、G6 绑定和 input.media 解码的张数、顺序、角色及摘要一致。定妆照字段按原顺序转换为图1至图N，仅替换本地参考标识。由画面与动作约束决定取景，参考图不作为首帧。" };
+          ...(source.promptContract?.sceneReference ? { scene: { ordinal: source.happyWanReferenceImages.length,
+            spaceId: source.promptContract.sceneReference.spaceId, viewId: source.promptContract.sceneReference.viewId,
+            bindingSha256: source.promptContract.sceneReference.bindingSha256 } } : {}),
+          verification: source.promptContract?.sceneReference
+            ? "末图为独立核验的场景参考，其余图片为 G5 已验人物参考。G6 绑定与实际媒体顺序和摘要一致。参考图不作为首帧。"
+            : "G5 已验原件、G6 绑定和 input.media 解码的张数、顺序、角色及摘要一致。定妆照字段按原顺序转换为图1至图N，仅替换本地参考标识。由画面与动作约束决定取景，参考图不作为首帧。" };
       }
       reviewView.cameraControl = {
         wireParameter: null,
@@ -943,8 +977,8 @@ export async function qualifyProductionShot(input: QualificationInput & { respon
     reviewView.wireRequest = { schemaVersion: "workloom.qualification-review-view/v1", ref: requestRef,
       sha256: requestSha256, payloadHash: built.compiled.payloadHash, bodyJsonSha256,
       ...(wire ? { bodyRef: wire.ref, bodyBytes: wire.bytes } : {}),
-      mediaEvidence: source.promptContract
-        ? "已通过 G5 且 G6 资产当前 SHA256/字节数一致；文本评审不承担图片视觉质检"
+      mediaEvidence: source.promptContract?.sceneReference ? "场景档案、G6 与实际图片摘要一致，人物另验 G5。文本评审不承担图片视觉质检"
+        : source.promptContract ? "已通过 G5 且 G6 资产当前 SHA256/字节数一致；文本评审不承担图片视觉质检"
         : "wire-bytes-only：仅绑定本次请求内联媒体字节；保留 off 既有资格策略，不声称 G5/G6 资产审查或图片视觉质检" };
     const reviewRef = `qualifications/${id}.review.json`, reviewFile = path.join(source.root, reviewRef);
     const reviewJson = canonicalRenderJson(reviewView);

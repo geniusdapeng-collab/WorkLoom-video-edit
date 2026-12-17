@@ -126,6 +126,20 @@ describe("素材镜生成提示词", () => {
     expect(productPrompt).not.toContain("地标/建筑");
     expect(productPrompt).not.toContain("无 LOGO");
   });
+  it("实景素材不带入赛车、人物或商品模板，仍满足实景生成约束", () => {
+    const place = buildMaterialScenePrompt({
+      ...baseShot,
+      sourceContractSha256: "a".repeat(64),
+      fields: { scene: baseShot.scene, action: "水波随风散开", camera_movement: "固定机位" },
+    });
+    expect(place).not.toMatch(/头盔|握把|轮胎|车辆|驾驶|商品|人物与服装|换人|油箱|追近/);
+    expect(place).toContain("水波随风散开");
+    expect(place).toContain("固定机位");
+    expect(place.length).toBeGreaterThanOrEqual(400);
+    for (const phrase of ["实景依据", "构建一段", "不得复刻参考图的构图", "贴图式运动", "画面全程静止"]) {
+      expect(place).toContain(phrase);
+    }
+  });
   it("结构化镜头用可校验短投影覆盖冲突旧别名，并完整保留速度、w2 与 exact-copy", () => {
     const projectIntent = deriveProductionIntentContract({
       rawIntent: "李英子穿 w2 赛车服，在封闭赛道全程高燃、持续加速并快速追近。",
@@ -163,6 +177,8 @@ describe("素材镜生成提示词", () => {
     expect(prompt).toContain(MATERIAL_PROVIDER_PROJECTION_MARKER);
     expect(prompt.length).toBeLessThanOrEqual(MATERIAL_PROVIDER_CORE_PROMPT_MAX_CHARS);
     expect(prompt).toContain("w2 全覆保护赛车服");
+    expect(prompt).toContain("实景依据");
+    expect(prompt).not.toContain("主角头盔顶点");
     expect(prompt).toContain("持续加速");
     expect(prompt).toContain("参考图已有的品牌名、号码、赞助标识");
     expect(prompt).not.toContain("只能出现在侧整流罩");

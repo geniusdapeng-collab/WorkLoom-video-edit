@@ -1,4 +1,7 @@
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import { REQUIRED_PORTRAIT_ANGLES } from "./character-archive.js";
+import { isSceneReference, type SceneReference } from "./scene-archive.js";
 
 export const PROMPT_CONTRACT_SCHEMA_VERSION = "workloom.video-prompt-contract/v2" as const;
 export const PROMPT_CONTRACT_POLICY_VERSION = "workloom.video-prompt-contract-policy/v2" as const;
@@ -44,6 +47,8 @@ export interface PromptAssetBinding {
 export interface FieldBinding {
   field: string;
   valueSha256: string;
+  /** Frozen archive identity, including the view, independently of the authored 25/30 fields. */
+  sceneReferenceSha256?: string;
   channels: ConsumptionChannel[];
   promptSpan?: { label: string; start: number; end: number };
   requestKeys?: string[];
@@ -96,6 +101,7 @@ export interface PromptContract {
   request: PromptContractRequest;
   requestSha256: string;
   bindings: FieldBinding[];
+  sceneReference?: SceneReference;
   modelCapabilities: PromptModelCapabilities;
   createdAt: string;
 }
@@ -242,6 +248,93 @@ export interface PromptContractValidation {
   errors: Array<{ code: string; field: string | null; detail: string }>;
 }
 
+export const SCENE_PROMPT_LABEL = "【场景参考】";
+export const SCENE_NO_PORTRAIT = "NONE（本镜明确无人物，不绑定人物参考图）";
+
+/** G6 and HappyWan must count exactly the same portrait ordinals before assigning the scene. */
+export function validScenePortraits(values: readonly string[]): boolean {
+  if (values.length < REQUIRED_PORTRAIT_ANGLES.length) return false;
+  let portraitSet: string | undefined;
+  const views = new Set<string>();
+  for (const [index, value] of values.entries()) {
+    const match = /^(portrait-set:\/\/[^/\s]+\/v[1-9]\d*\/)([A-Za-z][A-Za-z0-9]{0,63})$/u.exec(value.trim());
+    const set = match?.[1], angle = match?.[2];
+    if (!set || !angle || angle === "prototype" || Object.hasOwn(Object.prototype, angle)
+      || (portraitSet !== undefined && portraitSet !== set) || views.has(angle)
+      || (index < REQUIRED_PORTRAIT_ANGLES.length && angle !== REQUIRED_PORTRAIT_ANGLES[index])) return false;
+    portraitSet = set;
+    views.add(angle);
+  }
+  return true;
+}
+
+export function sceneFieldProjection({ description, bindingSha256 }: SceneReference) {
+  return { description, bindingSha256 };
+}
+
+export function sceneAssetBinding({ sha256, bytes, sourceRef }: SceneReference): PromptAssetBinding {
+  return { role: "reference_image", mediaType: "image/jpeg", sha256, bytes, sourceRef };
+}
+
+/** This additional binding never changes the numbered shot-card schema. */
+export function sceneFieldBinding(scene: SceneReference, start: number): FieldBinding {
+  const end = start + SCENE_PROMPT_LABEL.length + scene.description.length;
+  return {
+    field: "sceneReferences",
+    valueSha256: sha256Json(sceneFieldProjection(scene)),
+    sceneReferenceSha256: sha256Json(scene),
+    channels: ["prompt", "asset", "eligibility"],
+    promptSpan: { label: SCENE_PROMPT_LABEL, start, end },
+    assetApplicability: "required",
+    assets: [sceneAssetBinding(scene)],
+  };
+}
+
+function validateSceneBinding(contract: PromptContract, errors: PromptContractValidation["errors"]): void {
+  const { sceneReference: scene, bindings, prompt, modelCapabilities: model, request } = contract;
+  const fail = (code: string, detail: string) => errors.push({ code, field: "sceneReferences", detail });
+  const sceneBindings = bindings.filter(binding => binding.field === "sceneReferences");
+  const marker = prompt.indexOf(SCENE_PROMPT_LABEL);
+  if (scene === undefined && !sceneBindings.length && marker === -1) return;
+  if (!isSceneReference(scene)) {
+    fail("HARD_SCENE_REFERENCE_INVALID", "场景参考声明缺失或格式错误");
+    return;
+  }
+  if (marker < 1 || prompt[marker - 1] !== "\n" || prompt.indexOf(SCENE_PROMPT_LABEL, marker + 1) >= 0
+    || /[\r\u2028\u2029]|[@＠]\s*(?:图|image)\s*[\d０-９一二三四五六七八九十]/iu.test(prompt)
+    || /[【】]/u.test(scene.description)
+    || prompt.slice(marker) !== SCENE_PROMPT_LABEL + scene.description) {
+    fail("HARD_SCENE_PROMPT_MISMATCH", "提示词末尾必须有唯一的场景参考原文");
+  }
+  if (sceneBindings.length !== 1 || !isDeepStrictEqual(bindings.at(-1), sceneFieldBinding(scene, marker))) {
+    fail("HARD_SCENE_BINDING_MISMATCH", "场景参考图、字段定位或档案摘要与已审声明不一致");
+  }
+  const portraits = bindings.find(binding => binding.field === "portraits");
+  const images = portraits?.assets ?? [];
+  const portraitLine = prompt.slice(portraits?.promptSpan?.start, portraits?.promptSpan?.end);
+  const values = portraitLine.slice("09.【定妆照】".length).split(/[,，；;]/u);
+  if (bindings.some(binding => binding.field !== "portraits" && binding.field !== "sceneReferences" && binding.assets !== undefined)
+    || images.some(asset => asset.sha256 === scene.sha256 || asset.sourceRef === scene.sourceRef
+      || asset.role !== "reference_image" || asset.mediaType !== "image/jpeg")
+    || prompt.match(/【定妆照】/gu)?.length !== 1 || !portraitLine.startsWith("09.【定妆照】")
+    || new Set(images.map(asset => asset.sha256)).size !== images.length
+    || (images.length > 0 && (portraits?.assetApplicability !== "required" || !portraits.promptSpan
+      || images.length !== values.length || !validScenePortraits(values)))
+    || (!images.length && (portraits?.assetApplicability !== "not_applicable"
+      || portraits.valueSha256 !== sha256Json("NONE")
+      || portraitLine !== "09.【定妆照】" + SCENE_NO_PORTRAIT))) {
+    fail("HARD_SCENE_PORTRAIT_CONFLICT", "人物与场景须独立绑定，空镜须明确无人物参考");
+  }
+  if (contract.policyVersion !== PROMPT_CONTRACT_POLICY_VERSION || contract.fieldSchema !== SHOT_FIELD_SCHEMA_V2
+    || request.schemaVersion !== PROMPT_CONTRACT_REQUEST_SCHEMA_VERSION
+    || request.shotId !== contract.shotId || request.inputMode !== "reference-image"
+    || [request, model].some(item => item?.provider !== "happywan" || item.modelId !== "happywan" || item.providerModel !== "happywan")
+    || !model.modes.some(mode => mode === "r2v" || mode === "reference-image")
+    || !Number.isSafeInteger(model.maxReferenceImages) || images.length + 1 > Math.min(model.maxReferenceImages, 50)) {
+    fail("HARD_SCENE_MODEL_UNSUPPORTED", "场景参考需要同一镜头的 HappyWan 参考图请求且不能超出张数上限");
+  }
+}
+
 export function validatePromptContract(contract: PromptContract): PromptContractValidation {
   const errors: PromptContractValidation["errors"] = [];
   const add = (code: string, field: string | null, detail: string): void => {
@@ -254,10 +347,13 @@ export function validatePromptContract(contract: PromptContract): PromptContract
     add("HARD_CAMERA_FIXED_UNSUPPORTED", "camera_movement", "当前模型不支持全镜固定参数，原生请求只能保留未启用状态");
   }
   const expected = new Map(policy.fields.map((field) => [field.key, field]));
+  validateSceneBinding(contract, errors);
   const seen = new Set<string>();
   for (const binding of contract.bindings) {
     if (seen.has(binding.field)) add("HARD_FIELD_DUPLICATE", binding.field, "字段绑定重复");
     seen.add(binding.field);
+    if (binding.field === "sceneReferences") continue;
+    if (binding.sceneReferenceSha256 !== undefined) add("HARD_SCENE_BINDING_MISMATCH", binding.field, "场景摘要不得附加到其他字段");
     const definition = expected.get(binding.field);
     if (!definition) {
       add("HARD_FIELD_UNKNOWN", binding.field, "字段不在当前字段策略中");
@@ -306,6 +402,7 @@ export function validatePromptContract(contract: PromptContract): PromptContract
 
 export function samePromptContractBinding(left: PromptContract, right: PromptContract): boolean {
   return left.shotId === right.shotId
+    && isDeepStrictEqual(left.sceneReference, right.sceneReference)
     && left.fieldSchema === right.fieldSchema
     && left.fieldCount === right.fieldCount
     && left.fieldsSha256 === right.fieldsSha256

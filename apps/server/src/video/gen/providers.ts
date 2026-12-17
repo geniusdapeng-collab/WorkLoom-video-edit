@@ -13,7 +13,8 @@ import {
   JimengProvider, KlingProvider,
   type GenKind, type GenProvider, type GenRequest, type GenTaskStatus,
 } from "@workloom/base/model-router";
-import { HAPPY_WAN_CREATE, happyWanBase, happyWanConfigured } from "./happywan.js";
+import { isDeepStrictEqual } from "node:util";
+import { assertSceneProvider, HAPPY_WAN_CREATE, happyWanBase, happyWanConfigured } from "./happywan.js";
 import { happyWanReferences, verifyHappyWanMedia } from "./happywan-reference.js";
 import { ProviderError } from "./types.js";
 import { compileProviderRequest, type CompiledProviderRequest } from "./compiled-request.js";
@@ -244,7 +245,7 @@ class HappyWanProvider implements GenProvider {
     const compiled = compileProviderRequest(this.providerId, req, { workspaceId: this.workspaceId });
     if (approved || (compiled.body.input as { media?: unknown }).media !== undefined) {
       if (!approved || compiled.payloadHash !== approved.payloadHash || compiled.bodyJson !== approved.bodyJson
-        || compiled.endpoint !== approved.endpoint) {
+        || compiled.endpoint !== approved.endpoint || !isDeepStrictEqual(compiled.sceneReference, approved.sceneReference)) {
         throw new ProviderError("BAD_REQUEST", "HappyWan 图片任务缺少匹配的受审请求");
       }
       verifyHappyWanMedia(JSON.parse(compiled.bodyJson), happyWanReferences(req.params?.referenceImageUrls));
@@ -319,6 +320,19 @@ export interface GenPoolOptions {
   fetchImpl?: typeof fetch;
 }
 
+/** Imported and local adapters skip compileProviderRequest. Reject scene parameters before entering them. */
+function withoutScene(provider: GenProvider): GenProvider {
+  return {
+    providerId: provider.providerId, kind: provider.kind,
+    healthy: () => provider.healthy(),
+    poll: taskId => provider.poll(taskId),
+    async submit(request) {
+      assertSceneProvider(provider.providerId, request.prompt, request.params ?? {});
+      return provider.submit(request);
+    },
+  };
+}
+
 export function buildVideoGenPool(opts: GenPoolOptions = {}): Map<string, GenProvider> {
   const env = opts.env ?? process.env;
   const pool = new Map<string, GenProvider>();
@@ -344,19 +358,19 @@ export function buildVideoGenPool(opts: GenPoolOptions = {}): Map<string, GenPro
   // 国内备援（基座适配器复用；env 配置即启用，未配置则缺位——由降级链跳过）
   const klingKey = env.KLING_API_KEY?.trim();
   if (klingKey) {
-    pool.set("kling", new KlingProvider({
+    pool.set("kling", withoutScene(new KlingProvider({
       apiKey: klingKey,
       baseUrl: env.KLING_ENDPOINT?.trim() || undefined,
       model: env.KLING_MODEL?.trim() || undefined,
-    }));
+    })));
   }
   const jimengKey = env.JIMENG_API_KEY?.trim();
   if (jimengKey) {
-    pool.set("jimeng", new JimengProvider({
+    pool.set("jimeng", withoutScene(new JimengProvider({
       apiKey: jimengKey,
       baseUrl: env.JIMENG_ENDPOINT?.trim() || undefined,
       model: env.JIMENG_MODEL?.trim() || undefined,
-    }));
+    })));
   }
   /**
    * 本地白板渲染器（T-2026-0926-0020）：**零 API 依赖**，开关 + venv 就绪即可用。
@@ -364,14 +378,14 @@ export function buildVideoGenPool(opts: GenPoolOptions = {}): Map<string, GenPro
    * 因此单独判定（`whiteboardEngineReady`）；否则 `WHITEBOARD_ENABLED=0` 会因为
    * "环境变量非空"被通用口径误判为已配置。
    */
-  if (whiteboardEngineReady(env)) pool.set("whiteboard-local", new WhiteboardProvider(env));
+  if (whiteboardEngineReady(env)) pool.set("whiteboard-local", withoutScene(new WhiteboardProvider(env)));
   /**
    * 本机口播解说渲染（talkcraft 引擎，T-2026-0926-0008）：**只认开关**，不认密钥。
    * 真实就绪度由 provider.healthy() 复检（引擎安装完整 + 运行时冒烟 + 许可闸），
    * 因此"目录 wired 但引擎没装"会以 unhealthy 明确拒绝，不会静默 mock。
    */
   if ((env.TALKCRAFT_ENABLED ?? "0").trim() === "1") {
-    pool.set("remotion-local", new RemotionProvider({ env }));
+    pool.set("remotion-local", withoutScene(new RemotionProvider({ env })));
   }
   return pool;
 }

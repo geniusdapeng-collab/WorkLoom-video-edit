@@ -79,7 +79,13 @@ test("本仓固定指南返回全文、版本、产品身份及原始字节摘�
   assert.equal(result.markdown, GUIDE_BYTES.toString("utf8"));
   assert.equal(result.sha256, hash(GUIDE_BYTES));
   assert.equal(result.byteCount, GUIDE_BYTES.length);
-  assert.equal(result.guideVersion, "2026-12-14.1");
+  assert.equal(result.guideVersion, "2026-12-17.1");
+  for (const text of ["HR_SCENE_ARCHIVE_INBOX", "sceneArchiveSha256", "sceneReference", "happyWanReferenceImages",
+    "scene-archive.md", "scene-board.md", "video-task-authorization.md", "SCENE_ARCHIVE_SERVICE_REQUIRED",
+    "空镜不挂人物图，可以单独使用获准的场景图"]) {
+    assert.ok(result.markdown.includes(text), text);
+  }
+  assert.ok(!result.markdown.includes("空镜明确不挂图"));
   for (const text of ["DELIVERY_COVER_DRAFT", "--cover-plan", "--cover-title-layer", "titleLayerSha256",
     "coverProof.mode", "publish.completeVideo", "delivery.coverVerified:true", "cover-plan.json", "cover-title-layer.png"]) {
     assert.ok(result.markdown.includes(text), text);

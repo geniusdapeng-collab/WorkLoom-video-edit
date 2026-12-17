@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { gatewayAppend, gatewayAppendOnClient } from "@workloom/base/workdata";
+import { sceneFixture } from "@hyperreality/video-studio/testing/scene-archive";
 import { applyScenePolicy, auditScenePolicy, fieldSpec, loadScenePolicies, normalizePrdProductionProfile, promptFieldPolicy, resolveShotCast, SHOT_FIELD_SCHEMA_V2, type ScenePolicyShot } from "@hyperreality/video-studio";
 import { verifyScenePolicyProductionSource } from "./scene-policy-render-gate.js";
 import { portraitReuseFixture } from "./portrait-reuse.test-support.js";
@@ -200,6 +201,9 @@ beforeEach(() => {
   vi.stubEnv("MEDIA_INGEST_ENABLED", "1");
   vi.stubEnv("HR_PORTRAIT_ENABLED", "0");
   vi.stubEnv("HR_PORTRAIT_REUSE_MANIFEST", "");
+  vi.stubEnv("HR_SCENE_ARCHIVE_MANIFEST", undefined);
+  vi.stubEnv("HR_SCENE_ARCHIVE_SHA256", undefined);
+  vi.stubEnv("HR_SCENE_ARCHIVE_INBOX", undefined);
   vi.stubEnv("BUNDLES_ROOT", catalogFixture.bundleRoot);
 });
 
@@ -579,13 +583,21 @@ describe("预生产原始结果与诚实终态", () => {
     expect(doubles.lease).not.toHaveBeenCalled();
     expect(doubles.runPreproduction).not.toHaveBeenCalled();
   });
-  it("HappyWan 真人镜从离线十图复用到正式 G6/G7 合同和两个交接包，无 Ark 出图及媒体库扩散", { timeout: 30_000 }, async () => {
+  it.each(["portraits", "portraits-and-scene", "scene-changed-after-g6"] as const)(
+    "HappyWan 真人镜离线十图复用，G6/G7 重验场景后签出两个交接包（%s）", { timeout: 30_000 }, async scenario => {
     vi.stubEnv("BUNDLES_ROOT", path.resolve(import.meta.dirname, "../../../../bundles"));
     vi.stubEnv("PROMPT_CONTRACT_V2", "enforce");
     vi.stubEnv("HR_PORTRAIT_ENABLED", "1");
     vi.stubEnv("HR_DEFER_RENDER", "0");
     const projectId = `VID-reuse-real-${++projectSequence}`;
     const f = await realPortraitReuseFixture(path.join(doubles.workDir, "workspaces", scope.workspaceId), projectId, scope);
+    const pin = scenario === "portraits" ? undefined : sceneFixture(doubles.workDir, {
+      ...scope, projectId, shotIds: ["S01"], modelId: "happywan", aspectRatio: "9:16",
+    });
+    if (pin) {
+      vi.stubEnv("HR_SCENE_ARCHIVE_MANIFEST", pin.path);
+      vi.stubEnv("HR_SCENE_ARCHIVE_SHA256", pin.sha256);
+    }
     useNarrativeProject();
     doubles.emitGates = false;
     doubles.realModelRouting = true;
@@ -626,6 +638,9 @@ describe("预生产原始结果与诚实终态", () => {
         const verdict = await approve({ gate, vendorType: "test-gate", runId: "vendor-run", title: "完整确认单",
           contentMd: "具体场景、角色、动作与镜头交付标准。".repeat(20), structuredArtifact: shots });
         if (!verdict.approved) throw new Error(gate + " " + verdict.reason);
+        if (gate === "G6_PROMPT" && scenario === "scene-changed-after-g6") {
+          await writeFile(path.join(path.dirname(pin!.path), "source.png"), "已替换的场景原图");
+        }
       }
       return { ...success(), shots: cards, prompts: shots, stages: { ...success().stages, portraitStudio: f.stage,
         scriptEngine: { report: { characters_count: 1 } } } };
@@ -635,22 +650,47 @@ describe("预生产原始结果与诚实终态", () => {
     } });
     await vi.waitFor(() => expect(worker.getRun(runId, scope.workspaceId)?.finishedAt).not.toBeNull(), { timeout: 5_000, interval: 10 });
     const entry = worker.getRun(runId, scope.workspaceId)!;
-    expect(entry.status, String(entry.error)).toBe("finished");
     expect(doubles.studioConfigs[0]).toMatchObject({ deferRender: true, portraits: {
       enabled: true, model: "", apiKey: "", archivedCharactersOnly: true } });
     expect(doubles.ingest).not.toHaveBeenCalled();
     expect(fetchSpy).toHaveBeenCalledTimes(1);
+    if (scenario === "scene-changed-after-g6") {
+      expect(entry.status).toBe("failed");
+      expect(entry.error).toContain("SCENE_SOURCE_CHANGED");
+      for (const artifact of ["prompts", "shotlist"]) {
+        await expect(archiveJson(projectId, `stages/preproduction/attempt-1.${artifact}.json`))
+          .rejects.toMatchObject({ code: "ENOENT" });
+      }
+      return;
+    }
+    expect(entry.status, String(entry.error)).toBe("finished");
     const output = await archiveOutput(projectId, 1);
     const proofs = (output.productionEvidence as { gates: Array<Record<string, any>> }).gates;
     expect(proofs.find(proof => proof.gate === "G5_PORTRAIT")?.archiveReuse).toEqual(f.proof);
     const g6 = proofs.find(proof => proof.gate === "G6_PROMPT")!;
+    const g7 = proofs.find(proof => proof.gate === "G7_FINAL")!;
+    expect(g6.sceneArchiveSha256).toBe(pin?.sha256);
+    expect(g7.sceneArchiveSha256).toBe(pin?.sha256);
+    expect(g7.renderEligibility.eligible).toBe(true);
+    expect(g7.promptContract).toEqual(g6.promptContract);
     const contractFile = g6.evidence.find((item: { path: string }) => path.basename(item.path).startsWith("prompt-contract-S01"));
     const contract = JSON.parse(await readFile(contractFile.path, "utf8"));
     expect(contract.request.inputMode).toBe("reference-image");
     expect(contract.bindings.find((b: { field: string }) => b.field === "portraits").assets.map((a: { sha256: string }) => a.sha256))
       .toEqual(f.proof.outputs.map(o => o.sha256));
+    if (pin) {
+      expect(contract.sceneReference).toMatchObject({ spaceId: "river", stateId: "dawn", viewId: "wide" });
+      expect(contract.bindings.at(-1)).toMatchObject({ field: "sceneReferences",
+        assets: [{ role: "reference_image", sha256: contract.sceneReference.sha256 }] });
+      expect(contract.prompt).toContain("【场景参考】" + contract.sceneReference.description);
+    } else expect(contract.sceneReference).toBeUndefined();
     for (const ref of [output.promptsRef, output.cliShotlistRef]) {
       const { value } = await archiveJson(projectId, String(ref));
+      if (ref === output.promptsRef) expect(value.sceneArchiveSha256).toBe(pin?.sha256);
+      expect(value.shots[0].prompt).toBe(contract.prompt);
+      expect(value.shots[0].fields.sceneReferences).toEqual(pin ? {
+        description: contract.sceneReference.description, bindingSha256: contract.sceneReference.bindingSha256,
+      } : undefined);
       expect(value.shots[0]).toMatchObject({ portraits, _workloomNarrativePortrait: shots[0]!._workloomNarrativePortrait, fields: { portraits } });
     }
   });

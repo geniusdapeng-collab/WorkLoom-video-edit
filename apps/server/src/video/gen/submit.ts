@@ -10,6 +10,7 @@ import { newId } from "@workloom/shared";
 import { getModel, findFallbackModels, resolveProviderModel } from "./catalog.js";
 import { costCaps, estimateCost } from "./cost.js";
 import { happyWanReferences } from "./happywan-reference.js";
+import { assertSceneProvider } from "./happywan.js";
 import { submitHappyWanReference, videoGenPool } from "./providers.js";
 import type { VideoGenParams } from "./types.js";
 import type { Scope } from "./db.js";
@@ -91,6 +92,7 @@ export async function submitGenJob(input: SubmitGenJobInput): Promise<SubmitGenJ
   const snapshot = { ...input, script: structuredClone(input.script), params: structuredClone(input.params),
     scope: { ...input.scope }, env: { ...(input.env ?? process.env) } };
   const model = getModel(snapshot.modelId);
+  if (model) assertSceneProvider(model.provider, snapshot.script.md, snapshot.params);
   // 本地白板/解说有独立的结构化制作链，资格由对应管线后续接入，不能套用远端提示词证明。
   if (model && !["whiteboard-local", "remotion-local"].includes(model.provider)) {
     const authorization = await authorizeRenderSubmission(snapshot);
@@ -277,6 +279,9 @@ async function submitWithLedger(input: SubmitGenJobInput, authorization: Awaited
         request: { durationSec: params.durationSec ?? null, aspectRatio: params.aspectRatio ?? null,
           resolution: params.resolution ?? null, generateAudio: params.generateAudio ?? null,
           firstFrame: Boolean(params.firstFrameUrl), referenceCount: params.referenceImageUrls?.length ?? 0,
+          ...(params.sceneReference ? { sceneReference: {
+            sha256: params.sceneReference.sha256, bindingSha256: params.sceneReference.bindingSha256,
+          } } : {}),
           ...(approvedPhotos ? { referenceImages: approvedPhotos, payloadHash: authorization!.compiled.payloadHash } : {}) },
         degraded,
       },
