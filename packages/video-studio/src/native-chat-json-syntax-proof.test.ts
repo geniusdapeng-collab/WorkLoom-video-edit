@@ -52,12 +52,22 @@ describe("marketing dispatch accounting", () => {
 
   it("keeps a raw request pending while another response completes and never forgets an unknown outcome", async () => {
     const { engine, fetchImpl } = engineFor();
+    let entered!: () => void;
     let settle!: (response: Response) => void;
-    fetchImpl.mockReturnValueOnce(new Promise<Response>(resolve => { settle = resolve; }))
+    const rawDispatched = new Promise<void>(resolve => { entered = resolve; });
+    const blocked = new Promise<Response>(resolve => { settle = resolve; });
+    fetchImpl.mockImplementationOnce(() => {
+      entered();
+      return blocked;
+    })
       .mockResolvedValueOnce(new Response(wire(completed)))
       .mockResolvedValueOnce(new Response(wire(completed, "second")));
     const inflight = engine.reasonRaw("另一条在途请求");
     expect(engine.marketingDispatchState()).toMatchObject({ pending: 1, verified: 0, unverified: 0 });
+    // Pending starts before async tokenization. Hold the raw response at the
+    // transport so the structured call cannot take the first mock instead.
+    await rawDispatched;
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
     await engine.reasonStructured("已完成", schema);
     const during = engine.marketingDispatchState();
     expect(during).toMatchObject({ pending: 1, verified: 1, unverified: 0 });
