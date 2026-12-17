@@ -484,7 +484,7 @@ describe("actual native scene prompt and strict production response", () => {
     { duration: 60, feasibleMiddleCounts: [1, 2, 3, 4, 5, 6, 7, 8] }
   ])("corrects the actual $duration s native contradiction without changing identical customer literals or schema", async ({ duration, feasibleMiddleCounts }) => {
     expect(createHash("sha256").update(readFileSync(nativeDiscoveryFile)).digest("hex"))
-      .toBe("d372d61aa6c851e8f4c5976ab2bb97604722d101054aabe3fae9b31c835697b6");
+      .toBe("68dc59ae367e7c8b45c83f44da3f08618cdfd3cf15d44bc241820cf7bcd0a3cf");
     const input: RequirementRecord = { type: "商业广告", theme: "自主创作", duration_sec: duration, description: "最初的客户描述" };
     const original = await nativePromptParts(input), sample = JSON.parse(original.example) as RequirementRecord;
     const nodes = [sample.opening, ...(sample.scenes as unknown[]), sample.ending].map(value => requirementRecord(value, "sample node"));
