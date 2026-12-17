@@ -910,29 +910,39 @@ console.log("RESULT " + JSON.stringify({ error }));
     expect(String((result.error as Record<string, unknown>).message)).toContain("prompt=missing");
   }, 90_000);
 
-  it("区分继承的孤立 degraded 布尔值和带字段证据的真降级", () => {
+  it("按融合输出判断降级，单镜标记、字段或原因均阻断通过断点并保留镜头定位", () => {
     const result = runInChild(phase3Fixture(`
 const uninstall = installVendorPhase3FusionBridge();
-const inherited = await makePhase({ process: async shots => {
+const fuse = (output, aggregate = false) => makePhase({ process: async shots => {
  counters.fusion++;
- return { shots: shots.map(s => ({ ...s, prompt: "【场景】合法完整提示词。", degraded: true })), degraded: false, stats: { failed: 0, total: 1 } };
-} }).execute(makeState({ degraded: true }));
-let explicitError = null;
-try { await makePhase({ process: async shots => {
- counters.fusion++;
- return { shots: shots.map(s => ({ ...s, prompt: "【场景】合法完整提示词。", degraded: true, degradedFields: ["scene"] })), degraded: false, stats: { failed: 0, total: 1 } };
-} }).execute(makeState()); } catch (e) { explicitError = e.message; }
-let nativeReasonError = null;
-try { await makePhase({ process: async shots => ({
-  shots: shots.map(s => ({ ...s, prompt: "【场景】只有规则填充值。", degraded: true, degradeReason: "主LLM超时,通过重试补全生成" })),
-  degraded: false, stats: { failed: 0, total: 1 }
-}) }).execute(makeState()); } catch (e) { nativeReasonError = e.message; }
+ return { shots: shots.map(s => ({ ...s, prompt: "【场景】手表商品表盘微距。", ...output })),
+  degraded: aggregate, stats: { failed: aggregate ? 1 : 0, total: 1 } };
+} });
+const source = makeState({ degraded: true });
+const clean = await fuse({ degraded: false }).execute(source);
+const failures = [];
+for (const [input, output, aggregate] of [
+ [{ degraded: true }, {}],
+ [{}, { degraded: true }],
+ [{}, { degraded: false, degradedFields: ["scene"] }],
+ [{}, { degraded: false, degradeReason: "主LLM超时,通过重试补全生成" }],
+ [{}, { degraded: true, degradedFields: ["scene"] }, true]
+]) {
+ const state = makeState(input);
+ try { await fuse(output, aggregate).execute(state); }
+ catch (e) { failures.push({ code: e.code, message: e.message, status: state.result.stages.phase3Fusion.status }); }
+}
 uninstall();
-console.log("RESULT " + JSON.stringify({ inheritedSuccess: inherited.success, inheritedDegraded: inherited.shots[0].degraded, explicitError, nativeReasonError }));
+console.log("RESULT " + JSON.stringify({ source: source.shots[0].degraded, success: clean.success, degraded: clean.shots[0].degraded, failures, counters }));
 `));
-    expect(result).toMatchObject({ inheritedSuccess: true, inheritedDegraded: false });
-    expect(String(result.explicitError)).toContain("explicitDegradation=true");
-    expect(String(result.nativeReasonError)).toContain("explicitDegradation=true");
+    expect(result).toMatchObject({ source: true, success: true, degraded: false, counters: { fusion: 6, timing: 1, checkpoints: 1 } });
+    expect(result.failures).toHaveLength(5);
+    for (const failure of result.failures as Record<string, unknown>[]) {
+      expect(failure).toMatchObject({
+        code: "PHASE3_FUSION_UNVERIFIED", status: "unverified",
+        message: expect.stringMatching(/expected=SC-01 actual=SC-01 .*explicitDegradation=true/),
+      });
+    }
   }, 90_000);
 
   it("真实 vendor 的融合请求生成器收到实际技能正文，负面禁词不被误判", () => {
