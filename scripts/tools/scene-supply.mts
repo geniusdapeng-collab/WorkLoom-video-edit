@@ -2,14 +2,15 @@
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import {
-  inspectSceneInventory, readSceneDraft, resolveScenePlan, sceneBoardPreview,
+  readSceneDraft, resolveScenePlan, sceneBoardPreview,
   type SceneInventory, type SceneInventoryReport,
 } from "../../packages/video-studio/src/scene-archive.js";
+import { inspectIpeInventory } from "../../packages/video-studio/src/scene-ipe.js";
 import { sceneInbox } from "../../packages/video-studio/src/scene-handoff.js";
 import { privateFile, sceneCheck, SceneArchiveError, sceneHash } from "../../packages/video-studio/src/scene-image.js";
 
 const HELP = `scene-supply <操作> --root <G6 私有目录>
- plan   [--inventory inventory-<草稿>.json]   按空间、状态、机位列出复用与补采任务
+ plan   [--inventory inventory-<草稿>.json]   按空间、状态、机位列出复用与补采任务和 IPE 入口
  search [--inventory inventory-<草稿>.json] --space <空间> --state <状态> --camera <机位>
  check  [--inventory inventory-<草稿>.json]   复核每张库存图，含未选中的图
  diff   --revision <旧版> --sha256 <旧摘要> --next-revision <新版> --next-sha256 <新摘要>
@@ -182,8 +183,13 @@ function run() {
     "SCENE_SPACE_MISMATCH");
   let result;
   if (command === "plan") {
-    const report = inspectSceneInventory(input);
-    result = planFor(draft, report);
+    const { report, ipe } = inspectIpeInventory({ root, inventory: name });
+    sceneCheck(ipe.requestSha256 === project.requestSha256 && ipe.inventorySha256 === inventory.sha256,
+      "SCENE_SELECTION_CHANGED");
+    result = { ...planFor(draft, report), ipe: {
+      ...ipe, entrypoint: "scripts/tools/scene-ipe.mts", command: "needs", inventory: name,
+      description: "先处理未分配和缺少场景状态的镜头，再按组复用项目图片或查找新图。仅明确虚构的空间可生图。本次查询不联网、不发单。",
+    } };
     if (!report.ready) process.exitCode = 2;
   } else {
     let filter: Target | undefined;

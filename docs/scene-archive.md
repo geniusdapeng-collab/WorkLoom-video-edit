@@ -2,7 +2,7 @@
 
 当片子需要同一处江岸、门店或虚构空间连续出镜时，先按地点、时段和机位登记照片，再逐镜选用。服务收到的是指定版本的环境参考图。它只约束空间布局和可见特征，不能保证像素固定或证明成片为实拍。
 
-本版使用本地图片和 HappyWan 的通用参考模式。人物身份继续走原有定妆照流程。无需场景图的项目保持原配置。工具不联网、不购图、不发单、不授予生产或发布权限。
+正式视频使用本地锁定的图片和 HappyWan 的通用参考模式。人物身份继续走原有定妆照流程。无需场景图的项目保持原配置。本文的档案命令只操作本地文件，不购图、不发单、不授予生产或发布权限。库存有缺口时可单独使用 [IPE 搜图与生图](scene-ipe.md)。该入口可联网，调用收费服务时需核对本任务授权与剩余额度。
 
 ## 运行中的项目
 
@@ -28,11 +28,13 @@ node --import tsx scripts/tools/scene-archive.mts lock --root "$ROOT" --project 
 node --import tsx scripts/tools/scene-archive.mts verify --root "$ROOT" --project "$ROOT/request.json" --revision "$REVISION" --sha256 "$SHA" --handoff
 ```
 
-若 G6 已超时或取消，应检查本次任务的运行记录。离线写入回执不会恢复任务。不要修改或删除已交接的回执、已成功片段或费用账本。
+提前备好候选图和授权依据。G6 的等待时间取审批超时与整轮剩余时间中的较短者。[制作服务](../apps/server/src/video/studio-worker.ts)默认整轮时限为 1 小时，包含抵达 G6 前的阶段。若 G6 已超时或取消，应检查本次任务的运行记录。离线写入回执不会恢复任务。不要修改或删除已交接的回执、已成功片段或费用账本。
 
 在私有目录内查看各镜与裁切结果，可使用[场景图预览工具](scene-board.md)。面板导出新草稿后，预览和锁定两条命令均加上同一个 `--inventory inventory-draft-v2.json`。只接受本目录下以 `inventory-` 开头、由字母数字或连字符、下划线组成文件名主体的 JSON 草稿。原库存保留。
 
 [补采工具](scene-supply.md)可以按空间、状态和机位检索获准图片，合并多镜缺口，比较两个版本影响的镜号。实景缺口只能补充经核实的照片。虚构场景缺图时可导出静态图创作要求。该操作本身不会生成图像。
+
+若从互联网查找或制作新图，先在库存中填好每镜的用途、空间、状态和机位。按 [IPE 候选入库](ipe-intake.md)核对原图、来源及用途许可。用返回的最新版草稿继续操作，例如预览和锁版都加上 `--inventory inventory-ipe-v2.json`。具体文件名以入库回执为准。旧版和待核候选不能代替本次新草稿。
 
 ## 如何填库存
 
@@ -64,7 +66,8 @@ node --import tsx scripts/tools/scene-archive.mts verify --root "$ROOT" --projec
 
 - `spaceId` 表示地点，`stateId` 区分清晨、雨夜等状态。同一空间状态保留一个当前修订，视图的 `stateRevision` 必须对应。地点改为室内或逆向机位时需另配视图。编号允许中英文、数字、下划线，后续可用点、冒号、连字符，最长 128 字符。空间和视图说明分别最多 180、119 字符，禁止换行、斜杠、反斜杠、@ 标记或方头括号。
 - 真实地点指定 `verified-location`，要求原件类型 `photo` 且核验地点。虚构空间用 `fictional`，也接受已获准的 `generated` 与 `illustration`。视图的 `evidenceId` 指向来源及地点依据。图中人物与水印标为 `present` 或 `unknown` 时阻断。以上均依赖档案负责人据实登记，工具核对记录和文件，不做图像语义识别。
-- 默认按同空间、同状态、同机位筛选，优先沿用此前该组的图，再按库存顺序尝试。`viewId` 在同一版库存中唯一。镜头指定它时只核这一张。必需图使用 `required`，未找到可用图会返回缺口。明确接受无图时可用 `optional`，缺图原因记入锁版，不会在运行中丢弃曾经选中的图。明确无需图时使用 `none` 并注明原因。
+- 常规库存默认按同空间、同状态、同机位筛选，优先沿用此前该组的图，再按库存顺序尝试。`viewId` 在同一版库存中唯一。镜头指定它时只核这一张。必需图使用 `required`，未找到可用图会返回缺口。明确接受无图时可用 `optional`，缺图原因记入锁版，不会在运行中丢弃曾经选中的图。明确无需图时使用 `none` 并注明原因。
+- IPE 视图只按具体 `viewId` 指派。新候选不会自动填入其他未指定视图的镜头，也不会改变常规库存的连续选图顺序。同项目复用要重验机位、授权与留白，再把指派写入新草稿。不得把待核候选文件或工具返回的图片直接登记为已审视图。
 - `sourceRef` 与 `rightsRef` 都是目录内相对文件名，可带子目录，禁止链接、外部地址和路径穿越。原图为 PNG 或 JPEG，最多 25 MiB、4,000 万像素，单边最多 16,000 像素。坐标以解码原始光栅为准，含旋转信息时先在获准范围内归一化方向，再登记原件摘要。
 - 所有矩形均为左上角起算的整数像素 `[x,y,宽,高]`。`crop`、必须保留的 `protectedAreas`、可留白的 `clearAreas` 使用原图坐标，`safeRect` 使用裁切图坐标。示例标题区域回到原图为 `[2172,250,260,1300]`，在标注留白范围内。缺少 `crop` 时检查整图，成图必须精确匹配项目比例，短边至少 240、长边至多 8,000、长短边比至多 8。工具不会放大补像素。留白检查只证明区域几何关系，视频动作是否遮挡需另验。
 
@@ -122,6 +125,7 @@ node --import tsx scripts/tools/scene-media.mts import --root "$ROOT" --export "
 | `SCENE_RIGHTS_DENIED` / `SCENE_RIGHTS_CHANGED` / `SCENE_RIGHTS_EXPIRED` | 查验许可的证据、期限、项目和用途 |
 | `SCENE_REQUEST_CHANGED` / `SCENE_SELECTION_CHANGED` | 回读当前正式请求与库存，重新预检 |
 | `SCENE_REVISION_CONFLICT` | 回读已有锁版或交接记录，禁止覆盖 |
+| `SCENE_IPE_EVIDENCE_INVALID` / `SCENE_IPE_EVIDENCE_CHANGED` | 查验 IPE 来源、原件、审校记录及授权，保留原回执 |
 | `SCENE_SOURCE_CHANGED` / `SCENE_IMAGE_CHANGED` | 停止使用该绑定，回查原件和派生图 |
 
 实现见 [场景模块](../packages/video-studio/src/scene-archive.ts)、[图像校验](../packages/video-studio/src/scene-image.ts)、[命令行工具](../scripts/tools/scene-archive.mts) 和 [离线回归](../packages/video-studio/src/scene-archive.test.ts)。

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Edit 场景搜图与生图"
+  short_description: "按分镜查找有出处的实景照片，绘制或编辑虚构空景并核查入库"
+  default_prompt: "使用 $edit-scene-ipe 给当前 Edit 场景档案补图。先复用库存，再搜图，虚构空景无结果时使用 imagegen。"

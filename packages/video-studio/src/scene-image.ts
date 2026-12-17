@@ -43,7 +43,7 @@ export function privateFile(root: string, ref: string, limit: number): Buffer {
   }
 }
 
-function dimensions(data: Buffer) {
+export function sceneDimensions(data: Buffer) {
   const check = (width: number, height: number, codec: "png" | "mjpeg") => {
     sceneCheck(width > 0 && height > 0 && width <= 16000 && height <= 16000
       && width * height <= 40_000_000, "SCENE_DIMENSIONS_INVALID");
@@ -83,7 +83,7 @@ function contains(outer: SceneRect, inner: SceneRect): boolean {
 export function sceneGeometry(data: Buffer, aspectRatio: string, view: {
   crop?: SceneRect; clearAreas?: SceneRect[]; protectedAreas?: SceneRect[];
 }, safeRect?: SceneRect) {
-  const { width, height, codec } = dimensions(data);
+  const { width, height, codec } = sceneDimensions(data);
   const original: SceneRect = [0, 0, width, height];
   const crop = view.crop ?? original;
   const [x, y, w, h] = crop;
@@ -101,7 +101,7 @@ export function sceneGeometry(data: Buffer, aspectRatio: string, view: {
 }
 
 export function assertPreparedScene(data: Buffer, crop: SceneRect): void {
-  const { width, height, codec } = dimensions(data);
+  const { width, height, codec } = sceneDimensions(data);
   sceneCheck(codec === "mjpeg" && width === crop[2] && height === crop[3], "SCENE_OUTPUT_INVALID");
 }
 
