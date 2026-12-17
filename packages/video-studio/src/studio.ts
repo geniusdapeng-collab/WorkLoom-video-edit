@@ -53,6 +53,7 @@ import {
 } from "./marketing-prompt-contract.js";
 import { configureRequirementRetryPolicy } from "./requirement-retry-policy.js";
 import { prepareMarketingG3Resume, type MarketingResume } from "./marketing-g3-resume.js";
+import { alignMarketingNarration } from "./marketing-narration-tail.js";
 import { installMarketingResumeArchive } from "./marketing-resume-archive.js";
 import { withMarketingFusionCheckpoint } from "./marketing-fusion-checkpoint.js";
 import {
@@ -809,6 +810,12 @@ export class VideoStudio {
               throw new Error("NARRATIVE_PORTRAIT_UNVERIFIED: 本次真人定妆照没有完整复用回执");
             }
             resume?.restorePrompts?.(prompts);
+            if (input.isMarketing && !frozenSegments && !resume?.final && !realPortraits) {
+              for (const shot of prompts) {
+                const edits = alignMarketingNarration(shot);
+                if (edits.length) log(`[studio] G6 送审前核对旁白留白与配乐：${shot.shotId} ${edits.join(",")}`);
+              }
+            }
             const placedPortraitReferences = realPortraits && index
               ? realPortraits.bind(prompts, index) : bindApprovedPrdPortraitSelection(prompts);
             const report = this._generatePromptsReport!(prompts)
