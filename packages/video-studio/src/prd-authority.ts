@@ -9,6 +9,7 @@ import { TARGET_DURATION_TOLERANCE_SECONDS } from "./duration-contract.js";
 import { MARKETING_REFERENCE_BOUNDARY } from "./marketing-prd-contract.js";
 import type { PrdPortraitReferenceSelection, PrdPortraitSource } from "./prd-portrait-source.js";
 import { deriveProductionIntentContract, productionIntentPrompt } from "./intent-continuity.js";
+import { PRODUCT_PHOTO_COVERAGE_POLICY } from "./product-photo-coverage.js";
 
 export interface PrdMarketingScope {
   tenantId: string;
@@ -63,6 +64,12 @@ export interface PrdProductionProfile {
 export interface PrdAuthority {
   metadata: RequirementRecord;
   marketing: PrdMarketingAuthority;
+  /** Private same-attempt review material. This never changes the G1 claims or the customer's metadata. */
+  marketingReviewSupplement?: string;
+  /** Host-verified local evidence only. Never accept archive declarations from the model or Brief. */
+  marketingResearchProfiles?: Array<{ id: string; photos: number; angles: number; scenes: number; status: string; profileSha256: string }>;
+  /** Only the host may flag a fresh G2 revision. Never reinsert notes into an approved theme. */
+  reviseMarketingTheme?: true;
   profile: PrdProductionProfile;
   portraitSources?: PrdPortraitSource[];
   portraitReferenceSelection?: PrdPortraitReferenceSelection;
@@ -268,6 +275,7 @@ function postTailOverlayPlan(profile: PrdProductionProfile): string {
 /** Both existing real LLM agents receive the same execution authority; this grants no new approval. */
 export function prdAuthorityPrompt(authority: PrdAuthority, contract: RequirementContract): string {
   const execution = prdContractExecutionView(authority, contract);
+  const research = researchDeliveryItems(authority);
   const tail = postTailOverlayPlan(authority.profile);
   const intent = deriveProductionIntentContract({
     rawIntent: authority.metadata.customerOriginalIntent,
@@ -305,7 +313,22 @@ export function prdAuthorityPrompt(authority: PrdAuthority, contract: Requiremen
     + `媒体报道只能归因给该媒体和日期，没有直接厂家引语不能改称厂家官方确认；未知外观、使用场地限定、赛事型号与零售型号边界不得扩写。`
     + `不确定时不使用该主张，不能把“通过G1”解释为每个创作句子已获批准。\n`
     + `G1 完整原始裁决（包括所有意见和建议）：\n${JSON.stringify(authority.marketing.g1Proof)}\n`
-    + `G1 原件 ${authority.marketing.g1Artifact.path} / SHA256 ${authority.marketing.g1Artifact.sha256}：\n${authority.marketing.g1Artifact.content}\n`;
+    + `G1 原件 ${authority.marketing.g1Artifact.path} / SHA256 ${authority.marketing.g1Artifact.sha256}：\n${authority.marketing.g1Artifact.content}\n`
+    + (authority.marketingReviewSupplement
+      ? authority.marketingReviewSupplement
+        + "本轮制作规格须逐项回应退修记录。历史方案、建议、素材缺口说明不自动成为客户硬要求。不得改写已审场次、台词、原定时间窗和动作。"
+        + "在规格正文明确本片已选基调，区分原生音轨与后期。逐场写明环境声提前量、句末留白和相邻句间隔，按真实时间窗相减，不作与场次冲突的统一时长承诺。"
+        + "每次场景切换都指定出入镜的动作、画面与声音衔接点，过渡落在各自场内，注明所占时长，不挪用对白时间、不另加镜头。"
+        + "特写和造型按已审场景中实际允许的表达执行。创意中的光影、色块和动作可以表现原创建模对象，不等同于已核验的商品型号、外形参数或批次实拍。"
+        + "未授权图片不得用作素材。未核实的细节不得充当事实或宣传点。原稿的通用限制与执行稿逐条核对，冲突未解决则明示，禁止声称客户接受。"
+        + "研究档案由宿主按独立核验的索引列入交付标准。场景只写实际拍法和用图边界，不把档案统计、审批状态或补图计划写成镜头动作。"
+        + "核对各角色的输出字段与工作分工。不得修改 schema 或把交付回执编入模型输出。\n"
+        + "本轮附录只辅助理解已审场景。任何背景和创作建议都不能新增商品或服务主张、改写已审 G3 合同或替代本轮 PRD 审核。\n"
+      : "")
+    + (research.length ? "\n本轮商品或服务档案单独交付。以下是宿主登记的本地研究项目，逐图权限只限本地研究。"
+      + "视频主体按已审场景独立创作。客户若明确要求实拍、指定图片或商用图文，必须单独核实原件和授权，缺失时列为未满足，不能用动画或本地研究抵充。"
+      + "客户未限定拍摄方式时，按已审场景呈现可辨识的原创主体属于创作方案，须独立审核，不能声称客户已验收。\n"
+      + JSON.stringify(research) + "\n" : "");
 }
 
 export function authoritativeProduct(value: unknown, profile: PrdProductionProfile): RequirementRecord {
@@ -328,6 +351,38 @@ function usesNativeFilmPostTail(profile: PrdProductionProfile, authority?: PrdAu
       .some(value => typeof value === "string" && codec.test(value));
 }
 
+/** The server checks the profile, photo bytes and source index. Pin only the
+ * resulting inventory in the PRD, with no image inputs or inferred licenses. */
+function researchDeliveryItems(authority?: PrdAuthority): RequirementRecord[] {
+  const profiles = authority?.marketingResearchProfiles;
+  if (profiles === undefined) return [];
+  if (!Array.isArray(profiles) || !profiles.length || profiles.length > 8
+    || profiles[0]?.id !== requirementRecord(authority!.metadata.brief, "研究档案 Brief").productId) {
+    prdFail("PRD_DELIVERY_INVALID", "研究档案缺少本次主档案或清单范围不符");
+  }
+  const ids = new Set<string>(), hashes = new Set<string>();
+  const { minPhotos, minAngles, minScenes } = PRODUCT_PHOTO_COVERAGE_POLICY;
+  return Array.from(profiles, (entry, index) => {
+    if (!entry || Object.keys(entry).length !== 6 || typeof entry.id !== "string"
+      || !/^[\p{L}\p{N}][\p{L}\p{N}._-]{0,127}$/u.test(entry.id) || ids.has(entry.id)
+      || typeof entry.profileSha256 !== "string" || !/^[a-f0-9]{64}$/u.test(entry.profileSha256) || hashes.has(entry.profileSha256)
+      || ![entry.photos, entry.angles, entry.scenes].every(n => Number.isSafeInteger(n) && n > 0 && n <= entry.photos)
+      || entry.photos > 100 || entry.angles > 7 || entry.photos > entry.angles * entry.scenes
+      || entry.status !== (entry.photos >= minPhotos && entry.angles >= minAngles && entry.scenes >= minScenes
+        ? "sufficient" : "documented-shortfall")) {
+      prdFail("PRD_DELIVERY_INVALID", "研究档案标识、原件摘要或配图覆盖不符");
+    }
+    ids.add(entry.id);
+    hashes.add(entry.profileSha256);
+    return { item: "product_research_archive", priority: "required",
+      spec: `${index === 0 ? "商品或服务主档案" : "关联研究档案（不证明与主档案的关系）"}，独立交付本地图文档案和逐图来源索引。`
+        + `原件 ${entry.id}/profile.json，SHA256 ${entry.profileSha256}。${entry.photos} 张实图，${entry.angles} 类视角，${entry.scenes} 个场景。`
+        + (entry.status === "sufficient" ? "研究覆盖达标。" : "存在已登记缺口，保留检索记录与缺口原因，不以生成图补数。")
+        + "按原件 photos 逐图核对文件、来源与摘要。每张图均仅限本地研究，禁止商用、传播、入镜、复刻或提交生成。"
+        + "如需另行商用配图，须向权利人取得相应用途授权或另采自有素材并复核。此为交付要求，不证明已验收。" };
+  });
+}
+
 export function authoritativeDelivery(value: unknown, profile: PrdProductionProfile, authority?: PrdAuthority): RequirementRecord {
   const result = structuredClone(requirementRecord(value, "DeliveryStandard 原始输出"));
   const standard = requirementRecord(result.deliveryStandard, "交付标准");
@@ -345,7 +400,10 @@ export function authoritativeDelivery(value: unknown, profile: PrdProductionProf
   if (profile.resolution) {
     masters[0]!.spec = `${nonempty(output.container, "容器")}/${nonempty(output.videoCodec, "视频编码")}, ${profile.resolution}; ${declared}; delivery declaration, native capability verified separately`;
   } else if (declared) masters[0]!.spec = `${nonempty(masters[0]!.spec, "原始视频交付规格")}; ${declared}`;
-  deliverables.push(...declaredDeliveryItems(profile));
+  if (deliverables.some(item => item.item === "product_research_archive")) {
+    prdFail("PRD_DELIVERY_INVALID", "原生模板不能声明已核研究档案");
+  }
+  deliverables.push(...declaredDeliveryItems(profile, authority));
   standard.deliverables = deliverables;
   standard.outputFormat = { ...output, ...profile };
   return result;
@@ -357,7 +415,7 @@ function hasDeliveryPlan(profile: PrdProductionProfile): boolean {
 }
 
 /** These are rule-owned obligations, never a model plan or a completed media receipt. */
-function declaredDeliveryItems(profile: PrdProductionProfile): RequirementRecord[] {
+function declaredDeliveryItems(profile: PrdProductionProfile, authority?: PrdAuthority): RequirementRecord[] {
   const declared = Object.hasOwn(profile, "sidecarPolicy") || Object.hasOwn(profile, "persistentSubtitleText");
   const items: RequirementRecord[] = [];
   const persistent = profile.persistentSubtitleText === undefined ? ""
@@ -384,11 +442,11 @@ function declaredDeliveryItems(profile: PrdProductionProfile): RequirementRecord
     spec: `原生后期母版之后仅在本地叠加${tail}，与${persistent}同时保留，不授权生成画面画字，不另增片段或标题卡。${parity}，并核对成片长度与原声音轨不变；此为待执行交付要求` });
   if (profile.coverDelivery === "standalone") items.push({ item: "cover", priority: "required",
     spec: `PNG或JPEG独立封面图；按本次${profile.aspectRatio ?? "已审"}画幅与${profile.resolution ?? "已审交付"}分辨率交付，来源与当前影片绑定；是否用于片头另依openWithCover声明，本项不启用片头封面；此为待执行交付要求` });
-  return items;
+  return [...items, ...researchDeliveryItems(authority)];
 }
 
 /** Validate only the rule-owned delivery projection; the native full PRD schema has other legacy seams. */
-export function effectivePrdDeliverySchema(schemaValue: RequirementRecord, profile: PrdProductionProfile): RequirementRecord {
+export function effectivePrdDeliverySchema(schemaValue: RequirementRecord, profile: PrdProductionProfile, authority?: PrdAuthority): RequirementRecord {
   const native = requirementRecord(requirementRecord(requirementRecord(schemaValue.properties, "PRD schema.properties").deliveryStandard,
     "deliveryStandard schema").properties, "deliveryStandard properties");
   const deliverables = structuredClone(requirementRecord(native.deliverables, "deliverables schema"));
@@ -398,7 +456,7 @@ export function effectivePrdDeliverySchema(schemaValue: RequirementRecord, profi
     || !Number.isSafeInteger(deliverables.maxItems) || Number(deliverables.maxItems) < 1) {
     prdFail("PRD_VENDOR_UNAVAILABLE", "原生交付项目枚举或数量边界已变化");
   }
-  const additions = declaredDeliveryItems(profile);
+  const additions = declaredDeliveryItems(profile, authority);
   item.enum = [...new Set([...item.enum, ...additions.map(value => value.item)])];
   deliverables.maxItems = Number(deliverables.maxItems) + additions.length;
   const outputFormat = structuredClone(requirementRecord(native.outputFormat, "outputFormat schema"));
@@ -410,18 +468,18 @@ export function effectivePrdDeliverySchema(schemaValue: RequirementRecord, profi
 }
 
 /** Keep the declared rule output intact through native copies, rendering and the actual G4 boundary. */
-export function validatePrdDelivery(value: unknown, profile: PrdProductionProfile, schemaValue: RequirementRecord): void {
-  if (!hasDeliveryPlan(profile)) return;
+export function validatePrdDelivery(value: unknown, profile: PrdProductionProfile, schemaValue: RequirementRecord, authority?: PrdAuthority): void {
+  if (!hasDeliveryPlan(profile) && authority?.marketingResearchProfiles === undefined) return;
   const standard = requirementRecord(requirementRecord(value, "PRD 交付结果").deliveryStandard, "PRD 交付标准");
   validateRequirementSchema({ deliverables: standard.deliverables, outputFormat: standard.outputFormat },
-    effectivePrdDeliverySchema(schemaValue, profile), "PRD rule delivery projection");
+    effectivePrdDeliverySchema(schemaValue, profile, authority), "PRD rule delivery projection");
   const items = list(standard.deliverables, "PRD 交付项目").map(value => requirementRecord(value, "PRD 交付项目"));
-  const expected = declaredDeliveryItems(profile);
+  const expected = declaredDeliveryItems(profile, authority);
   if (items.filter(item => item.item === "video_master").length !== 1
-    || ["cover", "subtitle_burned", "subtitle_sidecar", "post_tail_overlay"].some(key => {
+    || ["cover", "subtitle_burned", "subtitle_sidecar", "post_tail_overlay", "product_research_archive"].some(key => {
       const actual = items.filter(item => item.item === key), declared = expected.filter(item => item.item === key);
       return actual.length !== declared.length || actual.some((item, index) => requirementHash(item) !== requirementHash(declared[index]));
-    })) prdFail("PRD_DELIVERY_INVALID", "本次独立封面、字幕旁挂或烧录交付要求缺失、重复或被改写");
+    })) prdFail("PRD_DELIVERY_INVALID", "本次封面、字幕、后期或研究档案交付要求缺失、重复或被改写");
 }
 
 /** The actual response shape, shared by the model prompt and strict host validation. */

@@ -65,10 +65,11 @@ pnpm exec trpc video.studio.resume '{ "projectId": "VID-1004" }'
 
 | 原工作单操作 | 写入路由与请求字段 | 受理回执 |
 |---|---|---|
-| `--continue --resume-preproduction` | POST `video.studio.continuePrompts`，严格限定 `projectId`、`expectedRunId`、`expectedAttempt` | `kind=resumed`、`stage=preproduction`，`runId` 和 `attempt` 均与本轮相同 |
+| `--continue --resume-preproduction` | POST `video.studio.continuePrompts`，绑定 `projectId`、`expectedRunId`、`expectedAttempt`。营销片和 `narrativeCheckpoint=1` 的叙事片还绑定 `expectedOutputSha256` | `kind=resumed`、`stage=preproduction`，`runId` 和 `attempt` 均与本轮相同，绑定摘要时还需匹配 `sourceOutputSha256` |
+| `--continue --reconcile-preproduction` | POST `video.studio.reconcilePrompts`，仅用于已受理的同轮营销片结果，绑定项目、运行、轮次和原摘要 | `kind=reconciled`，核对 `success` 和新摘要，再查原工作单 |
 | `--continue --restart-preproduction` | POST `video.studio.resume`，上述三个字段加 `restartPreproduction=true` | `kind=resumed`、`stage=preproduction`、`mode=restart`，新 `runId` 及原 `sourceRunId`、`sourceAttempt` |
 
-同轮 G6 接续的服务端证据位于 `<HR_WORK_DIR>/workspaces/<workspaceId>/gates/<projectId>/attempt-<n>/g6-continuation/`。先写 `claim.json`，随后记录结果、失败或异常。目录本身也起防重作用。成功后以原失败输出摘要核对 `stages/preproduction/` 下保留的失败原件和回执，核对数据库、最新输出摘要及档案事件。任一处不一致都先对账。
+原工作单先用 `--status` 读取 `checkpoint`。按[原单恢复说明](service-film.md#在原轮次定位失败步骤)区分退修、本地准备中断和待核对回执。叙事片同轮 G6 接续的服务端证据位于 `<HR_WORK_DIR>/workspaces/<workspaceId>/gates/<projectId>/attempt-<n>/g6-continuation/`。先写 `claim.json`，随后记录结果、失败或异常。目录本身也起防重作用。首次续办写入该目录。若 G6 再次明确退修，后续每次在其下的 `reviews/<sourceOutputSha256>/` 记录，原始镜头卡与旧裁决按摘要保留。营销片的同轮目录为 `g3-continuation/<sourceOutputSha256>/`，与原始尝试下的 `native/` 一起绑定各阶段产物。成功后以原失败输出摘要核对 `stages/preproduction/` 下保留的失败原件和回执，核对数据库、最新输出摘要及档案事件。任一处不一致都先对账。
 
 `video.studio.resume` 的返回值如下。
 

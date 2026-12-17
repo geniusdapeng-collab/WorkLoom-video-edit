@@ -18,7 +18,7 @@ import { parseStrictSceneJsonObject, recoverSceneJsonMissingComma, recoverSceneJ
 import { acquireVendorRequirementEntry } from "./vendor-requirement-entry.js";
 import { deriveProductionIntentContract } from "./intent-continuity.js";
 import {
-  qualifyRequirementThemeInput, requirementAuthorityFailure, requirementAuthorityPrompt, scopedRequirementEngine,
+  marketingThemeFields, qualifyRequirementThemeInput, requirementAuthorityFailure, requirementAuthorityPrompt, scopedRequirementEngine,
   type RequirementAuthorityOptions
 } from "./requirement-authority.js";
 import type { PrdAuthority } from "./prd-authority.js";
@@ -396,7 +396,7 @@ export function installRequirementContractBridge(
       const extract = method(this, "_extractFieldsWithLLM");
       view._extractFieldsWithLLM = function (this: RequirementRecord, ...input: unknown[]) {
         // The native extraction/JSON retry remains in place. A swallowed failure is sticky.
-        return awaited(scope, () => Reflect.apply(extract, this, input));
+        return awaited(scope, async () => marketingThemeFields(await Reflect.apply(extract, this, input)));
       };
       const resolver = requirementRecord(this.typeResolver, "原始主题动态类型解析器");
       const resolve = method(resolver, "resolve");

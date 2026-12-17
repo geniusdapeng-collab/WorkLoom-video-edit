@@ -22,12 +22,33 @@ node --import tsx scripts/tools/codex-video-workflow.mjs --continue --service-po
 
 先用上面的 `--status` 查询。核对 `projectId`、当前 `runId` 和 `currentAttempt`，再查同一任务的文字生成授权、已用金额、预占和结果不明的费用。普通 `--continue` 遇到失败前期只返回提示，不重新创作。前期已通过时它仍可能进入原有 Film 流程。只查进度应使用 `--status`。
 
-下列两个操作互斥，均要求原生工作单、当前工作区写权限和相应的制作授权。操作前先选定一种。禁止把两条命令串联或自动降级到重开。两个选项均不能与 `--service-post` 或封面参数混用。
+### 在原轮次定位失败步骤
 
-**沿用本轮镜头卡继续 G6**。仅当状态为 `preproduction_failed` 且最新前期记录为 `failed` 时使用。当前路径针对已绑定真人参考的叙事片。服务核验原始输入、项目与轮次、人物清单、已审档案、G6 原始拒绝决定及可恢复的同轮镜头卡。缺件、已有接续记录、审核依据变化或上次模型调用结果不明时停止。新审核仍须通过 G6 和 G7。
+服务重启后，`currentGate` 可能为空。使用 `--status` 查同一回执的 `checkpoint`。工作单入口 `edit.video.workflow.status` 会把这份结果带给原 `jobId`。先核对运行编号和当前轮次，再看下表。
+
+| 读数 | 使用方法 |
+|---|---|
+| `evidence=archive` | 已按当前服务工作目录、项目、工作区、运行、轮次及原件摘要读到前期记录。`passed` 列出已有通过记录，`gate` 和 `label` 标明停止步骤。核对 `outputSha256`，勿将旧退修意见用于新版本。 |
+| `cause=rejected` | 该步审核退修。查同一项目的审核意见和镜头卡，处理对应问题。 |
+| `cause=local-preparation` | 归档的 `insightInterruption` 显示本地准备中断，`dispatchOutcome=not-dispatched` 只适用于这一步。前序调用仍按原账本结算。 |
+| `evidence=ledger-only` | CLI 没有共享私有目录，只能定位运行与轮次。设置与受信服务相同的 `WORKLOOM_EDIT_STUDIO_ROOT` 或使用已有的绝对路径 `HR_WORK_DIR`，重新查询。 |
+| `action=inspect` 或 `evidence=unverified` | 先查原回执、前期目录、用量和运行状态。未核实、冲突、结果不明或已受理但无新退修时均不要再次派发。 |
+| `action=reconcile` | 营销片已收到该来源的接续受理回执。先等执行者结束并查原单。仅在服务已有待补交结果时执行下方补交操作。 |
+| `action=verify-on-service` | 可以请求服务复核。此处没有审核放行或新增预算。 |
+
+**同轮接续**需要原工作单、当前工作区写权限和对应制作授权。只有最新前期为 `failed` 且原调用结果已核实，才按下方命令申请。客户端使用服务档案中的当前摘要，禁止手填摘要、轮次和镜号。服务持有项目租约并复核原输入、作用域、已审原件、审批、退修决定及可用断点。明确重开与同轮接续互斥，不能与后期或封面参数混用。
+
+- **叙事片 G6** 沿用本次已核验的定妆照、人物清单及镜头卡。新版服务公布 `videoStudio.narrativeCheckpoint=1` 时，每次新退修均按新的原件摘要申请一次，保留运行和轮次。旧版仅首次兼容，不得补造历史摘要。接续后仍须通过 G6 与 G7。
+- **营销片** 按服务验证的断点接续。G2 复用已审 G1，G3 核对需求，G4 核对制作规格，G6 核对提示词，G7 复核同轮已审 G6 原件。缺少原件、来源冲突或上次请求结果不明时停止。G7 不得用临时拼接的镜头卡替代已审包。
 
 ```sh
 node --import tsx scripts/tools/codex-video-workflow.mjs --continue --resume-preproduction --receipt "$RECEIPT"
+```
+
+**仅补交营销片结果**。只在原工作单已收到同一摘要的受理回执且服务有确切结果时使用。不会发起新模型调用。回读 `preproduction_reconciled` 后仍须查原单和 `success`，退修结果也可以成功归档。
+
+```sh
+node --import tsx scripts/tools/codex-video-workflow.mjs --continue --reconcile-preproduction --receipt "$RECEIPT"
 ```
 
 **明确从头重做前期**。仅在获准重新创作并核过剩余额度后使用。按原项目的已核验输入快照启动新运行，可能再次计费。已完成的前期还须回读同轮逐镜状态，每镜均为 `unsubmitted` 且授权、提交和入库计数为零。项目已有资格记录、在途提交、受理回执或渲染任务时保留原记录，继续核对原任务。
@@ -36,7 +57,7 @@ node --import tsx scripts/tools/codex-video-workflow.mjs --continue --resume-pre
 node --import tsx scripts/tools/codex-video-workflow.mjs --continue --restart-preproduction --receipt "$RECEIPT"
 ```
 
-两个操作都保留原始 `studio-start.json`。客户端在发请求前独占创建 `<原工作单路径>.preproduction-<轮次>.json`，先记结果未知，再写入应答摘要。同一工作单的同一轮次共用这条防重记录。查询继续使用原工作单。不可删除标记、换工作单或重置预算来重试。G8、逐镜真实请求、原片签名、媒体生成授权和成片验收仍独立核验。前期受理时 `delivered=false`。
+两个操作都保留原始 `studio-start.json`。客户端在发请求前独占创建 `<原工作单路径>.preproduction-<轮次>.json`，先记结果未知，再写入应答摘要。同一工作单的同一轮次共用这条初始防重记录。收到与来源摘要一致的接续受理回执后，只有同轮新的退修摘要才能产生下一条 `.after-<上一来源摘要>.json` 记录。遇到重复、回退、记录缺失或无摘要的旧回执先对账。查询继续使用原工作单。不可删除标记、换工作单或重置预算来重试。G8、逐镜真实请求、原片签名、媒体生成授权和成片验收仍独立核验。前期受理时 `delivered=false`。
 
 | 返回状态或错误码 | 处理 |
 |---|---|
@@ -49,6 +70,20 @@ node --import tsx scripts/tools/codex-video-workflow.mjs --continue --restart-pr
 | `PREPRODUCTION_RENDER_ACTIVITY_UNVERIFIED`、`PREPRODUCTION_HAS_FILM` | 回读原片、提交及后期记录，已有操作或证据不足时停止重开。 |
 
 服务端路由、绑定参数及接续证据位置见[制片档案手册](PRODUCTION-ARCHIVE.md#33-恢复)。
+
+## 提示词通过后怎样完成 HappyWan 交付
+
+1. **核实 G7 和任务授权。** 原单显示 `preproduction_archived` 时，读取 `video.production.shots`。逐项核对当前轮次、镜号、时长、画幅、音频、来源及提示词摘要。按[任务级付费授权](video-task-authorization.md)保留原账本和依据，扣除已用、预占及不明费用。由受信服务核销有效的任务配置。未获得对应授权时不得提交。
+2. **先查原单，再提交未派发的镜头。** 用 `video.production.g8Status` 查每镜，用 `video.gen.jobs` 查项目既有任务。首次提交只选明确未提交的获批镜号，保留新汇总。下例使用原服务的 `WORKLOOM_API` 和成员 `WORKLOOM_TOKEN`，只在获准的受控进程设置。变量分别为项目编号、已审画幅、逗号分隔的镜号、本批人民币上限及新的私有汇总路径。若原合同禁用生成音频，另加 `--no-audio`。
+
+```sh
+node --import tsx scripts/tools/render-project.mts --model happywan \
+  --project "$PROJECT" --resolution 480p --aspect "$ASPECT" --only "$SHOT_IDS" \
+  --max-estimated-cny "$BATCH_CAP" --summary-out "$NEW_SUMMARY"
+```
+
+3. **恢复审批或渲染。** 人工审批路径仅在原待批汇总对应的同一张票已批准、未过期且无任务时，按原参数加 `--resume-g8-from <原待批汇总>`，`--only` 限单个镜号，另指定单镜限额和新汇总。任务级自动核销不使用此选项。提交超时、结果不明或已预占时先查原单，不换键。已受理的任务由原服务轮询，下载失败只修入库。核对 `renderProgress` 中每镜状态，入库完成后仍须验证原片签名。
+4. **完成后期与验收。** 原单出现 `service_post_ready` 且 `postAllowed=true` 后，按上方 `--continue --service-post` 执行本地后期。封面草稿继续使用这条命令加原单目录设计文件。回读 `finished`、`delivered=true`、`delivery.technicalQuality=passed`、`delivery.coverVerified=true` 和当前母版清单摘要、时长，再复核画面和声音。外发另需授权。
 
 ## 如何看状态
 

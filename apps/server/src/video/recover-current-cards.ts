@@ -7,14 +7,22 @@ import { sceneBindings, sceneManifest } from "./scene-binding.js";
 import { recoverContractFields } from "./approved-source-fields.js";
 import { readCurrentPortraitArchiveCopies, verifyRealPortraitPromptShots } from "./portrait-reuse-acceptance.js";
 import { readG6Checkpoint, type G6CheckpointScope } from "./g6-checkpoint.js";
-import { promptContractSummary, resolvePromptAssets } from "./prompt-quality-gate.js";
+import { promptContractSummary, resolvePromptAssets, SEMANTIC_QUALITY_POLICY_VERSION } from "./prompt-quality-gate.js";
 
 type Row = Record<string, unknown>;
+export interface G6ReviewSource {
+  stageRunId: string;
+  outputSha256: string;
+  decisionId: string;
+  continued: boolean;
+}
 export interface CurrentCardsInput extends G6CheckpointScope {
   /** Selected under a current server project lease. Do not accept these pins from request metadata. */
   inputSha256: string;
   outputBytes: Uint8Array;
   outputSha256: string;
+  /** Only supplied after the runner resolves the predecessor from the project's immutable backup. */
+  source?: G6ReviewSource;
 }
 function check(condition: unknown, code: string): asserts condition {
   if (!condition) throw new Error("CURRENT_CARDS_" + code);
@@ -33,11 +41,22 @@ function pin(bytes: Uint8Array, digest: unknown, label: string): string {
 }
 function pinnedFile(path: string, sha256: unknown) {
   const stat = lstatSync(path);
-  check(realpathSync(path) === path && stat.isFile() && stat.size > 0 && stat.size <= 16_000_000, "ARTIFACT_PATH");
+  check(realpathSync(path) === path && stat.isFile() && stat.nlink === 1 && stat.size > 0 && stat.size <= 16_000_000, "ARTIFACT_PATH");
   const bytes = readFileSync(path);
   const text = pin(bytes, sha256, "ARTIFACT_SHA256");
   check(bytes.length === stat.size && realpathSync(path) === path, "ARTIFACT_CHANGED");
   return { bytes, text };
+}
+
+/** The first review keeps its existing exclusive claim. Later claims are scoped
+ * to the exact failed output, even if two reviews produced the same decision id. */
+export function g6ReviewDirectory(root: string, source: G6ReviewSource) {
+  check(typeof source.outputSha256 === "string" && /^[a-f0-9]{64}$/u.test(source.outputSha256)
+    && typeof source.stageRunId === "string" && source.stageRunId.trim()
+    && typeof source.decisionId === "string" && source.decisionId.trim()
+    && typeof source.continued === "boolean", "REVIEW_SOURCE");
+  const first = join(root, "g6-continuation");
+  return source.continued ? join(first, "reviews", source.outputSha256) : first;
 }
 /** Recover inputs for review, never a review decision or render authorization.
  * Keep the initial draft separate from the last G6 contracts (which may include a repair). */
@@ -51,19 +70,26 @@ export function recoverCurrentCards(input: CurrentCardsInput) {
     && evidence.runId === runId && evidence.attempt === attempt, "SCOPE");
   const gates = rows(evidence.gates);
   check(same(gates.map(g => g.gate), ["G2_THEME", "G3_INSIGHT", "G4_PRD", "G6_PROMPT"]), "GATES");
+  const { source } = input;
+  check(source ? same(output.promptContinuation, { runId, stageRunId: source.stageRunId, attempt,
+    sourceOutputSha256: source.outputSha256, sourceDecisionId: source.decisionId })
+    && gates[3]!.supersedesDecisionId === source.decisionId
+    : output.promptContinuation === undefined && gates[3]!.supersedesDecisionId === undefined, "LINEAGE");
   const { checkpoint, shots: originalShots } = readG6Checkpoint({ ...input, checkpoint: gates[3]!.promptCheckpoint });
   const root = join(workDir, "gates", projectId, "attempt-" + attempt);
+  const review = source ? g6ReviewDirectory(root, source) : root;
   const reports = gates.map((g, i) => {
     const auto = row(g.autoApproval);
     const expected = i < 3 ? g.status === "passed" && auto.outcome === "passed"
       : (g.status === "blocked" && auto.outcome === "blocked") || (g.status === "failed" && auto.outcome === "repair");
     check(g.approved === (i < 3) && expected && g.degraded === false && auto.gateKey === g.gate, "GATE_STATUS");
-    return pinnedFile(join(root, String(g.gate) + ".md"), auto.artifactSha256).text;
+    return pinnedFile(join(i < 3 ? root : review, String(g.gate) + ".md"), auto.artifactSha256).text;
   });
   const g6 = gates[3]!, quality = row(g6.promptQuality), proof = row(quality.evidence), hashes = row(proof.sha256);
   check(quality.mode === "enforce" && proof.mode === quality.mode && quality.g6Eligible === false
+    && (quality.status === "rejected" || quality.status === "stalled") && proof.schemaVersion === SEMANTIC_QUALITY_POLICY_VERSION
     && proof.status === quality.status && quality.decisionId === g6.decisionId, "QUALITY");
-  const qualityDir = join(root, "prompt-quality");
+  const qualityDir = join(review, "prompt-quality");
   const proofs = rows(g6.evidence);
   const artifact = (name: string, file: unknown, digest: unknown) => {
     const path = join(qualityDir, name);
@@ -75,7 +101,10 @@ export function recoverCurrentCards(input: CurrentCardsInput) {
     && decision.gateId === "G6_PROMPT" && decision.status === "rejected", "DECISION");
   const semantic = row(JSON.parse(artifact("semantic-quality-report.json", proof.semanticReportPath, hashes.semanticReport).text));
   const outcomes = rows(semantic.shotOutcomes);
-  check(outcomes.every(shot => shot.status !== "unknown_receipt" && shot.nextAction !== "reconcile"),
+  const action = new Map([["accepted", "continue"], ["repaired", "continue"], ["quarantined", "repair_shot"],
+    ["needs_upstream", "fix_upstream"], ["blocked", "manual_fix"]]);
+  check(semantic.schemaVersion === SEMANTIC_QUALITY_POLICY_VERSION && Array.isArray(semantic.reports)
+    && outcomes.every(shot => typeof shot.status === "string" && action.has(shot.status) && action.get(shot.status) === shot.nextAction),
     "RECONCILE_REQUIRED");
   if (proof.repairPlanPath || hashes.repairPlan) artifact("prompt-semantic-repair-plan.json", proof.repairPlanPath, hashes.repairPlan);
   if (proof.repairAttemptPath || hashes.repairAttempt) artifact("prompt-semantic-repair-attempt.json", proof.repairAttemptPath, hashes.repairAttempt);

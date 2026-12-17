@@ -6,6 +6,7 @@ import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readFi
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { continueNativeFilm, FilmContinuationError, readFilmContinuation } from "./lib/codex-video-film.mjs";
 import { HAPPY_WAN_NEXT, HAPPY_WAN_REQUIRED, requiresHappyWanService } from "./lib/codex-video-route.mjs";
+import { checkpointDiagnosis } from "./lib/preproduction-checkpoint.mjs";
 import { fileURLToPath } from "node:url";
 import { parseEditLoopbackApi, WorkflowError, withVerifiedEditService } from "./lib/edit-service-session.mjs";
 import { latestProjectRun, preproductionMetrics, readServiceProgress, requireRenderSigning, serviceFilmContinuation } from "./lib/service-film-workflow.mjs";
@@ -19,12 +20,15 @@ const STATUS = "video.studio.status";
 const ARCHIVE = "video.studio.archive";
 const RESUME_PROMPTS = "--resume-preproduction";
 const RESTART = "--restart-preproduction";
+const RECONCILE_PROMPTS = "--reconcile-preproduction";
+const CHECKPOINT_FLAGS = [RESUME_PROMPTS, RESTART, RECONCILE_PROMPTS];
+const RECONCILE_ONLY = "--continue --reconcile-preproduction --receipt <原回执> 仅核验并补交已登记的营销片续办结果，不再次调用模型。";
 const CHECKPOINT_NEXT = [
   "先核对原工作单的运行编号、轮次、授权和剩余额度。普通 --continue 不重做前期。",
-  "--continue --resume-preproduction --receipt <原回执> 仅接续同轮 G6，缺少已核验断点时停止。",
-  "--continue --restart-preproduction --receipt <原回执> 从头重做前期，可能重新计费。",
+  "--continue --resume-preproduction --receipt <原回执> 按同轮断点接续营销片 G2、G3、G4、G6、G7 或叙事片 G6。服务复核原件、审核、租约与任务权限后才执行。",
+  "--continue --restart-preproduction --receipt <原回执> 仅在另有明确重做指令且已核算费用时使用。此操作会重开前期，可能重新计费。",
 ];
-const RECONCILE = ["--status --receipt <原回执>", "核对当前项目和原轮次的接续回执，禁止重复提交。"];
+const RECONCILE = ["--status --receipt <原回执>", "核对原项目、轮次、接续回执和用量。上次结果不明时只查原单，禁止换回执、重开或重投。"];
 const PRODUCTION_SHOTS = "video.production.shots";
 const ROOT = resolve(import.meta.dirname, "../..");
 const idPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/;
@@ -40,6 +44,7 @@ const USAGE = [
   "node --import tsx scripts/tools/codex-video-workflow.mjs --status --receipt <同一回执绝对路径>",
   "node --import tsx scripts/tools/codex-video-workflow.mjs --continue --receipt <同一回执绝对路径> [--cover-plan <同目录设计稿绝对路径> [--cover-title-layer <同目录透明PNG绝对路径>]]",
   ...CHECKPOINT_NEXT,
+  RECONCILE_ONLY,
   "--continue --service-post --receipt <原回执> 只核对当前服务全部原片并执行本机后期。",
   "HappyWan 须明确 brief.videoModelId=happywan、480p/24fps 及完整 productionRequirements。无人用 character=none，不带清单摘要。真人出镜须提供本次 constraints.portraitReuseSha256，点名时用角色 ID，未点名时可省略 character，由 Studio 核验默认角色与清单。渲染走正式服务。",
 ].join("\n");
@@ -55,9 +60,9 @@ function parseArgs(argv) {
   const args = {};
   for (let i = 0; i < argv.length; i++) {
     const flag = argv[i];
-    check(["--intent", "--route", "--brief", "--api", "--receipt", "--execute", "--status", "--continue", "--service-post", "--cover-plan", "--cover-title-layer", RESUME_PROMPTS, RESTART]
+    check(["--intent", "--route", "--brief", "--api", "--receipt", "--execute", "--status", "--continue", "--service-post", "--cover-plan", "--cover-title-layer", ...CHECKPOINT_FLAGS]
       .includes(flag) && !Object.hasOwn(args, flag), "ARGUMENTS_INVALID");
-    if (["--execute", "--status", "--continue", "--service-post", RESUME_PROMPTS, RESTART].includes(flag)) args[flag] = true;
+    if (["--execute", "--status", "--continue", "--service-post", ...CHECKPOINT_FLAGS].includes(flag)) args[flag] = true;
     else {
       const value = argv[++i];
       check(typeof value === "string" && value.trim() && (flag === "--intent" || !value.startsWith("--")), "ARGUMENTS_INVALID");
@@ -65,8 +70,9 @@ function parseArgs(argv) {
     }
   }
   check((!args["--service-post"] || args["--continue"]) && (!args["--cover-plan"] || args["--continue"]) && (!args["--cover-title-layer"] || args["--cover-plan"]), "ARGUMENTS_INVALID");
-  if (args[RESUME_PROMPTS] || args[RESTART]) {
-    check(args["--continue"] && !(args[RESUME_PROMPTS] && args[RESTART])
+  const checkpoints = CHECKPOINT_FLAGS.filter(flag => args[flag]);
+  if (checkpoints.length) {
+    check(args["--continue"] && checkpoints.length === 1
       && !args["--service-post"] && !args["--cover-plan"], "ARGUMENTS_INVALID");
   }
   if (args["--route"]) {
@@ -326,7 +332,51 @@ function checkpointSidecar(path, attempt) {
   return path + ".preproduction-" + attempt + ".json";
 }
 
-async function dispatchCheckpoint({ call, service, receipt, path, result, archive, reportedAttempt, restart }) {
+// A rejection can supersede a previous rejection without changing
+// runId or attempt. Use only the authenticated archive, never a CLI digest.
+function checkpointSource(result, archive) {
+  const { projectId, runId, currentAttempt: attempt } = result;
+  const { manifest } = archive;
+  const stage = archive.stages.find(row => row?.stageId === "preproduction" && row.attempt === attempt);
+  if (result.studioStatus !== "failed" || manifest?.schemaVersion !== "production-archive/v1"
+    || manifest.projectId !== projectId || manifest.pipelineKind !== result.pipeline || manifest.projectIdentity?.kind !== result.pipeline
+    || manifest.ledger?.preproduction?.attempt !== attempt || manifest.ledger.preproduction.status !== "failed"
+    || stage?.runId !== runId || stage.status !== "failed"
+    || stage.outputRef !== `stages/preproduction/attempt-${attempt}.output.json`
+    || typeof stage.outputSha256 !== "string" || !digestPattern.test(stage.outputSha256)) return null;
+  return stage.outputSha256;
+}
+
+// The first marker remains the shared restart/resume fence. Each acknowledged
+// source opens at most one successor slot, even if concurrent callers read
+// different archive revisions. An unknown or legacy receipt never opens one.
+function resumePosition(first, result, sourceOutputSha256) {
+  const { projectId, requestSha256, runId, currentAttempt: attempt } = result;
+  let file = first;
+  const seen = new Set();
+  let last;
+  while (lstatSync(file, { throwIfNoEntry: false })) {
+    if (!sourceOutputSha256) return null;
+    let prior;
+    try { prior = readJsonFile(file, 64 * 1024, "CHECKPOINT_RECEIPT_INVALID", true); }
+    catch (error) {
+      if (error.code === "CHECKPOINT_RECEIPT_INVALID") return null;
+      throw error;
+    }
+    if (prior?.schemaVersion !== SCHEMA || prior.productId !== PRODUCT || prior.delivered !== false
+      || prior.state !== "preproduction_resumed" || prior.kind !== "resumed" || prior.stage !== "preproduction"
+      || prior.mode !== "resume" || prior.projectId !== projectId || prior.requestSha256 !== requestSha256
+      || prior.sourceRunId !== runId || prior.runId !== runId || prior.sourceAttempt !== attempt || prior.attempt !== attempt
+      || typeof prior.sourceOutputSha256 !== "string" || !digestPattern.test(prior.sourceOutputSha256)
+      || seen.has(prior.sourceOutputSha256)) return null;
+    seen.add(prior.sourceOutputSha256);
+    last = prior.sourceOutputSha256;
+    file = first + ".after-" + prior.sourceOutputSha256 + ".json";
+  }
+  return { slot: seen.has(sourceOutputSha256) ? null : file, canReconcile: Boolean(last && last === sourceOutputSha256) };
+}
+
+async function dispatchCheckpoint({ call, service, receipt, path, result, archive, reportedAttempt, restart, reconcile }) {
   const { projectId, requestSha256, runId, currentAttempt: attempt } = result;
   const completed = result.state === "preproduction_archived";
   if (!completed && result.state !== "preproduction_failed") return result;
@@ -347,10 +397,33 @@ async function dispatchCheckpoint({ call, service, receipt, path, result, archiv
       && Object.entries(metrics).every(([key, value]) => key === "firstPass" ? value === "unknown" : value === 0),
     "PREPRODUCTION_RENDER_ACTIVITY_UNVERIFIED");
   }
-  const input = { projectId, expectedRunId: runId, expectedAttempt: attempt, ...(restart ? { restartPreproduction: true } : {}) };
-  const identity = { projectId, requestSha256, sourceRunId: runId, sourceAttempt: attempt };
+  const marketing = receipt.pipeline === "marketing";
+  const bound = !restart && (marketing || service.videoStudio.narrativeCheckpoint === 1);
+  const sourceOutputSha256 = bound ? checkpointSource(result, archive) : null;
+  check(!bound || sourceOutputSha256, "PREPRODUCTION_CHECKPOINT_UNVERIFIED");
+  const input = { projectId, expectedRunId: runId, expectedAttempt: attempt, ...(restart ? { restartPreproduction: true } : {}),
+    ...(bound ? { expectedOutputSha256: sourceOutputSha256 } : {}) };
+  const identity = { projectId, requestSha256, sourceRunId: runId, sourceAttempt: attempt,
+    ...(bound ? { sourceOutputSha256 } : {}) };
+  const position = resumePosition(checkpointSidecar(path, attempt), result, sourceOutputSha256);
+  if (reconcile) {
+    check(marketing && position?.canReconcile, "PREPRODUCTION_RECONCILE_UNBOUND");
+    const data = await call("video.studio.reconcilePrompts", input);
+    check(data?.kind === "reconciled" && data.stage === "preproduction" && data.projectId === projectId
+      && data.runId === runId && data.attempt === attempt && data.sourceOutputSha256 === sourceOutputSha256
+      && typeof data.success === "boolean" && typeof data.outputSha256 === "string"
+      && digestPattern.test(data.outputSha256) && data.outputSha256 !== sourceOutputSha256, "STUDIO_RESPONSE_INVALID");
+    return envelope("preproduction_reconciled", { ...identity, runId, attempt,
+      success: data.success, outputSha256: data.outputSha256, next: RECONCILE });
+  }
+  if (!completed && stage.status === "failed") {
+    const diagnosis = checkpointDiagnosis({ service, archive, result });
+    check(diagnosis.evidence !== "unverified" && !diagnosis.requiresReconciliation && (restart || diagnosis.action !== "inspect"),
+      "PREPRODUCTION_CHECKPOINT_UNVERIFIED");
+  }
   const marker = envelope("preproduction_dispatch_unknown", { ...identity, mode: restart ? "restart" : "resume", next: RECONCILE });
-  const sidecar = checkpointSidecar(path, attempt);
+  const sidecar = position?.slot;
+  if (!sidecar) return envelope("preproduction_dispatch_exists", { ...identity, next: RECONCILE });
   try {
     writeExclusive(sidecar, marker);
     syncReceiptDirectory(sidecar);
@@ -367,7 +440,8 @@ async function dispatchCheckpoint({ call, service, receipt, path, result, archiv
       check(data?.kind === "resumed" && data.stage === "preproduction"
         && (restart ? data.mode === "restart" && data.sourceRunId === runId && data.sourceAttempt === attempt
           && validId(data.runId) && !archive.stages.some(row => row?.runId === data.runId)
-          : data.runId === runId && data.attempt === attempt), "STUDIO_RESPONSE_INVALID");
+          : data.runId === runId && data.attempt === attempt && data.mode !== "restart"
+            && (!bound || data.sourceOutputSha256 === sourceOutputSha256)), "STUDIO_RESPONSE_INVALID");
       outcome = { ...marker, state: restart ? "preproduction_restarted" : "preproduction_resumed",
         kind: data.kind, stage: data.stage, runId: data.runId, ...(!restart ? { attempt } : {}) };
     }
@@ -400,7 +474,7 @@ async function status(args) {
     && ["marketing", "narrative"].includes(receipt.pipeline), "RECEIPT_INVALID");
   const job = { receipt, receiptPath: path, root: ROOT };
   const currentFilm = await readFilmContinuation(job);
-  const checkpoint = args[RESUME_PROMPTS] || args[RESTART];
+  const checkpoint = CHECKPOINT_FLAGS.some(flag => args[flag]);
   check(!checkpoint || !currentFilm, "PREPRODUCTION_HAS_FILM");
   const coverPlan = args["--cover-plan"], coverTitleLayer = args["--cover-title-layer"];
   if (currentFilm && !(coverPlan && currentFilm.state === "delivery_unverified"
@@ -414,16 +488,33 @@ async function status(args) {
     const supported = linked && service.videoStudio.preproductionCheckpoint === 1 && service.videoStudio.deferRender === true;
     if (checkpoint) {
       check(supported, "PREPRODUCTION_CHECKPOINT_UNSUPPORTED");
-      const configuredStudio = process.env.WORKLOOM_EDIT_STUDIO_ROOT;
+      const configuredStudio = process.env.WORKLOOM_EDIT_STUDIO_ROOT ?? process.env.HR_WORK_DIR;
       check(configuredStudio === undefined || service.videoStudio.workDirSha256 === sha256(configuredStudio),
         "EDIT_STUDIO_HANDOFF_CONFIGURATION_MISMATCH");
     }
     const result = await readStudioStatus(receipt, token, call, (value, attempt) => {
       archive = value; reportedAttempt = attempt;
     }, linked);
-    if (checkpoint) return dispatchCheckpoint({ call, service, receipt, path, result, archive, reportedAttempt, restart: args[RESTART] });
-    if (result.state === "preproduction_failed" && supported && result.currentAttempt) {
-      result.next = lstatSync(checkpointSidecar(path, result.currentAttempt), { throwIfNoEntry: false }) ? RECONCILE : [ARCHIVE, ...CHECKPOINT_NEXT];
+    if (checkpoint) return dispatchCheckpoint({ call, service, receipt, path, result, archive, reportedAttempt,
+      restart: args[RESTART], reconcile: args[RECONCILE_PROMPTS] });
+    if (result.state === "preproduction_failed" && result.currentAttempt) {
+      const first = checkpointSidecar(path, result.currentAttempt);
+      const marketing = receipt.pipeline === "marketing";
+      const bound = marketing || service.videoStudio.narrativeCheckpoint === 1;
+      const source = bound ? checkpointSource(result, archive) : null;
+      const position = resumePosition(first, result, source);
+      const diagnosis = checkpointDiagnosis({ service, archive, result });
+      const ambiguous = !supported || !position || (bound && !source)
+        || (reportedAttempt !== undefined && reportedAttempt !== result.currentAttempt)
+        || archive.stages.some(row => row?.status === "running" || row?.errorClass === "RECEIPT_UNVERIFIED");
+      const action = ambiguous ? "inspect" : marketing && position.canReconcile ? "reconcile"
+        : !position.slot ? "inspect" : diagnosis.action;
+      result.checkpoint = { ...diagnosis, action };
+      const reason = diagnosis.gate ? [diagnosis.label + "（" + diagnosis.gate + "）"
+        + (diagnosis.cause === "local-preparation" ? "本地准备中断，此步未派发。" : "退修。")] : [];
+      result.next = action === "inspect" ? [...RECONCILE, ...reason]
+        : action === "reconcile" ? [...RECONCILE, ...reason, RECONCILE_ONLY]
+        : [ARCHIVE, ...reason, ...CHECKPOINT_NEXT.slice(0, 2)];
     }
     if (result.state !== "preproduction_archived") return result;
     if (linked) {
@@ -453,11 +544,11 @@ async function status(args) {
           progress, call, execute: Boolean(args["--continue"]), sourceCommit, coverPlan, coverTitleLayer, recheck });
         if (!post) return { ...result, ...stages, state: "service_post_ready", servicePostOnly: true,
           next: !progress.postAllowed ? ["当前凭据仅可查询，需本工作区写权限才能开始共享后期。"]
-            : ["--continue --service-post --receipt <原回执>", "仅使用已签发原件进行本机后期，不重新提交镜头。"] };
-        return { ...filmEnvelope(active, post), ...stages, servicePostOnly: true, serviceReceiptSha256: post.serviceReceiptSha256 };
+            : ["--continue --service-post --receipt <原回执>", "仅使用已签发原件进行本机后期。再用 --status 回读，核对 finished、delivered=true、技术质检、封面和交付清单。"] };
+        return { ...filmEnvelope(active, post, true), ...stages, servicePostOnly: true, serviceReceiptSha256: post.serviceReceiptSha256 };
       }
       if (progress.state !== "preproduction_archived") return { ...result, ...stages, state: progress.state,
-        next: ["video.production.serviceFilm", "按原镜号核对审批、提交、轮询和入库状态。禁止盲目重投。"] };
+        next: renderRecovery(progress.progress, active) };
       Object.assign(result, stages);
       if (result.originalRunId && !requiresHappyWanService(receipt)) return { ...result, ...stages, state: "project_retry_archived",
         next: ["从最新运行或其正式授权作业继续。原工作单只跟踪新版本，不能复用旧任务的生成授权。"] };
@@ -486,6 +577,26 @@ async function status(args) {
   });
 }
 
+function renderRecovery(shots, receipt) {
+  const has = (...states) => shots.some(row => states.includes(row.state));
+  const actions = ["video.production.serviceFilm", "--status --receipt <原回执>"];
+  if (requiresHappyWanService(receipt)) actions.push("video.production.g8Status");
+  actions.push("video.gen.jobs", "按 renderProgress 镜号核对原资格、审批、任务编号和用量，已提交或入库镜头禁止重投。");
+  if (has("reserved", "unverified", "reconciliation_required")) {
+    return [...actions, "存在预占或未核实的提交。保留原幂等键和预占，先核对服务账本及供应商原回执，停止新增派单。"];
+  }
+  if (has("rendering", "ingesting")) actions.push("继续由原服务轮询和入库。供应商成功但原片缺失时只修复下载与入库。");
+  if (has("failed", "review_blocked", "approval_expired")) {
+    actions.push("核查原失败、退修或过期记录。保留旧票和费用，禁止重用过期审批或整批重开。");
+  }
+  if (has("approval_pending", "qualified") && requiresHappyWanService(receipt)) {
+    actions.push("先核对原 G8 单。仅原人工单已获批、未过期且尚未提交时，使用 render-project.mts 的 --resume-g8-from <原待批汇总> --only <单镜号> --max-estimated-cny <本镜限额> --summary-out <新汇总>，保持原项目、模型及参数。");
+  }
+  if (has("unsubmitted")) actions.push("先核实在途镜头。其余仅在确认从未派发、授权和余额有效后，按 --only 限定未提交镜号。");
+  if (shots.every(row => row.state === "ingested")) actions.push("原片已入库，仍缺当前批次完整签名。核对原件和服务签发记录后再做后期。");
+  return actions;
+}
+
 function cleanSourceCommit() {
   const git = (args) => spawnSync("git", args, { cwd: ROOT, encoding: "utf8", timeout: 5_000 });
   const head = git(["rev-parse", "HEAD"]), status = git(["status", "--porcelain", "--untracked-files=no"]);
@@ -494,14 +605,14 @@ function cleanSourceCommit() {
     ? sourceCommit : null;
 }
 
-function filmEnvelope(receipt, result) {
+function filmEnvelope(receipt, result, servicePost = false) {
   const { state, delivered, delivery, shotlistSha256, sourceCommit, errorCode } = result;
   const fields = { delivered, projectId: receipt.projectId, runId: receipt.runId, pipeline: receipt.pipeline,
     requestSha256: receipt.requestSha256, shotlistSha256, sourceCommit };
   return state === "finished" ? envelope(state, { ...fields, delivery }) : envelope(state, { ...fields, errorCode,
     next: errorCode === "DELIVERY_COVER_DRAFT" && state === "delivery_unverified"
       ? ["当前为母版草稿。封面设计师核对现有镜头并提交设计稿。仅在原作业内继续本地后期，禁止重投。",
-        "--continue --receipt <原回执> --cover-plan <同目录设计稿绝对路径> [--cover-title-layer <同目录透明PNG绝对路径>]"]
+        (servicePost ? "--continue --service-post" : "--continue") + " --receipt <原回执> --cover-plan <同目录设计稿绝对路径> [--cover-title-layer <同目录透明PNG绝对路径>]"]
       : ["从同一作业的 Film 日志和当前交付回读对账。继续查询不重复提交。"] });
 }
 

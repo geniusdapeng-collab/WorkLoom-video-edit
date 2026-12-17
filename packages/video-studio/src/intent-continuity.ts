@@ -210,7 +210,9 @@ function selectedDirectives(entries: Array<{ path: string; text: string }>): Pro
   for (const source of entries) {
     for (const statement of statements(source.text)) {
       for (const category of categoriesOf(statement)) {
-        if (category === "other" && !CONSTRAINT.test(statement) && !MOTION_FAST_PACE.test(statement)) continue;
+        const marketingLimit = /^brief\/(?:requirements|purpose)(?:\/|$)/u.test(source.path)
+          && /(?:命名|地域名|品种|地理标志|配图|参考图|不复制|仅供研究|只作本地|销售引导|报价|询价|联系买家)/u.test(statement);
+        if (category === "other" && !marketingLimit && !CONSTRAINT.test(statement) && !MOTION_FAST_PACE.test(statement)) continue;
         const key = `${category}\u0000${statement}`;
         if (seen.has(key)) continue;
         seen.add(key);

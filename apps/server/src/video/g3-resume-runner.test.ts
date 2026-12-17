@@ -1,0 +1,474 @@
+/** Temporary files and a connection-local test double only. No service, DB or provider call. */
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join, relative } from "node:path";
+import { evaluateVideoSystemAutoApproval } from "@hyperreality/video-pipeline";
+import { sha256Json, type StageContext } from "@hyperreality/video-studio";
+import { approvedSourceFixture, fixtureHash as sha } from "./approved-source-plan.test-support.js";
+import { canonicalRenderJson } from "./gen/compiled-request.js";
+import type { ProjectLease } from "./archive-host.js";
+import { nativeArtifacts, prepareG3Resume, reconcileG3Result, type G3ResumeContext } from "./g3-resume-runner.js";
+
+const { acquire, append } = vi.hoisted(() => ({ acquire: vi.fn(), append: vi.fn() }));
+vi.mock("./archive-host.js", async original => ({
+  ...await original<typeof import("./archive-host.js")>(), acquireProjectLease: acquire,
+}));
+vi.mock("@workloom/base/workdata", () => ({ gatewayAppendOnClient: append }));
+
+type Row = Record<string, unknown>;
+let root: string;
+const release = vi.fn(), query = vi.fn();
+const scope = { tenantId: "tenant-test", workspaceId: "workspace-test" };
+const input = { projectId: "VID-X", expectedRunId: "RUN-X", expectedAttempt: 11, operatorId: "owner-test" };
+const binding = { ...scope, projectId: input.projectId, runId: input.expectedRunId, attempt: input.expectedAttempt };
+const createdAt = "2026-01-01T00:00:00.000Z";
+const stem = "stages/preproduction/attempt-11", ref = stem + ".output.json";
+const open = () => prepareG3Resume(scope, input);
+
+beforeEach(async () => {
+  root = await realpath(await mkdtemp(join(tmpdir(), "g3-private-")));
+  vi.stubEnv("HR_WORK_DIR", root);
+  vi.stubEnv("ARCHIVE_ENABLED", "1");
+  acquire.mockReset();
+  release.mockReset();
+  query.mockReset();
+  append.mockReset().mockResolvedValue({ eventId: "E-123" });
+});
+afterEach(async () => {
+  vi.unstubAllEnvs();
+  await rm(root, { recursive: true, force: true });
+});
+
+const actions: Record<string, string> = { G1_DOSSIER: "dossier.confirm", G2_THEME: "theme.confirm",
+  G3_INSIGHT: "insight.confirm", G4_PRD: "prd.confirm", G6_PROMPT: "prompt.confirm", G7_FINAL: "preproduction.finalize" };
+const dispatch = (text: string) => ({
+  model: "synthetic", via: "llm", dispatchEvidence: { invocations: 1, receiptUnverified: false },
+  receipts: [{ modelId: "synthetic", inputTokens: 100, outputTokens: 20, responseId: "test-" + sha(text), requestHash: sha(text),
+    responseHash: sha("offline" + text), finishReason: "stop" }],
+});
+const save = async (path: string, content: string) => {
+  await mkdir(dirname(path), { recursive: true });
+  await writeFile(path, content);
+  return { path, sha256: sha(content), scope: "complete-text" };
+};
+const decisionId = "PQ-offline";
+const shot = { shotId: "S1", prompt: "synthetic", fields: { dialogue: "none" } };
+const contracts = [{ shotId: shot.shotId, promptSha256: sha(shot.prompt), fieldsSha256: sha256Json(shot.fields),
+  fieldSchema: "synthetic", fieldCount: 1, requestSha256: sha("offline-request") }];
+const creativeTheme = { approved: true, reviewedAt: createdAt, reason: "accepted", suggestions: [],
+  theme: { description: "offline campaign" } };
+const gatesInOrder = ["G1_DOSSIER", "G2_THEME", "G3_INSIGHT", "G4_PRD", "G6_PROMPT", "G7_FINAL"];
+
+async function snapshot(dir: string, step: string, value: unknown) {
+  const file = join(dir, "native", step + ".json");
+  const body = JSON.stringify(value);
+  await save(file, body);
+  await save(file + ".sha256", sha(body) + "\n");
+}
+
+async function recordInputs(dir: string, target: string, local = false) {
+  const index = gatesInOrder.indexOf(target);
+  if (index > 1) await snapshot(dir, "theme-1", creativeTheme);
+  if (index >= 3) {
+    await snapshot(dir, "G3-1", { approved: true, requirementList: { keyPoints: ["scene"] } });
+    await snapshot(dir, "requirements-1", { keyPoints: ["scene"] });
+    await snapshot(dir, "discovery-1", { upstreamFields: { campaign: "synthetic" } });
+  }
+  if (index >= 4) {
+    await snapshot(dir, "G4-1", { approved: true, prd: { scenePlan: ["scene"] } });
+    await snapshot(dir, "prd-1", { scenePlan: ["scene"] });
+    if (index === 4 && local) return;
+    await snapshot(dir, "script-1", { validation: { passed: true } });
+    await snapshot(dir, "blueprint-1", { scenes: ["scene"] });
+    await snapshot(dir, "production-1", { shots: [shot] });
+    await snapshot(dir, "g6-source-1", [shot]);
+    await snapshot(dir, "g6-reviewed-1", [shot]);
+  }
+}
+
+function decisions(target: string, local = false) {
+  return target === "G2_THEME" ? local ? {} : { creativeTheme: { approved: false } }
+    : { creativeTheme, ...(target === "G3_INSIGHT" && !local ? { requirementList: { approved: false } } : {}) };
+}
+const portrait = { gate: "G5_PORTRAIT", approved: true, status: "not_applicable", degraded: false,
+  via: "deterministic", evidence: [], basis: "no-characters-or-products" };
+
+async function fixture() {
+  const f = await approvedSourceFixture({ workDir: root, scope: binding, createdAt });
+  const initial = f.gateFiles[0]!;
+  const g1 = { path: initial.path, scope: "complete-text", sha256: initial.sha256 };
+  const gate = async (key: string, dir: string, passed = true): Promise<Row> => {
+    const file = key === "G1_DOSSIER" ? g1 : await save(join(dir, key + ".md"), key + String(passed) + dir);
+    const ok = { status: "passed" as const, detail: "offline", evidenceRef: file.path };
+    const auto = evaluateVideoSystemAutoApproval(true, { gateKey: key, action: actions[key]!,
+      artifactSha256: file.sha256, factHash: file.sha256, expectedFactHash: file.sha256,
+      deterministicChecks: [{ ...ok, id: "producer-script", category: "deterministic", status: passed ? "passed" : "failed" }],
+      budget: ok, qualification: ok, permission: { ...ok, evidenceRef: scope.tenantId + "/" + scope.workspaceId }, fence: ok,
+      evidenceRefs: [{ id: "gate:" + key, kind: "file", sha256: file.sha256, ref: relative(f.runDir, file.path) }] });
+    const proof = { gate: key, approved: passed, status: passed ? "passed" : "failed", degraded: false, autoApproval: auto.receipt };
+    if (key === "G6_PROMPT") {
+      const write = (name: string, data: unknown) => save(join(dir, "prompt-quality", name + ".json"), JSON.stringify(data));
+      const body = { ...contracts[0], prompt: shot.prompt }, status = passed ? "passed" : "rejected";
+      const contract = await write("prompt-contract-S1", body);
+      const decision = await write("prompt-quality-decision", { id: decisionId, status, artifactManifestHash: sha256Json(contracts),
+        runId: binding.runId, stageRunId: binding.runId + ":g6", gateId: key });
+      const semantic = await write("semantic-quality-report", { shotOutcomes: [{ shotId: "S1",
+        status: passed ? "accepted" : "needs_upstream", nextAction: passed ? "continue" : "fix_upstream" }] });
+      return { ...proof, via: "llm", decisionId, promptContract: contracts, evidence: [contract, semantic, decision],
+        promptQuality: { mode: "enforce", status, g6Eligible: passed, decisionId, evidence: {
+          mode: "enforce", status, contracts: [{ ...contract, shotId: "S1", contract: body }],
+          semanticReportPath: semantic.path, decisionPath: decision.path,
+          sha256: { decision: decision.sha256, semanticReport: semantic.sha256,
+            contracts: sha256Json([{ shotId: "S1", sha256: contract.sha256 }]) } } } };
+    }
+    if (key === "G7_FINAL") {
+      const eligibility = await save(join(dir, "render-eligibility.json"), JSON.stringify({
+        schemaVersion: "workloom.video-render-eligibility/v2", ...binding, g6DecisionId: decisionId,
+        eligible: passed, current: passed, promptContracts: contracts }));
+      return { ...proof, via: "deterministic", evidence: [eligibility], renderEligibility: { ...eligibility, eligible: passed } };
+    }
+    return { ...proof, ...dispatch(file.path), evidence: key === "G1_DOSSIER" ? [file] : [file, g1] };
+  };
+  const gates = [await gate("G1_DOSSIER", f.gateDir), await gate("G2_THEME", f.gateDir), await gate("G3_INSIGHT", f.gateDir, false)];
+  const output = { success: false, degraded: false, vendorConfirmations: decisions("G3_INSIGHT"),
+    productionEvidence: { ...f.output.productionEvidence, gates } };
+  const receipt = await f.store.writeJsonAtomic(ref, output);
+  await f.store.updateLedger("preproduction", { attempt: 11, status: "failed", finishedAt: createdAt });
+  const candidate = { ...f.row, error_class: "BUG", error_msg: "native G3 repair", output_sha256: receipt.sha256,
+    created_at: createdAt };
+  const lease: ProjectLease = { projectId: binding.projectId, release,
+    withScopedTransaction: fn => fn({ query } as unknown as import("pg").PoolClient) };
+  acquire.mockResolvedValue(lease);
+  const one = (r: object) => ({ rowCount: 1, rows: [structuredClone(r)] });
+  const resultBindings = (source: unknown) => append.mock.calls.filter(call =>
+    call[2].decision.action === "video.preproduction.continuation_result" && call[2].decision.after.sourceOutputSha256 === source)
+    .map(call => ({ binding: call[2].decision.after }));
+  query.mockImplementation(async (sql: string, args: unknown[]) => {
+    if (sql.includes("AS binding FROM biz_events")) {
+      expect(sql).toContain("e.tenant_id=$1 AND e.workspace_id=$2");
+      expect(sql).toContain("payload->'who'->>'type'='system'");
+      expect(sql).toContain("e.event_id ~ '^E-[0-9]+$'");
+      expect(sql).toContain("video.preproduction.continuation_result");
+      expect(args.slice(0,3)).toEqual([scope.tenantId, scope.workspaceId, input.projectId]);
+      const rows = resultBindings(args[3]);
+      return { rowCount: rows.length, rows };
+    }
+    if (sql.includes("FROM members")) return one({ role: "owner", permissions: {}, plan: "community" });
+    if (sql.includes("pg_locks") || sql.includes("pg_advisory_xact_lock")) return one({});
+    if (sql.includes("SELECT r.id,r.input_ref")) {
+      expect(args[6]).toBe("marketing");
+      expect(sql).toContain("r.pipeline_run_id IS NULL");
+      for (const table of ["approvals", "production_qualifications", "render_jobs", "generation_submissions"]) expect(sql).toContain(table);
+      if (sql.includes("video.preproduction.continuation_result") && resultBindings(candidate.output_sha256).length) {
+        return { rowCount: 0, rows: [] };
+      }
+      return candidate.status === "failed" ? one(candidate) : { rowCount: 0, rows: [] };
+    }
+    if (sql.includes("SELECT p.kind")) return one({ kind: "marketing", created_at: createdAt });
+    if (sql.includes("SELECT r.error_class")) return one({ error_class: candidate.error_class, error_msg: candidate.error_msg });
+    if (sql.includes("UPDATE production_stage_runs")) {
+      expect(args.slice(0,8)).toEqual([scope.tenantId, scope.workspaceId, input.projectId, candidate.id, 11, binding.runId, ref, candidate.output_sha256]);
+      candidate.output_sha256 = String(args[8]);
+      candidate.status = args.length === 9 ? "done" : "failed";
+      candidate.error_class = String(args[9]);
+      candidate.error_msg = String(args[10]);
+      return one({ finished_at: createdAt });
+    }
+    throw new Error("unexpected SQL");
+  });
+  const stageInput = JSON.parse(f.sourceInputBytes.toString("utf8")).input;
+  const result = (saved: G3ResumeContext, extra: Row[], local?: string) => ({
+    output: { ...output, vendorConfirmations: decisions(local ?? String(extra.at(-1)?.gate), !!local),
+      productionEvidence: { ...output.productionEvidence, gates: [...saved.passedGates, ...extra] },
+      insightContinuation: { runId: saved.runId, attempt: saved.attempt, stageRunId: saved.stageRunId,
+        sourceOutputSha256: saved.failure.outputSha256, sourceDecisionId: saved.failure.decisionId },
+      ...(local ? { failureMessage: "local validator stopped", insightInterruption: { gate: local, dispatchOutcome: "not-dispatched" } } : {}) },
+    outcome: { status: "failed" as const, errorClass: local ? "LOCAL_PREPARATION_FAILED" : "GATE_REJECTED", errorMsg: "rejected" },
+  });
+  return { ...f, candidate, stageInput, gate, gates, result, original: await f.store.readBytes(ref), originalSha: receipt.sha256 };
+}
+
+async function success(f: Awaited<ReturnType<typeof fixture>>, saved: G3ResumeContext, ctx: StageContext, gates: Row[]) {
+  const promptsRef = stem + ".prompts.json", cliShotlistRef = stem + ".shotlist.json";
+  const a = await ctx.writeArtifact(promptsRef, { attempt: 11, pipelineKind: "marketing", shots: [shot] });
+  const b = await ctx.writeArtifact(cliShotlistRef, { schemaVersion: "workloom.preproduction-cli-handoff/v1",
+    source: binding, projectId: input.projectId, characters: [], draft: true, shots: [shot] });
+  const source = saved.marketing.bundle, reviewRef = stem + ".marketing-shot-1.review.json";
+  const evidence = await save(join(f.store.root, reviewRef), canonicalRenderJson({ scope: binding,
+    sourceClaims: source.stages.map(s => s.facts), restrictions: source.restrictions, shot }));
+  const marketingFactsRef = stem + ".marketing-facts.json";
+  const bundle = await save(join(f.store.root, marketingFactsRef), canonicalRenderJson({ ...source, outputReviews: [{
+    shotId: shot.shotId, promptSha256: sha(shot.prompt), fieldsSha256: sha(canonicalRenderJson(shot.fields)),
+    ref: reviewRef, sha256: evidence.sha256, verdict: { approved: true, status: "passed", degraded: false,
+      ...dispatch("final"), evidence: [evidence] } }] }));
+  return { output: { ...f.result(saved, [...gates, portrait]).output, success: true, promptsRef, cliShotlistRef,
+    promptsSha256: a!.sha256, cliShotlistSha256: b!.sha256, marketingFactsRef, marketingFactsSha256: bundle.sha256 } };
+}
+
+async function initialFailure(target: string, local = false) {
+  const f = await fixture(), index = gatesInOrder.indexOf(target);
+  const gates: Row[] = [f.gates[0]!];
+  for (const [i, key] of gatesInOrder.entries()) {
+    if (i === 0) continue;
+    if (i > index || (i === index && local)) await rm(join(f.gateDir, key + ".md"), { force: true });
+    else gates.push(await f.gate(key, f.gateDir, i !== index));
+  }
+  await recordInputs(f.gateDir, target, local);
+  const output: Row = { success: false, degraded: false, failureMessage: "offline gate",
+    vendorConfirmations: decisions(target, local), productionEvidence: { ...f.output.productionEvidence, gates },
+    ...(local ? { insightInterruption: { gate: target, dispatchOutcome: "not-dispatched" } } : {}),
+    insightArtifacts: await nativeArtifacts(f.gateDir) };
+  const update = async () => { f.candidate.output_sha256 = (await f.store.writeJsonAtomic(ref, output)).sha256; };
+  f.candidate.error_class = local ? "LOCAL_PREPARATION_FAILED" : "GATE_REJECTED";
+  await update();
+  return { ...f, output, gates, update };
+}
+
+describe("marketing continuation without a previous continuation", () => {
+  it.each(gatesInOrder.slice(1).flatMap(key => [false, true].map(local => ({ key, local }))))(
+    "keeps the verified prefix and resumes $key (local $local)", async ({ key, local }) => {
+      const f = await initialFailure(key, local), saved = await open();
+      expect(saved.resumeGate).toBe(key);
+      expect(saved.passedGates.map(g => g.gate)).toEqual(gatesInOrder.slice(0, gatesInOrder.indexOf(key)));
+      expect(saved.failure.outputSha256).toBe(f.candidate.output_sha256);
+      expect(saved.failure.decisionId.startsWith("local-")).toBe(local);
+      expect(saved.previousOutput).toEqual(f.output);
+      expect(append).not.toHaveBeenCalled();
+      await saved.lease.release();
+    });
+
+  it("can continue a legacy G3 refusal with no native directory or manifest", async () => {
+    const f = await fixture(), saved = await open();
+    expect(saved.previousOutput.insightArtifacts).toBeUndefined();
+    expect(saved.resumeGate).toBe("G3_INSIGHT");
+    await expect(stat(join(f.gateDir, "native"))).rejects.toMatchObject({ code: "ENOENT" });
+    await saved.lease.release();
+  });
+
+  it("retains a new G2 approval from its own directory when the first G3 review fails", async () => {
+    const f = await initialFailure("G2_THEME"), old = await readFile(join(f.gateDir, "G2_THEME.md"));
+    const saved = await open();
+    let nextTheme: Row | undefined;
+    await saved.runner.run("preproduction", f.stageInput, async () => {
+      nextTheme = await f.gate("G2_THEME", saved.continuationDir);
+      return f.result(saved, [nextTheme, await f.gate("G3_INSIGHT", saved.continuationDir, false)]);
+    });
+    await saved.lease.release();
+    const next = await open();
+    expect(next.resumeGate).toBe("G3_INSIGHT");
+    expect(next.passedGates).toEqual([f.gates[0], nextTheme]);
+    expect(await readFile(join(f.gateDir, "G2_THEME.md"))).toEqual(old);
+    await next.lease.release();
+  });
+
+  it.each(["G3", "requirements", "discovery", "G4", "prd", "script", "blueprint", "production", "g6-reviewed"])(
+    "refuses missing %s even if both the sidecar and digest list were removed", async step => {
+      const f = await initialFailure(step === "g6-reviewed" ? "G7_FINAL" : "G6_PROMPT");
+      const file = join(f.gateDir, "native", step + "-1.json");
+      await rm(file);
+      await rm(file + ".sha256");
+      f.output.insightArtifacts = await nativeArtifacts(f.gateDir);
+      await f.update();
+      await expect(open()).rejects.toThrow("NATIVE_ARCHIVE");
+      expect(append).not.toHaveBeenCalled();
+      expect(release).toHaveBeenCalledTimes(1);
+    });
+
+  it.each(["wrong class", "wrong gate", "missing diagnostic", "invoked", "unverified", "review opened",
+    "duplicate snapshot", "changed checksum", "missing manifest", "missing G1", "changed G6 prompt", "changed G6 source"])(
+    "rejects inconsistent initial evidence before dispatch: %s", async mode => {
+      const g7 = mode === "changed G6 prompt", g6 = mode === "changed G6 source";
+      const f = await initialFailure(g7 ? "G7_FINAL" : g6 ? "G6_PROMPT" : "G4_PRD", !g7 && !g6);
+      if (mode === "wrong class") f.candidate.error_class = "BUG";
+      if (mode === "wrong gate") f.output.insightInterruption = { gate: "G6_PROMPT", dispatchOutcome: "not-dispatched" };
+      if (mode === "missing diagnostic") f.output.failureMessage = "   ";
+      if (mode === "invoked") f.output.insightInterruption = { gate: "G4_PRD", dispatchOutcome: "sent" };
+      if (mode === "unverified") f.output.modelCallOutcomes = [{ dispatchOutcome: "unverified" }];
+      if (mode === "review opened") await save(join(f.gateDir, "G4_PRD.md"), "unknown outcome");
+      if (mode === "missing G1") f.gates.shift();
+      if (mode === "changed checksum") await snapshot(f.gateDir, "G3-1", { approved: true, replaced: true });
+      if (mode === "missing manifest") delete f.output.insightArtifacts;
+      if (mode === "duplicate snapshot") await snapshot(f.gateDir, "G3-2", { approved: true });
+      if (g7) await snapshot(f.gateDir, "g6-reviewed-1", [{ ...shot, prompt: "changed" }]);
+      if (g6) await snapshot(f.gateDir, "g6-source-1", [{ ...shot, shotId: "wrong" }]);
+      if (g7 || g6 || mode === "duplicate snapshot") f.output.insightArtifacts = await nativeArtifacts(f.gateDir);
+      await f.update();
+      await expect(open()).rejects.toThrow();
+      expect(append).not.toHaveBeenCalled();
+      expect(release).toHaveBeenCalledTimes(1);
+    });
+});
+
+describe("marketing G3 continuation", () => {
+  it.each(["success", "rejection", "changed claim", "changed result", "changed approval", "changed input", "changed copy",
+    "missing event", "duplicate event", "wrong operator", "stale", "unverified", "removed directory"])(
+    "commit-only reconciliation after a local failure: %s", async mode => {
+      const f = await fixture(), saved = await open();
+      const run = query.getMockImplementation()!;
+      query.mockImplementation((sql: string, args: unknown[]) => sql.includes("UPDATE production_stage_runs")
+        ? { rowCount: 0, rows: [] } : run(sql, args));
+      const successPath = mode === "success" || mode === "changed copy";
+      const callback = vi.fn(async (ctx: StageContext) => {
+        const gates = await Promise.all(["G3_INSIGHT", "G4_PRD", "G6_PROMPT", "G7_FINAL"]
+          .slice(0, successPath ? 4 : 1).map(gate => f.gate(gate, saved.continuationDir, successPath)));
+        if (mode === "unverified") gates[0]!.dispatchEvidence = { invocations: 1, receiptUnverified: true };
+        return successPath ? success(f, saved, ctx, gates) : f.result(saved, gates);
+      });
+      await expect(saved.runner.run("preproduction", f.stageInput, callback)).rejects.toThrow(mode === "unverified"
+        ? "RECONCILE_REQUIRED" : "CAS_FAILED");
+      await saved.lease.release();
+      query.mockImplementation(run);
+      expect(await f.store.readBytes(ref)).toEqual(f.original);
+      const request = { ...input, expectedOutputSha256: f.originalSha };
+      if (mode === "changed claim") await writeFile(join(saved.continuationDir, "claim.json"), "{}");
+      if (mode === "changed result") await writeFile(join(saved.continuationDir, "result.json"), "{}");
+      if (mode === "changed approval") await writeFile(join(saved.continuationDir, "G3_INSIGHT.md"), "changed");
+      if (mode === "changed input") await writeFile(join(f.store.root, f.row.input_ref), "{}");
+      if (mode === "changed copy") await writeFile(join(f.store.root, stem + ".prompts.json"), "{}");
+      if (mode === "missing event") append.mockClear();
+      if (mode === "duplicate event") append.mock.calls.push(append.mock.calls[0]!);
+      if (mode === "wrong operator") request.operatorId = "different-owner";
+      if (mode === "stale") request.expectedOutputSha256 = "f".repeat(64);
+      if (mode === "removed directory") {
+        await rm(dirname(saved.continuationDir), { recursive: true });
+        await expect(open()).rejects.toThrow("STALE_OR_BUSY");
+      }
+      if (mode === "success" || mode === "rejection") {
+        const receipt = await reconcileG3Result(scope, request);
+        expect(receipt).toMatchObject({ kind: "reconciled", sourceOutputSha256: f.originalSha,
+          outputSha256: f.candidate.output_sha256, success: successPath, attempt: 11, runId: binding.runId });
+        expect(f.candidate.status).toBe(successPath ? "done" : "failed");
+        await expect(reconcileG3Result(scope, request)).rejects.toThrow();
+        if (!successPath) {
+          const next = await open();
+          expect(next.failure.outputSha256).toEqual(receipt.outputSha256);
+          await next.lease.release();
+        }
+      } else {
+        await expect(reconcileG3Result(scope, request)).rejects.toThrow();
+        expect(await f.store.readBytes(ref)).toEqual(f.original);
+      }
+      expect(callback).toHaveBeenCalledTimes(1);
+      expect(release.mock.calls.length).toBe(acquire.mock.calls.length);
+    });
+
+  it("keeps every failure and advances G3 → G4 → G6 → G7 with one original run, row and attempt", async () => {
+    const f = await fixture();
+    const order = ["G3_INSIGHT", "G4_PRD", "G6_PROMPT", "G7_FINAL"];
+    const dirs = new Set<string>();
+    for (const [i, key] of order.entries()) {
+      const saved = await open();
+      expect(saved).toMatchObject({ kind: "marketing-g3", resumeGate: key, runId: binding.runId, stageRunId: f.candidate.id, attempt: 11 });
+      expect(saved.passedGates).toHaveLength(i + 2);
+      if (i === 0) expect(saved.failure.decisionId).toEqual((f.gates[2]!.autoApproval as Row).evidenceDigest);
+      const dir = saved.continuationDir;
+      dirs.add(dir);
+      const before = await f.store.readBytes(ref);
+      const run = saved.runner.run("preproduction", f.stageInput, async ctx => {
+        expect(ctx).toBe(saved.runner.currentContext());
+        await ctx.heartbeat({ attempt: 999 });
+        const gate = await f.gate(key, dir);
+        const next = order[i + 1];
+        if (next) await recordInputs(dir, next);
+        return next ? f.result(saved, [gate, await f.gate(next, dir, false)]) : success(f, saved, ctx, [gate]);
+      });
+      await expect(saved.runner.run("preproduction", f.stageInput, vi.fn())).rejects.toThrow("ALREADY_CLAIMED");
+      await expect(run).resolves.toMatchObject({ success: i === 3 });
+      const bindingEvent = append.mock.calls[i * 3]![2];
+      expect(bindingEvent.decision).toMatchObject({ action: "video.preproduction.continuation_result",
+        after: { stageRunId: saved.stageRunId, operatorId: input.operatorId, runId: saved.runId, attempt: saved.attempt,
+          sourceOutputSha256: saved.failure.outputSha256, inputSha256: sha(f.sourceInputBytes),
+          claimSha256: sha(await readFile(join(dir, "claim.json"))), resultSha256: sha(await readFile(join(dir, "result.json"))) } });
+      expect(saved.runner.currentContext()).toBeNull();
+      const backup = stem + ".failed-" + saved.failure.outputSha256 + ".output.json";
+      expect(await f.store.readBytes(backup)).toEqual(before);
+      expect((await stat(join(f.store.root, backup))).mode & 0o777).toBe(0o400);
+      await saved.lease.release();
+    }
+    expect(dirs.size).toBe(4);
+    expect((await f.store.readManifest())?.ledger.preproduction).toMatchObject({ attempt: 11, status: "done" });
+    expect(append).toHaveBeenCalledTimes(12);
+    expect((await f.store.readEvents()).every(r => r.attempt === 11)).toBe(true);
+    await expect(open()).rejects.toThrow("STALE_OR_BUSY");
+  });
+
+  it("recovers a verified pre-dispatch interruption without repeating an accepted gate", async () => {
+    const f = await fixture(), saved = await open();
+    await saved.runner.run("preproduction", f.stageInput, async () => {
+      await recordInputs(saved.continuationDir, "G4_PRD", true);
+      return f.result(saved, [await f.gate("G3_INSIGHT", saved.continuationDir)], "G4_PRD");
+    });
+    await saved.lease.release();
+    const next = await open();
+    expect(next.resumeGate).toBe("G4_PRD");
+    expect(next.passedGates).toHaveLength(3);
+    await next.lease.release();
+    const file = join(saved.continuationDir, "native", "G3-1.json");
+    await writeFile(file, '{"approved":true}');
+    await writeFile(file + ".sha256", sha('{"approved":true}'));
+    await expect(open()).rejects.toThrow("NATIVE_ARCHIVE");
+  });
+
+  it.each(["guest", "empty", "unsafe", "busy", "oversize"])("denies %s with no transaction", async mode => {
+    const changed = { ...input };
+    if (mode === "guest") changed.operatorId = "GUEST";
+    if (mode === "empty") changed.expectedRunId = "";
+    if (mode === "unsafe") changed.projectId = "../other";
+    if (mode === "oversize") changed.expectedAttempt = Number.MAX_SAFE_INTEGER + 1;
+    if (mode === "busy") acquire.mockResolvedValue(null);
+    await expect(prepareG3Resume(scope, changed)).rejects.toThrow(mode === "busy" ? "BUSY" : "INPUT");
+    expect(query).not.toHaveBeenCalled();
+  });
+
+  it.each(["tenant", "lease", "denied", "source", "file", "unverified", "symlink", "wrong gate", "stale"])(
+    "rejects changed %s before handoff, releasing the lease", async mode => {
+      const f = await fixture();
+      if (mode === "tenant") f.output.productionEvidence.tenantId = "other";
+      if (mode === "lease") query.mockResolvedValueOnce({ rowCount: 0, rows: [] });
+      if (mode === "denied") {
+        const run = query.getMockImplementation()!;
+        query.mockImplementation((sql: string, args: unknown[]) => sql.includes("FROM members")
+          ? { rowCount: 1, rows: [{ role: "owner", permissions: { deny: ["workspace.write"] } }] } : run(sql, args));
+      }
+      if (mode === "source") await writeFile(f.sourceTextPath, "changed");
+      if (mode === "file") await writeFile(join(f.gateDir, "G2_THEME.md"), "changed");
+      if (mode === "symlink") await symlink(root, join(f.gateDir, "g3-continuation"));
+      if (mode === "unverified") f.gates[2]!.dispatchEvidence = { invocations: 1, receiptUnverified: true };
+      if (mode === "wrong gate") f.gates.reverse();
+      if (mode === "stale") f.candidate.output_sha256 = "0".repeat(64);
+      if (["tenant", "unverified", "wrong gate"].includes(mode)) {
+        f.candidate.output_sha256 = (await f.store.writeJsonAtomic(ref, { ...f.output, productionEvidence: {
+          ...f.output.productionEvidence, gates: f.gates } })).sha256;
+      }
+      await expect(open()).rejects.toThrow();
+      expect(release).toHaveBeenCalledTimes(1);
+      expect(append).not.toHaveBeenCalled();
+    });
+
+  it.each(["throw", "unknown", "changed prior", "reordered", "missing G3", "stale input", "partial", "event", "CAS"])(
+    "does not replay after %s or silently replace the canonical failure", async mode => {
+      const f = await fixture(), saved = await open();
+      await expect(saved.runner.run("preproduction", f.stageInput, async ctx => {
+        const g3 = await f.gate("G3_INSIGHT", saved.continuationDir, false);
+        if (mode === "throw") throw new Error("dispatch state unknown");
+        if (mode === "unknown") g3.dispatchEvidence = { invocations: 1, receiptUnverified: true };
+        if (mode === "changed prior") await writeFile(join(f.gateDir, "G1_DOSSIER.md"), "{}");
+        if (mode === "stale input") await writeFile(join(f.store.root, f.row.input_ref), "{}");
+        if (mode === "partial") await ctx.writeArtifact(ref, {});
+        if (mode === "event") append.mockRejectedValueOnce(new Error("event failed"));
+        if (mode === "CAS") {
+          const run = query.getMockImplementation()!;
+          query.mockImplementation((sql: string, args: unknown[]) => sql.includes("UPDATE production_stage_runs")
+            ? { rowCount: 0, rows: [] } : run(sql, args));
+        }
+        const result = f.result(saved, mode === "missing G3" ? [] : [g3]);
+        if (mode === "reordered") result.output.productionEvidence.gates.reverse();
+        return result;
+      })).rejects.toThrow();
+      expect(JSON.parse(await readFile(join(saved.continuationDir, "exception.json"), "utf8"))).toMatchObject({ attempt: 11 });
+      expect(await f.store.readBytes(ref)).toEqual(f.original);
+      await saved.lease.release();
+      await expect(open()).rejects.toThrow();
+    });
+});

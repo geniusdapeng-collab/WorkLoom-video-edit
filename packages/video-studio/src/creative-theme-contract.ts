@@ -207,6 +207,19 @@ function safeDescription(theme: string, intent: string, noPerson: boolean): stri
     + "不把未核实的使用痛点、操作命令或实际效果写成既有事实。";
 }
 
+// A research record alone cannot establish a commercial likeness or a
+// documentary shoot. Keep original movement and framing available to G2.
+const marketingVisualBoundary = "按简报用原创、可辨的动态主体或服务流程作示意。不得把示意当作实物、实拍、履约或效果证明。"
+  + "仅供研究的图片不得入镜、外发、复刻或用作生成参考图。商品或服务主张限本轮 G1 已接受且简报允许的内容，保留来源和限定条件。";
+
+function incompatibleMarketingVisual(value: string): boolean {
+  // Turning or raising a head can describe a nonhuman subject. Check the
+  // depicted actor or claim instead of classifying movement as human.
+  const positive = value.replace(/(?:无|不出现|避免|不含)(?:人物|角色)(?:出场|出镜)?/gu, "");
+  return /你|他(?!人|处|日)|她|开发者|用户|人物|角色|屏幕前|身影|手指|手部|双手|人脸|男子|女子|真人|演员|顾客|店员|人体|画中人/u.test(positive)
+    || /(?<!不|非|无|禁止|不得|避免|并非)(?:实拍|实测|复刻|照搬|还原原图|临摹|套用照片|复制照片|真实货品|真实现场)/u.test(positive);
+}
+
 function stripUnrequestedTitles(style: string, intent: string): string {
   const titles = [...style.matchAll(/《[^》]+》/gu)].map((match) => match[0]);
   if (titles.length === 0 || titles.every((title) => intent.includes(title))) return style;
@@ -283,7 +296,8 @@ export function normalizeCreativeThemeContract(
   const selection = isRecord(metadata.builtinCharacterSelection) ? metadata.builtinCharacterSelection : {};
   const noPerson = text(selection.mode) === "none"
     || metadata.hasPerson === false
-    || metadata.noCharacters === true;
+    || metadata.noCharacters === true
+    || (route === "marketing" && brief.character === "none");
   const intent = text(metadata.customerOriginalIntent) || text(result._originalStoryText);
   const audience = explicitAudience(intent, brief);
   const proposedAudience = text(brief.audience);
@@ -337,11 +351,15 @@ export function normalizeCreativeThemeContract(
         task.theme = anchoredTheme;
         changes.push("marketing-theme-bound-to-g1");
       }
-      const visualAnchors = /(?:仅使用|只用|只拍)([^，。；\n]+)/u.exec(intent)?.[1]?.trim()
-        || "商品主体、已核实的外观细节与真实使用场景";
-      task.description = `全片无人，以${visualAnchors}呈现本次 G1 的官方自述能力；`
-        + "只使用有来源归属的原文事实，不把官方自述扩展成守护、安全、性能、使用效果或收益承诺。";
-      changes.push("marketing-description-bound-to-g1");
+      const description = text(task.description), style = text(task.visual_style);
+      if (!description || incompatibleMarketingVisual(description)) {
+        task.description = "全片无人。按简报以原创示意介绍「" + product + "」，呈现主体动作或服务过程中的可见变化。";
+        changes.push("marketing-description-bound-to-g1");
+      }
+      if (!style || incompatibleMarketingVisual(style)) {
+        task.visual_style = "按简报让观众辨认主体，清楚呈现动作、过程和结果。";
+        changes.push("marketing-unverified-visuals-limited");
+      }
     }
 
     if (noPerson) {
@@ -359,8 +377,8 @@ export function normalizeCreativeThemeContract(
       }
       const description = text(task.description);
       const positive = description.replace(/(?:无|不出现|避免|不含)(?:人物|角色)(?:出场|出镜)?/gu, "");
-      if (!description || /你|他(?!人|处|日)|她|开发者|用户|人物|角色|主角|屏幕前|身影|手指|手部|转身|走向|敲下|抬头|蹲/u.test(positive)
-        || narrative && story(description) !== description) {
+      if (route !== "marketing" && (!description || /你|他(?!人|处|日)|她|开发者|用户|人物|角色|主角|屏幕前|身影|手指|手部|转身|走向|敲下|抬头|蹲/u.test(positive)
+        || narrative && story(description) !== description)) {
         task.description = narrative ? story(text(brief.description)) || ("全片无人，以环境变化和物体动作呈现「" + (text(brief.title) || text(task.theme)) + "」。")
           : safeDescription(text(task.theme) || text(brief.product) || "本次主题", intent, true);
         changes.push("no-person-description-normalized");
@@ -387,6 +405,7 @@ export function normalizeCreativeThemeContract(
 
     const expectedAudience = audience
       ? `${audience}（客户原文明确）`
+      : proposedAudience && route === "marketing" ? proposedAudience + "（制作简报指定）"
       : proposedAudience ? proposedAudience + "（制作简报建议，客户未明确指定，待审核）"
       : "客户未明确指定；任何人群假设均为待审核";
     if (task.target_audience !== expectedAudience) {
@@ -396,7 +415,7 @@ export function normalizeCreativeThemeContract(
 
     const style = text(task.visual_style);
     const approvedNames = [intent, text(result._originalStoryText), text(brief.requirements), text(brief.description)];
-    const namedStyle = noCastNarrative(metadata) ? style.replace(
+    const namedStyle = noCastNarrative(metadata) || (route === "marketing" && noPerson) ? style.replace(
       /(^|[，,。；;、\s])参考\s*((?:[\p{Script=Han}]{1,8}·){1,3}[\p{Script=Han}]{1,10}?)式的?/gu,
       (match, before: string, name: string) => approvedNames.some(source => source.includes(name)) ? match : before,
     ) : style;
@@ -409,12 +428,16 @@ export function normalizeCreativeThemeContract(
 
     const contract = [
       noPerson ? "本片明确无人，不出现人物、人体局部或人物动作" : "",
+      route === "marketing" && noPerson ? marketingVisualBoundary : "",
       builtinWardrobeBoundary(metadata),
       portraitNarrative(metadata) ? portraitContinuity : "",
       noPerson ? "" : speech.instruction,
       "不得新增客户原文未提供的导演、影片或作品名",
       narrative ? visualDirection : "不得把未经 G1 核验的用户痛点、操作命令、使用效果或收益承诺写成既有事实",
       claims.length ? `本次 G1 核验官方主张（以“官方仓库/官方主张”归属）：${claims.join("；")}` : "",
+      route === "marketing" && text(brief.purpose) ? "传播目标（不得当作商品事实）" + JSON.stringify(brief.purpose) : "",
+      ...(route === "marketing" ? (Array.isArray(brief.requirements) ? brief.requirements : [brief.requirements])
+        .map(text).filter(Boolean).map(value => "简报要求（商品陈述仍以 G1 为限）" + JSON.stringify(value)) : []),
       route === "marketing" ? "客户 Brief 中的品类仅作检索归类，不是已核验来源原文" : "",
     ].filter(Boolean);
     const notes = text(task.special_notes);

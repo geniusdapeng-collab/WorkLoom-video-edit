@@ -91,3 +91,28 @@ describe("当前完整来源的可选择引文片段", () => {
     expect(() => sourceQuoteFragments(source(""))).toThrow("MARKETING_SOURCE_INVALID");
   });
 });
+
+describe("heading-aware source windows", () => {
+  it.each(["Data portability", "保修范围", "Cooling unit 🚀"])("keeps %s next to its paragraph and preserves legacy citations", title => {
+    const part = "a".repeat(598) + "\r\n";
+    const snapshot = source(part + title + "\r\n\r\n" + "This important limitation is binding on this model. ".repeat(20));
+    const before = sourceQuoteFragments(snapshot);
+    const after = sourceQuoteFragments(snapshot, true);
+    expect(before[0]!.text).toContain(title);
+    expect(after[0]!.text).toBe(part);
+    expect(after[1]!.text).toContain(title + "\r\n\r\nThis important");
+    expect(after.map(f => f.text).join("")).toBe(snapshot.text);
+    expect(after.every(f => f.text.length <= 640 && f.text === snapshot.text.slice(f.start, f.end))).toBe(true);
+    const raw = extraction(snapshot);
+    expect(resolveMarketingExtraction(raw, [snapshot]).bindings[0]!.quoteId).toBe(before[0]!.quoteId);
+    expect(() => resolveMarketingExtraction(raw, [snapshot], true)).toThrow("MARKETING_QUOTE_ID_INVALID");
+    for (const c of raw.citations) c.quoteId = after[1]!.quoteId;
+    const bound = resolveMarketingExtraction(raw, [snapshot], true).bindings[0]!;
+    expect(bound.start).toBe(part.length);
+    expect(bound.quoteSha256).toBe(renderSha256(after[1]!.text));
+  });
+  it("does not attach a completed sentence to another subject", () => {
+    const s = source("a".repeat(610) + "\nStatement.\n" + "b".repeat(900));
+    expect(sourceQuoteFragments(s, true)).toEqual(sourceQuoteFragments(s));
+  });
+});

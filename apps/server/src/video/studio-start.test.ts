@@ -4,7 +4,7 @@ import type { TrpcContext } from "../trpc/context.js";
 
 const d = vi.hoisted(() => ({
   query: vi.fn(), connect: vi.fn(), release: vi.fn(), startRun: vi.fn(), startProject: vi.fn(),
-  continuePrompts: vi.fn(),
+  continuePrompts: vi.fn(), reconcile: vi.fn(), getRun: vi.fn(), persisted: vi.fn(),
   createDraft: vi.fn(), routeLlmFactory: vi.fn(), routeLlm: vi.fn(), scenePolicy: vi.fn(), writable: true,
 }));
 vi.mock("@workloom/db", () => ({
@@ -20,7 +20,13 @@ vi.mock("../service/llm.js", async original => ({
 }));
 vi.mock("./studio-worker.js", async original => ({
   ...await original<Record<string, unknown>>(), startResumedRun: d.startRun, startVideoProjectRun: d.startProject,
-  continuePromptCheckpoint: d.continuePrompts,
+  continuePromptCheckpoint: d.continuePrompts, getRun: d.getRun,
+}));
+vi.mock("./g3-resume-runner.js", async original => ({
+  ...await original<Record<string, unknown>>(), reconcileG3Result: d.reconcile,
+}));
+vi.mock("./archive-resume.js", async original => ({
+  ...await original<Record<string, unknown>>(), readPersistedPreproductionRun: d.persisted,
 }));
 vi.mock("./explainer/db.js", async original => ({
   ...await original<Record<string, unknown>>(), createExplainerDraft: d.createDraft,
@@ -207,6 +213,22 @@ describe("studio checkpoint authority", () => {
     expectNoBusinessSideEffects();
   });
 
+  it("binds and acknowledges the failed output digest only after the worker accepts the checkpoint", async () => {
+    const digest = "af".repeat(32);
+    const request = { ...binding, expectedOutputSha256: digest };
+    const result = { kind: "resumed", runId: binding.expectedRunId, attempt: 8, stage: "preproduction" };
+    d.continuePrompts.mockResolvedValue(result);
+    expect(await caller().continuePrompts(request)).toEqual({ ...result, sourceOutputSha256: digest });
+    expect(d.continuePrompts).toHaveBeenCalledExactlyOnceWith(scope, { ...request, operatorId: identity.memberNo });
+    for (const expectedOutputSha256 of ["", digest.slice(1), digest.toUpperCase(), digest + "\n", "../other"]) {
+      await expect(caller().continuePrompts({ ...binding, expectedOutputSha256 })).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    }
+    d.writable = false;
+    await expect(caller().continuePrompts(request)).rejects.toMatchObject({ code: "FORBIDDEN" });
+    expect(d.continuePrompts).toHaveBeenCalledTimes(1);
+    expectNoBusinessSideEffects();
+  });
+
   it("rejects unknown fields, forged operators, invalid bindings, and read-only identities", async () => {
     const forged = { ...binding, operatorId: "MEM-other" };
     for (const request of [forged, restart, { ...binding, expectedAttempt: -1 }, { ...binding, expectedRunId: "" },
@@ -218,6 +240,30 @@ describe("studio checkpoint authority", () => {
     await expect(caller().continuePrompts(binding)).rejects.toMatchObject({ code: "FORBIDDEN" });
     await expect(videoRouter.createCaller({ ...context, identity: null, session: null }).studio.continuePrompts(binding))
       .rejects.toMatchObject({ code: "UNAUTHORIZED" });
+    expect(d.continuePrompts).not.toHaveBeenCalled();
+    expectNoBusinessSideEffects();
+  });
+
+  it("reconciles only the authenticated owner's exact result and refreshes a stale registry without calling a worker", async () => {
+    const expectedOutputSha256 = "ad".repeat(32);
+    const request = { ...binding, expectedOutputSha256 };
+    const result = { kind: "reconciled", projectId: binding.projectId, stage: "preproduction", runId: binding.expectedRunId,
+      attempt: binding.expectedAttempt, sourceOutputSha256: expectedOutputSha256, outputSha256: "bc".repeat(32), success: true };
+    const entry = { projectId: binding.projectId, status: "failed", error: "local commit error" };
+    d.reconcile.mockResolvedValue(result);
+    d.getRun.mockReturnValue(entry);
+    d.persisted.mockResolvedValue({ projectId: binding.projectId, resultSummary: { attempt: binding.expectedAttempt },
+      status: "finished", error: null, finishedAt: "2026-01-01T00:00:00.000Z" });
+    expect(await caller().reconcilePrompts(request)).toEqual(result);
+    expect(d.reconcile).toHaveBeenCalledExactlyOnceWith(scope, { ...request, operatorId: identity.memberNo });
+    expect(entry).toMatchObject({ status: "finished", error: null });
+    for (const invalid of [{ ...request, expectedOutputSha256: "" }, { ...request, operatorId: "other" },
+      { ...request, restartPreproduction: true }, { ...request, result: {} }]) {
+      await expect(caller().reconcilePrompts(invalid)).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    }
+    d.writable = false;
+    await expect(caller().reconcilePrompts(request)).rejects.toMatchObject({ code: "FORBIDDEN" });
+    expect(d.reconcile).toHaveBeenCalledTimes(1);
     expect(d.continuePrompts).not.toHaveBeenCalled();
     expectNoBusinessSideEffects();
   });

@@ -1743,11 +1743,55 @@ export function installVendorDurationProjectionBridge(options: DurationProjectio
     return readShotPlan(record)?.planSeconds ?? 0;
   };
 
+  // Fusion expands fields.dialogue into the display string, but its native
+  // assembler renders dialogueBlocks instead. Verify the entire numbered
+  // section before treating surrounding directions as non-spoken metadata.
+  const renderedEnglish = (record: Recordish, display: string): unknown => {
+    const blocks = record.dialogueBlocks;
+    if (!Array.isArray(blocks) || !blocks.length || typeof record.prompt !== "string"
+      || !isPlainObject(record.fields) || record.fields.dialogue !== display) return;
+    const sections = record.prompt.split(/\r?\n(?=\d{1,2}\.\s*【)| \| (?=【)/u)
+      .map(section => section.replace(/^\d{1,2}\.\s*/u, "").trim())
+      .filter(section => section.startsWith("【台词】"));
+    if (sections.length !== 1 || record.prompt.split("【台词】").length !== 2) return;
+    const lines: Array<{ text: string }> = [];
+    let rest = display;
+    for (const row of blocks) {
+      if (!isPlainObject(row) || typeof row.line !== "string" || !row.line.trim()
+        || row.text && row.text !== row.line || /[\r\n【】|]/u.test(row.line)) return;
+      const offset = rest.indexOf(row.line);
+      if (offset < 0) return;
+      const prefix = rest.slice(0, offset);
+      // Cover native time codes and fixed labels only. Additional English
+      // words, extra quoted lines or reordered utterances keep the old floor.
+      if (!directionOnly(prefix, row)) return;
+      rest = rest.slice(offset + row.line.length);
+      lines.push({ text: row.line });
+    }
+    if (!directionOnly(rest, {})) return;
+    const { PromptFusionAgent } = vendorRequire(resolvePath(repoRoot,
+      "vendor/supermickey/hyperreality-system/engines/production-engine/agents/prompt-fusion-agent.js"));
+    const expected = PromptFusionAgent.prototype._renderDialogueBlocks(blocks, durationOf(record));
+    return sections[0] === expected ? { lines, blocks: lines } : undefined;
+  };
+  function directionOnly(text: string, row: Recordish): boolean {
+    let residue = text.replace(/\b\d+(?:\.\d+)?s\b/gu, "")
+      .replace(/\b(?:english|voice[ -]?over|narration|narrator|off[ -]?screen|v\.?o|lip_sync:(?:yes|no))\b/giu, "");
+    for (const label of [row.speaker, row.trigger, row.emotion, row.type, row.manner]) {
+      if (typeof label === "string" && label) residue = residue.replace(label, "");
+    }
+    return !/[a-z]|[“「『"][^”」』"]*[\p{L}\p{N}][^”」』"]*[”」』"]/iu.test(residue);
+  }
+
   // ProductionEngine._extractScenes serializes speech together with non-spoken
   // labels. Use its structured source only if it reproduces that entire string.
-  const spokenDialogue = (record: Recordish, index: number): unknown => {
+  const spokenDialogue = (record: Recordish, index: number, fusedEnglish: boolean): unknown => {
     const stored = record.dialogue;
     if (typeof stored !== "string" || !stored) return stored;
+    if (fusedEnglish) {
+      const verified = renderedEnglish(record, stored);
+      if (verified) return verified;
+    }
     let source = record.dialogueBlocks;
     if (!Array.isArray(source) || source.length === 0) {
       const blueprint = record._blueprint;
@@ -1785,6 +1829,7 @@ export function installVendorDurationProjectionBridge(options: DurationProjectio
     const current = durationProjectionOptions(options);
     const silent = current.speechPolicy === "none";
     const speechLanguage = spokenDirection(current)?.language;
+    const fusedEnglish = source === "phase-3" && speechLanguage === "en";
     if (silent) assertNoSpokenPromptPackage(records, source);
     const minShot = current.minShotSeconds ?? 4;
     const maxShot = current.maxShotSeconds ?? 30;
@@ -1802,7 +1847,7 @@ export function installVendorDurationProjectionBridge(options: DurationProjectio
       assertFrozenProductionTiming(records, contract, source, true);
       const shots = records.map((record, index) => {
         const input = { shotId: idOf(record, `${kindLabel}-${index + 1}`), speechLanguage,
-          dialogue: silent ? [] : spokenDialogue(record, index), emotion: record.emotion as string | undefined, mood: record.mood as string | undefined };
+          dialogue: silent ? [] : spokenDialogue(record, index, fusedEnglish), emotion: record.emotion as string | undefined, mood: record.mood as string | undefined };
         const voiceFloorSeconds = computeVoiceFloor(input).seconds;
         if (!fitsFixedDialogueWindows(input, contract.secondsPerSegment)) return fail(`${input.shotId} 台词无法在冻结区间内完整呈现`);
         return { shotId: input.shotId, planSeconds: contract.secondsPerSegment,
@@ -1842,7 +1887,7 @@ export function installVendorDurationProjectionBridge(options: DurationProjectio
       duration: plans[index]?.planSeconds,
       // The production engine serializes labels on both marketing and narrative shots.
       // Only the exact source-verified serialization can be replaced for timing.
-      dialogue: silent ? [] : timing || speechLanguage === "en" ? spokenDialogue(record, index) : record.dialogue,
+      dialogue: silent ? [] : timing || speechLanguage === "en" ? spokenDialogue(record, index, fusedEnglish) : record.dialogue,
       speechLanguage,
       emotion: (record.emotion as string | undefined) ?? (record.mood as string | undefined),
       mood: record.mood as string | undefined,

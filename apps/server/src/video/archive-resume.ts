@@ -201,11 +201,13 @@ async function restartNeedsReconciliation(scope: Scope, archive: ArchiveStore, o
   if (!origin.id) return false;
   const root = archiveWorkDir();
   const dir = path.join("workspaces", archive.workspaceId, "gates", archive.projectId, `attempt-${origin.attempt}`);
-  try {
-    await lstat(path.join(root, dir, "g6-continuation"));
-    return true;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  for (const continuation of ["g6-continuation", "g3-continuation"]) {
+    try {
+      await lstat(path.join(root, dir, continuation));
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
   }
   // Only a scope-derived file can be inspected. Never follow a path from stored JSON.
   let reportSha256: string | undefined;

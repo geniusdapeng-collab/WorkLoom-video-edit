@@ -331,3 +331,53 @@ it("preserves the supplied portrait film title while retaining the native creati
   expect(draft.tasks[0]?.theme).toBe("其他名称");
   expect(creativeThemeInputView(generator, { ...metadata, characters: [] })).toBe(generator);
 });
+
+it("keeps marketing voice, audience, conversion and evidence boundaries without supplier images", () => {
+  const brief = { character: "none", language: "en", product: "本地农产品", audience: "Western chefs",
+    purpose: "邀请买家询价", requirements: ["全程用英文旁白", "使用 Regional Produce，不承诺现货"] };
+  const { result: normalized } = normalizeCreativeThemeContract(result(), {
+    pipelineRoute: { kind: "marketing" }, builtinCharacterSelection: { mode: "none" }, brief,
+    customerOriginalIntent: "向海外介绍本地农产品", _dataDossier: { identity: { official_selling_points: [] },
+      visual_assets: { images: [], needs_more_reference: true } },
+  });
+  const task = (normalized.tasks as Array<Record<string, string>>)[0]!;
+  expect(task.description).not.toMatch(/已核实的外观|真实使用场景|官方自述能力/);
+  expect(task.description).toContain("示意");
+  expect(task.special_notes).toContain("邀请买家询价");
+  expect(task.special_notes).toContain("使用 Regional Produce，不承诺现货");
+  expect(task.target_audience).toBe("Western chefs（制作简报指定）");
+  expect(task.dialogue_requirement).toContain("英文");
+});
+
+it("limits ungrounded marketing style to a legible illustrative subject without changing the native proposal", () => {
+  const input = result();
+  const raw = "参考是枝裕和式自然光，微距实拍供应商货品。";
+  input.tasks[0]!.visual_style = raw;
+  const meta = { pipelineRoute: { kind: "marketing" }, builtinCharacterSelection: { mode: "none" },
+    brief: { product: "地方农产品", language: "en" }, customerOriginalIntent: "介绍地方农产品" };
+  const normalized = normalizeCreativeThemeContract(input, meta);
+  const task = (normalized.result.tasks as Array<Record<string, string>>)[0]!;
+  expect(task.visual_style).toContain("辨认主体");
+  expect(task.visual_style).not.toMatch(/几何|剪影/);
+  expect(task.visual_style).not.toMatch(/是枝裕和|实拍供应商/);
+  expect(input.tasks[0]!.visual_style).toBe(raw);
+  expect(normalizeCreativeThemeContract(input, { ...meta, _dataDossier: {
+    visual_assets: { needs_more_reference: false, images: [{ id: "source" }] },
+  } }).changes).toContain("marketing-unverified-visuals-limited");
+});
+
+it.each([
+  ["宠物摄影", "小猫转身走向窗台，抬头望向树影。", "平视跟拍，窗光勾出耳朵和背部的形状。"],
+  ["预约服务", "时段依次展开，选中时段后显示预约摘要。", "相同色彩连接前后两页，版式强调时段变化。"],
+  ["纸风车", "风吹动纸风车，叶片由慢到快旋转。", "仅用客户要求的剪影表现纸风车旋转。"],
+])("keeps original no-cast action and staging for %s without claiming a likeness", (product, description, visual_style) => {
+  const raw = { tasks: [{ description, visual_style }] };
+  const metadata = { pipelineRoute: { kind: "marketing" }, brief: { character: "none", product },
+    customerOriginalIntent: product === "纸风车" ? "只用剪影表现旋转" : "按普通情境原创示意" };
+  const normalized = normalizeCreativeThemeContract(raw, metadata);
+  expect(normalized.result.tasks).toMatchObject([{ description, visual_style, protagonist: null,
+    special_notes: expect.stringContaining("仅供研究的图片不得入镜、外发、复刻或用作生成参考图") }]);
+  expect(normalized.changes).not.toContain("marketing-description-bound-to-g1");
+  expect(normalizeCreativeThemeContract(normalized.result, metadata).changes).toEqual([]);
+  expect(raw).toEqual({ tasks: [{ description, visual_style }] });
+});

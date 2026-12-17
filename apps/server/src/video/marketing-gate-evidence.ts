@@ -51,7 +51,7 @@ function passedProof(value: unknown, file: string, sha256: string): value is Prd
 }
 
 /** 每个 startRun 单独创建，并在 StageRunner 的每个 attempt 开始时 reset。 */
-export function createMarketingGateEvidenceGuard(input: { workDir: string; scope: ScopeBase }) {
+export function createMarketingGateEvidenceGuard(input: { workDir: string; scope: ScopeBase; insightSourceSha256?: string }) {
   const workDir = path.resolve(input.workDir);
   const base = { ...input.scope };
   for (const key of ["tenantId", "workspaceId", "projectId", "runId"] as const) {
@@ -61,7 +61,14 @@ export function createMarketingGateEvidenceGuard(input: { workDir: string; scope
   let scope: MarketingScope | undefined;
   let accepted: AcceptedG1 | undefined;
   let bindings = new WeakMap<MarketingGateReviewEvidence, ReviewExpectation>();
-  const gatePath = (gate: string, target: MarketingScope): string => path.join(workDir, "gates", target.projectId, `attempt-${target.attempt}`, `${gate}.md`);
+  const continuation = input.insightSourceSha256;
+  if (continuation !== undefined && !isHash(continuation)) fail("同轮退修来源摘要无效");
+  const gatePath = (gate: string, target: MarketingScope): string => {
+    const dir = path.join(workDir, "gates", target.projectId, `attempt-${target.attempt}`);
+    return continuation && gate !== "G1_DOSSIER"
+      ? path.join(dir, "g3-continuation", continuation, gate + ".md")
+      : path.join(dir, gate + ".md");
+  };
 
   const readGate = (file: string, expectedHash: string): Buffer => {
     if (!isHash(expectedHash) || !file.startsWith(`${workDir}${path.sep}`) || realpathSync(workDir) !== workDir

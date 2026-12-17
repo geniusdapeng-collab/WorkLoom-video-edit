@@ -319,6 +319,39 @@ describe("原生编剧与时长来源", () => {
     expect(events.at(-1)?.shots[0]!.voiceFloorSeconds).toBeGreaterThan(3);
   });
 
+  it("times the native English lines when fusion expands direction notes into the display field", async () => {
+    const engine = "vendor/supermickey/hyperreality-system/engines/production-engine/";
+    const { Phase3PromptFusion } = vendorRequire(resolvePath(repoRoot, engine, "phases/phase-3-prompt-fusion.js"));
+    const { PromptFusionAgent } = vendorRequire(resolvePath(repoRoot, engine, "agents/prompt-fusion-agent.js"));
+    const events: DurationProjectionEvent[] = [];
+    uninstall = installVendorDurationProjectionBridge({
+      speechDirection: { mode: "required", language: "en", narration: true, dialogue: false, instruction: "英文旁白" },
+      onEvent: event => events.push(event),
+    });
+    const line = "Somewhere in the Yimeng Mountains.";
+    const block = { speaker: "旁白", trigger: "晨雾升起", emotion: "calmly", line };
+    const display = "画外旁白，普通合成音色，不出现人物，声音从山谷风中缓慢响起，保持句前句尾的短暂停顿，不额外加入对白。" +
+      "旁白在开场后进入，完整读出英文原句，自然清晰，结束时仅保留风声。「" + line + "」";
+    const project = (blocks: typeof block[], text: string, suffix = "") => {
+      const prompt = "01.【场景】山脊\n02." + PromptFusionAgent.prototype._renderDialogueBlocks(blocks, 4)
+        + suffix + "\n03.【时间轴】晨雾升起";
+      const shot = { shotId: "opening", duration: 4, dialogueBlocks: blocks, dialogue: text,
+        fields: { dialogue: text }, prompt };
+      return Phase3PromptFusion.prototype._checkDialogueTiming.call({ log: () => undefined }, [shot], {
+        config: { target_duration: 4 },
+      });
+    };
+    const result = await project([block], display);
+    expect(events.at(-1)?.shots[0]).toMatchObject({ voiceFloorSeconds: 3, seconds: 4 });
+    expect(result[0]).toMatchObject({ dialogue: display, fields: { dialogue: display }, dialogueBlocks: [block] });
+    await expect(project([block], "[00s-04s] English voice-over: " + display)).resolves.toHaveLength(1);
+    await expect(project([block], display + " Extra words.".repeat(30))).rejects.toThrow("DURATION_PROJECTION_INFEASIBLE");
+    await expect(project([block], display, " More words.")).rejects.toThrow("DURATION_PROJECTION_INFEASIBLE");
+    await expect(project([block], display, "\n【台词】Extra.")).rejects.toThrow("DURATION_PROJECTION_INFEASIBLE");
+    const long = { ...block, line: "One more word. ".repeat(20) };
+    await expect(project([long], long.line)).rejects.toThrow("DURATION_PROJECTION_INFEASIBLE");
+  });
+
   it("keeps English marketing narration intact from serialized production scenes through phase 3", async () => {
     if (!ProductionEngine) throw new Error("Actual vendor ProductionEngine is required");
     const { Phase3PromptFusion } = vendorRequire(resolvePath(repoRoot,

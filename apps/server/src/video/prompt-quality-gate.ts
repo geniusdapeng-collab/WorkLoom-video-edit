@@ -9,7 +9,7 @@ import type {
 } from "@workloom/pipeline-control";
 import {
   canonicalJson,
-  inspectContinuity, inspectCinematicConflicts, readCinematicDirectives, materialClaims, visualReview,
+  inspectContinuity, inspectCinematicConflicts, readCinematicDirectives, materialClaims, writingView, visualReview,
   compilePromptShot,
   promptFieldPolicy,
   promptContractManifestHash,
@@ -33,6 +33,7 @@ import {
   type LLMReasonResult,
   type StructuredReviewDispatchProof,
 } from "@hyperreality/video-studio";
+import { TEXT_PRIMARY_POLICY_VERSION, TEXT_PRIMARY_REGISTRY_VERSION } from "@workloom/base/model-router";
 import { promptSemanticRepairPlaybook } from "@hyperreality/video-pipeline";
 import { approvedHelmetCustodyFields, approvedMotionObligations, approvedMotionRepairDrift, distinctRivalPassEndsAtNose, isApprovedMotionFinding } from "./g6-motion-obligations.js";
 import { approvedSecondPassEndsHalfway } from "./g6-rival-pass.js";
@@ -182,12 +183,26 @@ interface PassedSemanticReviewProof {
   technicalRetry: number;
   technicalFailure?: SemanticReviewCorrection;
   dispatch: StructuredReviewDispatchProof;
+  persistable: boolean;
 }
 
 const SEMANTIC_REVIEW_CORRECTIONS = {
   SEMANTIC_REVIEW_JSON_SYNTAX: "上一答复不是可直接解析的 JSON 对象。请仅重做下方原评审，返回一个完整、可由 JSON.parse 直接解析的 JSON 对象。",
   SEMANTIC_REVIEW_CONTRACT_INVALID: "上一答复未满足评审契约。请仅重做下方原评审，补齐 commonSense 数组和五个唯一检查，严格使用当前镜号、允许字段和字段原文证据；按 pass 值决定是否提供 failureCode 与 repair。",
 } as const;
+interface FrozenReview {
+  shotId: string;
+  inputSha256: string;
+  dependenciesSha256: string;
+  requestSha256: string;
+  responseSha256: string;
+  modelId: string;
+  policyVersion: string;
+  registryVersion: string;
+  review: SemanticQualityReview;
+  technicalRetry: number;
+  technicalFailure?: SemanticReviewCorrection;
+}
 type SemanticReviewCorrection = keyof typeof SEMANTIC_REVIEW_CORRECTIONS;
 
 export interface PromptQualityFinding {
@@ -276,6 +291,7 @@ export interface PromptQualityResult {
     contract: CompiledPromptShot["contract"];
     hardErrors: CompiledPromptShot["hardErrors"];
   }>;
+  baselineRepairs?: Array<{ shotId: string; before: string; after: string; code: "PHYSICAL_TRAIT_UNGROUNDED" }>;
   semanticReports: Array<{
     shotId: string;
     checks: SemanticQualityCheck[];
@@ -286,6 +302,8 @@ export interface PromptQualityResult {
     technicalRetry: number;
     technicalFailure?: SemanticReviewCorrection;
     proofReuse?: ReusedSemanticReview;
+    frozenReview?: FrozenReview;
+    resumed?: boolean;
   }>;
   findings: PromptQualityFinding[];
   maxFinalPromptChars?: number;
@@ -968,6 +986,9 @@ export function createLlmSemanticQualityReviewer(llm: WorkloomLLMEngine, verifyC
         repairSchema(context),
         { scene: "preproduction", maxTokens: 1200, temperature: 0 },
       ), value => observeSemanticDispatch(llm, context.contract.shotId, "repair", value, observeDispatch));
+      if (!result.success && WorkloomLLMEngine.supportsStructuredReviewProof(llm) && !nativeReasonCompleted(result)) {
+        throw new Error("SEMANTIC_REPAIR_RECEIPT_UNVERIFIED");
+      }
       if (!result.success) throw new Error(result.error ?? "SEMANTIC_REPAIR_TRANSPORT_FAILED");
       return result.data ?? result.content;
     },
@@ -1105,7 +1126,8 @@ function makeDecision(input: {
   const blocking = input.findings.filter((finding) => finding.blocking);
   const status = blocking.length > 0 ? "rejected" : input.status === "passed" ? "passed" : "unverified";
   return {
-    id: `PQ-${digest(`${input.projectId}:${input.runId}:${input.stageRunId}:${status}`).slice(0, 16)}`,
+    id: "PQ-" + sha256Json([input.projectId, input.runId, input.stageRunId, status,
+      promptContractManifestHash(input.contracts), blocking.map(asGateFinding)]).slice(0, 16),
     runId: input.runId,
     stageRunId: input.stageRunId,
     gateId: "G6_PROMPT",
@@ -1174,6 +1196,8 @@ export interface EvaluatePromptQualityInput {
   reviewer?: SemanticQualityReviewer | null;
   upstreamContext?: Record<string, unknown>;
   maxWallMs?: number;
+  /** Only the service reads this from an authenticated prior G6 result. */
+  previousReview?: VerifiedPromptReview;
   maxFinalPromptChars?: number;
 }
 
@@ -1235,6 +1259,7 @@ interface TechnicalReviewResult {
   retries: number;
   technicalFailure?: SemanticReviewCorrection;
   dispatchProof?: StructuredReviewDispatchProof;
+  persistable?: boolean;
   proofReuse?: ReusedSemanticReview;
 }
 
@@ -1282,7 +1307,7 @@ async function reviewNativeWithCorrection(
       if (parsed.valid && parsed.review?.checks.every((check) => check.pass) && parsed.review.commonSense.every(c => c.verdict === "plausible")) {
         const { inputSha256, requestSha256, responseSha256, modelId, policyVersion, registryVersion } = prior.dispatch;
         return {
-          review: parsed.review, errors: [], retries, technicalFailure: prior.technicalFailure,
+          review: parsed.review, errors: [], retries, technicalFailure: prior.technicalFailure, persistable: prior.persistable,
           proofReuse: { sourcePass: 1, sourceTechnicalRetry: prior.technicalRetry, inputSha256, dependenciesSha256: prior.dependenciesSha256,
             sourceRequestSha256: requestSha256, sourceResponseSha256: responseSha256, modelId, policyVersion, registryVersion },
         };
@@ -1290,16 +1315,21 @@ async function reviewNativeWithCorrection(
     }
     const { result: first, proof } = await dispatch(request);
     const parsed = first.success ? parse(first.data ?? first.content) : undefined;
-    if (parsed?.valid && parsed.review) return { review: parsed.review, errors: [], retries, dispatchProof: proof };
+    // A cross-process proof additionally requires the original, exact native
+    // JSON object, a measured completion and an explicit matching shot ID.
+    if (parsed?.valid && parsed.review) return { review: parsed.review, errors: [], retries, dispatchProof: proof,
+      persistable: Boolean(proof && nativeChatJsonObjectRouteCurrent(engine, first)
+        && (first.data as { shotId?: unknown }).shotId === context.contract.shotId) };
     failure = parsed ? "SEMANTIC_REVIEW_CONTRACT_INVALID" : nativeReasonFailure(first) === "json-syntax" ? "SEMANTIC_REVIEW_JSON_SYNTAX" : undefined;
     errors = parsed?.errors ?? [failure ?? "SEMANTIC_REVIEW_NATIVE_UNAVAILABLE"];
     if (!failure || !(parsed ? nativeChatJsonObjectRouteCurrent(engine, first) : nativeChatJsonSyntaxRouteCurrent(engine, first))) {
+      if (failure && !nativeReasonCompleted(first)) errors.push("SEMANTIC_REVIEW_NATIVE_UNAVAILABLE");
       return { errors, retries, technicalFailure: failure };
     }
     retries = 1;
     const { result: next, proof: correctedProof } = await dispatch(correctedSemanticReviewRequest(request, failure));
     if (!next.success) {
-      const nextError = nativeReasonFailure(next) === "json-syntax" ? "SEMANTIC_REVIEW_CORRECTION_INVALID" : "SEMANTIC_REVIEW_CORRECTION_UNAVAILABLE";
+      const nextError = nativeReasonCompleted(next) && nativeReasonFailure(next) === "json-syntax" ? "SEMANTIC_REVIEW_CORRECTION_INVALID" : "SEMANTIC_REVIEW_CORRECTION_UNAVAILABLE";
       return { errors: [...errors, nextError], retries, technicalFailure: failure };
     }
     if (!(parsed ? nativeChatJsonObjectCorrected(first, next) : nativeChatJsonSyntaxCorrected(first, next))) {
@@ -1309,7 +1339,8 @@ async function reviewNativeWithCorrection(
     if (!corrected.valid || !corrected.review || (next.data as { shotId?: unknown }).shotId !== context.contract.shotId) {
       return { errors: [...errors, "SEMANTIC_REVIEW_CORRECTION_INVALID"], retries, technicalFailure: failure };
     }
-    return { review: corrected.review, errors: [], retries, technicalFailure: failure, dispatchProof: correctedProof };
+    return { review: corrected.review, errors: [], retries, technicalFailure: failure, dispatchProof: correctedProof,
+      persistable: Boolean(correctedProof) };
   } catch {
     return { errors: [...errors, retries ? "SEMANTIC_REVIEW_CORRECTION_UNAVAILABLE" : "SEMANTIC_REVIEW_NATIVE_UNAVAILABLE"], retries, technicalFailure: failure };
   }
@@ -1328,8 +1359,86 @@ function reviewDependencies(input: EvaluatePromptQualityInput, contract: PromptC
       modelId: model.modelId, provider: model.provider, providerModel: model.providerModel, version: model.version,
       modes: model.modes, durationSec: [model.durationSec.min, model.durationSec.max], aspectRatios: model.aspectRatios,
       resolutions: model.resolutions, maxReferenceImages: model.maxReferenceImages, maxPromptChars: model.maxPromptChars,
+      cameraFixedSupported: model.cameraFixedSupported,
     },
   });
+}
+
+const trustedReviews = new WeakMap<VerifiedPromptReview, ReadonlyMap<string, FrozenReview>>();
+export type VerifiedPromptReview = Readonly<{ previousDecision: string }>;
+
+function unverifiedReceipt(code: string): boolean {
+  return code === "SEMANTIC_REVIEW_NATIVE_UNAVAILABLE" || code === "SEMANTIC_REVIEW_CORRECTION_UNAVAILABLE"
+    || code === "SEMANTIC_REVIEW_CORRECTION_UNPROVEN" || /(?:RECEIPT_UNVERIFIED|UNKNOWN_RECEIPT|OUTCOME_UNKNOWN)/u.test(code);
+}
+
+/** Never accept a client-supplied review. Runner verifies the lease, ledger row,
+ * scope, gate and artifact bytes before the worker calls this second read. */
+export function bindPriorPromptReview(gate: Record<string, unknown>, runId: string): VerifiedPromptReview {
+  const q = gate.promptQuality as { mode: string; status: string; decisionId: string; evidence: PromptQualityEvidence };
+  if (gate.gate !== "G6_PROMPT" || gate.approved !== false || gate.degraded !== false || gate.via !== "llm"
+    || q?.mode !== "enforce" || !["stalled", "rejected"].includes(q.status) || !gate.decisionId || gate.decisionId !== q.decisionId
+    || q.evidence?.mode !== q.mode || q.evidence.status !== q.status || !q.evidence.sha256) throw new Error("G6_PRIOR_GATE_INVALID");
+  const artifact = (file: string, hash: string, name: string) => {
+    if (typeof file !== "string" || path.basename(file) !== name || !Array.isArray(gate.evidence)
+      || gate.evidence.filter(e => e?.scope === "complete-text" && e.path === file && e.sha256 === hash).length !== 1
+      || !existsSync(file) || realpathSync(file) !== file) throw new Error("G6_PRIOR_PATH");
+    const stat = statSync(file);
+    if (!stat.isFile() || stat.size <= 0 || stat.size > 8_000_000) throw new Error("G6_PRIOR_PATH");
+    const bytes = readFileSync(file);
+    if (bytes.length !== stat.size || digest(bytes) !== hash) throw new Error("G6_PRIOR_DIGEST");
+    return JSON.parse(bytes.toString("utf8"));
+  };
+  const proof = q.evidence;
+  const decision = artifact(proof.decisionPath, proof.sha256.decision, "prompt-quality-decision.json") as GateDecision;
+  if (decision.id !== q.decisionId || decision.runId !== runId || decision.stageRunId !== runId + ":g6"
+    || decision.gateId !== gate.gate || decision.status !== "rejected") throw new Error("G6_PRIOR_DECISION");
+  const data = artifact(proof.semanticReportPath, proof.sha256.semanticReport, "semantic-quality-report.json") as {
+    schemaVersion: string; reports: PromptQualityResult["semanticReports"]; shotOutcomes: PromptQualityShotOutcome[];
+  };
+  if (data.schemaVersion !== SEMANTIC_QUALITY_POLICY_VERSION || !Array.isArray(data.reports)
+    || !Array.isArray(data.shotOutcomes) || !data.shotOutcomes.length || data.shotOutcomes.some(o =>
+      o.nextAction === "reconcile" || o.status === "unknown_receipt" || unverifiedReceipt(o.reason ?? "")
+      || o.findingCodes.some(unverifiedReceipt)) || data.reports.some(report => report.errors.some(unverifiedReceipt))) {
+    throw new Error("G6_PRIOR_RECONCILE");
+  }
+  const items = new Map<string, FrozenReview>();
+  for (const report of data.reports) {
+    const f = report.frozenReview;
+    if (f === undefined) continue; // Earlier archives have no dispatch proof and require a new review.
+    const outcome = data.shotOutcomes.filter(o => o.shotId === report.shotId);
+    if (outcome.length !== 1 || outcome[0]!.nextAction !== "continue" || outcome[0]!.findingCodes.length) continue;
+    if (!f || !report.valid || report.errors.length || f.shotId !== report.shotId || items.has(f.shotId)
+      || !["accepted", "repaired"].includes(outcome[0]!.status) || decision.authority !== "llm_review"
+      || !decision.reviewer?.model || decision.reviewer.model !== gate.model || f.modelId !== decision.reviewer.model
+      || (f.technicalFailure === undefined ? f.technicalRetry !== 0
+        : !Object.hasOwn(SEMANTIC_REVIEW_CORRECTIONS, f.technicalFailure) || f.technicalRetry !== 1)
+      || ![f.inputSha256, f.dependenciesSha256, f.requestSha256, f.responseSha256]
+        .every(h => typeof h === "string" && /^[a-f0-9]{64}$/u.test(h))
+      || !f.review || sha256Json({ shotId: report.shotId, commonSense: report.commonSense, checks: report.checks }) !== sha256Json(f.review)) {
+      throw new Error("G6_PRIOR_PROOF");
+    }
+    items.set(f.shotId, f);
+  }
+  const key = Object.freeze({ previousDecision: q.decisionId });
+  trustedReviews.set(key, items);
+  return key;
+}
+
+async function reusePassed(input: EvaluatePromptQualityInput, context: SemanticReviewContext, reviewer: SemanticQualityReviewer,
+  deps: string | undefined) {
+  const frozen = input.previousReview && trustedReviews.get(input.previousReview)?.get(context.contract.shotId);
+  const native = frozen && proofReviewer(reviewer);
+  if (!native || !frozen || !deps || deps !== frozen.dependenciesSha256 || reviewer.model !== frozen.modelId
+    || frozen.policyVersion !== TEXT_PRIMARY_POLICY_VERSION || frozen.registryVersion !== TEXT_PRIMARY_REGISTRY_VERSION) return;
+  await native.verifyCurrent?.();
+  if (proofReviewer(reviewer) !== native || native.engine.model !== frozen.modelId) return;
+  const request = semanticReviewRequest(context);
+  const actual = frozen.technicalFailure ? correctedSemanticReviewRequest(request, frozen.technicalFailure) : request;
+  if (native.engine.structuredReviewInputSha256(...actual) !== frozen.inputSha256) return;
+  const parsed = parseSemanticQualityReview(frozen.review, context.contract, context.shot, context.upstreamContext);
+  if (!parsed.valid || !parsed.review?.checks.every(c => c.pass) || !parsed.review.commonSense.every(c => c.verdict === "plausible")) return;
+  return { frozen: structuredClone(frozen), review: parsed.review };
 }
 
 async function evaluateCompiledShots(
@@ -1420,15 +1529,28 @@ async function evaluateCompiledShots(
     };
     const dependencies = proofs ? reviewDependencies(input, context.contract) : undefined;
     const prior = proofs?.phase === "reuse" ? proofs.byShot.get(item.shotId) : undefined;
-    const reviewed = await reviewWithTechnicalRetry(reviewer, context, proofs?.phase === "capture",
+    const restored = input.previousReview ? await reusePassed(input, context, reviewer, dependencies) : undefined;
+    const reviewed: TechnicalReviewResult = restored ? { review: restored.review, errors: [], retries: 0,
+      technicalFailure: restored.frozen.technicalFailure } : await reviewWithTechnicalRetry(reviewer, context, Boolean(proofs),
       prior && prior.dependenciesSha256 === dependencies ? prior : undefined);
     if (proofs?.phase === "capture" && dependencies && reviewed.dispatchProof && reviewed.review?.checks.every((check) => check.pass)
       && reviewed.review.commonSense.every(c => c.verdict === "plausible")) {
       proofs.byShot.set(item.shotId, { dependenciesSha256: dependencies, review: structuredClone(reviewed.review),
-        technicalRetry: reviewed.retries, technicalFailure: reviewed.technicalFailure, dispatch: reviewed.dispatchProof });
+        technicalRetry: reviewed.retries, technicalFailure: reviewed.technicalFailure, dispatch: reviewed.dispatchProof,
+        persistable: reviewed.persistable === true });
     }
+    const saved = reviewed.dispatchProof ?? (reviewed.proofReuse ? prior?.dispatch : undefined);
+    const frozenReview = restored?.frozen ?? (reviewed.persistable && saved && dependencies && reviewed.review
+      && reviewed.review.checks.every(c => c.pass) && reviewed.review.commonSense.every(c => c.verdict === "plausible")
+      ? { shotId: item.shotId, dependenciesSha256: dependencies, inputSha256: saved.inputSha256,
+        requestSha256: saved.requestSha256, responseSha256: saved.responseSha256, modelId: saved.modelId,
+        registryVersion: saved.registryVersion, policyVersion: saved.policyVersion, review: structuredClone(reviewed.review),
+        technicalRetry: reviewed.proofReuse?.sourceTechnicalRetry ?? reviewed.retries,
+        ...(reviewed.technicalFailure ? { technicalFailure: reviewed.technicalFailure } : {}) } : undefined);
     reports.push({
       shotId: item.shotId,
+      ...(frozenReview ? { frozenReview } : {}),
+      ...(restored ? { resumed: true } : {}),
       checks: reviewed.review?.checks ?? [],
       commonSense: reviewed.review?.commonSense ?? [],
       valid: Boolean(reviewed.review),
@@ -1453,7 +1575,7 @@ async function evaluateCompiledShots(
       findings.push(semanticFinding(item.source, item.compiled.contract, check));
     }
     item.executionFindings = approvedExecutionChecks(input.upstreamContext, item.compiled.contract, item.source,
-      reviewed.dispatchProof ? reviewed.review.checks : undefined);
+      reviewed.dispatchProof || restored || reviewed.proofReuse ? reviewed.review.checks : undefined);
     for (const check of reviewed.review.commonSense) {
       if (check.verdict === "plausible") continue;
       item.executionFindings.push({ id: "SQ2_SCENE_PROPS", field: check.field, pass: false,
@@ -1490,11 +1612,48 @@ async function evaluateCompiledShots(
 }
 
 export async function evaluatePromptPackage(value: EvaluatePromptQualityInput): Promise<PromptQualityResult> {
-  const input = { ...value, maxFinalPromptChars: checkedFinalPromptLimit(value.maxFinalPromptChars) };
+  const limit = checkedFinalPromptLimit(value.maxFinalPromptChars);
+  const baselineRepairs: NonNullable<PromptQualityResult["baselineRepairs"]> = [];
+  // A generated, unsupported surface assertion is not a licence to rewrite a
+  // technical channel. Use the same source-aware projection as the native writer.
+  // The resulting draft must still pass compile, full review, G7 and asset checks.
+  const shots = value.mode === "enforce" && limit && value.reviewer ? value.shots.map(item => {
+    const { source, compile } = item;
+    const baseline = fieldValueFromSource(source, "baseline");
+    if (typeof baseline !== "string") return item;
+    const claims = materialClaims({ baseline }, value.upstreamContext?.brief);
+    if (!claims.length || claims.some(claim => claim.kind !== "surface")) return item;
+    const old = compilePromptShot(source as unknown as PromptCompileShot, compile);
+    if (old.hardErrors.length || !finalPromptOverflow(old.contract, limit)) return item;
+    const brief = value.upstreamContext?.brief;
+    const authority = brief && typeof brief === "object" ? brief as Record<string, unknown> : {};
+    const projection = writingView({ baseline }, authority).baseline;
+    if (typeof projection !== "string" || projection === baseline || !projection.trim()) return item;
+    let after = projection;
+    // Preserve the conjunction between distinct objects if the writer removed
+    // it with an unsupported trait. No other edit may be introduced here.
+    if (baseline.split("与").length !== after.split("与").length) {
+      const separate = baseline.split("与").map(part => writingView({ baseline: part }, authority).baseline).join("与");
+      if (separate.replaceAll("与", "") !== after.replaceAll("与", "")) return item;
+      after = separate;
+    }
+    if (materialClaims({ baseline: after }, brief).length) return item;
+    const next = { ...patchSource(source, [{ field: "baseline", value: after }]), baseline: after };
+    const changed = compilePromptShot(next as unknown as PromptCompileShot, compile);
+    const exceptBaseline = (contract: PromptContract) => {
+      const { baseline: _value, ...technical } = contract.request.technical;
+      return sha256Json({ ...contract.request, technical });
+    };
+    if (changed.hardErrors.length || changed.contract.request.technical.baseline !== after
+      || exceptBaseline(changed.contract) !== exceptBaseline(old.contract)) return item;
+    baselineRepairs.push({ shotId: old.contract.shotId, before: digest(baseline), after: digest(after), code: "PHYSICAL_TRAIT_UNGROUNDED" });
+    return { ...item, source: next };
+  }) : value.shots;
+  const input = { ...value, shots, maxFinalPromptChars: limit };
   const approvedProductionPlanSha256 = input.upstreamContext?.approvedProductionPlan !== undefined
     ? sha256Json(input.upstreamContext.approvedProductionPlan) : undefined;
   const reviewer = input.reviewer ?? null;
-  const proofs = input.mode === "enforce" && input.shots.length > 1 && reviewer && proofReviewer(reviewer)
+  const proofs = input.mode === "enforce" && input.shots.length > 0 && reviewer && proofReviewer(reviewer)
     ? new Map<string, PassedSemanticReviewProof>() : undefined;
   const first = await evaluateCompiledShots(input, reviewer, input.shots, proofs && { phase: "capture", byShot: proofs },
     input.mode === "enforce");
@@ -1760,7 +1919,8 @@ export async function evaluatePromptPackage(value: EvaluatePromptQualityInput): 
     const attempts = shotRepairAttempts.filter(attempt => attempt.shotId === item.shotId);
     const initial = first.findings.filter(finding => finding.shotId === item.shotId);
     const codes = [...new Set(findings.map(finding => finding.code))];
-    const unknownReceipt = codes.some(code => /(?:RECEIPT_UNVERIFIED|UNKNOWN_RECEIPT|OUTCOME_UNKNOWN)/u.test(code));
+    const unknownReceipt = report?.errors.some(unverifiedReceipt) || codes.some(unverifiedReceipt)
+      || attempts.some(attempt => unverifiedReceipt(attempt.reason ?? ""));
     const hard = findings.some(finding => finding.repairClass === "deterministic" || finding.code.startsWith("HARD_"));
     const status: PromptQualityShotStatus = findings.length === 0
       ? attempts.some(attempt => attempt.status === "applied") || initial.some(finding => finding.repairClass === "semantic")
@@ -1775,7 +1935,8 @@ export async function evaluatePromptPackage(value: EvaluatePromptQualityInput): 
     return {
       shotId: item.shotId,
       status,
-      technicalRetry: report?.proofReuse?.sourceTechnicalRetry
+      technicalRetry: report?.frozenReview?.technicalRetry
+        ?? report?.proofReuse?.sourceTechnicalRetry
         ?? report?.technicalRetry
         ?? first.reports.find(candidate => candidate.shotId === item.shotId)?.technicalRetry
         ?? 0,
@@ -1814,6 +1975,7 @@ export async function evaluatePromptPackage(value: EvaluatePromptQualityInput): 
       hardErrors: item.compiled.hardErrors,
     })),
     semanticReports: finalReports,
+    ...(baselineRepairs.length ? { baselineRepairs } : {}),
     findings: finalFindings,
     ...(input.maxFinalPromptChars !== undefined ? { maxFinalPromptChars: input.maxFinalPromptChars } : {}),
     ...(approvedProductionPlanSha256 ? { approvedProductionPlanSha256 } : {}),
@@ -1851,6 +2013,7 @@ export function writePromptQualityEvidence(directory: string, result: PromptQual
     schemaVersion: SEMANTIC_QUALITY_POLICY_VERSION,
     checkedAt: result.checkedAt,
     reports: result.semanticReports,
+    ...(result.baselineRepairs ? { baselineRepairs: result.baselineRepairs } : {}),
     findings: result.findings,
     ...(result.maxFinalPromptChars !== undefined ? { maxFinalPromptChars: result.maxFinalPromptChars } : {}),
     ...(result.approvedProductionPlanSha256 ? { approvedProductionPlanSha256: result.approvedProductionPlanSha256 } : {}),

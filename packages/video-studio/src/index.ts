@@ -30,7 +30,7 @@ export * from "./shot-spec.js";
 export * from "./prompt-contract.js";
 export * from "./prompt-compiler.js";
 export { inspectCinematicConflicts, applyCinematicFusion, planCinematicSkills, readCinematicDirectives } from "./cinematic-skill-policy.js";
-export { visualReview, inspectContinuity, materialClaims, type MaterialClaim } from "./visual-grounding.js";
+export { visualReview, inspectContinuity, materialClaims, writingView, type MaterialClaim } from "./visual-grounding.js";
 /** Shared text/JSON semantics for service-side controlled character selection. */
 export { shotIntentHash, shotText, splitShotAssertions } from "./shot-intent.js";
 export * from "./route-preflight.js";
