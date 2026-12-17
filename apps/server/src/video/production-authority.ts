@@ -428,7 +428,19 @@ function happyWanPortraitBinding(contract: PromptContract, shot: JsonRecord, g5:
     fail("PROMPT_CONTRACT_ASSET_INVALID", "角色出镜标记或定妆照顺序与 G6 不一致");
   }
   const character = String(fields.character ?? "").trim();
-  const empty = /^(?:本镜|画面|全片)?(?:无(?:任何|人类)?(?:人物|角色)(?:出场|出镜|入镜)?|无人|NONE)(?:[，,。；;、]|$)/iu.test(character);
+  // Compound negatives occur in approved animal and still-life shots. Accept
+  // them only on a no-cast project, with a complete denial and no contrary cast.
+  const compound = /^(?:本镜|画面|全片)?无(?:任何|人类)?人物角色(?:出场|出镜|入镜)(?=[，,。；;、]|$)/u.exec(character);
+  if (compound) {
+    const detail = character.slice(compound[0].length)
+      .replace(/(?:不|禁止|不得)(?:新增|猜测|替换)(?:[、或和](?:新增|猜测|替换))*(?:任何)?(?:出镜)?人物|无(?:手部与人体局部|人物|角色|人入镜|真人|手部)/gu, "");
+    if (visible || archive || declaration || g5.status !== "not_applicable" || g5.approved !== true
+      || g5.basis !== "no-characters-or-products"
+      || /人|角色|主角|演员|模特|男|女|儿童|小孩|少年|少女|顾客|店员|厨师|出镜|入镜|出场|面孔|脸|手部|双手|身穿|身着|但是|然而|除外|例外|\b(?:actor|actress|person|people|man|woman|human|child|hands?)\b/iu.test(detail)) {
+      fail("PROMPT_CONTRACT_ASSET_INVALID", "无人角色说明与出镜要求或定妆证据不一致");
+    }
+  }
+  const empty = !!compound || /^(?:本镜|画面|全片)?(?:无(?:任何|人类)?(?:人物|角色)(?:出场|出镜|入镜)?|无人|NONE)(?:[，,。；;、]|$)/iu.test(character);
   if (!visible) {
     if (binding?.assetApplicability !== "not_applicable" || contract.request.inputMode !== (contract.sceneReference ? "reference-image" : "text")
       || fields.portraits !== "NONE" || !empty || (shot.portraits !== undefined && shot.portraits !== "NONE")) {

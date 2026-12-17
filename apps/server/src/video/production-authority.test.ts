@@ -11,6 +11,7 @@ import { applyScenePolicy, auditScenePolicy, loadScenePolicies, compilePromptSho
 import { sceneFixture } from "@hyperreality/video-studio/testing/scene-archive";
 import type { PromptCompileOptions, SceneManifestPin } from "@hyperreality/video-studio";
 import { attachSceneBindings } from "./scene-binding.js";
+import { prepareMarketingFacts, finalizeMarketingFacts } from "./marketing-authority.js";
 import { promptContractSummary, verifyCurrentPromptContracts } from "./prompt-quality-gate.js";
 import { getModel } from "./gen/catalog.js";
 import { g8ApprovalBinding, g8ApprovalBindingHash, requireOrConsumeG8Approval } from "./g8-approval.js";
@@ -732,7 +733,7 @@ describe("G8 continuation uses only the same native paid authorization", () => {
   });
 });
 
-describe("HappyWan private G5 → G6 → review → G8 images", () => {
+describe("HappyWan private G5 → G6 → review → G8", () => {
   const enforced = { ...env, HAPPYWAN_WORKSPACE_ID: "ws-test", DASHSCOPE_API_KEY: "offline-only", PROMPT_CONTRACT_V2: "enforce" };
   const qualify = (params = {}) => issue({ modelId: "happywan", params, env: enforced });
   async function portraitShot(pin?: SceneManifestPin, empty = false) {
@@ -742,18 +743,31 @@ describe("HappyWan private G5 → G6 → review → G8 images", () => {
     const marker = { characterId: character.id, portraitVersion: selectionReceipt.selectedVersion, sceneId: "SC1",
       visible: true, angles: [...character.angles] };
     const portraits = marker.angles.map(angle => `portrait-set://${marker.characterId}/v${marker.portraitVersion}/${angle}`);
+    if (!empty) {
+      output.productionEvidence.gates[3] = { gate: "G5_PORTRAIT", status: "passed", approved: true, via: "archive-reuse-acceptance",
+        degraded: false, model: null, archiveReuse: proof, evidence };
+      Object.assign(prompts.shots[0], { portraits, _workloomNarrativePortrait: marker });
+    }
+    await installWanContract(empty ? "无人" : character.name + "走向镜头", pin, empty ? undefined : {
+      portraits, assets: outputs.map(file => ({ field: "portraits", role: "reference_image", sha256: file.sha256, bytes: file.bytes,
+        mediaType: "image/jpeg", sourceRef: path.relative(workDir, file.path) })),
+    });
+    return { marker, outputs };
+  }
+
+  async function installWanContract(character: string, pin?: SceneManifestPin,
+    cast?: { portraits: string[]; assets: NonNullable<PromptCompileOptions["assets"]> }) {
+    const workDir = path.join(dir, "workspaces", scope.workspaceId);
     const fields = Object.fromEntries(promptFieldPolicy("workloom.video-shot-card/v2", false).fields.map(field => [field.key, field.label + "具体内容"]));
-    Object.assign(fields, { portraits, character: character.name + "走向镜头", constraint: "16:9画幅，480p分辨率，24fps，MP4格式",
+    Object.assign(fields, { portraits: cast?.portraits ?? "NONE", character, constraint: "16:9画幅，480p分辨率，24fps，MP4格式",
       timeline: "T00:00至T00:05", camera_movement: "缓慢侧移", dialogue: "无台词", negative: "无水印" });
-    if (empty) Object.assign(fields, { portraits: "NONE", character: "无人" });
     const source = { shotId: "S1", duration: 5, fields };
     const compile: PromptCompileOptions = {
       delivery: { aspectRatio: "16:9", resolution: "480p", fps: 24, format: "mp4", generateAudio: true },
       model: { modelId: "happywan", provider: "happywan", providerModel: "happywan", version: "test",
         modes: ["t2v", "r2v"], durationSec: { min: 2, max: 45 }, aspectRatios: ["16:9"], resolutions: ["480p"],
         maxReferenceImages: 50, maxPromptChars: 25000, cameraFixedSupported: false },
-      assets: empty ? [] : outputs.map(file => ({ field: "portraits", role: "reference_image", sha256: file.sha256, bytes: file.bytes,
-        mediaType: "image/jpeg", sourceRef: path.relative(workDir, file.path) })),
+      assets: cast?.assets ?? [],
     };
     attachSceneBindings(pin, { ...scope, projectId: "P1" }, [{ source, compile }]);
     const compiled = compilePromptShot(source, compile);
@@ -763,22 +777,17 @@ describe("HappyWan private G5 → G6 → review → G8 images", () => {
     const bytes = JSON.stringify(compiled.contract);
     await writeFile(file, bytes);
     const gates = output.productionEvidence.gates;
-    if (!empty) gates[3] = { gate: "G5_PORTRAIT", status: "passed", approved: true, via: "archive-reuse-acceptance",
-      degraded: false, model: null, archiveReuse: proof, evidence };
     gates[4].evidence.push({ path: file, sha256: renderSha256(bytes), scope: "complete-text" });
     gates[4].promptContract = promptContractSummary([compiled.contract]); gates[5].promptContract = gates[4].promptContract;
     gates[5].renderEligibility = { eligible: true };
-    if (pin) {
-      prompts.sceneArchiveSha256 = gates[4].sceneArchiveSha256 = gates[5].sceneArchiveSha256 = pin.sha256;
-      const current = verifyCurrentPromptContracts({ shots: [{
-        source: { ...source, fields: compiled.fieldValues }, compile,
-      }] }, gates[4].promptContract);
-      expect(current.reasons).toEqual([]);
-    }
-    Object.assign(prompts.shots[0], { fields: compiled.fieldValues, prompt: compiled.prompt,
-      ...(!empty ? { portraits, _workloomNarrativePortrait: marker } : {}) });
+    if (pin) prompts.sceneArchiveSha256 = gates[4].sceneArchiveSha256 = gates[5].sceneArchiveSha256 = pin.sha256;
+    const current = verifyCurrentPromptContracts({ shots: [{
+      source: { ...source, fields: compiled.fieldValues }, compile,
+    }] }, gates[4].promptContract);
+    expect(current.reasons).toEqual([]);
+    Object.assign(prompts.shots[0], { fields: compiled.fieldValues, prompt: compiled.prompt });
     await persist();
-    return { marker, outputs };
+    return compiled.contract;
   }
 
   async function grant(source: unknown, pin?: SceneManifestPin) {
@@ -796,6 +805,78 @@ describe("HappyWan private G5 → G6 → review → G8 images", () => {
     if (run.status !== 0) throw new Error(run.stderr);
     return JSON.parse(run.stdout);
   }
+  const noCast = "无人物角色出场，不新增、猜测或替换任何出镜人物，无手部与人体局部；画面主体为一只原创立体动画白兔，停步后耳朵微动。（着装与服装字段一致）";
+
+  it("保留无人物角色出场的营销镜头原文，G5 不适用、G6 零资产时仅签发纯文本请求", async () => {
+    const contract = await installWanContract(noCast);
+    expect(contract.request.inputMode).toBe("text");
+    expect(contract.bindings.find(b => b.field === "portraits")).toMatchObject({ assetApplicability: "not_applicable", assets: [] });
+    const product = "雪耳兔摆件", text = "雪耳兔摆件采用白色陶瓷。", url = "https://source.example.com/rabbit";
+    const digest = renderSha256(text), sourceId = "SRC-" + renderSha256(url + "\n" + digest).slice(0, 24);
+    const prepared = await prepareMarketingFacts({ scope: { ...scope, projectId: "P1", runId: "RUN1", attempt: 1 }, root, env,
+      intent: "用白兔动画介绍雪耳兔摆件", metadata: { brief: { product } },
+      dependencies: { search: async () => [{ title: product, url, snippet: text }],
+        fetchSource: async () => ({ rawBytes: Buffer.from(text), snapshot: { sourceId, requestedUrl: url, finalUrl: url,
+          redirectChain: [], fetchedAt: new Date().toISOString(), contentType: "text/plain", rawSha256: digest,
+          textSha256: digest, bytes: Buffer.byteLength(text), text, assetUrls: [] } }) },
+      llm: { reason: async prompt => {
+        const stage = /当前阶段：(A[123])/.exec(prompt)?.[1];
+        return { success: true, data: stage === "A1"
+          ? { payload: { identity: { name: product, specs: { 材质: "白色陶瓷" } }, images: [] },
+            citations: ["/identity/name", "/identity/specs/材质"].map(pointer => ({ pointer, sourceId, quote: text })) }
+          : { payload: stage === "A2" ? { reviews: [] } : { competitors: [] }, citations: [], noEvidenceReason: "本页没有评价或竞品资料" } };
+      } },
+    });
+    const saved = await finalizeMarketingFacts(prepared, prompts.shots, env);
+    const file = path.join(dir, "workspaces", scope.workspaceId, "gates", "P1", "attempt-1", "G1_DOSSIER.md");
+    await writeFile(file, prepared.g1Content);
+    pool.source.kind = prompts.pipelineKind = output.productionEvidence.pipelineKind = "marketing";
+    output.productionEvidence.gates.unshift({ gate: "G1_DOSSIER", status: "passed", approved: true, via: "llm", degraded: false,
+      model: env.LLM_MODEL, evidence: [{ path: file, sha256: renderSha256(prepared.g1Content), scope: "complete-text" }] });
+    Object.assign(output, { marketingFactsRef: saved.ref, marketingFactsSha256: saved.sha256 });
+    await persist();
+    const before = calls.length;
+    const listed = await listProductionShots({ app: pool.asPool(), scope, projectId: "P1", workDir: dir, env: enforced });
+    expect(listed.shots[0]!.fields).toMatchObject({ character: noCast, portraits: "NONE" });
+    expect(listed.shots[0]).not.toHaveProperty("happyWanReferenceImages");
+    const task = await grant(listed);
+    const result = await qualify();
+    expect(task.shots[0].payloadHash).toBe(result.payloadHash);
+    const input = await loadQualifiedRenderInput(pool.asPool(), scope, result.qualificationToken, enforced);
+    expect(input.params.referenceImageUrls).toEqual([]);
+    expect(input.script.md).toBe(contract.prompt);
+    expect(input.compiled.body.input).toEqual({ prompt: expect.stringContaining("【角色】" + noCast) });
+    expect(input.compiled.body.parameters).toMatchObject({ reference_task_type: "auto" });
+    await expect(authorizeRenderSubmission({ ...input, qualificationToken: result.qualificationToken, app: pool.asPool(),
+      scope, workDir: dir, env: enforced })).rejects.toThrow("G8_APPROVAL_REQUIRED");
+    expect(calls).toHaveLength(before + 1);
+  }, 30_000);
+
+  it.each([
+    "真人模特走向镜头",
+    "无人物角色",
+    "无人物角色出场景别为全景",
+    "无人物角色出场，随后真人模特出镜",
+    "无人物角色出场；店员双手拿起摆件",
+    "无人物角色出场, an actor walks in",
+  ])("缺少参考图时拒绝不完整或矛盾的角色声明 %s", async character => {
+    await installWanContract(character);
+    await expect(qualify()).rejects.toThrow("PROMPT_CONTRACT_ASSET_INVALID");
+    expect(calls).toHaveLength(0);
+    expect(pool.qualifications).toHaveLength(0);
+  });
+
+  it.each(["G5", "portraits", "marker"])("无人物角色出场不能覆盖冲突的 %s 证据", async kind => {
+    await installWanContract(noCast);
+    if (kind === "G5") output.productionEvidence.gates[3].approved = false;
+    if (kind === "portraits") prompts.shots[0].portraits = ["portrait-set://test/v1/front"];
+    if (kind === "marker") prompts.shots[0]._workloomNarrativePortrait = { visible: false, angles: [] };
+    await persist();
+    await expect(qualify()).rejects.toThrow("PROMPT_CONTRACT_ASSET_INVALID");
+    expect(calls).toHaveLength(0);
+    expect(pool.qualifications).toHaveLength(0);
+  });
+
   it.each(["portrait", "scene", "portrait+scene"])("binds %s to the grant, review and actual adapter POST without exposing image bytes", async kind => {
     const pin = kind === "portrait" ? undefined : sceneFixture(dir, { ...scope, projectId: "P1", shotIds: ["S1"],
       modelId: "happywan", aspectRatio: "16:9" });

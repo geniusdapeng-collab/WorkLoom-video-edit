@@ -1,6 +1,7 @@
 import { resolveSpeechDirection } from "./speech-direction.js";
 import { visualDirection } from "./visual-grounding.js";
 import { noCastNarrative } from "./no-cast-projection.js";
+import { marketingVisualStyle } from "./marketing-visual-style.js";
 
 type RecordValue = Record<string, unknown>;
 
@@ -306,6 +307,7 @@ export function normalizeCreativeThemeContract(
   const story = (s: string) => s.split(/(?<=[。！？；\n])/u)
     .filter(sentence => !/^(?:原话中|测试备注|制作备注|工作要求|复盘要求|验收备注|技术备注)/u.test(sentence.trim())).join("").trim();
   const claims = officialClaims(metadata);
+  const marketingStyle = route === "marketing" ? marketingVisualStyle(metadata) : undefined;
   const changes: string[] = [];
 
   for (const task of list(result.tasks).filter(isRecord)) {
@@ -351,14 +353,10 @@ export function normalizeCreativeThemeContract(
         task.theme = anchoredTheme;
         changes.push("marketing-theme-bound-to-g1");
       }
-      const description = text(task.description), style = text(task.visual_style);
+      const description = text(task.description);
       if (!description || incompatibleMarketingVisual(description)) {
         task.description = "全片无人。按简报以原创示意介绍「" + product + "」，呈现主体动作或服务过程中的可见变化。";
         changes.push("marketing-description-bound-to-g1");
-      }
-      if (!style || incompatibleMarketingVisual(style)) {
-        task.visual_style = "按简报让观众辨认主体，清楚呈现动作、过程和结果。";
-        changes.push("marketing-unverified-visuals-limited");
       }
     }
 
@@ -413,17 +411,24 @@ export function normalizeCreativeThemeContract(
       changes.push("audience-authority-normalized");
     }
 
-    const style = text(task.visual_style);
+    const proposed = text(task.visual_style);
+    const style = marketingStyle?.direction || proposed;
     const approvedNames = [intent, text(result._originalStoryText), text(brief.requirements), text(brief.description)];
-    const namedStyle = noCastNarrative(metadata) || (route === "marketing" && noPerson) ? style.replace(
+    const namedStyle = marketingStyle ? marketingStyle.withoutUnrequestedDirectors(style) : noCastNarrative(metadata) ? style.replace(
       /(^|[，,。；;、\s])参考\s*((?:[\p{Script=Han}]{1,8}·){1,3}[\p{Script=Han}]{1,10}?)式的?/gu,
       (match, before: string, name: string) => approvedNames.some(source => source.includes(name)) ? match : before,
     ) : style;
-    if (namedStyle !== style) changes.push("unrequested-cinematographer-reference-removed");
-    const normalizedStyle = stripUnrequestedTitles(namedStyle, intent);
-    if (normalizedStyle !== style) task.visual_style = normalizedStyle;
-    if (normalizedStyle !== namedStyle) {
-      changes.push("unrequested-external-title-removed");
+    const normalizedStyle = marketingStyle ? marketingStyle.withoutUnrequestedTitles(namedStyle) : stripUnrequestedTitles(namedStyle, intent);
+    const visualActions = normalizedStyle.replace(/《[^》]+》/gu, "")
+      .replace(/(?:禁止|不得|不要)(?:出现|展示|添加)?(?:人物|角色)(?:出镜|入镜|出场)?/gu, "");
+    const limited = marketingStyle && noPerson && (!normalizedStyle || incompatibleMarketingVisual(visualActions));
+    const boundStyle = limited ? "按简报让观众辨认主体，清楚呈现动作、过程和结果。" : normalizedStyle;
+    if (boundStyle !== proposed) {
+      task.visual_style = boundStyle;
+      if (style !== proposed) changes.push("marketing-visual-style-bound");
+      if (namedStyle !== style) changes.push("unrequested-cinematographer-reference-removed");
+      if (normalizedStyle !== namedStyle) changes.push("unrequested-external-title-removed");
+      if (limited) changes.push("marketing-unverified-visuals-limited");
     }
 
     const contract = [
@@ -433,6 +438,7 @@ export function normalizeCreativeThemeContract(
       portraitNarrative(metadata) ? portraitContinuity : "",
       noPerson ? "" : speech.instruction,
       "不得新增客户原文未提供的导演、影片或作品名",
+      marketingStyle?.direction ? "简报视觉风格仅限定摄影手法，不授予素材使用、复刻或人物出镜权限，不证明商品事实" : "",
       narrative ? visualDirection : "不得把未经 G1 核验的用户痛点、操作命令、使用效果或收益承诺写成既有事实",
       claims.length ? `本次 G1 核验官方主张（以“官方仓库/官方主张”归属）：${claims.join("；")}` : "",
       route === "marketing" && text(brief.purpose) ? "传播目标（不得当作商品事实）" + JSON.stringify(brief.purpose) : "",

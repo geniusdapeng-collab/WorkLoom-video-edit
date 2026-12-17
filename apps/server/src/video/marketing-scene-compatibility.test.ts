@@ -145,3 +145,93 @@ describe("G1 后的 T1 正式空间与口播服装预检", () => {
     expect(checkMarketingSceneCompatibility(input, { ...t1, requiredShotCues: {}, formalCostumeEvidence: [] }, cast(intent))).toEqual([]);
   });
 });
+
+describe("T1 客户视觉指令的范围与来源", () => {
+  const run = (brief: Record<string, unknown>, policy = t1) =>
+    checkMarketingSceneCompatibility(authority({ brief }), policy, cast("必须有旁白"));
+
+  it.each([
+    ["style", { style: "全片禁止明亮通透的光线" }],
+    ["visualStyle", { visualStyle: "画面不得明亮通透" }],
+    ["style.primary", { style: { primary: "严禁明亮通透" } }],
+    ["requirements[1]", { requirements: ["正常拍摄", "禁止使用明亮通透的布光"] }],
+  ] as const)("在 %s 定位明确排除必备光线的指令", (field, brief) => {
+    const check = () => run({ scene: "企业展厅", ...brief });
+    expect(check).toThrow("T1_BRIGHTNESS");
+    expect(check).toThrow("requestedMetadata.brief." + field);
+  });
+
+  it("同时列出两类冲突及其字段，不输出原文或身份，不改 G1", () => {
+    const accepted = authority({ brief: { style: "私有样片名称。不要明亮通透。", location: "禁止使用正式高级空间" } });
+    const before = structuredClone(accepted);
+    const check = () => checkMarketingSceneCompatibility(accepted, t1, cast("全程口播"));
+    expect(check).toThrow(/T1_FORMAL_SPACE.*brief\.location.*T1_BRIGHTNESS.*brief\.style.*T1_FORMAL_COSTUME/u);
+    expect(check).not.toThrow(/私有样片|未公开姓名|禁止使用|不要明亮/u);
+    expect(accepted).toEqual(before);
+  });
+
+  it("读取已选条目的线索及品质底线，阻断整组排除，单个候选受限只提示", () => {
+    const updated = structuredClone(t1);
+    updated.requiredShotCues!["明亮通透"] = ["样本光甲", "样本光乙"];
+    updated.requiredShotCues!["正式高级空间"] = ["样本地甲", "样本地乙"];
+    expect(() => run({ style: "全片禁止样本光甲、样本光乙", scene: "样本地甲" }, updated)).toThrow("T1_BRIGHTNESS");
+    expect(() => run({ location: "禁止样本地甲和样本地乙" }, updated)).toThrow("T1_FORMAL_SPACE");
+    expect(run({ style: "禁止样本光甲", scene: "样本地甲" }, updated)).toEqual([expect.stringContaining("T1_BRIGHTNESS")]);
+    expect(run({ style: "禁止样本光甲，改用样本光乙", scene: "样本地甲" }, updated)).toEqual([]);
+    expect(() => run({ visualStyle: "全片必须昏暗", scene: "样本地甲" }, updated)).toThrow("T1_BRIGHTNESS");
+    updated.qualityFloorTerms = [];
+    expect(run({ visualStyle: "全片必须昏暗", scene: "样本地甲" }, updated)).toEqual([]);
+    updated.requiredShotCues = {};
+    expect(run({ style: "禁止明亮通透", location: "禁止正式高级空间" }, updated)).toEqual([]);
+  });
+
+  it.each(["片头不要明亮通透", "如果下雨，禁止明亮通透", "不要求明亮通透", "避免过度明亮", "禁止高亮", "低照度冷调"])(
+    "局部、条件、程度或未完全排除候选时仅提示 %s", style => {
+      expect(run({ style, location: "酒店大堂" })).toEqual([expect.stringContaining("T1_BRIGHTNESS")]);
+    });
+  it("不把自动摘录时丢失的条件和范围变成全片禁令", () => {
+    const intent = "如果下雨，禁止明亮通透。片头禁止正式高级空间。";
+    const warnings = checkMarketingSceneCompatibility(authority({ intent,
+      restrictions: ["客户原文限制：禁止明亮通透", "客户原文限制：禁止正式高级空间"] }), t1, cast("全程静音"));
+    expect(warnings).toEqual([expect.stringContaining("T1_FORMAL_SPACE"), expect.stringContaining("T1_BRIGHTNESS")]);
+    expect(() => checkMarketingSceneCompatibility(authority({ restrictions: ["客户原文限制：禁止明亮通透"] }), t1, cast()))
+      .toThrow(/T1_BRIGHTNESS.*facts\.restrictions\[0\]/u);
+  });
+  it("列举的否定范围必须延续到下一条独立指令", () => {
+    const location = "企业展厅";
+    expect(() => run({ style: "禁止明亮，通透，高亮，灯火通明，充足主光", location })).toThrow("T1_BRIGHTNESS");
+    expect(run({ style: "禁止昏暗，死黑，低饱和，但保持明亮通透", location })).toEqual([]);
+    expect(run({ style: "禁止明亮通透的服装，画面保留充足主光", location })).toEqual([]);
+    expect(() => run({ style: "禁止明亮通透、禁止正式高级空间" })).toThrow(/T1_FORMAL_SPACE.*T1_BRIGHTNESS/u);
+    expect(() => run({ style: "全片不得使用正式空间" })).toThrow("T1_FORMAL_SPACE");
+  });
+  it("引号内的旁白和非视觉部分不能变成实际拍摄禁令", () => {
+    expect(run({ requirements: ["旁白：“欢迎来到这里，禁止明亮通透。”"], location: "企业展厅" })).toEqual([]);
+    expect(run({ style: "低调冷光，人物保持明亮，背景禁止死黑", location: "企业展厅" })).toEqual([]);
+  });
+  it.each(["明亮通透，不要昏暗、死黑", "不要过曝，保留充足主光", "不得不明亮通透", "避免昏暗，保留高亮"])(
+    "正向用光、双重否定和反向禁词不触发硬冲突 %s", style => {
+      expect(run({ style, scene: "品牌展馆" })).toEqual([]);
+    });
+  it("只采纳明确的视觉文本，保留旧对象和显式风格优先级", () => {
+    const legacy = { primary: "品牌展馆，灯火通明", pacing: "禁止明亮通透", extra: { scene: "禁止正式高级空间" } };
+    expect(run({ style: legacy })).toEqual([]);
+    expect(run({ style: { ...legacy, primary: "禁止明亮通透" }, visualStyle: "企业展厅，光线通透" })).toEqual([]);
+    expect(run({ style: { ...legacy, visualStyle: "禁止明亮通透" } })).toEqual([]);
+    expect(run({ style: {}, scene: "酒店大堂" })).toEqual([]);
+    expect(run({ style: "   ", location: "酒店大堂" })).toEqual([]);
+  });
+  it("旁白、台词和服装描述不能充当地点、布光要求或出镜授权", () => {
+    const voice = "禁止明亮通透。酒店大堂。禁止正式高级空间";
+    expect(run({ voice, dialogue: voice, style: "服装不要明亮通透" })).toEqual([expect.stringContaining("T1_FORMAL_SPACE")]);
+    expect(run({ scene: "企业展厅", style: "高定礼服。旁白：禁止明亮通透。" })).toEqual([]);
+    expect(() => run({ style: "全片只拍山野外景", voice: "正式访谈" })).toThrow(/T1_FORMAL_SPACE.*brief\.style/u);
+  });
+  it("视觉风格不改变 T5 食品证据及其余片型的处理", () => {
+    const brief = { style: "禁止明亮通透。禁止正式高级空间。禁止食用" };
+    const accepted = authority({ brief, facts: sourceFacts("饮料", "开盖即饮") });
+    for (const policy of [t5, actualPolicy("enterprise-brand")]) {
+      expect(checkMarketingSceneCompatibility(accepted, policy, cast())).toEqual([]);
+    }
+  });
+});

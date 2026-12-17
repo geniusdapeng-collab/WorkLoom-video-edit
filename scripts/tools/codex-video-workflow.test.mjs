@@ -87,6 +87,50 @@ test("one-line plan preserves raw text and uses the canonical duration and brief
   assert.equal(existsSync(f.receipt), false);
 });
 
+test("visual brief fields keep original text, legacy style objects and portrait constraints intact", () => {
+  const visual = { visualStyle: "  自然侧光，３５ｍｍ 镜头  ", scene: "展馆内景\n沿展台缓推", location: "品牌展馆 A 区" };
+  const style = { primary: "自然侧光，35mm 镜头", palette: ["灰", "蓝"] };
+  const actor = { ...wanBrief, character: "actor-1", constraints: { portraitReuseSha256: "a".repeat(64) } };
+  for (const legacy of [style, "自然侧光,35mm 镜头"]) {
+    const brief = { ...actor, ...visual, style: legacy };
+    assert.deepEqual(buildStudioInput(intent, brief), { intent, route: "auto", metadata: { brief: { ...brief, audio: true } } });
+  }
+  assert.deepEqual(buildStudioInput(intent, { style }).metadata.brief, { style, duration: 17 });
+  assert.throws(() => buildStudioInput(intent, { ...actor, ...visual, constraints: {} }), { code: "HAPPYWAN_TEXT_ONLY_REQUIRED" });
+});
+
+test("visual brief fields share description limits and cannot introduce HappyWan media", () => {
+  const limit = "景".repeat(16_384);
+  for (const key of ["visualStyle", "scene", "location"]) {
+    assert.equal(buildStudioInput(intent, { [key]: limit }).metadata.brief[key], limit);
+    for (const value of ["", " \n　", "室\0内", limit + "景", 123, false, null, ["室内"], { text: "室内" }]) {
+      assert.throws(() => buildStudioInput(intent, { [key]: value }), { code: "BRIEF_INVALID" });
+    }
+    assert.throws(() => buildStudioInput(intent, { ...wanBrief, [key]: "image://portrait" }), { code: "HAPPYWAN_TEXT_ONLY_REQUIRED" });
+  }
+  assert.throws(() => buildStudioInput(intent, { visual_style: "室内" }), { code: "BRIEF_INVALID" });
+});
+
+test("visual brief conflicts stop before dispatch and corrected marketing input matches the frozen request hash", async t => {
+  const f = await fixture(t, { start: () => normalStart });
+  const briefPath = join(f.root, "brief.json");
+  const args = ["--brief", briefPath, "--route", "marketing"];
+  const brief = { visualStyle: "保留自然光", scene: "窗边展示", location: "企业展厅" };
+  writeFileSync(briefPath, JSON.stringify({ ...brief, style: "仅用棚灯" }));
+  assert.deepEqual(await cli([...f.start, ...args]), { code: 2, body: { code: "VISUAL_STYLE_CONFLICT", delivered: false } });
+  assert.deepEqual(f.productRequests, []);
+  assert.equal(existsSync(f.receipt), false);
+  writeFileSync(briefPath, JSON.stringify(brief));
+  const plan = await cli(["--intent", intent, ...args], null);
+  const started = await cli([...f.start, ...args]);
+  const input = { intent, route: "marketing", metadata: { brief: { ...brief, duration: 17 } } };
+  assert.deepEqual(plan.body.input, input);
+  assert.deepEqual(f.requests.map(req => req.input), [input]);
+  assert.equal(started.body.state, "studio_started");
+  assert.equal(started.body.requestSha256, hash(JSON.stringify(input)));
+  assert.equal(JSON.parse(readFileSync(f.receipt)).requestSha256, plan.body.requestSha256);
+});
+
 test("a route selection changes only the routing field and its request digest", async (t) => {
   const f = await fixture(t, { start: () => ({ ...normalStart, pipeline: "narrative" }) });
   const plan = async route => (await cli(["--intent", intent, "--route", route])).body;
