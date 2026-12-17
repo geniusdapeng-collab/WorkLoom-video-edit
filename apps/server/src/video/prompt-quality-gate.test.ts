@@ -252,6 +252,48 @@ function workerModelFixture({ rejectDuplicates = false } = {}) {
 }
 
 describe("G6 同次修复的真实模型路由", () => {
+  const voice = "T00:00.5–T00:04.2 画外旁白 “Listen to the wind.”。T00:04.2–T00:05.0 为停顿留白。";
+  const voiced = { ...source, fields: { ...fields, dialogue: voice } };
+  const marketing = { pipelineKind: "marketing", brief: { duration: 30, blueprint: [{ shotId: "S01", duration: 4.5 }] } };
+
+  it("营销旁白首审、修复与复验都只用本镜合同秒数，保留只读台词与声场", async () => {
+    const fixture = workerModelFixture();
+    const result = await evaluatePromptPackage({ ...input(fixture.reviewer), shots: [{ source: voiced, compile }],
+      upstreamContext: marketing });
+    expect(fixture.calls).toEqual(["review:S01", "repair:S01", "review:S01"]);
+    expect(result).toMatchObject({ g6Eligible: true, renderEligible: false });
+    expect(fixture.onReview.mock.calls.map(([context]) => context.durationSec)).toEqual([5, 5]);
+    expect(fixture.onRepair.mock.calls[0]![0]).toMatchObject({
+      durationSec: 5, allowedFields: [{ field: "camera_movement", value: fields.camera_movement }],
+      readOnlyFields: expect.arrayContaining([{ field: "dialogue", value: voice }, { field: "audio", value: fields.audio }]),
+    });
+    for (const request of fixture.requests) {
+      expect(request).toContain("相对时间 0 至 durationSec 秒");
+      expect(request).toContain("G4 投影前的小数秒不能替代本镜时长");
+      expect(request).toContain("不能截断台词");
+      expect(request).toContain("渲染期禁止镜头外配乐");
+      expect(request).toContain("弦乐、钢琴铺底");
+    }
+    expect(result.shotContracts[0]!.contract.request.technical.dialogue).toBe(voice);
+    expect(result.shotContracts[0]!.contract.request.technical.audio).toBe(fields.audio);
+  });
+
+  it.each([
+    ["无台词", source, marketing],
+    ["无声策略", voiced, { ...marketing, brief: { productionRequirements: { speechPolicy: "none" } } }],
+    ["冻结分段", voiced, { ...marketing, brief: { segmentContract: { cuts: [0, 5] } } }],
+    ["已审计划", voiced, { ...marketing, approvedProductionPlan: { scenes: [] } }],
+    ["叙事", voiced, { ...marketing, pipelineKind: "narrative" }],
+  ] as const)("%s 沿用既有时长约束和模型输入", async (_kind, current, upstreamContext) => {
+    const fixture = workerModelFixture();
+    const result = await evaluatePromptPackage({ ...input(fixture.reviewer), shots: [{ source: current, compile }], upstreamContext });
+    expect(fixture.calls).toEqual(["review:S01", "repair:S01", "review:S01"]);
+    expect(result.g6Eligible).toBe(true);
+    for (const [context] of fixture.onReview.mock.calls) expect(context).not.toHaveProperty("durationSec");
+    expect(fixture.onRepair.mock.calls[0]![0].durationSec).toBe(5);
+    for (const request of fixture.requests) expect(request).not.toContain("G4 投影前的小数秒");
+  });
+
   it("isolates a failed repair to its own shot while another failed shot is repaired", async () => {
     const repairedLighting = "左前方柔和主光，右侧水面反射补光。";
     const review = vi.fn<SemanticQualityReviewer["review"]>(async ({ contract, shot }) => {
@@ -1488,12 +1530,14 @@ describe("G6 同轮中断后逐镜再审", () => {
     expect(resume.calls).not.toContain("review:S02");
   });
 
-  it.each(["shot", "brief", "model", "scene-policy", "project", "revision", "opaque-key", "review-method", "legacy"] as const)(
+  it.each(["shot", "brief", "model", "scene-policy", "project", "revision", "opaque-key", "review-method", "legacy",
+    "prompt-only", "duration-only", "review-input"] as const)(
     "%s 漂移或缺少历史派发证明，走真实原生重审", async kind => {
       const { gate, resume, runId, evidence } = await archived();
-      if (kind === "legacy") {
+      if (kind === "legacy" || kind === "review-input") {
         const report = JSON.parse(readFileSync(evidence.semanticReportPath, "utf8"));
-        delete report.reports[1].frozenReview;
+        if (kind === "legacy") delete report.reports[1].frozenReview;
+        else report.reports[1].frozenReview.inputSha256 = "0".repeat(64);
         const body = JSON.stringify(report);
         writeFileSync(evidence.semanticReportPath, body);
         evidence.sha256.semanticReport = createHash("sha256").update(body).digest("hex");
@@ -1502,6 +1546,8 @@ describe("G6 同轮中断后逐镜再审", () => {
       const previousReview = bindPriorPromptReview(gate, runId);
       const second = resume.evaluation.shots[1]!;
       switch (kind) {
+        case "prompt-only": second.compile = { ...compile, requiredClauses: ["禁止镜头外配乐。"] }; break;
+        case "duration-only": second.source = { ...second.source, duration: 6 }; break;
         case "shot": second.source = { ...second.source, fields: { ...fields, mood: "暖色，宁静。" } }; break;
         case "brief": resume.evaluation.upstreamContext.intent += "，改为特写。"; break;
         case "model": second.compile = { ...compile, model: { ...model, providerModel: "changed-model" } }; break;
@@ -1512,6 +1558,12 @@ describe("G6 同轮中断后逐镜再审", () => {
       }
       const current = await evaluatePromptPackage({ ...resume.evaluation,
         previousReview: kind === "opaque-key" ? structuredClone(previousReview) : previousReview });
+      if (kind === "prompt-only" || kind === "duration-only") {
+        const before = evidence.contracts[1]!.contract, after = current.shotContracts[1]!.contract;
+        expect(after.fieldsSha256).toBe(before.fieldsSha256);
+        expect(after.promptSha256 === before.promptSha256).toBe(kind === "duration-only");
+        expect(after.requestSha256 === before.requestSha256).toBe(kind === "prompt-only");
+      }
       expect(resume.calls).toContain("review:S02");
       expect(current.semanticReports[1]?.resumed).toBeUndefined();
     });

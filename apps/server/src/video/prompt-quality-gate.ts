@@ -11,6 +11,7 @@ import {
   canonicalJson,
   inspectContinuity, inspectCinematicConflicts, readCinematicDirectives, materialClaims, writingView, visualReview,
   compilePromptShot,
+  isNoSpeechDeclaration,
   promptFieldPolicy,
   promptContractManifestHash,
   sha256Json,
@@ -793,6 +794,20 @@ function semanticSchema(shotId: string): Record<string, unknown> {
   };
 }
 
+// Frozen cuts keep their existing G4 instructions and exact review inputs.
+// For projected speech, the compiler has already validated integer seconds.
+function marketingSpeechRules(contract: PromptContract, upstream?: Record<string, unknown>): string[] {
+  const brief = upstream?.brief as { segmentContract?: unknown; productionRequirements?: { speechPolicy?: unknown } } | undefined;
+  if (upstream?.pipelineKind !== "marketing" || upstream.approvedProductionPlan !== undefined
+    || brief?.segmentContract !== undefined || brief?.productionRequirements?.speechPolicy === "none"
+    || contract.request.parameters.generate_audio !== true || isNoSpeechDeclaration(contract.request.technical.dialogue)) return [];
+  return [
+    "durationSec 是本镜实际渲染合同的整数秒数。时间轴、运镜、动作、对白或旁白及句末留白均按本镜相对时间 0 至 durationSec 秒核对。全片总长、全片绝对时码和 G4 投影前的小数秒不能替代本镜时长。",
+    "保留已审原文、语言、发声时窗、动作顺序和切点。逐段检查实际可行性、超时、缺失与互相矛盾的节拍。留白不延长发声，不能截断台词、加速朗读或借用邻镜时间。",
+    "渲染期禁止镜头外配乐，包括弦乐、钢琴铺底和 BGM。配乐仅可按授权在后期加入。保留已审人声、环境声、动作声和有画内依据的实况声源。区分正向铺底指令、禁止配乐及后期说明。",
+  ];
+}
+
 function semanticPrompt(
   contract: PromptContract,
   source: Record<string, unknown>,
@@ -803,6 +818,7 @@ function semanticPrompt(
     return { field: binding.field, value };
   });
   const commonSenseFields = fields.filter(({ field }) => COMMON_SENSE_FIELDS.has(field));
+  const speechRules = marketingSpeechRules(contract, upstreamContext);
   // Optional copyable spans only. Keep the complete fields for independent review.
   const commonSenseExcerpts: Record<string, string[]> = {};
   for (const { field, value } of commonSenseFields) {
@@ -829,6 +845,7 @@ function semanticPrompt(
     "adjacentShots 只用于检查相邻镜头的受力、运动、物件特征与光位交接，不能作为事实来源。相邻物体不同或有可见变化过程时不强求相同。不把下一镜动作提前。",
     "SQ2 核对 materialRisks。原始来源没有依据的危险细节应退回。即便规则未命中也要判断材料、尺寸、运动因果与跨镜延续。SQ3 和 SQ4 核对摄影指令是否真正体现在镜内节拍、焦点、布光和构图中，禁止互相矛盾。",
     "当前影片类型由 director_instruction、scene、action、character 与上游上下文共同决定；营销片看卖点/钩子/承诺/CTA，叙事片看冲突/情绪/揭示/转折/必要空间建立。",
+    ...speechRules,
     ...(upstreamContext?.approvedProductionPlan ? [
       "approvedProductionPlan 含当前 G4 批准并按镜号绑定的场景与核验计划。依据镜号核对本镜，不替其他镜头认领动作。客户冻结 Brief、现有镜号、顺序和时长仍有效。",
       "SQ1 必须核对本镜每个必做动作在画面中可见。只写动作已经完成、跳过关键前后状态、用结果代替过程或把动作移到另一镜，都判失败。缺动作指向 action；身份或姿态不符指向 character。",
@@ -842,7 +859,8 @@ function semanticPrompt(
       ] : []),
       "用本镜真实字段片段作证据；缺项时摘录跳过该动作、只呈现完成状态或明确遮挡的原文，不得用 G4 文字冒充本镜证据。",
     ] : []),
-    JSON.stringify({ shotId: contract.shotId, fieldSchema: contract.fieldSchema, fields, upstreamContext: upstreamContext ?? null,
+    JSON.stringify({ shotId: contract.shotId, ...(speechRules.length ? { durationSec: contract.request.parameters.duration_sec } : {}),
+      fieldSchema: contract.fieldSchema, fields, upstreamContext: upstreamContext ?? null,
       commonSenseFields: commonSenseFields.map(f => f.field), commonSenseExcerpts,
       materialRisks: materialClaims(Object.fromEntries(fields.map(f => [f.field, f.value])), upstreamContext?.brief),
       questions: semanticQuestions(upstreamContext, contract.shotId) }, null, 2),
@@ -889,6 +907,7 @@ function repairPrompt(
     ? readCinematicDirectives(source).map(directive => directive.instruction) : [];
   return [
     "你是字段级定点修复器。只允许修改 allowedFields 中列出的字段。",
+    ...marketingSpeechRules(contract, upstreamContext),
     visualReview,
     "常识检查指出的矛盾或无依据细节，按同镜所有获准字段一并消除。保留事件顺序、主体、角色属性和客户明确造型。不用同义词掩盖矛盾，修后应可直接拍摄。",
     "已绑定的摄影动作必须完整保留。若有不受支持的结构、表面、数量或尺寸，删去推测部分，保留真实的动作过程与物理交接。",
