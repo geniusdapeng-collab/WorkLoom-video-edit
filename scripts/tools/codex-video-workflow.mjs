@@ -33,7 +33,8 @@ const PRODUCTION_SHOTS = "video.production.shots";
 const ROOT = resolve(import.meta.dirname, "../..");
 const idPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/;
 const digestPattern = /^[a-f0-9]{64}$/;
-const shortText = ["title", "product", "category", "audience", "platform", "aspectRatio", "aspect_ratio", "description", "tone", "purpose"];
+const shortText = ["title", "product", "category", "audience", "platform", "aspectRatio", "aspect_ratio", "description", "tone", "purpose",
+  "visualStyle", "scene", "location"];
 const briefFields = new Set([...shortText, "duration", "brand", "productionRequirements", "requirements", "character", "characters",
   "segmentContract", "account", "accountId", "voice", "sound", "audio", "dialogue", "constraints", "references", "assets",
   "productId", "scenePolicy", "language", "style", "targetAudience", "specialRequirements", "videoModelId"]);
@@ -178,6 +179,10 @@ export function buildStudioInput(intent, brief = {}) {
   check(happyWan || !requiresHappyWanService({ intent, brief }), "HAPPYWAN_EXPLICIT_MODEL_REQUIRED");
   for (const key of shortText) {
     if (Object.hasOwn(brief, key)) check(typeof brief[key] === "string" && brief[key].trim() && brief[key].length <= 16_384 && !brief[key].includes("\0"), "BRIEF_INVALID");
+  }
+  // Compare text aliases only. Keep the original brief, including legacy style objects, intact for G1.
+  if (typeof brief.style === "string" && typeof brief.visualStyle === "string") {
+    check(brief.style.trim().normalize("NFKC") === brief.visualStyle.trim().normalize("NFKC"), "VISUAL_STYLE_CONFLICT");
   }
   if (Object.hasOwn(brief, "brand")) check(object(brief.brand)
     && typeof brief.brand.name === "string" && brief.brand.name.trim() && brief.brand.name.length <= 200 && !brief.brand.name.includes("\0"), "BRIEF_INVALID");

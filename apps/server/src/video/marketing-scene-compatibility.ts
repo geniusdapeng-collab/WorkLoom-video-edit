@@ -128,21 +128,104 @@ function checkFood(g1: Row, policy: ScenePolicy, request: Instruction[]): string
   ]);
 }
 
-function checkCommercial(request: Instruction[], policy: ScenePolicy, cast: BuiltinCharacterResolution): string[] {
+// T1 uses the visual part of the accepted brief. A spoken line, an actor's
+// wardrobe or an arbitrary key in a legacy style object cannot supply a set.
+type Visual = Instruction & { limited: boolean; denied: string; positive: string };
+const visualBan = /^(?:禁止|禁用|严禁|不得|不许|不准|不能|不要|不允许|不使用|不采用|不出现|不展示|不拍摄?|不用|拒绝|排除)(?!不)(?:出现|使用|采用|展示|拍摄?|呈现|营造|有|任何|一切|:)*/u;
+const visualSuffix = /的?(?:镜头|场景|效果|画面|风格|布光|光线|灯光|影调|色调)$/u;
+function commercialVisuals(g1: Row, policy: ScenePolicy): Visual[] {
+  const result: Visual[] = [];
+  const cues = new Set([...Object.values(policy.requiredShotCues ?? {}).flat(),
+    ...Object.keys(policy.requiredShotCues ?? {}), ...policy.qualityFloorTerms]);
+  const add = (field: string, value: unknown) => {
+    const parts = Array.isArray(value) ? value : [value];
+    parts.forEach((part, index) => {
+      const description = text(part).replace(/(?:旁白|台词|对白|画外音|配音|字幕)\s*:?\s*(?:“[^”]*”|「[^」]*」|"[^"]*")/gu, "");
+      for (const sentence of description.split(/[。;!\n]/u)) {
+        // Preserve the scope across commas, including "如果…，禁止…".
+        const limited = /如果|若|除非|如需|片头|片尾|开场|开头|结尾|局部|本镜|第.{1,6}[镜场秒]|可选|备选|待定|不一定|[?]/u.test(sentence);
+        let listing = false;
+        for (const clause of sentence.split(/,|(?=但是|而是|但)/u).map(s => s.trim()).filter(Boolean)) {
+          if (/^(?:旁白|台词|对白|画外音|服装|服饰|穿着|配音|文案|字幕)/u.test(clause)) {
+            listing = false;
+            continue;
+          }
+          const subject = clause.replace(/\s+/gu, "").replace(/^(?:但是|而是|但|请|务必|要求|全片|全程|本片|所有镜头|全部镜头|画面|场景|风格|光线|布光|灯光|都|均|一律|:)+/u, "");
+          // Keep a comma-separated list under a ban only for bare policy
+          // terms. A fresh verb or a new direction ends the list.
+          const denied: string = visualBan.test(subject) ? subject.replace(visualBan, "")
+            : listing && cues.has(clause.replace(visualSuffix, "")) ? clause : "";
+          listing = !!denied;
+          const positive = limited || denied || /不要求|不需要|不建议|不确定|未确认|可不|无需|避免/u.test(clause)
+            ? "" : splitShotAssertions(clause.replace(/不得不|不能不/u, "必须")).positive;
+          result.push({ field: Array.isArray(value) ? field + "[" + index + "]" : field, clause, limited, denied, positive });
+        }
+      }
+    });
+  };
+  const raw = row(g1.requestedMetadata).brief, brief = row(raw);
+  const path = "requestedMetadata.brief";
+  if (typeof raw === "string") add(path, raw);
+  const style = text(brief.visualStyle) ? "visualStyle" : text(brief.style) ? "style" : "style.primary";
+  add(path + "." + style, style === "style.primary" ? text(row(brief.style).primary) : brief[style]);
+  for (const key of ["scene", "location", "requirements", "specialRequirements", "description"]) add(path + "." + key, brief[key]);
+  add("requestedIntent", g1.requestedIntent);
+  const intent = text(g1.requestedIntent);
+  list(row(g1.facts).restrictions).forEach((item, i) => {
+    const restriction = text(item).replace(/^客户原文限制:/u, "").trim();
+    // customerRestrictionLines extracts the prohibition alone. Never let that
+    // fragment turn a conditional or local note in the original into a ban.
+    if (restriction && !intent.includes(restriction)) add("facts.restrictions[" + i + "]", restriction);
+  });
+  return result;
+}
+
+/** A group is required, but any one of the policy's alternatives can prove it. */
+function excludedCue(visuals: Visual[], group: string, terms: string[]): string | undefined {
+  const denied = new Map<string, string>();
+  for (const item of visuals) {
+    if (item.limited || !item.denied) continue;
+    for (const target of item.denied.split(/、|和|与|及|或|[/]/u)) {
+      const value = target.replace(visualBan, "").replace(visualSuffix, "");
+      if (value === group || group === "正式高级空间" && value === "正式空间") return item.field;
+      if (terms.includes(value)) denied.set(value, item.field);
+    }
+  }
+  if (terms.every(term => denied.has(term))) return [...new Set(denied.values())].join("、");
+}
+
+function checkCommercial(g1: Row, request: Instruction[], policy: ScenePolicy, cast: BuiltinCharacterResolution): string[] {
   const warnings: string[] = [], errors: string[] = [];
   const spaces = policy.requiredShotCues?.["正式高级空间"];
-  const positive = request.map(item => splitShotAssertions(item.clause).positive);
+  const visuals = commercialVisuals(g1, policy);
   if (spaces?.length) {
-    const forbidden = request.find(item => /^(?:任何)?正式高级空间(?:镜头|场景)?$/u.test(item.clause.replace(disallow, ""))
-      && disallow.test(item.clause));
-    const outdoorOnly = request.find(item =>
+    const forbidden = excludedCue(visuals, "正式高级空间", spaces);
+    const outdoorOnly = visuals.find(item => !item.limited &&
       /^(?:全片|全程|所有镜头|全部镜头)(?:都|均)?(?:只|仅|只能|仅限)(?:拍摄|拍|使用|采用|在)?(?:自然|山野|田野|山地|野外|户外|山林|草原|田间|乡村)(?:外景|自然风光|景色|实景|拍摄)?$/u.test(item.clause));
-    const formal = positive.some(part => spaces.some(term => part.includes(term)));
+    const formal = visuals.some(item => spaces.some(term => item.positive.includes(term)));
     const detail = "T1_FORMAL_SPACE 每镜须有正式高级空间依据，例如" + spaces.slice(0, 2).join("、") + "。";
-    if (forbidden || outdoorOnly && !formal) {
-      errors.push(detail + (forbidden ?? outdoorOnly)!.field + " 限定与此冲突。请明确可用空间或另选片型。");
+    const conflictField = forbidden ?? (!formal ? outdoorOnly?.field : undefined);
+    if (conflictField) {
+      errors.push(detail + conflictField + " 限定与此冲突。请明确可用空间或另选片型。");
     } else if (!formal) {
       warnings.push(detail + "请在分镜中核对可用地点，逐镜地点例外不能替代必备空间证据。");
+    }
+  }
+
+  const light = policy.requiredShotCues?.["明亮通透"];
+  if (light?.length) {
+    const detail = "T1_BRIGHTNESS 每镜须有明亮通透的用光依据，例如" + light.slice(0, 2).join("、") + "。";
+    const forbidden = excludedCue(visuals, "明亮通透", light);
+    const conflict = visuals.find(item => {
+      const tone = /^(?:全片|全程|本片|画面|灯光|布光|场景|光线|必须|要求|采用|保持|所有镜头|均|都|:)*(昏暗|死黑|过曝|低饱和)(?:度|风格|效果|光线|画面|影调|灯光|色调)*$/u.exec(item.positive);
+      return tone && policy.qualityFloorTerms.includes(tone[1]!);
+    });
+    const conflictField = forbidden ?? conflict?.field;
+    if (conflictField) {
+      errors.push(detail + conflictField + " 与当前片型的光线要求冲突。请核对用光限制或另选片型。");
+    } else if (!visuals.some(item => light.some(term => item.positive.includes(term)))) {
+      const concern = visuals.find(item => light.some(term => item.clause.includes(term)) || /低照度|暗调|暗光/u.test(item.clause));
+      if (concern) warnings.push(detail + concern.field + " 的范围或可用光线尚不明确，请逐镜核对。");
     }
   }
 
@@ -152,7 +235,7 @@ function checkCommercial(request: Instruction[], policy: ScenePolicy, cast: Buil
     const active = list(actor.wardrobe).map(row).find(item => item.id === actor.activeWardrobeId);
     const clothing = splitShotAssertions([text(active?.name), text(active?.detail)].join("；")).positive;
     if (!policy.formalCostumeEvidence.some(term => clothing.includes(term))) {
-      const explicit = positive.some(part => /^(?:全片|全程|本片|人物|主角|真人|必须|务必|只用|采用|要求|安排|需要)*(?:出镜口播|对镜口播|面对镜头口播)$/u.test(part));
+      const explicit = request.some(item => /^(?:全片|全程|本片|人物|主角|真人|必须|务必|只用|采用|要求|安排|需要)*(?:出镜口播|对镜口播|面对镜头口播)$/u.test(splitShotAssertions(item.clause).positive));
       const issue = "T1_FORMAL_COSTUME 唯一授权角色的 activeWardrobeId 缺少正式服饰依据。出镜口播须核实相符的授权服装，不得改写造型或用风格词补证。";
       if (active && clothing && (explicit || speech.mode === "required" && !speech.narration)) errors.push(issue);
       else warnings.push(issue + "未指定口播时可按原需求保留非口播方案。");
@@ -169,5 +252,5 @@ export function checkMarketingSceneCompatibility(
   if (policy.id !== "commerce-seeding" && policy.id !== "commercial-person") return [];
   const g1 = row(JSON.parse(accepted.g1Artifact.content));
   const request = instructions(g1);
-  return policy.id === "commerce-seeding" ? checkFood(g1, policy, request) : checkCommercial(request, policy, cast);
+  return policy.id === "commerce-seeding" ? checkFood(g1, policy, request) : checkCommercial(g1, request, policy, cast);
 }
