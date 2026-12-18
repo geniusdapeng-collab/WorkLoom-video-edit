@@ -134,7 +134,7 @@ if (existsSync(join(ROOT, "apps/server/src/video/router.ts"))) groups.push({
   items: [
     { name: "视频工位", how: "PC /ai-video/assets?tab=studio", desc: "预生产、渲染与后期分阶段启动；真实模型、供应商和媒体依赖需配置", sourcePaths: ["apps/server/src/video/router.ts", "apps/server/src/video/studio-worker.ts"] },
     { name: "营销片前期接续", how: "[原工作单与断点](service-film.md#在原轮次定位失败步骤)",
-      desc: "核验同轮签收和原件。单人实名出镜仅限 G4 已签收且 G5、G6 尚待审核。无人片支持复核终审后的旧版报告标题异常。",
+      desc: "单人实名片在 G5 验收前可核对同轮原件，接续 G2、G3、G4 明确退修或已证实未送审的本地中断。G4 已签收时仅限 G6 送审前的准备中断。无人片可复核终审后的旧版报告标题异常。",
       sourcePaths: ["docs/service-film.md", "scripts/tools/codex-video-workflow.mjs", "apps/server/src/video/g3-resume-runner.ts",
         "apps/server/src/video/marketing-portrait-resume.ts", "packages/video-studio/src/marketing-report-interruption.ts"] },
     { name: "媒资与交付", how: "媒资：/ai-video/media；交付：/ai-video/assets?tab=delivery", desc: "媒资检索、商品档案、合集、成片和交付记录；需要数据库与媒体文件", sourcePaths: ["apps/server/src/video/media/index.ts", "apps/web/src/extensions/ai-video/pages/AssetsOrStudio.tsx", "apps/web/src/extensions/ai-video/routes.tsx"] },

@@ -5,7 +5,7 @@
  "repository": "workloom-ai/WorkLoom-video-edit",
  "displayName": "WorkLoom 视频AI剪辑系统（实验车道）",
  "description": "企业获客与内容运营工作系统：工作台、行业包声明、内容生产工位与共享治理组件。",
- "generatedAt": "2026-12-18T17:32:36.195Z",
+ "generatedAt": "2026-12-18T19:26:40.999Z",
  "evidenceNotice": "本导览检查 manifest、脚本和文件入口。目录可发现、实际可调用、结果已验证分别记录；缺少同提交独立运行证据时后两项为未验证。岗位、技能与管线数是声明资产数，不是生产实测通过数。",
  "bundleDeclarations": [
   {
@@ -777,7 +777,7 @@
     {
      "name": "营销片前期接续",
      "how": "[原工作单与断点](service-film.md#在原轮次定位失败步骤)",
-     "desc": "核验同轮签收和原件。单人实名出镜仅限 G4 已签收且 G5、G6 尚待审核。无人片支持复核终审后的旧版报告标题异常。",
+     "desc": "单人实名片在 G5 验收前可核对同轮原件，接续 G2、G3、G4 明确退修或已证实未送审的本地中断。G4 已签收时仅限 G6 送审前的准备中断。无人片可复核终审后的旧版报告标题异常。",
      "sourcePaths": [
       "docs/service-film.md",
       "scripts/tools/codex-video-workflow.mjs",

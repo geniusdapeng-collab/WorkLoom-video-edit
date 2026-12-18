@@ -6,11 +6,13 @@ import { basename, dirname, join, relative } from "node:path";
 import { isDeepStrictEqual as equal } from "node:util";
 import { assertSystemAutoApprovalReceipt } from "@workloom/pipeline-control";
 import { VIDEO_SYSTEM_AUTO_APPROVAL_POLICY as policy } from "@hyperreality/video-pipeline";
-import { isMarketingReportInterruption, ARCHIVE_SCHEMA_VERSION, ArchiveStore, classifyError, sha256Json, type StageContext, type StageRunner } from "@hyperreality/video-studio";
+import { isMarketingReportInterruption, ARCHIVE_SCHEMA_VERSION, ArchiveStore, classifyError, productFieldProjection,
+  sha256Json, type StageContext, type StageRunner } from "@hyperreality/video-studio";
 import { acquireProjectLease, archiveEnabled, archiveWorkDir, type ProjectLease } from "./archive-host.js";
 import { verifiedResumeRequest, type PreproductionResumeRequest } from "./archive-resume.js";
 import { bindG3Result, bindMarketingG4, readG3ContinuationCandidate, commitG3ContinuedStage } from "./continue-stage-commit.js";
 import { restoreApprovedMarketingFactsSource, verifyMarketingFacts, type PreparedMarketingFacts } from "./marketing-authority.js";
+import { checkProductSelection, productMediaReader, productPin } from "./product-binding.js";
 import { verifyMarketingPortraitResume } from "./marketing-portrait-resume.js";
 import { marketingPortraitBinding, marketingPortraitScenes, verifyMarketingPortraitGate,
   verifyMarketingPortraitHandoff, type MarketingPortraitBinding } from "./marketing-portrait-handoff.js";
@@ -449,7 +451,9 @@ async function verifyStep(output: Row, outputSha256: string, binding: Binding, e
   if (binding.portrait && portraits.length) {
     // Real G5 is issued by this execution after G6 and G7. Never retain a
     // predecessor G5 or consume a deterministic no-cast waiver for this route.
-    check(prior?.g4ApprovalSha256 && prior.passedGates.length === 4 && output.success === true
+    // A new G4 signature is checked below against this continuation's
+    // exact claim, native originals, four gate decisions and system event.
+    check(prior && hash(output.g4ApprovalSha256) && output.success === true
       && gates.at(-1)?.gate === "G5_PORTRAIT", "PORTRAITS");
   }
   check(portraits.length <= 1 && reviews.length <= ordered.length && reviews[0]?.approved === true
@@ -545,6 +549,9 @@ async function verifyStep(output: Row, outputSha256: string, binding: Binding, e
     decisionId = id;
   }
   await verifyNativeInputs(resumeGate, snapshots, output, reviews[4]);
+  if (binding.portrait && (resumeGate === "G2_THEME" || resumeGate === "G3_INSIGHT" || resumeGate === "G4_PRD")) {
+    await verifyEarlyPortraitFiles(resumeGate, dir, snapshots, output.insightInterruption !== undefined);
+  }
   return { gates, passedGates, resumeGate, decisionId, outputSha256,
     ...(hash(g4ApprovalSha256) ? { g4ApprovalSha256 } : {}) };
 }
@@ -576,6 +583,31 @@ async function fusionHistory(outputs: Row[]): Promise<FusionGroup[]> {
     if (priorFiles.length) groups.push({ priorDirectory: dirname(dirname(approval.path)), priorFiles });
   }
   return groups;
+}
+
+async function approvedPortraitScenes(portrait: MarketingPortraitBinding, gateDir: string, g4: Row) {
+  check(g4.gate === "G4_PRD" && g4.approved === true, "G4_REPORT");
+  const report = await read(join(reportDirectory(g4, gateDir), "G4_PRD.md"));
+  check(digest(report) === row(g4.autoApproval).artifactSha256, "G4_REPORT");
+  return marketingPortraitScenes(portrait, report.toString("utf8"));
+}
+
+/** An early rejection or local validator cannot coexist with a later review,
+ * a production draft or a native approval for the very gate being reopened. */
+async function verifyEarlyPortraitFiles(gate: "G2_THEME" | "G3_INSIGHT" | "G4_PRD", dir: string, files: NativeFiles, local: boolean) {
+  const allowed = gate === "G2_THEME" ? [] : ["theme", "discovery", "requirements", "G3", ...(gate === "G4_PRD" ? ["prd", "G4"] : [])];
+  check(files.every(file => allowed.some(step => basename(file.path) === step + "-1.json")), "PORTRAITS");
+  if (gate !== "G2_THEME") {
+    const review = files.find(file => basename(file.path) === (gate === "G3_INSIGHT" ? "G3-1.json" : "G4-1.json"));
+    if (local) check(!review, "PORTRAITS");
+    else {
+      check(review, "PORTRAITS");
+      const original = await read(review.path, 32 * 1024 * 1024);
+      check(digest(original) === review.sha256 && parse(original).approved === false, "PORTRAITS");
+    }
+  }
+  for (const name of [...ordered.slice(ordered.indexOf(gate) + 1).map(g => g + ".md"), g4Receipt, "G5_PORTRAIT.md", "prompt-quality",
+    "render-eligibility.json"]) await absent(join(dir, name));
 }
 
 async function recover(identity: Identity, expectedClaim?: Buffer, published?: Map<string, string>) {
@@ -676,13 +708,15 @@ async function recover(identity: Identity, expectedClaim?: Buffer, published?: M
   let portraitScenes: ReturnType<typeof marketingPortraitScenes> | undefined;
   if (binding.portrait) {
     verifyMarketingPortraitResume({ ...point, projectId, previousOutput, failure }, binding.portrait.archive, project);
-    const files = previousOutput.insightArtifacts as NativeFiles;
-    check(["script", "blueprint"].every(step => files.some(file => basename(file.path) === step + "-1.json"))
-      && !files.some(file => /^(?:production|g6-)/u.test(basename(file.path))), "PORTRAITS");
-    const g4 = point.passedGates[3]!;
-    const report = await read(join(reportDirectory(g4, gateDir), "G4_PRD.md"));
-    check(digest(report) === row(g4.autoApproval).artifactSha256, "G4_REPORT");
-    portraitScenes = marketingPortraitScenes(binding.portrait, report.toString("utf8"));
+    const pin = productPin(process.env);
+    check(request.metadata._requiredProductSelection === pin?.digest, "PRODUCT_CHANGED");
+    if (pin) checkProductSelection(pin, project);
+    if (point.resumeGate === "G6_PROMPT") {
+      const files = previousOutput.insightArtifacts as NativeFiles;
+      check(["script", "blueprint"].every(step => files.some(file => basename(file.path) === step + "-1.json"))
+        && !files.some(file => /^(?:production|g6-)/u.test(basename(file.path))), "PORTRAITS");
+      portraitScenes = await approvedPortraitScenes(binding.portrait, gateDir, point.passedGates[3]!);
+    }
   }
   const history = await fusionHistory(chain.map(item => item.output).reverse());
   return { store, stem, binding, prior, request, marketing, point, previousOutput, failure, continuationDir, stageInput, inputSha256,
@@ -714,9 +748,24 @@ async function handoff(output: Row, saved: Recovery, written: Map<string, string
     && promptPack.shots.length === shotlist.shots.length, "HANDOFF");
   const cards = shotlist.shots.map(row);
   if (binding.portrait) {
-    check(saved.portraitScenes, "PORTRAITS");
     const gates = row(output.productionEvidence).gates as Row[];
-    verifyMarketingPortraitHandoff(binding.portrait, saved.portraitScenes, gates, shotlist, promptPack);
+    const scenes = saved.portraitScenes ?? await approvedPortraitScenes(binding.portrait, binding.gateDir, gates[3]!);
+    verifyMarketingPortraitHandoff(binding.portrait, scenes, gates, shotlist, promptPack);
+    // Reconciliation may run after a product was withdrawn. Read the same
+    // reviewed binding again, never create a new one from the handoff.
+    const id = promptPack.productBindingId;
+    const pinned = saved.request.metadata._requiredProductSelection !== undefined;
+    const g6 = gates.find(g => g.gate === "G6_PROMPT")!;
+    check((pinned ? hash(id) : id === undefined) && g6.productBindingId === id
+      && gates.find(g => g.gate === "G7_FINAL")?.productBindingId === id, "PRODUCT_BINDING");
+    const shots = promptPack.shots.map(row);
+    const media = pinned ? productMediaReader(process.env, scope, shots, scope.attempt, id) : undefined;
+    const contracts = row(row(g6.promptQuality).evidence).contracts as Row[];
+    for (const [i, shot] of shots.entries()) {
+      const ref = media?.(String(shot.shotId))?.ref;
+      check(equal(row(contracts[i]!.contract).productReference, ref)
+        && equal(row(shot.fields).productReferences, ref && productFieldProjection(ref)), "PRODUCT_CHANGED");
+    }
   }
   const shots = promptPack.shots.map(row).map(({ shotId, prompt, fields }, index) => {
     const card = cards[index]!;
