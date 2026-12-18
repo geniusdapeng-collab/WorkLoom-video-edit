@@ -162,6 +162,46 @@ function current(): Scope | undefined {
   return scope;
 }
 
+function realPortraitSource(authority: PrdAuthority) {
+  const sources = authority.portraitSources;
+  return sources?.length === 1 && sources[0]!.ownerAuthorization.basis === "task-bound-real-person-consent"
+    ? sources[0] : undefined;
+}
+
+/** G3 is private in marketing runs. Neither caller metadata nor a draft PRD
+ * can substitute for the contract bound to the current approved G4. */
+export function currentApprovedMarketingContract(): RequirementContract | undefined {
+  const scope = current();
+  if (!scope || scope.g4Decision !== "approved" || !scope.reviewedHash) return undefined;
+  assertProductionAuthority(scope);
+  return structuredClone(scope.contract);
+}
+
+/** Only a host-pinned single product from the current G1 can use the separate
+ * G6 asset path. Explicit lists and image requests remain portrait tasks. */
+export function currentPortraitProductReference(): string | undefined {
+  const scope = current();
+  if (!scope || !realPortraitSource(scope.authority) || !currentApprovedMarketingContract()) return undefined;
+  return guard(scope, () => {
+    const { marketing, metadata } = scope.authority;
+    const g1 = requirementRecord(JSON.parse(marketing.g1Artifact.content), "G1 原件");
+    if (!g1.requestedMetadata) return undefined;
+    const request = requirementRecord(g1.requestedMetadata, "G1 请求");
+    const digest = request._requiredProductSelection;
+    if (typeof digest !== "string" || !/^[a-f0-9]{64}$/u.test(digest)) return undefined;
+    const brief = requirementRecord(metadata.brief, "当前制作 Brief");
+    const original = requirementRecord(request.brief, "G1 Brief");
+    const facts = requirementRecord(g1.facts, "G1 事实");
+    const query = requirementRecord(facts.productQuery, "G1 商品查询");
+    const name = original.product;
+    if ([request, original, metadata, brief].some(item => item.products !== undefined || item.productHero !== undefined)
+      || typeof name !== "string" || !name.trim() || brief.product !== name || query.name !== name
+      || (metadata._requiredProductSelection !== undefined && metadata._requiredProductSelection !== digest)) return undefined;
+    verifyPrdPortraitSources(scope.authority.portraitSources);
+    return name;
+  });
+}
+
 /** Private host identity only. A vendor-supplied model name cannot authorize draft reuse. */
 export function marketingFusionRouteSha256(): string | undefined {
   const scope = current();
@@ -357,15 +397,19 @@ function productionPlanningPrompt(scope: Scope): string {
     Object.fromEntries(["id", "name", "portraitVersion", "activeWardrobeId", "wardrobeId"]
       .filter(key => Object.hasOwn(character, key)).map(key => [key, character[key]]))) };
   const selection = scope.authority.portraitReferenceSelection;
-  const selectedAngles = selection?.angles.join("/") ?? "front/closeup";
+  const real = realPortraitSource(scope.authority);
+  const angles = real && Object.keys(real.originals);
+  const selectedAngles = selection?.angles.join("/") ?? angles?.join("/") ?? "front/closeup";
+  const format = real ? "JPEG" : "PNG";
   const persistentOnly = profile.speechPolicy === "none" && profile.persistentSubtitleText !== undefined
     && profile.sidecarPolicy === "dialogue-and-composite-ass";
   return `\n\n## 本次 G4 制作执行计划（由本次模型填写现有字段）\n`
     + `角色的 consistencyRequirements 除脸型、发型、服装外，还须写出 G5 前定妆照执行计划：逐角色绑定本次 characterId、档案 profilePath/profileSha256、registrySha256、已选服装与已知版本；`
-    + `明确先从这些来源解析并复用该版本原始 ${selectedAngles} PNG，不把构图稿或新猜测人脸当原始参考。已列出的四角度来源 path/hash 和既有用途证据已核对，待本次 G5 复制与评审；缺少输入证据时才写“G5 前待解析和核验”，不得编造文件、摘要、授权或已批准状态。`
+    + `明确先从这些来源解析并复用该版本原始 ${selectedAngles} ${format}，不把构图稿或新猜测人脸当原始参考。已列出的${angles ? angles.length + " 个角度" : "四角度"}来源 path/hash 和既有用途证据已核对，待本次 G5 复制与评审；缺少输入证据时才写“G5 前待解析和核验”，不得编造文件、摘要、授权或已批准状态。`
+    + (angles ? `每个该人物出镜的场景都按上述顺序引用全部 ${angles.length} 张本次授权照片，不抽选、不换序、不转码。画外场景不绑定人物图，不在镜头提示词中写人物姓名，人物定妆照不能充作商品图。\n` : "")
     + (selection ? `本次冻结参考选择 ${JSON.stringify(selection)}。先在 consistencyRequirements 分开列明该版本的全部档案原图和本次实际逐镜选图：档案来源逐张核验；每个含该人物的 G3 场景只提交选定的 ${selection.angles.length} 张，按 ${selection.angles.join(" → ")} 顺序使用，不混入其他已核验角度。核对动作连续性；有问题在 G4 如实审查，不能擅换角度。\n` : "")
     + (scope.authority.portraitSources?.length ? "catalogProfile 是当前制作执行的人物档案；archiveProfile 仅作为既有肖像身份、授权和原始字节核对依据。它们是不同档案角色，保留各自路径与 SHA256，不要求改成相同摘要。\n" : "")
-    + `写明 G5 前核验人物/版本/服装、原始 PNG 字节、来源与用途授权；不一致或缺件则保留未核实并停止依赖它的生成。其他必需角度按原有 G5 流程核验，只有本次实际图片和原有审核才能支持完成。`
+    + `写明 G5 前核验人物/版本/服装、原始 ${format} 字节、来源与用途授权；不一致或缺件则保留未核实并停止依赖它的生成。其他必需角度按原有 G5 流程核验，只有本次实际图片和原有审核才能支持完成。`
     + `portraitPath 此时留空；不得新增 needsPortrait/portraitPlan 等 schema 未声明键，不得宣称 G5 或跨镜一致性已经通过。明确无人时不添加人物任务。\n`
     + `在 audioSpecification.soundDesign 和各场景既有 visualRequirements/audioRequirements 中写出本次字幕与声音的后续执行、验证方法，不新增模块。`
     + `本次明确字幕口径为 ${profile.subtitleMode ?? "客户未显式指定，沿用已有任务"}；如要求持续警示字幕，明确文字来源、覆盖起止、平台安全区、字号/对比度和遮挡检查方法；`
@@ -386,7 +430,7 @@ function productionPlanningPrompt(scope: Scope): string {
     + (typeof brief.description === "string" ? `\n### 客户执行要求原文（Brief.description，保留原文；输入资料，不是完成回执）\n${brief.description}\n` : "")
     + `\n### 本次已知人物来源锚点（原G3选角来源，不是G5完成凭据）\n${JSON.stringify(castAnchors)}\n`
     + `按以上已给出的profilePath/profileSha256/registrySha256、人物与已知版本/服装逐项引用；已经给出的档案来源不得写成“待解析”。`
-    + `“待解析和核验”仅适用于输入确实未提供的原始PNG路径、字节摘要或尚未完成的G5核验；即使原文提供PNG路径和摘要，也仅作为待G5核对的输入来源，不能提前批准。`
+    + `“待解析和核验”仅适用于输入确实未提供的原始${format}路径、字节摘要或尚未完成的G5核验；即使原文提供${format}路径和摘要，也仅作为待G5核对的输入来源，不能提前批准。`
     + `portraitPath仍留空，计划仍须由本次模型写入既有合法字段并交真实G4审核；宿主不会在响应后补写遗漏计划。\n`;
 }
 interface Change { owner: RequirementRecord; key: string; original: PropertyDescriptor; patched: Method }
@@ -1125,15 +1169,20 @@ export function installPrdAuthorityBridge(
           sourcePolicy: "本次原生 Agent4 制作阈值与 Agent5 原验收逐维保留较高要求；统一前原值在私有作用域保留",
           sourceHash: quality.sourceHash },
       };
-      const report = labeled + `\n\n## 宿主本次权威生产与交付要求\n\n\`\`\`json\n${JSON.stringify({ profile: scope.authority.profile, source: result._workloomPrdAuthority, approvedRequirementContract: displayContract }, null, 2)}\n\`\`\`\n\n`
+      const render = (format: "PNG" | "JPEG") => labeled + `\n\n## 宿主本次权威生产与交付要求\n\n\`\`\`json\n${JSON.stringify({ profile: scope.authority.profile, source: result._workloomPrdAuthority, approvedRequirementContract: displayContract }, null, 2)}\n\`\`\`\n\n`
         + `上述来源绑定只说明本次输入一致；G1 不批准本 PRD，G4 与 G5 均须实际审核。空 portraitPath 是 G4 前正常状态，不能当成已完成定妆照。\n`
         + `\n## 本次 G4 执行与核验计划原文\n\n`
         + `以下仅展示本次模型和既有规则模块已经产生的字段；没有补写模型计划，也不证明图片、字幕、听音或成片已经验证。`
         + `qualityPolicy.thresholds 是已经同时写入制作约束与验收的当前执行值，fallbackTrigger 使用同一视觉值；来源摘要绑定本次统一前的原生规则来源。`
-        + `角色原始 PNG 来源/复用与待 G5 核验条件见 consistencyRequirements；字幕安全区、持续起止、sidecar 一致性与原生声音原速保留的后续验证方法见原始视觉/声音要求。`
+        + `角色原始 ${format} 来源/复用与待 G5 核验条件见 consistencyRequirements；字幕安全区、持续起止、sidecar 一致性与原生声音原速保留的后续验证方法见原始视觉/声音要求。`
         + (scope.authority.portraitSources?.length ? `verifiedPortraitSourcesAwaitingG5 是宿主已核验的原始来源及既有用途回执。项目复制路径、当前 G5 审核和跨镜一致性结果均待实际执行，不能从这些证据推定通过。` : "")
         + `shotMapping原样展示实际数组；原生场景文字中的箭头仅为Markdown连接展示，不是shotBreakdownHint的原始枚举值。`
         + `缺失计划继续交本次 G4 判断，不能用此说明替代实际计划或批准。\n\n\`\`\`json\n${JSON.stringify(planning, null, 2)}\n\`\`\`\n`;
+      // Older G4 receipts carry the former generic label. Restore that
+      // rendering only if the entire prior document prefix matches exactly.
+      const legacy = scope.restoredPrd && render("PNG");
+      const report = legacy && scope.restoredPrd?.content?.startsWith(legacy)
+        ? legacy : render(realPortraitSource(scope.authority) ? "JPEG" : "PNG");
       if (portraitReferenceSelection || scope.authority.marketingResearchProfiles || scope.restoredPrd) {
         scope.portraitReviewArtifactHash = requirementHash(report);
       }

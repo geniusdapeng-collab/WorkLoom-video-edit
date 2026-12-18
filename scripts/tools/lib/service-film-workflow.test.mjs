@@ -443,6 +443,111 @@ test("signed service post scores a local library, mixes the selected bytes once 
   assert.equal(readback.state, "delivery_unverified");
 });
 
+function coverFixture(t, real) {
+  const brief = structuredClone(profile);
+  Object.assign(brief.productionRequirements, { coverDelivery: "standalone", openWithCover: true, coverIntroSeconds: 1.5 });
+  const f = fixture(t, real, brief);
+  const coverPlan = join(f.folder, "cover-plan.json"), coverTitleLayer = join(f.folder, "cover-title-layer.png");
+  const headline = "海上日出";
+  execFileSync(process.env.WL_FFMPEG || "ffmpeg", ["-v", "error", "-f", "lavfi", "-i",
+    "color=black@0:s=854x480,format=rgba,drawbox=x=72:y=56:w=240:h=80:color=black@0.85:t=fill:replace=1,"
+    + "drawtext=fontfile=bundles/ai-video/library/fonts/cn/SourceHanSansCN-Heavy.otf:fontcolor=white:fontsize=44:x=104:y=72:text=" + headline,
+    "-frames:v", "1", coverTitleLayer], { cwd: root, timeout: 30_000 });
+  const titleLayerSha256 = hash(readFileSync(coverTitleLayer));
+  const plan = { headline, titleLayerSha256, layout: "person-right", person: { enabled: false, widthRatio: .42 },
+    background: { shotId: "S-1", atSec: 0, treatment: "scrim" }, rationale: "首帧叠加片名，保留原片时间轴",
+    typography: { fontId: "source-han-heavy", headlineSizeRatio: .09, sublineSizeRatio: .035,
+      color: "#FFFFFF", accentColor: "#FF3B30", align: "left" },
+    copyCandidates: [headline, "日出扬帆", "破晓出海", "晨帆", "迎着朝阳"].map(text => ({
+      text, hookFormula: "场景", fact: "日出海面", reason: "对应首镜", total: 8,
+    })), copySelfCheck: { passed: true, forbiddenExamplesHit: [] } };
+  return { f, plan, coverPlan, coverTitleLayer };
+}
+
+test("Film forwards a frozen title layer as a full-frame subject and preserves explicit portrait plans", async t => {
+  for (const mode of ["overlay", "no-inset", "portrait"]) {
+    const { f, plan, coverPlan, coverTitleLayer } = coverFixture(t, false);
+    if (mode !== "overlay") delete plan.titleLayerSha256;
+    plan.person.enabled = mode === "portrait";
+    writeFileSync(coverPlan, digest(plan));
+    let calls = 0;
+    const result = await continueNativeFilm({ ...f.input, coverPlan,
+      ...(mode === "overlay" ? { coverTitleLayer } : {}),
+      film: async ({ args }) => {
+        calls++;
+        const values = name => args.flatMap((arg, index) => arg === name ? [args[index + 1]] : []);
+        assert.deepEqual(values("--cover-hero"), mode === "portrait" ? [] : ["subject"]);
+        assert.deepEqual(values("--cover-plan"), [join(f.folder, "film-cover-plan-" + hash(digest(plan)) + ".json")]);
+        assert.deepEqual(values("--cover-title-layer"), mode === "overlay"
+          ? [join(f.folder, "film-cover-title-" + plan.titleLayerSha256 + ".png")] : []);
+        return { code: 1 };
+      } });
+    assert.equal(calls, 1);
+    assert.equal(result.delivered, false);
+  }
+});
+
+test("signed service Film binds the reviewed title layer to the opening without extending the master", { timeout: 120_000 }, async t => {
+  const { f, plan, coverPlan, coverTitleLayer } = coverFixture(t, true);
+  const { headline, titleLayerSha256 } = plan;
+  const call = async name => name.endsWith("serviceFilm") ? f.projected : f.input.production;
+  const progress = await readServiceProgress({ ...f.input, call, source: f.stage });
+  const options = { ...f.input, call, progress, source: f.stage, recheck: f.input.refreshSource, execute: true,
+    coverPlan, coverTitleLayer };
+  const job = join(f.input.env.WORKLOOM_EDIT_STUDIO_ROOT, "workspaces", scope.workspaceId, "service-film", projectId, "attempt-3");
+  for (const [change, code] of [
+    [{ headline: "未选文案" }, "FILM_COVER_PLAN_INVALID"],
+    [{ copyCandidates: [...plan.copyCandidates.slice(0, 4), plan.copyCandidates[0]] }, "FILM_COVER_PLAN_INVALID"],
+    [{ copySelfCheck: { passed: false, forbiddenExamplesHit: [] } }, "FILM_COVER_PLAN_INVALID"],
+    [{ titleLayerSha256: hash("different layer") }, "FILM_COVER_TITLE_LAYER_INVALID"],
+  ]) {
+    writeFileSync(coverPlan, digest({ ...plan, ...change }));
+    await assert.rejects(serviceFilmContinuation(options), { code });
+    assert.equal(existsSync(join(job, "film-continuation.json")), false);
+    assert.equal(existsSync(join(job, "film-work")), false);
+  }
+  writeFileSync(coverPlan, digest(plan));
+  const post = await serviceFilmContinuation(options);
+  assert.equal(post.state, "finished", post.errorCode + " " + readFileSync(join(job, "film.log"), "utf8").slice(-1600));
+  assert.equal(post.delivered, true);
+  assert.deepEqual(post.budget, { localPostOnly: true, paidCalls: 0 });
+  assert.equal(post.delivery.coverMode, "overlay");
+  assert.equal(post.delivery.durationSeconds, 5);
+  const file = join(job, post.delivery.manifestPath), manifest = JSON.parse(readFileSync(file));
+  const stage = id => {
+    const receipts = manifest.generationQuality.processing.filter(row => row.stage === "cover" && row.id === id);
+    assert.equal(receipts.length, 1);
+    return JSON.parse(readFileSync(join(dirname(file), receipts[0].path)));
+  };
+  const design = stage("cover"), burn = stage("cover-intro");
+  assert.equal(design.execution.designSha256, hash(digest(plan)));
+  assert.deepEqual(design.execution.plan.copyCandidates, plan.copyCandidates);
+  assert.deepEqual(design.execution.plan.copySelfCheck, plan.copySelfCheck);
+  assert.equal(design.execution.plan.headline, headline);
+  assert.equal(design.execution.plan.person.enabled, false);
+  assert.equal(design.execution.plan.titleLayerSha256, titleLayerSha256);
+  assert.equal(burn.execution.titleLayerSha256, titleLayerSha256);
+  for (const receipt of [design, burn]) assert.ok(receipt.inputs.some(item => item.sha256 === titleLayerSha256));
+  assert.equal(manifest.coverProof.introSeconds, 0);
+  assert.equal(manifest.coverProof.coverFrames, 36);
+  assert.equal(burn.execution.sourceFrames, 120);
+  assert.equal(burn.execution.outputFrames, 120);
+  for (const path of [f.file, manifest.deliverable.path]) {
+    const video = JSON.parse(execFileSync(process.env.WL_FFPROBE || "ffprobe", ["-v", "error", "-count_frames",
+      "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames,r_frame_rate,duration", "-of", "json", path],
+    { timeout: 30_000 })).streams[0];
+    assert.equal(video.nb_read_frames, "120");
+    assert.equal(video.r_frame_rate, "24/1");
+    assert.equal(Number(video.duration), 5);
+  }
+  assert.deepEqual(readFileSync(f.file), f.media);
+  const locked = design.inputs.find(item => item.sha256 === titleLayerSha256);
+  writeFileSync(join(dirname(file), locked.path), "replaced overlay");
+  const altered = await serviceFilmContinuation({ ...options, execute: false });
+  assert.equal(altered.delivered, false);
+  assert.equal(altered.state, "delivery_unverified");
+});
+
 test("real local Film produces a current signed master, links a second job, and refuses changed originals", { timeout: 120_000 }, async t => {
   const f = fixture(t, true);
   const call = async name => name.endsWith("serviceFilm") ? f.projected : f.input.production;

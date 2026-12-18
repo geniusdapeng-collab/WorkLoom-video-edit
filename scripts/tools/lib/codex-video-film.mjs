@@ -246,10 +246,14 @@ function prepareCover(job, profile, planFile, layerFile) {
   "FILM_COVER_TITLE_LAYER_INVALID");
   const snapshot = join(job, "film-cover-plan-" + hash(bytes) + ".json");
   prepareFile(snapshot, bytes);
-  if (!layer) return ["--cover-plan", snapshot];
+  // Film defaults to a portrait inset. A single full-frame source (which
+  // may itself show a person) must use its subject layout instead.
+  const args = ["--cover-plan", snapshot];
+  if (layer || plan.person?.enabled === false) args.push("--cover-hero", "subject");
+  if (!layer) return args;
   const image = join(job, "film-cover-title-" + expected + ".png");
   prepareFile(image, layer);
-  return ["--cover-plan", snapshot, "--cover-title-layer", image];
+  return [...args, "--cover-title-layer", image];
 }
 
 function child({ command, args, root, env, logFile, input }) {
