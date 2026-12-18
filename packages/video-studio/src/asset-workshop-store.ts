@@ -64,7 +64,7 @@ const schema = `
     WHERE stage <> 'feedback';
 `;
 
-function privatePath(root: string, scope: string): string {
+function privatePath(root: string, scope: string, readOnly: boolean): string {
   check(isAbsolute(root) && resolve(root) === root, "WORKSHOP_ROOT_INVALID");
   const folder = join(root, scope);
   const verify = (path: string, directory: boolean) => {
@@ -74,13 +74,15 @@ function privatePath(root: string, scope: string): string {
     "WORKSHOP_STORAGE_NOT_PRIVATE");
   };
   for (const path of [root, folder]) {
-    mkdirSync(path, { mode: 0o700, recursive: true });
+    if (!readOnly) mkdirSync(path, { mode: 0o700, recursive: true });
     verify(path, true);
   }
   const file = join(folder, "workshop.db");
-  try { writeFileSync(file, "", { flag: "wx", mode: 0o600 }); }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+  if (!readOnly) {
+    try { writeFileSync(file, "", { flag: "wx", mode: 0o600 }); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
   }
   verify(file, false);
   for (const suffix of ["-journal", "-wal", "-shm"]) {
@@ -107,8 +109,9 @@ function protect<T>(operation: () => T): T {
 
 export class WorkshopStore {
   readonly scope: string;
-  constructor(private readonly root: string, tenantId: string, workspaceId: string) {
+  constructor(private readonly root: string, tenantId: string, workspaceId: string, private readonly readOnly = false) {
     this.scope = digest(["edit.workshop/v1", tenantId, workspaceId]);
+    if (readOnly) return;
     this.connect(db => {
       db.exec(schema);
       db.prepare("INSERT OR IGNORE INTO identity VALUES (1, ?, 1)").run(this.scope);
@@ -125,18 +128,20 @@ export class WorkshopStore {
     return protect(() => {
       // Load only on demand so that unrelated video jobs don't initialize SQLite.
       const sqlite = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
-      const db = new sqlite.DatabaseSync(privatePath(this.root, this.scope), { timeout: 5000 });
+      const db = new sqlite.DatabaseSync(privatePath(this.root, this.scope, this.readOnly), { timeout: 5000, readOnly: this.readOnly });
       try {
-        if (!initial) this.verify(db);
+        if (!initial && !this.readOnly) this.verify(db);
         return operation(db);
       } finally { db.close(); }
     });
   }
 
   run<T>(write: boolean, operation: (db: DatabaseSync) => T): T {
+    check(!write || !this.readOnly, "WORKSHOP_READ_ONLY", 403);
     return this.connect(db => {
       db.exec(write ? "BEGIN IMMEDIATE" : "BEGIN");
       try {
+        if (this.readOnly) this.verify(db);
         const value = operation(db);
         db.exec("COMMIT");
         return value;

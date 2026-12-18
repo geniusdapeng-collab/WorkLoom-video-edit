@@ -208,6 +208,37 @@ export class AssetWorkshop {
   private readonly previewResolver: WorkshopOptions["previewRemote"];
   private readonly downloads = new Map<string, WorkshopDeliveryInput>();
 
+  /** Host-only read. Check the original publication, scope and media together.
+   * The ordinal refers to the publication's order, never a filtered search.
+   * This method creates neither a workshop nor a production binding. */
+  static readPublishedView(input: Pick<WorkshopOptions, "root" | "tenantId" | "workspaceId"> & Scope & {
+    revisionId: string; assetId: string; kind: WorkshopKind; truth: Truth; view: string;
+  }) {
+    const { root, tenantId, workspaceId, view: angle, ...query } = parse(projectSchema.extend({
+      root: z.string(), tenantId: token, workspaceId: token, revisionId: hash, assetId: token, kind, truth, view,
+    }), input);
+    const store = new WorkshopStore(root, tenantId, workspaceId, true);
+    return store.run(false, db => {
+      const { revisionId } = query;
+      const body = store.read<Omit<WorkshopRevision, "revisionId">>(db, "revision", revisionId);
+      const { draftId, reviewer, note, publishedAt, ...draft } = body;
+      const revision = { ...body, revisionId };
+      check(matches(revision, query) && !db.prepare("SELECT 1 FROM revision WHERE parent=?").get(revisionId),
+        "WORKSHOP_PREVIEW_UNAVAILABLE", 404);
+      AssetWorkshop.checkSuspension(db, revisionId, angle);
+      parse(publication, { draftId, reviewer, note });
+      const row = db.prepare("SELECT draft, kind, asset, purpose, project, parent FROM revision WHERE id=?").get(revisionId);
+      check(Number.isFinite(Date.parse(publishedAt)) && !draft.gaps.length && store.key("draft", draft) === draftId
+        && row?.draft === draftId && row.kind === draft.kind && row.asset === draft.assetId && row.purpose === draft.purpose
+        && row.project === (draft.projectId ?? null) && row.parent === (draft.previousRevisionId ?? null), "WORKSHOP_RECORD_CHANGED", 409);
+      store.read(db, "draft", draftId);
+      const index = draft.views.findIndex(item => item.view === angle);
+      const picture = draft.views[index];
+      check(picture, "WORKSHOP_VIEW_UNKNOWN", 404);
+      return { revision, picture, viewOrdinal: index + 1, data: store.bytes(db, picture.sha256) };
+    });
+  }
+
   constructor({ root, tenantId, workspaceId, resolveRemote, previewRemote }: WorkshopOptions) {
     this.scope = parse(z.strictObject({ tenantId: token, workspaceId: token }), { tenantId, workspaceId });
     this.store = new WorkshopStore(root, tenantId, workspaceId);
@@ -324,7 +355,7 @@ export class AssetWorkshop {
       check(entry && usable(entry, scope), "WORKSHOP_PREVIEW_UNAVAILABLE", 404);
       if (revisionId) {
         check(!db.prepare("SELECT 1 FROM revision WHERE parent=?").get(revisionId), "WORKSHOP_PREVIEW_UNAVAILABLE", 404);
-        this.checkSuspension(db, revisionId, view);
+        AssetWorkshop.checkSuspension(db, revisionId, view);
       }
       const picture = entry.views.find(v => v.view === view);
       check(picture, "WORKSHOP_VIEW_UNKNOWN", 404);
@@ -592,11 +623,11 @@ export class AssetWorkshop {
     const current = this.revision(db, revisionId);
     check(matches(current, { projectId, purpose, kind, assetId, fields, revisionId, truth }) &&
       current.views.some(v => v.view === view && v.sha256 === sha256), "WORKSHOP_USE_DENIED", 403);
-    this.checkSuspension(db, revisionId, view);
+    AssetWorkshop.checkSuspension(db, revisionId, view);
     return this.store.bytes(db, sha256);
   }
 
-  private checkSuspension(db: DatabaseSync, revisionId: string, view: string) {
+  private static checkSuspension(db: DatabaseSync, revisionId: string, view: string) {
     check(!db.prepare("SELECT 1 FROM suspension WHERE revision=? AND (view='' OR view=?)").get(revisionId, view),
       "WORKSHOP_SUSPENDED", 403);
   }

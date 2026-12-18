@@ -25,6 +25,8 @@ export interface PrdMarketingAuthority {
   schemaVersion: "workloom.prd-marketing-authority/v1";
   scope: PrdMarketingScope;
   g1Artifact: { path: string; sha256: string; content: string };
+  /** Host-verified reference only. Never sourced from client metadata or merged into G1. */
+  productReview?: Record<string, unknown>;
   g1Proof: {
     gate: "G1_DOSSIER";
     approved: true;
@@ -330,7 +332,7 @@ export function prdAuthorityPrompt(authority: PrdAuthority, contract: Requiremen
       + "视频主体按已审场景独立创作。客户若明确要求实拍、指定图片或商用图文，必须单独核实原件和授权，缺失时列为未满足，不能用动画或本地研究抵充。"
       + "客户未限定拍摄方式时，按已审场景呈现可辨识的原创主体属于创作方案，须独立审核，不能声称客户已验收。\n"
       + JSON.stringify(research) + "\n" : "")
-    + marketingProductContinuity(authority.marketing.g1Artifact.content, "G4", contract.cast.characters.length > 0);
+    + marketingProductContinuity(authority.marketing.g1Artifact.content, "G4", contract.cast.characters.length > 0, authority.marketing.productReview);
 }
 
 export function authoritativeProduct(value: unknown, profile: PrdProductionProfile): RequirementRecord {

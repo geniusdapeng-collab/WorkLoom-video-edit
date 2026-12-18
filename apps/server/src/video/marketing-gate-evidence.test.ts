@@ -2,9 +2,11 @@ import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { reviewStage, type ProducerArtifact, type ProducerVerdict } from "@hyperreality/video-studio";
 import { createMarketingGateEvidenceGuard, type MarketingGateReviewEvidence } from "./marketing-gate-evidence.js";
+import { productFixture } from "./product-binding.test-support.js";
+import { productPin } from "./product-binding.js";
 
 const roots: string[] = [];
 const scope = { tenantId: "tenant-1", workspaceId: "ws-1", projectId: "VID-1", runId: "RUN-1", attempt: 1 };
@@ -61,7 +63,76 @@ async function review(f: ReturnType<typeof fixture>, artifact: ProducerArtifact,
   return f.guard.verifyReview(binding, result);
 }
 
-afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
+afterEach(() => {
+  vi.unstubAllEnvs();
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+
+function withWorkshop() {
+  const f = fixture();
+  const { settings, shop, revision, sha256 } = productFixture(f.root, scope, scope.projectId);
+  for (const [key, value] of Object.entries(settings)) vi.stubEnv(key, value);
+  const raw = JSON.parse(f.content);
+  raw.requestedMetadata = { _requiredProductSelection: productPin(settings)!.digest,
+    brief: { product: revision.name, videoModelId: "happywan" } };
+  raw.facts.productQuery = { name: revision.name };
+  raw.facts.dossier = { visual_assets: { images: [
+    { id: "MEDIA", url: "https://research.example.test/r.png", license_risk: "high" },
+  ] } };
+  const content = JSON.stringify(raw);
+  writeFileSync(f.g1Path, content);
+  const proof = { ...f.proof, evidence: [{ ...f.proof.evidence[0]!, sha256: sha(content), bytes: Buffer.byteLength(content) }] };
+  f.guard.acceptG1({ scope, content, proof });
+  return { ...f, shop, revision, sha256, content, proof };
+}
+
+describe("local product view and marketing evidence", () => {
+  it.each(["G2_THEME", "G3_INSIGHT", "G4_PRD"])("shows an independently selected view at %s while keeping the research restrictions", async gate => {
+    const f = withWorkshop(), artifact = f.current(gate), calls: string[] = [];
+    const binding = f.guard.forReview(gate, artifact)!;
+    const authority = f.guard.forPrd();
+    expect(authority.productReview).toMatchObject({ sha256: f.sha256, revisionId: f.revision.revisionId,
+      sourceHost: "catalog.example.test", origin: "catalog", purpose: "edit.reference" });
+    expect(binding.context.productReview).toEqual(authority.productReview);
+    expect(authority.g1Artifact.content).toBe(f.content);
+    expect(authority.g1Proof).toEqual(f.proof);
+    expect(await review(f, artifact, binding, calls)).toMatchObject({ approved: true });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toContain(f.sha256);
+    expect(calls[0]).toContain("license_risk");
+    expect(calls[0]).toContain("不授予商业发布许可");
+    expect(calls[0]).not.toContain("catalog.example.test/source.jpg");
+    expect(readFileSync(f.g1Path, "utf8")).toBe(f.content);
+    expect(f.shop.impacts({ revisionId: f.revision.revisionId })).toEqual([]);
+  });
+
+  it("rejects a binding revoked during model review, including later author and reviewer reads", async () => {
+    const f = withWorkshop(), artifact = f.current(), calls: string[] = [];
+    const binding = f.guard.forReview("G3_INSIGHT", artifact)!;
+    const result = await review(f, artifact, binding, calls, good, () => {
+      f.shop.suspend({ revisionId: f.revision.revisionId, view: "side", reviewer: "fixture", reason: "revoked" });
+    });
+    expect(result).toMatchObject({ approved: false, status: "unverified" });
+    expect(calls).toHaveLength(1);
+    expect(() => f.guard.forPrd()).toThrow();
+    const refused = f.guard.forReview("G3_INSIGHT", artifact)!;
+    expect(refused.deterministic[0]?.pass).toBe(false);
+    expect(await review(f, artifact, refused, calls)).toMatchObject({ approved: false });
+    expect(calls).toHaveLength(1);
+  });
+
+  it("rechecks the private snapshot against the current pin and submitted context", async () => {
+    const f = withWorkshop(), artifact = f.current(), calls: string[] = [];
+    const binding = f.guard.forReview("G3_INSIGHT", artifact)!;
+    const copy = f.guard.forPrd().productReview!;
+    copy.sha256 = "c".repeat(64);
+    expect(f.guard.forPrd().productReview?.sha256).toBe(f.sha256);
+    binding.context.productReview = copy;
+    expect(await review(f, artifact, binding, calls)).toMatchObject({ approved: false, status: "unverified" });
+    vi.stubEnv("EDIT_PRODUCT_REVISION_ID", "1".repeat(64));
+    expect(() => f.guard.forPrd()).toThrow();
+  });
+});
 
 describe("current-attempt host-owned G1 evidence", () => {
   it("exports the exact full current G1 and original proof for PRD without dropping nested support review notes", () => {

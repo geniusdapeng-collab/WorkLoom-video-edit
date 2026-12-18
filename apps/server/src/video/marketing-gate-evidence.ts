@@ -2,8 +2,10 @@
 import { createHash } from "node:crypto";
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import type { DeterministicCheck, PrdMarketingAuthority, ProducerArtifact, ProducerVerdict } from "@hyperreality/video-studio";
 import type { MarketingScope } from "./marketing-authority.js";
+import { productReviewEvidence, type ProductReviewEvidence } from "./product-binding.js";
 
 const NEXT_GATES = new Set(["G2_THEME", "G3_INSIGHT", "G4_PRD", "G5_PORTRAIT", "G6_PROMPT", "G7_FINAL"]);
 const CHECK_ID = "marketing-g1-current-evidence";
@@ -16,6 +18,7 @@ interface AcceptedG1 {
   sha256: string;
   model: string;
   proof: PrdMarketingAuthority["g1Proof"];
+  productReview?: ProductReviewEvidence;
 }
 interface ReviewExpectation { scope: MarketingScope; gate: string; g1: AcceptedG1; current: ProducerArtifact }
 
@@ -83,10 +86,12 @@ export function createMarketingGateEvidenceGuard(input: { workDir: string; scope
   const currentAuthority = (): AcceptedG1 => {
     if (!scope || !accepted || !sameScope(accepted.scope, scope) || accepted.path !== gatePath("G1_DOSSIER", scope)) fail("缺少当前运行与尝试已接受的 G1 原件");
     if (!passedProof(accepted.proof, accepted.path, accepted.sha256)) fail("已接受 G1 的完整通过证明失效");
-    const value = record(JSON.parse(readGate(accepted.path, accepted.sha256).toString("utf8")));
+    const content = readGate(accepted.path, accepted.sha256).toString("utf8");
+    const value = record(JSON.parse(content));
     const facts = record(value?.facts);
     if (!facts || facts.schemaVersion !== "workloom.marketing-facts/v1" || facts.issuer !== "workloom.marketing-authority"
       || !sameScope(facts.scope, scope)) fail("G1 原件不是当前五域作用域的营销事实");
+    if (!isDeepStrictEqual(productReviewEvidence(process.env, scope, content), accepted.productReview)) fail("本次商品版本、用途或视图已改变");
     return accepted;
   };
 
@@ -118,7 +123,8 @@ export function createMarketingGateEvidenceGuard(input: { workDir: string; scope
       const item = record(JSON.parse(bytes.toString("utf8"))), facts = record(item?.facts);
       if (!facts || facts.schemaVersion !== "workloom.marketing-facts/v1" || facts.issuer !== "workloom.marketing-authority"
         || !sameScope(facts.scope, scope)) fail("G1 原件作用域或事实身份不符");
-      accepted = { scope: { ...scope }, path: file, sha256, model: proof.model, proof };
+      const productReview = productReviewEvidence(process.env, scope, value.content);
+      accepted = { scope: { ...scope }, path: file, sha256, model: proof.model, proof, ...(productReview && { productReview }) };
     },
 
     /** PRD 只取本次真实通过的完整 G1；不能从 browser metadata 补齐或降级。 */
@@ -129,6 +135,7 @@ export function createMarketingGateEvidenceGuard(input: { workDir: string; scope
         scope: { ...g1.scope },
         g1Artifact: { path: g1.path, sha256: g1.sha256, content: readGate(g1.path, g1.sha256).toString("utf8") },
         g1Proof: structuredClone(g1.proof),
+        ...(g1.productReview && { productReview: structuredClone({ ...g1.productReview }) }),
       };
     },
 
@@ -155,6 +162,15 @@ export function createMarketingGateEvidenceGuard(input: { workDir: string; scope
         result.context = { schemaVersion: "workloom.marketing-gate-evidence/v1", authorityStatus: "accepted-current-g1",
           scope: { ...scope }, g1: { path: g1.path, sha256: g1.sha256, status: "passed", via: "llm", degraded: false, model: g1.model },
           boundary: "G1 只提供原件中已接受 claims 与用途限制；本门仍独立接受完整审核，不继承批准" };
+        if (g1.productReview) {
+          result.context.productReview = structuredClone(g1.productReview);
+          result.rubric.push(
+            "productReview 是本次服务在工坊逐项核实的已发布商品版本、用途及参考图字节，限定本片内部外观参照，不授予商业发布许可。"
+            + "它与 G1 情报图分开核验。情报图仍禁用，来源不明不得推定授权。对照使用范围、来源及对应场景审查，缺少必要依据或超范围时拒绝。",
+            "按选定商品图保持外观一致是制作要求。目录图不能作实拍或功能依据，画面是否还原须另验，不能据此新增 G1 以外的规格或效果。"
+            + "片头封面、制作字段和画内生成的文字分开判断，按冻结简报逐项核对。"
+          );
+        }
         bindings.set(result, { scope: { ...scope }, gate, g1: { ...g1, scope: { ...g1.scope } }, current: { ...current } });
       } catch (error) {
         result.deterministic.push({ id: CHECK_ID, status: "unverified", pass: false, hard: true, detail: errorDetail(error) });
@@ -166,6 +182,7 @@ export function createMarketingGateEvidenceGuard(input: { workDir: string; scope
       try {
         const expected = bindings.get(binding), g1 = currentAuthority();
         if (!expected || !scope || !sameScope(expected.scope, scope) || expected.g1.path !== g1.path || expected.g1.sha256 !== g1.sha256) fail("评审缺少当前宿主私有 G1 绑定");
+        if (!isDeepStrictEqual(binding.context.productReview, g1.productReview)) fail("评审所见的商品版本证据不符");
         readGate(expected.current.path, expected.current.expectedSha256!);
         if (!verdict.approved) return verdict;
         if (verdict.status !== "passed" || verdict.via !== "llm" || verdict.degraded !== false || !verdict.model?.trim()) fail("下游门没有真实非降级通过的模型裁决");

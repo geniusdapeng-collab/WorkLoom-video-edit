@@ -15,12 +15,18 @@ function check(ok: unknown): asserts ok {
  * marketing-facts. The selection digest conveys neither image bytes nor rights.
  * Never read a pin from client or subsequently enriched Studio metadata. */
 export function marketingProductContinuity(
-  g1Content: string, stage: "G2" | "G3" | "G4", hasCast: boolean,
+  g1Content: string, stage: "G2" | "G3" | "G4", hasCast: boolean, reference?: RequirementRecord,
 ): string {
   const root = JSON.parse(g1Content) as RequirementRecord;
   const pin = record(root.requestedMetadata) ? root.requestedMetadata._requiredProductSelection : undefined;
-  if (pin === undefined) return "";
+  if (pin === undefined && reference === undefined) return "";
   check(typeof pin === "string" && /^[a-f0-9]{64}$/u.test(pin) && record(root.facts));
+  if (reference !== undefined) {
+    check(record(reference) && reference.selectionSha256 === pin && reference.purpose === "edit.reference"
+      && ["revisionId", "sha256"].every(key => typeof reference[key] === "string" && /^[a-f0-9]{64}$/u.test(reference[key]))
+      && typeof reference.bytes === "number" && Number.isSafeInteger(reference.bytes) && reference.bytes > 0
+      && (reference.origin === "catalog" || reference.origin === "photo"));
+  }
   const reports = rows(root.facts.stages).filter(row => row.stage === "A1");
   const report = reports[0];
   check(reports.length === 1 && report && Array.isArray(report.sourceIds) && record(report.facts));
@@ -56,7 +62,11 @@ export function marketingProductContinuity(
     + "商品出现的每场每镜，在画面动作或道具字段正面写出完整品名和已核型号，不能只放在声音、字幕、备注或否定条款里。"
     + "这是制作标注，屏上与口播仍按客户要求。未出镜的场次不做商品标注。"
     + "商品参考图另由宿主逐镜核验和绑定，构图须容纳原有外形。不要声称看过图或已授权，目录图不能当实拍，研究图不得入镜。"
-    + "明确不使用研究图片，包括情报主图和候选链接。仅可预留独立核验的商品档案位置，须等宿主复查版本和使用权限。"
+    + "明确不使用研究图片，包括情报主图和候选链接。"
+    + (reference
+      ? "本次已另行核对本地工坊已发布版本、用途和所选 JPEG 字节，选用" + (reference.origin === "catalog" ? "目录图" : "工坊标为 photo 的照片")
+        + "作本片内部外观参考。按这份图保持同款细节，逐镜复查，成片另验。不可用它补充事实或推定商业授权。"
+      : "仅可预留独立核验的商品档案位置，须等宿主复查版本和使用权限。")
     + "简报中提及的参考部件只作为待查的一致性要求，未经 G1 支持不写成镜头里的物件或特征；硬要求不能满足时明确报告。"
     + "对 G1 未明确的外形、部件、颜色、材质、标志、结构与操作细节不作描述，勿从图片、品类或型号推导功能。"
     + (hasCast ? "人物原有的同类物件仅属人物造型，不能指作商品，不能把其外观移到商品上。"
@@ -70,8 +80,14 @@ export function marketingProductContinuity(
         + "description 用可见动作组织体验，优先选择一条本片允许且能直接观察的中性规格，未要求的参数不主动补写。"
         + "可拆装等事实只呈现有据的状态差异，不演绎未知机关或效果。没有这类依据时只做独立展示和观察。"
         + "visual_style 只写视角、光线、构图和简报要求的拍摄手法。special_notes 分清造型与商品的连续性，注明所取事实的来源及限定。"
-        + "special_notes 同时说明情报主图、候选图禁止入镜、复刻或外发。独立商品档案仅预留位置，未核实版本和权限不得使用。"
-        + "简报要求在实物画面写清品名时，除非明确要求屏显，按画面字段标注处理，不做画内文字。"
+        + "special_notes 同时说明情报主图、候选图禁止入镜、复刻或外发。"
+        + (reference
+          ? "另列本次工坊所选图片的来源类型、外观用途和逐镜复核要求。"
+            + "简报要求在实物画面写清品名时，除非明确要求屏显，按画面字段标注处理。"
+            + "若已要求片头封面叠字，可用该后期层承载准确品名；不混同于字幕、独立标题卡或画面生成的界面文字。"
+            + "按发生顺序交代动作和发声起止，不把出镜段与留白段混为一谈。机位、景别、运镜须能在同一时段执行。"
+          : "独立商品档案仅预留位置，未核实版本和权限不得使用。"
+            + "简报要求在实物画面写清品名时，除非明确要求屏显，按画面字段标注处理，不做画内文字。")
       : stage === "G3"
         ? "只展开已审主题。每个商品场在 productionContract.props 用完整品名标识商品，在 actions 交代动作主体、对象及前后状态，和 purpose、关键元素一致。"
         : "严格延续已审场次。在相应场次 keyProps 与 visualRequirements 明确同一商品、位置与状态，不给人物造型、镜头、创意钩子或声音追加商品特征。")
