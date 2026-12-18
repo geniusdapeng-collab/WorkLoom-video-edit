@@ -85,6 +85,19 @@ node --import tsx scripts/tools/codex-video-workflow.mjs --continue --reconcile-
 node --import tsx scripts/tools/codex-video-workflow.mjs --continue --restart-preproduction --receipt "$RECEIPT"
 ```
 
+**首次营销片在 A1 原文审核被明确退回，且尚无阶段输出**。这时尚无可接续的 G1 签收。普通查询、继续、接续提示词和补交结果都不会重做 A1。先修复退回原因，按原任务核对明确重做授权和剩余额度，再由原本机服务环境调用下列命令。沿用原工作单、账户和预算，可能再次发生文字费用。
+
+```sh
+node --import tsx scripts/tools/codex-video-workflow.mjs --continue --restart-preproduction \
+  --receipt "$RECEIPT" --a1-budget-journal "$ORIGINAL_JOURNAL" \
+  --a1-budget-scope "$ORIGINAL_SCOPE" --a1-approved-micro-cny "$WORKLOOM_BUDGET_APPROVED_MICRO_CNY"
+```
+
+- `RECEIPT` 指向原工作单内的 `studio-start.json`，另两条路径指向原网关的私有账本和任务范围文件，均须给绝对路径。金额用原批准总额的整数微元，1 元为 1,000,000 微元。重做不补额度。不要把凭据写入参数。
+- 只支持原生工作单启动、单人实名、绑定商品版本与视图的 HappyWan 营销片。沿用原 `WORKLOOM_EDIT_JOBS_ROOT` 和 `WORKLOOM_EDIT_STUDIO_ROOT`，以及原人物授权、任务编号、商品选择和预算网关环境。[原件校验](../scripts/tools/lib/preproduction-a1-restart.mjs)会交叉核对服务与本机归档、原话、需求单、工作单请求、人物项目绑定、商品选择、提取和原文引用。只认第 1 轮首份 v6 提取已通过结构检查，随后监制明确否决原文支持关系，服务及原件的失败记录一致。已有 G1、A2、后续尝试或结果不明时均停止。
+- [预算核验](../scripts/tools/lib/a1-restart-budget.mjs)只读本机原账本和同一网关的 `/budget/status`。仅支持隔离的 `workflow-v2` 文本阶段、480p 范围，失败窗口内两笔峰时费率的文字调用均已结算。账户须仍有效、无冻结、无预占、无排队和在途，剩余额度至少可覆盖下一次最高预占。网关继续逐笔控制费用，此次核对不保证余额足够完成后续制作。
+- 参数须成组提供。原件或预算核验失败时不会写重做标记，不可改用其他运行、删除环境或翻新回执。仅在证明齐备时走原服务的重做入口，从头审核，保留拒绝记录。服务器仍核验当前项目、租约、最新轮次、授权和输入快照。
+
 接续和重开都保留原始 `studio-start.json`。客户端在发请求前独占创建 `<原工作单路径>.preproduction-<轮次>.json`，先记结果未知，再写入应答摘要。同一工作单的同一轮次共用这条初始防重记录。收到与来源摘要一致的接续受理回执后，只有同轮出现新的可接续失败输出摘要，才能产生下一条 `.after-<上一来源摘要>.json` 记录。遇到重复、回退、记录缺失或无摘要的旧回执先对账。查询继续使用原工作单。不可删除标记、换工作单或重置预算来重试。G8、逐镜真实请求、原片签名、媒体生成授权和成片验收仍独立核验。前期受理时 `delivered=false`。
 
 | 返回状态或错误码 | 处理 |
@@ -94,6 +107,8 @@ node --import tsx scripts/tools/codex-video-workflow.mjs --continue --restart-pr
 | `preproduction_not_started` | 查看 `kind`。执行者忙、审批待办、来源已变或没有可执行动作时，查原项目和审批，勿自动重试。 |
 | `PREPRODUCTION_RECONCILE_UNBOUND`、`PREPRODUCTION_RESULT_UNVERIFIED` | 前者缺少与当前来源绑定的营销续办受理记录，后者表示本机无法核实可补交的结果。保留原记录，查 `checkpoint`。勿将异常文件改名为结果文件。 |
 | `preproduction_dispatch_unknown`、`preproduction_dispatch_exists`、`receipt_persistence_failed` | 保留工作单及接续记录。核对服务台账、归档、审批和扣费。断线、拒绝、应答不匹配或本地落盘失败都不能授权再次请求。 |
+| `A1_RESTART_EVIDENCE_UNVERIFIED` | 原服务、工作单、角色与商品绑定、失败原件或来源引文未能互证。核对原始记录，保留退回结果。 |
+| `A1_RESTART_BUDGET_UNVERIFIED` | 预算账本和网关状态不满足重做条件。停止新增派发，查原账本、逐单结算、剩余额度及在途状态。 |
 | `PREPRODUCTION_CHECKPOINT_UNSUPPORTED` | 服务未声明新版绑定能力或未启用延迟渲染。用原单查状态，核对服务版本和配置，勿直调旧版重开。 |
 | `PREPRODUCTION_CHECKPOINT_UNVERIFIED`、`PREPRODUCTION_FAILED_REQUIRED` | 核对连续轮次、运行编号、未决事项与前期状态。G2 失败见[真人创意说明](narrative-speech-policy.md#真人创意的输入与失败处理)。 |
 | `PREPRODUCTION_RENDER_ACTIVITY_UNVERIFIED`、`PREPRODUCTION_HAS_FILM` | 回读原片、提交及后期记录，已有操作或证据不足时停止重开。 |
@@ -149,6 +164,7 @@ node --import tsx scripts/tools/render-project.mts --model happywan \
 
 ## 离线回归
 
+- [A1 明确退回后重做](../scripts/tools/codex-video-workflow-a1.test.mjs)和[原预算核验](../scripts/tools/a1-restart-budget.test.mjs)用隔离夹具及回环服务验证。运行 `node --import tsx --test scripts/tools/codex-video-workflow-a1.test.mjs scripts/tools/a1-restart-budget.test.mjs`，覆盖并发只派一次、账户与权限、原件变化、异常账目、结果不明和禁止重发。
 - [原工作单和服务回执测试](../scripts/tools/lib/service-film-workflow.test.mjs) 使用本机测试服务、一次性密钥、合成视频和真实 Film。覆盖缺签阻断、失败后重试、原件被改、摄影证据移植、权限变更、共享回读以及无配乐指令。运行 `node --import tsx --test scripts/tools/lib/service-film-workflow.test.mjs`。
 - [数据库测试](../apps/server/src/video/production-authority.pg.test.ts) 需要单独建好的测试 PostgreSQL 与测试账号。只在隔离库启用 `RUN_DB_TESTS=1`。附加 `RUN_FILM_DB_TESTS=1` 后，使用本机 FFmpeg 生成多一帧的合成输入，并覆盖真实选卡与导演字段、正式资格、G8、替代供应商网络的回包、轮询、入库、请求摘要、合成和服务端回读。不会证明线上供应商效果或真实扣款。
 - [转场电平](../apps/web/src/extensions/ai-video/tests/film-review-levels.test.ts) 校验显示精度、短窗、无声和无数据。用 `node apps/web/src/extensions/ai-video/tests/review-navigation.chrome.mjs` 在本机 Chrome 中离线运行[页面回归](../apps/web/src/extensions/ai-video/tests/review-navigation.chrome.mjs)。脚本采用真实导航、交付页与测试数据，隔离登录、远端服务和其他业务页面。输出草稿提示和按钮的字符遮挡、滚动与抽屉焦点、逐镜验片点击结果和截图。入口采用独立行，避免滚动页面的正文经过悬浮按钮下方。
