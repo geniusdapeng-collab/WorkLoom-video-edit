@@ -7,6 +7,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { currentPortraitProductReference } from "./prd-authority-bridge.js";
 import type { PortraitRuntimePlan, PortraitRuntime } from "./portrait-runtime.js";
 
 type PlanRuntime = Pick<PortraitRuntime, "preparePlan">;
@@ -64,11 +65,21 @@ export function installPortraitArchivePlanBridge(): () => void {
   const prototype = vendorPrototype();
   const original = prototype.plan;
   const bridged: PortraitStudioPrototype["plan"] = function (...args) {
-    const plan = Reflect.apply(original, this, args) as PortraitRuntimePlan;
     const scope = scopes.getStore();
-    if (typeof scope?.runtime?.preparePlan !== "function") return plan;
+    if (typeof scope?.runtime?.preparePlan !== "function") return Reflect.apply(original, this, args);
     if (!scope.active) throw new Error("PORTRAIT_ARCHIVE_PLAN_SCOPE_CLOSED");
-    return scope.runtime.preparePlan(plan);
+    // The vendor infers [brief.product] when the caller supplied no product
+    // tasks. Keep this single reference out of its five-view generator. G6
+    // must still independently load the exact approved revision and view.
+    const context = args[0];
+    if (context && typeof context === "object" && !Array.isArray(context) && "products" in context) {
+      const products = context.products;
+      if (Array.isArray(products) && products.length === 1 && typeof products[0] === "string"
+        && products[0] === currentPortraitProductReference()) {
+        args[0] = { ...context, products: [] };
+      }
+    }
+    return scope.runtime.preparePlan(Reflect.apply(original, this, args));
   };
   prototype.plan = bridged;
   let disposed = false;

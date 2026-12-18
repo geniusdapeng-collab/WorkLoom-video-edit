@@ -28,7 +28,7 @@ import {
   withRequirementContractScope,
 } from "./requirement-contract-bridge.js";
 import { normalizePrdProductionProfile, preparePrdAuthority, type PrdAuthority, type PrdMarketingAuthority } from "./prd-authority.js";
-import { assertPrdAuthorityBridge, bindApprovedPrdPortraitSelection, installVendorPrdAuthorityBridge, installVendorPrdProductionBridge, withPrdAuthorityScope } from "./prd-authority-bridge.js";
+import { assertPrdAuthorityBridge, bindApprovedPrdPortraitSelection, currentApprovedMarketingContract, installVendorPrdAuthorityBridge, installVendorPrdProductionBridge, withPrdAuthorityScope } from "./prd-authority-bridge.js";
 import { preparePrdPortraitReferenceSelection, preparePrdPortraitSources } from "./prd-portrait-source.js";
 import { captureRequirementTheme, requirementThemeApprovalPayload, requirementThemeUsageBoundary, type RequirementApprovedTheme } from "./requirement-authority.js";
 import { frozenSegmentContract, requirementHash } from "./requirement-contract.js";
@@ -409,7 +409,9 @@ export class VideoStudio {
     }
     const portraitCfg = cfg.portraits;
     const archive = portraitCfg && portraitCfg.enabled !== false ? portraitCfg.archivedCharacters : undefined;
-    const currentContract = () => currentRequirementMetadata()?._workloomRequirementContract;
+    const currentContract = () => input.isMarketing
+      ? currentApprovedMarketingContract()
+      : currentRequirementMetadata()?._workloomRequirementContract;
     if (archive?.realPersonConsent && !realPortraitRouteAllowed({
       isMarketing: input.isMarketing === true,
       videoModelId: brief.videoModelId,
