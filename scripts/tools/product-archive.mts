@@ -14,6 +14,7 @@
  *        [--company 某公司] [--brand 某品牌] [--aliases "别名1,别名2"] [--specs specs.json] [--root <档案库>]
  *   tsx scripts/tools/product-archive.mts import-pptx --file <方案.pptx> --company <公司> [--brand <品牌>] --rules <产品规则.json>
  *   tsx scripts/tools/product-archive.mts import-pdf  --file <产品.pdf> --work <解析目录> --company <公司> [--brand <品牌>] --rules <产品规则.json>
+ *   两种文档导入都可用 --solution-name <完整方案名> 和 --solution-id <方案目录名> 指定所属方案。
  *   tsx scripts/tools/product-archive.mts verify --root <档案库> [--id <档案id>]
  *   tsx scripts/tools/product-archive.mts list   --root <档案库>
  *
@@ -23,7 +24,7 @@
  *   · 检索不到产品图时**如实失败**并提示客户提供照片，不生成占位图、不用 AI 编产品。
  */
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, extname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -597,11 +598,11 @@ function commandList(): number {
  *   一份对外方案 PPT 通常 = **1 个公司/品牌** + **N 个商品** + **若干个方案/套装**；
  *   因此不把整份 PPT 塞进"一个商品档案"，而是拆成三类档案：
  *     · company  公司档案（品牌、别名、成员商品与方案索引、官方原件摘要与逐页证据）
- *     · solution 方案档案（例如"<品牌>-智慧酒店生态方案"：成员商品 + 角色 + 多商品页素材）
+ *     · solution 方案档案（例如"<品牌>-产品方案"：成员商品 + 角色 + 多商品页素材）
  *     · product  商品档案（按型号/名称建档：真实产品图 + 从原文摘录的可见参数，参数必须带 slide 来源）
  *   归属由文案关键词机器判定，**标记 extraction.verified=false**（软提示），客户抽查后可改为 true。
  */
-interface DeckImage { file: string; rel: string; bytes: Buffer; width: number; height: number }
+interface DeckImage { slide: number; file: string; rel: string; bytes: Buffer; width: number; height: number }
 interface DeckSlide { slide: number; title: string; texts: string[]; images: DeckImage[] }
 
 /** 产品规则：一行 = 一个商品档案（id/名称/可选型号与角色 + 命中关键词正则） */
@@ -666,18 +667,65 @@ function stripTags(value: string): string {
   return decodeEntities(value.replace(/<[^>]+>/g, "")).replace(/\s+/g, " ").trim();
 }
 
+/** Resolve the actual slide order. Editing and reordering a deck does not
+ * guarantee that the filenames match the page numbers seen by the reader. */
+function slideOrder(root: string): string[] {
+  const presentation = readFileSync(join(root, "ppt/presentation.xml"), "utf8");
+  const relationships = readFileSync(join(root, "ppt/_rels/presentation.xml.rels"), "utf8");
+  const names = new Map<string, string>();
+  for (const [rel] of relationships.matchAll(/<Relationship\b[^>]*>/g)) {
+    if (!/\sType=["'][^"']*\/slide["']/.test(rel)) continue;
+    const id = /\sId=["']([^"']+)["']/.exec(rel)?.[1];
+    const name = /\sTarget=["'](?:\/ppt\/)?slides\/(slide\d+\.xml)["']/.exec(rel)?.[1];
+    if (!id || !name || names.has(id)) throw new Error("PPT 页码关系无效或重复");
+    names.set(id, name);
+  }
+  const order = [...presentation.matchAll(/<(?:[\w.-]+:)?sldId\b[^>]*>/g)].map(([tag]) => {
+    const id = /\s[\w.-]+:id=["']([^"']+)["']/.exec(tag)?.[1];
+    const name = id && names.get(id);
+    if (!name) throw new Error("PPT 页码无法关联到原件");
+    return name;
+  });
+  if (!order.length || order.length !== new Set(order).size) throw new Error("PPT 页序缺失或重复");
+  return order;
+}
+
+function solutionIdentity(company: string, brand: string, rules: ProductRule[]) {
+  const companyId = slug(company || brand);
+  const name = arg("--solution-name", `${brand || company} 产品方案`).trim();
+  const solutionId = arg("--solution-id", slug(name)).trim();
+  if (!name || !/^[a-z0-9\u4e00-\u9fff][a-z0-9\u4e00-\u9fff-]{0,63}$/u.test(solutionId) || solutionId === companyId ||
+      rules.some(rule => rule.id === solutionId || rule.id === companyId)) {
+    throw new Error("公司、方案与商品须有不同的合法编号，请检查 --solution-id 和 --rules");
+  }
+  return { companyId, solutionId, name };
+}
+
+function existingParent(root: string, id: string, type: "company" | "solution", companyId: string, brand: string) {
+  const dir = join(root, id);
+  if (!existsSync(dir)) return undefined;
+  const file = join(realpathSync(root), id, "profile.json");
+  if (!existsSync(file) || realpathSync(file) !== file) throw new Error("关联目录已存在且缺少有效档案：" + id);
+  const entry = JSON.parse(readFileSync(file, "utf8")) as ProductArchive;
+  if (entry.id !== id || entry.type !== type || entry.source?.kind !== "user-upload" ||
+      (entry.company && slug(entry.company) !== companyId) ||
+      (type === "solution" && ((entry.brand && entry.brand !== brand) || entry.relations?.companyId !== companyId))) {
+    throw new Error("关联档案与本次导入身份不匹配：" + id);
+  }
+  return entry;
+}
+
 /** 逐页解析：文本 + 该页引用的图片（含宽高），不用第三方依赖、不改写原文 */
 export function parseDeckSlides(root: string): DeckSlide[] {
   const slidesDir = join(root, "ppt/slides");
   if (!existsSync(slidesDir)) throw new Error("这不是标准 PPTX：缺 ppt/slides 目录");
-  const files = readdirSync(slidesDir).filter((name) => /^slide\d+\.xml$/.test(name))
-    .sort((a, b) => Number(a.match(/\d+/)![0]) - Number(b.match(/\d+/)![0]));
+  const files = slideOrder(root);
   const slides: DeckSlide[] = [];
-  for (const name of files) {
+  for (const [index, name] of files.entries()) {
     const xml = readFileSync(join(slidesDir, name), "utf8");
     const texts: string[] = [];
-    for (const para of xml.matchAll(/<a:p>([\s\S]*?)<\/a:p>/g)) {
-      const line = stripTags([...para[1]!.matchAll(/<a:t>([\s\S]*?)<\/a:t>/g)].map((m) => m[1]!).join(""));
+    for (const para of xml.matchAll(/<a:p\b[^>]*>([\s\S]*?)<\/a:p>/g)) {
+      const line = stripTags([...para[1]!.matchAll(/<a:t\b[^>]*>([\s\S]*?)<\/a:t>/g)].map((m) => m[1]!).join(""));
       if (line) texts.push(line);
     }
     const images: DeckImage[] = [];
@@ -688,15 +736,17 @@ export function parseDeckSlides(root: string): DeckSlide[] {
         const target = rel[0].match(/Target="([^"]+)"/)?.[1] ?? "";
         if (!target) continue;
         /** rels 里的 Target 相对 slide 文件目录：`../media/imageN.png` → `ppt/media/imageN.png`（不要再剥 `../`，否则路径错位、图片全部读不到） */
-        const abs = resolve(join(slidesDir, target));
-        if (!existsSync(abs)) continue;
+        if (/\bTargetMode=["']External["']/.test(rel[0])) continue;
+        if (!/^(?:\.\.\/|\/ppt\/)media\/[^/\\]+$/.test(target)) throw new Error("PPT 图片路径超出媒体目录");
+        const abs = join(realpathSync(root), "ppt/media", basename(target));
+        if (realpathSync(abs) !== abs) throw new Error("PPT 图片不允许软链接");
         const bytes = readFileSync(abs);
         const size = imageSize(bytes);
         if (!size) continue;
-        images.push({ file: abs, rel: target, bytes, width: size.width, height: size.height });
+        images.push({ slide: index + 1, file: abs, rel: target, bytes, width: size.width, height: size.height });
       }
     }
-    slides.push({ slide: Number(name.match(/\d+/)![0]), title: texts[0] ?? "", texts, images });
+    slides.push({ slide: index + 1, title: texts[0] ?? "", texts, images });
   }
   return slides;
 }
@@ -714,7 +764,7 @@ export function extractSpecs(slide: DeckSlide): { features: string[]; parameters
     if (inch && /屏|触摸/.test(line)) parameters.push({ name: "屏幕尺寸", value: `${inch[1]}英寸`, source });
     if (/^[①②③④⑤⑥⑦⑧⑨⑩]/.test(line)) features.push(line.replace(/^[①②③④⑤⑥⑦⑧⑨⑩]\s*/, ""));
     else if (/支持|具备|可以|可享|配备/.test(line) && line.length <= 40) features.push(line);
-    const claim = line.match(/(\d+(?:\.\d+)?)\s*(万|家酒店|%|倍)/);
+    const claim = line.match(/(\d+(?:\.\d+)?)\s*(万|家|%|倍)/);
     if (claim && /节省|提升|已加入|出租率|转化率|评分/.test(line)) notes.push(`${line}（原文摘录，未经核验）`);
   }
   return { features: [...new Set(features)].slice(0, 12), parameters: parameters.slice(0, 12), notes: [...new Set(notes)].slice(0, 8) };
@@ -748,8 +798,9 @@ function commandImportPptx(): number {
     }
     log(`命中商品 ${matches.size} 个（其中多商品页 ${multiProductSlides} 页：这类页面的图只进"方案档案"，不硬塞给单个商品）`);
 
-    const companyId = slug(company || brand);
-    const solutionId = slug(`${brand || company}-智慧酒店生态方案`);
+    const { companyId, solutionId, name: solutionName } = solutionIdentity(company, brand, rules);
+    const currentCompany = existingParent(root, companyId, "company", companyId, brand);
+    if (existsSync(join(root, solutionId))) throw new Error("方案目录已存在，请用 --solution-id 指定新编号");
     const productIds: string[] = [];
     const now = new Date().toISOString();
     const isPhotoLike = (image: DeckImage): boolean => {
@@ -768,9 +819,10 @@ function commandImportPptx(): number {
         if (seen.has(sha256)) continue;
         seen.add(sha256);
         const index = photos.length + 1;
-        const target = `photos/${prefix}-${String(index).padStart(2, "0")}.png`;
+        const format = imageSize(image.bytes)!.format;
+        const target = `photos/${prefix}-${String(index).padStart(2, "0")}.${format === "jpeg" ? "jpg" : format}`;
         writeFileSync(join(dir, target), image.bytes);
-        photos.push({ id: `${prefix}${index}`, file: target, localSource: `${basename(deckFile)} / ${basename(image.file)}`, role: photos.length === 0 ? "hero" : "detail", sha256, bytes: image.bytes.length, width: image.width, height: image.height });
+        photos.push({ id: `${prefix}${index}`, file: target, localSource: `${basename(deckFile)} / 第 ${image.slide} 页 / ${basename(image.file)}`, role: photos.length === 0 ? "hero" : "detail", sha256, bytes: image.bytes.length, width: image.width, height: image.height });
       }
       return photos;
     };
@@ -794,10 +846,10 @@ function commandImportPptx(): number {
           query: `客户方案 PPT 第 ${page} 页`, url: `pptx://${basename(deckFile)}#slide=${page}`,
           title: slide.title, slide: page, slideTitle: slide.title, deckSha256, file: basename(deckFile),
           quote: slide.texts.filter((line) => rule.keywords.test(line)).slice(0, 2).join(" / ").slice(0, 200),
-          note: singlePages.includes(page) ? "单商品页（机器归属判定）" : "多商品页：仅登记证据，图片未归入本商品"
+          note: singlePages.includes(page) ? "单商品页（机器归属判定）" : "多商品页，仅登记证据，参数和图片均不归入单品"
         };
       });
-      const specsSource = slides.filter((slide) => pages.includes(slide.slide)).map(extractSpecs);
+      const specsSource = slides.filter((slide) => singlePages.includes(slide.slide)).map(extractSpecs);
       const specs = {
         features: [...new Set(specsSource.flatMap((item) => item.features))].slice(0, 12),
         parameters: [...new Map(specsSource.flatMap((item) => item.parameters).map((item) => [`${item.name}:${item.value}`, item])).values()].slice(0, 12),
@@ -848,10 +900,10 @@ function commandImportPptx(): number {
     const solution: ProductArchive = {
       schemaVersion: PRODUCT_ARCHIVE_SCHEMA,
       id: solutionId,
-      displayName: `${brand || company} 智慧酒店生态方案`,
+      displayName: solutionName,
       type: "solution",
       company: company || undefined, brand: brand || undefined,
-      aliases: [`${brand || company}智慧酒店产品方案`, `${brand || company} 酒店方案`],
+      aliases: [solutionName],
       relations: { companyId, includes: rules.filter((rule) => productIds.includes(rule.id)).map((rule) => ({ id: rule.id, role: rule.role })) },
       source: {
         kind: "user-upload", priority: PRODUCT_ARCHIVE_SOURCE_PRIORITY["user-upload"],
@@ -859,10 +911,10 @@ function commandImportPptx(): number {
         reviewStatus: "owner-confirmed", providedBy: `${basename(deckFile)}（客户提供的对外合作方案 PPT）`,
         evidence: solutionEvidence,
         extraction: { method: "pptx-slide-keyword-mapping", verified: false, note: "整份方案页证据齐备；成员商品由关键词判定" },
-        disclaimer: "方案级素材（含案例页）来自客户方 PPT，主图可能包含案例酒店场景照；投放前请客户确认可用范围。"
+        disclaimer: "方案级素材（含案例页）来自客户方 PPT，主图可能包含多种商品或服务场景；投放前请客户确认可用范围。"
       },
       photos: solutionPhotos,
-      specs: { notes: ["方案 = 会员商品索引 + 多商品页素材；单商品外观请以对应商品档案为准。"] },
+      specs: { notes: ["方案汇总成员清单与多商品页素材。单品外观以对应商品档案为准。"] },
       createdAt: now, updatedAt: now
     };
     writeArchive(solutionDir, solution);
@@ -891,7 +943,17 @@ function commandImportPptx(): number {
       specs: { notes: ["本档案由客户方案 PPT 自动拆分生成（company/solution/product 三层）。"] },
       createdAt: now, updatedAt: now
     };
-    writeArchive(companyDir, companyArchive);
+    const stored = currentCompany ?? companyArchive;
+    if (currentCompany) {
+      stored.relations = {
+        ...stored.relations,
+        products: [...new Set([...(stored.relations?.products ?? []), ...productIds])],
+        solutions: [...new Set([...(stored.relations?.solutions ?? []), solutionId])],
+      };
+      stored.source.evidence = [...(stored.source.evidence ?? []), ...companyArchive.source.evidence!];
+      stored.updatedAt = now;
+    }
+    writeArchive(companyDir, stored);
     log(`  ✓ 公司档案 ${companyId}：成员商品 ${productIds.length} 个 · 方案 ${1} 个`);
     log(`\n导入完成：${root}`);
     return 0;
@@ -914,29 +976,41 @@ function commandImportPdf(): number {
   if (!existsSync(sidecar)) throw new Error(`缺逐页解析结果：${sidecar}（先跑 scripts/tools/pdf-deck-extract.py）`);
   const parsed = JSON.parse(readFileSync(sidecar, "utf8")) as {
     source: string;
-    pages: Array<{ page: number; text: string; images: Array<{ file: string; width: number; height: number; bytes: number }> }>;
+    sourceSha256?: string;
+    pages: Array<{ page: number; text: string; images: Array<{ file: string; width: number; height: number; bytes: number; sha256?: string }> }>;
   };
   const company = arg("--company").trim();
   const brand = arg("--brand").trim() || company;
   if (!company && !brand) throw new Error("import-pdf 需要 --company \"<公司名>\"（或 --brand）");
   const rules = loadProductRules(arg("--rules"));
   const root = resolve(arg("--root", DEFAULT_ROOT));
-  const deckBytes = readFileSync(file);
-  const deckSha256 = createHash("sha256").update(deckBytes).digest("hex");
+  const { companyId, solutionId } = solutionIdentity(company, brand, rules);
+  const currentCompany = existingParent(root, companyId, "company", companyId, brand);
+  const currentSolution = existingParent(root, solutionId, "solution", companyId, brand);
+  const deckSha256 = createHash("sha256").update(readFileSync(file)).digest("hex");
+  const legacy = parsed.sourceSha256 === undefined;
+  if (parsed.source !== basename(file) || (!legacy && parsed.sourceSha256 !== deckSha256)) {
+    throw new Error("逐页结果与 PDF 原件不一致，请重新解析");
+  }
+  if (legacy) log("旧版逐页结果缺原件摘要，只能核对文件名，建议重新解析。");
+  if (!Array.isArray(parsed.pages) || !parsed.pages.length) throw new Error("PDF 逐页结果为空");
+  const byPage = new Map<number, typeof parsed.pages[number]>();
+  for (const page of parsed.pages) {
+    if (!Number.isSafeInteger(page?.page) || page.page < 1 || byPage.has(page.page) ||
+        typeof page.text !== "string" || !Array.isArray(page.images)) throw new Error("PDF 页码重复或页面内容无效");
+    byPage.set(page.page, page);
+  }
   const now = new Date().toISOString();
   const compact = (value: string): string => value.normalize("NFKC").replace(/\s+/g, "");
   log(`导入产品 PDF：${basename(file)}（sha256 ${deckSha256.slice(0, 12)}…）· ${parsed.pages.length} 页`);
 
   const matches = new Map<string, number[]>();
-  const primaryOf = new Map<number, string>();
+  const single = new Map<number, string>();
   for (const page of parsed.pages) {
     const text = compact(page.text);
     const hit = rules.filter((rule) => rule.keywords.test(text) || rule.keywords.test(page.text));
     for (const rule of hit) matches.set(rule.id, [...(matches.get(rule.id) ?? []), page.page]);
-    const title = compact(String(page.text.split("\n")[0] ?? ""));
-    const byTitle = hit.filter((rule) => rule.keywords.test(title));
-    if (byTitle.length === 1) primaryOf.set(page.page, byTitle[0]!.id);
-    else if (hit.length === 1) primaryOf.set(page.page, hit[0]!.id);
+    if (hit.length === 1) single.set(page.page, hit[0]!.id);
   }
   const productIds: string[] = [];
   for (const rule of rules) {
@@ -947,45 +1021,69 @@ function commandImportPdf(): number {
     const photos: ProductArchivePhoto[] = [];
     const seen = new Set<string>();
     const evidence: ProductArchiveEvidence[] = [];
+    const parameters: Array<{ name: string; value: string; source: string }> = [];
+    const featureLines = new Set<string>();
     for (const pageNo of pages) {
-      const page = parsed.pages.find((item) => item.page === pageNo)!;
+      const page = byPage.get(pageNo)!;
+      const unique = single.get(pageNo) === rule.id;
       evidence.push({
         query: `客户产品资料 PDF 第 ${pageNo} 页`, url: `pdf://${basename(file)}#page=${pageNo}`,
         title: String(page.text.split("\n")[0] ?? "").slice(0, 60), slide: pageNo, slideTitle: String(page.text.split("\n")[0] ?? "").slice(0, 60),
         deckSha256, file: basename(file),
         quote: page.text.split("\n").filter((line) => rule.keywords.test(compact(line)) || rule.keywords.test(line)).slice(0, 2).join(" / ").slice(0, 200),
-        note: primaryOf.get(pageNo) === rule.id ? "该页主商品（机器判定）" : "同页关联页"
+        note: unique ? "单商品页（机器归属判定）" : "多商品页，仅登记证据，参数和图片均不归入单品"
       });
-      if (rules.filter(item => matches.get(item.id)?.includes(pageNo)).length !== 1) continue;
+      if (!unique) continue;
+      // Match inside a single page and line. An empty label must never borrow
+      // a value from the following line, or from a neighbouring product.
+      for (const line of page.text.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        for (const match of trimmed.matchAll(/(型号|尺寸|规格|净含量|容量|材质|重量|功率|屏幕|摄像头|打印机|发卡)[：:\s]*([^：:\s，。；,;][^，。；,;]{0,39})(?=$|[，。；,;])/g)) {
+          const value = match[2]!.trim();
+          if (value && parameters.length < 12) parameters.push({ name: match[1]!, value, source: `page ${pageNo}` });
+        }
+        if (featureLines.size < 10 && /^[•·\-]|支持|可|具备/.test(trimmed)) {
+          const feature = trimmed.replace(/^[•·\-]\s*/, "");
+          if (feature.length >= 4 && feature.length <= 40) featureLines.add(feature);
+        }
+      }
       for (const image of page.images) {
-        const sha256 = createHash("sha256").update(readFileSync(join(work, image.file))).digest("hex");
+        if (typeof image?.file !== "string" || !/^images\/[^/\\]+\.(?:png|jpe?g)$/iu.test(image.file)) {
+          throw new Error("PDF 图片路径超出解析目录");
+        }
+        const original = join(realpathSync(work), image.file);
+        if (realpathSync(original) !== original) throw new Error("PDF 图片不允许软链接");
+        const bytes = readFileSync(original);
+        const sha256 = createHash("sha256").update(bytes).digest("hex");
+        const size = imageSize(bytes);
+        if (!size || image.bytes !== bytes.length || image.width !== size.width || image.height !== size.height ||
+            ((!legacy || image.sha256 !== undefined) && image.sha256 !== sha256)) {
+          throw new Error(`第 ${pageNo} 页图片与逐页结果不一致`);
+        }
         if (seen.has(sha256)) continue;
         seen.add(sha256);
-        const ext = image.file.endsWith(".jpg") || image.file.endsWith(".jpeg") ? "jpg" : "png";
+        const ext = size.format === "jpeg" ? "jpg" : size.format;
         const target = `photos/${rule.id}-${String(photos.length + 1).padStart(2, "0")}.${ext}`;
-        copyFileSync(join(work, image.file), join(dir, target));
+        writeFileSync(join(dir, target), bytes, { flag: "wx" });
         photos.push({ id: `p${photos.length + 1}`, file: target, localSource: `${basename(file)} / 第 ${pageNo} 页 / ${basename(image.file)}`, role: photos.length === 0 ? "hero" : "detail", sha256, bytes: image.bytes, width: image.width, height: image.height });
       }
     }
-    const text = pages.map((pageNo) => parsed.pages.find((item) => item.page === pageNo)!.text).join("\n");
-    const parameters: Array<{ name: string; value: string; source: string }> = [];
-    for (const match of text.matchAll(/(型号|尺寸|屏幕|摄像头|打印机|发卡)[：:\s]*([^\n，。；]{2,40})/g)) {
-      if (parameters.length >= 12) break;
-      parameters.push({ name: match[1]!, value: compact(match[2]!).slice(0, 40), source: `page ${pages[0]}` });
-    }
-    const features = [...new Set(text.split("\n").map((line) => line.trim()).filter((line) => /^[•·\-]|支持|可|具备/.test(line)).map((line) => line.replace(/^[•·\-]\s*/, "")).filter((line) => line.length >= 4 && line.length <= 40))].slice(0, 10);
+    const features = [...featureLines];
     const archive: ProductArchive = {
       schemaVersion: PRODUCT_ARCHIVE_SCHEMA,
       id: rule.id, displayName: rule.name, type: rule.type ?? "product",
       ...(rule.model ? { model: rule.model } : {}),
-      company, brand,
+      company: company || undefined, brand,
+      relations: { companyId },
       aliases: [rule.name, ...(rule.model ? [rule.model] : []), rule.id],
       source: {
         kind: "user-upload", priority: PRODUCT_ARCHIVE_SOURCE_PRIORITY["user-upload"],
         generatedAt: now, generator: "scripts/tools/product-archive.mts@import-pdf",
         reviewStatus: "owner-confirmed", providedBy: `${basename(file)}（客户提供的全系列产品介绍）`,
         evidence,
-        extraction: { method: "pdf-page-keyword-mapping", verified: false, note: "页码→商品→图片为机器判定：图片是否确为该商品请客户抽查；参数为原文摘录并带 page 来源" },
+        extraction: { method: "pdf-page-keyword-mapping", verified: false,
+          note: "图片与参数仅取自单商品页，参数带原页码。请核对图片和参数归属。" +
+            (legacy ? "旧版解析结果缺原件摘要，仅核对文件名。" : "已比对原件和入选内嵌图摘要。") },
         disclaimer: "素材与参数来自客户提供的产品资料：可在本客户项目内使用；对外投放前请客户确认素材授权与参数口径。"
       },
       photos,
@@ -998,11 +1096,10 @@ function commandImportPdf(): number {
   }
   requireMemberReview(productIds);
   // 公司/方案档案：合并既有（PPT 导入的）+ 本次 PDF 解析出的成员
-  const companyDir = join(root, slug(company));
-  const solutionDir = join(root, slug(`${brand}-智慧酒店生态方案`));
-  const mergeRelations = (dir: string, extraProducts: string[]): void => {
-    if (!existsSync(join(dir, "profile.json"))) return;
-    const archive = JSON.parse(readFileSync(join(dir, "profile.json"), "utf8")) as ProductArchive;
+  const companyDir = join(root, companyId);
+  const solutionDir = join(root, solutionId);
+  const mergeRelations = (archive: ProductArchive | undefined, dir: string, extraProducts: string[]): void => {
+    if (!archive) return;
     archive.relations = archive.relations ?? {};
     if (archive.type === "company") archive.relations.products = [...new Set([...(archive.relations.products ?? []), ...extraProducts])];
     if (archive.type === "solution") archive.relations.includes = [...new Map([...(archive.relations.includes ?? []), ...extraProducts.map((id) => ({ id, role: rules.find((r) => r.id === id)?.role }))].map((item) => [item.id, item])).values()];
@@ -1010,8 +1107,8 @@ function commandImportPdf(): number {
     writeArchive(dir, archive);
     log(`  ✓ 更新 ${archive.type} 档案 ${archive.id}（成员 ${extraProducts.length} 个）`);
   };
-  mergeRelations(companyDir, productIds);
-  mergeRelations(solutionDir, productIds);
+  mergeRelations(currentCompany, companyDir, productIds);
+  mergeRelations(currentSolution, solutionDir, productIds);
   log(`\nPDF 导入完成：${root}（商品 ${productIds.length} 个）`);
   return 0;
 }

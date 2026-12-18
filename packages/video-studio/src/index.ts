@@ -56,6 +56,10 @@ export * from "./pipeline-router.js";
 export * from "./archive/index.js";
 export * from "./scene-bible.js";
 export * from "./scene-archive.js";
+export * from "./asset-workshop.js";
+export * from "./asset-media.js";
+export * from "./asset-supply.js";
+export * from "./asset-director.js";
 export * from "./scene-handoff.js";
 export {
   inspectIpeInventory, listIpeDemands, ingestIpeCandidate, reuseIpeCandidate, type IpeInbox, type IpeDemand, type IpeReview,

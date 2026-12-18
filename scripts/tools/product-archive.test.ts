@@ -1,6 +1,6 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -266,5 +266,141 @@ describe("商品档案 CLI 实图核查", () => {
     const photos = [...input];
     expect(cli(1, ...build(photos), ...reviewArgs(review(photos)))).toContain(reason);
     candidate();
+  }, 60_000);
+});
+
+describe("逐页商品资料归属", () => {
+  const company = "松谷工坊";
+  const brand = "松谷";
+  function rules(second = false) {
+    const path = join(root, "rules.json");
+    writeFileSync(path, JSON.stringify([
+      { id, name: "松谷杯", keywords: "玻璃杯" },
+      ...(second ? [{ id: "plate", name: "松谷盘", keywords: "瓷盘" }] : []),
+    ]));
+    return ["--company", company, "--brand", brand, "--rules", path];
+  }
+
+  function pdfInput(pages: unknown[], second = false, legacy = false) {
+    // The CLI consumes the parser's JSON. This minimal file is only a hash fixture.
+    const file = join(root, "catalog.pdf");
+    writeFileSync(file, "%PDF-1.4\n%%EOF\n");
+    writeFileSync(join(root, "pages.json"), JSON.stringify({ source: "catalog.pdf", pages,
+      ...(!legacy ? { sourceSha256: sha(file) } : {}) }));
+    return ["import-pdf", "--file", file, "--work", root, ...rules(second)];
+  }
+
+  function embed(n = 10) {
+    mkdirSync(join(root, "images"), { recursive: true });
+    return files.slice(0, n).map((source, i) => {
+      const file = "images/" + i + ".png";
+      copyFileSync(source, join(root, file));
+      return { file, width: 648, height: 384, bytes: readFileSync(source).length, sha256: sha(source) };
+    });
+  }
+
+  it("PDF 的多页参数和内嵌图保留各自页码与原件摘要，同页多商品不推断归属", () => {
+    const images = embed();
+    const args = pdfInput([
+      { page: 5, text: "玻璃杯\n尺寸：9 cm\n支持冷热饮品", images: images.slice(5) },
+      { page: 2, text: "玻璃杯\n型号：T35\n尺寸：", images: images.slice(0, 5) },
+      { page: 4, text: "玻璃杯、瓷盘\n型号：M99\n支持明火加热", images },
+    ], true);
+    expect(cli(1, ...args)).toContain("独立候选");
+    const dir = join(root, ".candidates");
+    const candidates = readdirSync(dir).map(name => readArchive(join(dir, name, "candidate.json")));
+    const glass = candidates.find(item => item.id === id)!;
+    const plate = candidates.find(item => item.id === "plate")!;
+    expect(glass.specs?.parameters).toEqual([
+      { name: "型号", value: "T35", source: "page 2" },
+      { name: "尺寸", value: "9 cm", source: "page 5" },
+    ]);
+    expect(glass.specs?.features).toEqual(["支持冷热饮品"]);
+    expect(glass.photos[5]?.localSource).toContain("第 5 页");
+    expect(glass.source.evidence?.map(row => row.slide)).toEqual([2, 4, 5]);
+    expect(glass.source.evidence?.every(row => row.deckSha256 === sha(join(root, "catalog.pdf")))).toBe(true);
+    expect(plate.photos).toHaveLength(0);
+    expect(plate.specs?.parameters).toEqual([]);
+  });
+
+  it("兼容旧 PDF 解析结果，明确标记摘要缺口", () => {
+    const args = pdfInput([{ page: 2, text: "玻璃杯\n容量：250 ml", images: [] }], false, true);
+    expect(cli(1, ...args)).toContain("缺原件摘要");
+    expect(readArchive(candidate()).source.extraction?.note).toContain("缺原件摘要");
+  });
+
+  it("PDF 不接受摘要变化、重复页、越界图片或失效图片", () => {
+    const images = embed(1);
+    const page = { page: 1, text: "玻璃杯", images };
+    expect(cli(1, ...pdfInput([page, page]))).toContain("页码重复");
+    const args = pdfInput([page]);
+    writeFileSync(join(root, "catalog.pdf"), "different");
+    expect(cli(1, ...args)).toContain("原件不一致");
+    const tampered = pdfInput([page]);
+    copyFileSync(files[1]!, join(root, images[0]!.file));
+    expect(cli(1, ...tampered)).toContain("图片与逐页结果不一致");
+    images[0]!.file = "../escape.png";
+    expect(cli(1, ...pdfInput([page]))).toContain("图片路径");
+    expect(existsSync(profile())).toBe(false);
+  }, 30_000);
+
+  function deck() {
+    const file = join(root, "catalog.pptx");
+    const dir = mkdtempSync(join(root, "presentation-"));
+    for (const part of ["_rels", "slides/_rels", "media"]) mkdirSync(join(dir, "ppt", part), { recursive: true });
+    writeFileSync(join(dir, "ppt/presentation.xml"),
+      '<p:presentation><p:sldIdLst><p:sldId id="7" r:id="b"/><p:sldId id="8" r:id="a"/></p:sldIdLst></p:presentation>');
+    writeFileSync(join(dir, "ppt/_rels/presentation.xml.rels"),
+      '<Relationships><Relationship Id="a" Type="fixture/slide" Target="slides/slide1.xml"/>' +
+      '<Relationship Id="b" Type="fixture/slide" Target="slides/slide3.xml"/></Relationships>');
+    const slide = (index: number, text: string, selected: string[]) => {
+      const filename = "slide" + index + ".xml";
+      writeFileSync(join(dir, "ppt/slides", filename), '<p:sld><a:p><a:t>玻璃杯</a:t></a:p><a:p><a:t>' + text + '</a:t></a:p></p:sld>');
+      const rels = selected.map((input, i) => {
+        const image = index + "-" + i + ".png";
+        copyFileSync(input, join(dir, "ppt/media", image));
+        return '<Relationship Id="i' + i + '" Type="fixture/image" Target="../media/' + image + '"/>';
+      });
+      writeFileSync(join(dir, "ppt/slides/_rels", filename + ".rels"), "<Relationships>" + rels.join("") + "</Relationships>");
+    };
+    slide(1, "型号：T36", files.slice(5, 10));
+    slide(3, "型号：T35", files.slice(0, 5));
+    execFileSync("zip", ["-q", "-r", file, "ppt"], { cwd: dir, timeout: 15_000 });
+    return ["import-pptx", "--file", file, ...rules()];
+  }
+
+  it("PPTX 按实际页序记录图文，独立产品方案不携带行业名称，PDF 追加到同一方案", () => {
+    const args = deck();
+    expect(cli(1, ...args, "--solution-id", id)).toContain("不同的合法编号");
+    cli(0, ...args, ...reviewArgs());
+    const saved = readArchive(profile());
+    expect(saved.specs?.parameters).toEqual([
+      { name: "型号", value: "T35", source: "slide 1" },
+      { name: "型号", value: "T36", source: "slide 2" },
+    ]);
+    expect(saved.photos[0]?.localSource).toContain("第 1 页");
+    expect(saved.photos[5]?.localSource).toContain("第 2 页");
+    const solution = join(root, "松谷-产品方案", "profile.json");
+    expect(readArchive(solution).displayName).toEqual("松谷 产品方案");
+    expect(readFileSync(solution, "utf8")).not.toContain("酒店");
+    expect(cli(1, ...args)).toContain("方案目录已存在");
+    const pdf = pdfInput([{ page: 1, text: "瓷盘\n型号：P85", images: embed() }], true);
+    const form = join(root, "plate.json");
+    writeFileSync(form, JSON.stringify([{ id: "plate", photos: review() }]));
+    cli(0, ...pdf, "--review", form);
+    expect(readArchive(solution).relations?.includes?.map(member => member.id)).toEqual([id, "plate"]);
+    expect(readArchive(join(root, company, "profile.json")).relations?.products).toEqual([id, "plate"]);
+  }, 60_000);
+
+  it("允许指定方案名称与目录，拒绝将另一品牌的 PDF 归入该方案", () => {
+    const args = [...deck(), "--solution-name", "夏日餐桌", "--solution-id", "summer"];
+    cli(0, ...args, ...reviewArgs());
+    const solution = join(root, "summer", "profile.json");
+    expect(readArchive(solution).displayName).toBe("夏日餐桌");
+    const before = sha(solution);
+    const pdf = pdfInput([{ page: 1, text: "瓷盘", images: [] }], true);
+    pdf[pdf.indexOf("--brand") + 1] = "另一个品牌";
+    expect(cli(1, ...pdf, "--solution-id", "summer")).toContain("身份不匹配");
+    expect(sha(solution)).toEqual(before);
   }, 60_000);
 });

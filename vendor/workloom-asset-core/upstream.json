@@ -1,0 +1,25 @@
+{
+  "repository": "geniusdapeng-collab/workloom-assets",
+  "commit": "15cdeda1fcb2606ac21176f415abe5974acb2d75",
+  "files": {
+    "assets/studio/__init__.py": "d0839b941d664ba3647a1f3aa7e9b0d586ad7e2887839673921e628be94ad66d",
+    "assets/studio/audio.py": "5793c9beefa28384971762fb95fa52b1c8b2a7020b75c392caa0f721d7a7d273",
+    "assets/studio/common.py": "521766cdcf1adcbf0ccaec2956046ed700d00398d0fb8809131043b6ae0928a5",
+    "assets/studio/continuity.py": "f912f3424f37e4fb1c47467dcdc8cd327b5865157e7d7b6af946d9454edb324e",
+    "assets/studio/diffusion.py": "eebfd10c5306a7c9d95350396bd60b8c503fc38ebcd09fddb8d80c9f9949e789",
+    "assets/studio/geometry.py": "7e2209c64e5e82527ff1d8a6e5beb0fd62b7ed452bbfdcdd044181b7b6cde1e0",
+    "assets/studio/imaging.py": "1fb3229b3990dcea33e142ff8bf42db20e66091cdf745914983ee77939be6d74",
+    "assets/studio/models.py": "874416a6a9f1137256d73320c9b719cdbc713cdfe4e22dd618486a6c6fedeb32",
+    "assets/studio/render.py": "7617261f3e48e90f680bd72b2a79ecccdb04572054a7b5e58b14b9153071bc2d",
+    "assets/studio/retarget.py": "f7816a29a14ebe3d3e0a9cbeea68d40d37fe18e3ef3e605e36f8b9347f6373e1",
+    "assets/discovery/media.py": "05e63461f8f74867b6fcf2339c0f42abef310478975878ea7c9b0ca6954685b3",
+    "assets/discovery/documents.py": "a4cbae9ca5c91d55850f3e4d48ca30b528da6aa14962d6e405c3c25299869e08",
+    "assets/discovery/pdf_reader.py": "05018ed8f705f821de37dcac3d50c038e990c7e9cde32bacbe351124a78ca1b4",
+    "assets/discovery/vision.swift": "03081f2f0c407194a813ab73ceecbad665a0cba7f5b7d0b90d024de6ae1deb95",
+    "LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+    "tests/test_studio.py": "2e5abfcef8f59ba9ef3a1f94336fd63326ae7ef9e5ecb486b0668eb08bae5717",
+    "tests/test_studio_continuity.py": "aa373a757ac6e963b9278c9a0e05d885fe1d7fc3e7f4f44f74c84f3ae705f793",
+    "tests/test_studio_crop.py": "0a9d7cf5b5342355bf400d5eecffef43ed9ca73aefbbb9fb3a794b007f3f0b39",
+    "tests/test_discovery_documents.py": "bb239eae3a9c8ddc89c5dc7f537da9f2f430e93b2a7b078980a4178dce30e25f"
+  }
+}

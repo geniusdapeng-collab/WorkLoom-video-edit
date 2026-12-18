@@ -280,6 +280,9 @@ async function submitWithLedger(input: SubmitGenJobInput, authorization: Awaited
         request: { durationSec: params.durationSec ?? null, aspectRatio: params.aspectRatio ?? null,
           resolution: params.resolution ?? null, generateAudio: params.generateAudio ?? null,
           firstFrame: Boolean(params.firstFrameUrl), referenceCount: params.referenceImageUrls?.length ?? 0,
+          ...(params.productReference ? { productReference: { ...params.productReference,
+            ordinal: (approvedPhotos?.length ?? 0) - Number(!!params.sceneReference),
+          } } : {}),
           ...(params.sceneReference ? { sceneReference: {
             sha256: params.sceneReference.sha256, bindingSha256: params.sceneReference.bindingSha256,
           } } : {}),

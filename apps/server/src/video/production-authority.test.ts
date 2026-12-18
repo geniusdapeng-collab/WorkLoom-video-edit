@@ -10,6 +10,8 @@ import type pg from "pg";
 import { applyScenePolicy, auditScenePolicy, loadScenePolicies, compilePromptShot, promptFieldPolicy, type ScenePolicyShot } from "@hyperreality/video-studio";
 import { sceneFixture } from "@hyperreality/video-studio/testing/scene-archive";
 import type { PromptCompileOptions, SceneManifestPin } from "@hyperreality/video-studio";
+import { attachProductBindings, productPin } from "./product-binding.js";
+import { productFixture } from "./product-binding.test-support.js";
 import { attachSceneBindings } from "./scene-binding.js";
 import { prepareMarketingFacts, finalizeMarketingFacts } from "./marketing-authority.js";
 import { promptContractSummary, verifyCurrentPromptContracts } from "./prompt-quality-gate.js";
@@ -736,7 +738,7 @@ describe("G8 continuation uses only the same native paid authorization", () => {
 describe("HappyWan private G5 → G6 → review → G8", () => {
   const enforced = { ...env, HAPPYWAN_WORKSPACE_ID: "ws-test", DASHSCOPE_API_KEY: "offline-only", PROMPT_CONTRACT_V2: "enforce" };
   const qualify = (params = {}) => issue({ modelId: "happywan", params, env: enforced });
-  async function portraitShot(pin?: SceneManifestPin, empty = false) {
+  async function portraitShot(pin?: SceneManifestPin, empty = false, product?: NodeJS.ProcessEnv) {
     const workDir = path.join(dir, "workspaces", scope.workspaceId);
     const { proof, evidence, copies } = await realPortraitReuseFixture(workDir, "P1", scope);
     const { character, outputs, selectionReceipt } = copies;
@@ -751,12 +753,13 @@ describe("HappyWan private G5 → G6 → review → G8", () => {
     await installWanContract(empty ? "无人" : character.name + "走向镜头", pin, empty ? undefined : {
       portraits, assets: outputs.map(file => ({ field: "portraits", role: "reference_image", sha256: file.sha256, bytes: file.bytes,
         mediaType: "image/jpeg", sourceRef: path.relative(workDir, file.path) })),
-    });
+    }, product ? { props: "雪耳兔摆件" } : {}, product);
     return { marker, outputs };
   }
 
   async function installWanContract(character: string, pin?: SceneManifestPin,
-    cast?: { portraits: string[]; assets: NonNullable<PromptCompileOptions["assets"]> }, overrides: Record<string, string> = {}) {
+    cast?: { portraits: string[]; assets: NonNullable<PromptCompileOptions["assets"]> }, overrides: Record<string, string> = {},
+    product?: NodeJS.ProcessEnv) {
     const workDir = path.join(dir, "workspaces", scope.workspaceId);
     const fields = Object.fromEntries(promptFieldPolicy("workloom.video-shot-card/v2", false).fields.map(field => [field.key, field.label + "具体内容"]));
     Object.assign(fields, { portraits: cast?.portraits ?? "NONE", character, constraint: "16:9画幅，480p分辨率，24fps，MP4格式",
@@ -770,6 +773,7 @@ describe("HappyWan private G5 → G6 → review → G8", () => {
       assets: cast?.assets ?? [],
     };
     attachSceneBindings(pin, { ...scope, projectId: "P1" }, [{ source, compile }]);
+    const productId = product && attachProductBindings(productPin(product), { ...scope, projectId: "P1" }, 1, [{ source, compile }]);
     const compiled = compilePromptShot(source, compile);
     expect(compiled.hardErrors).toEqual([]);
     const file = path.join(workDir, "gates", "P1", "attempt-1", "prompt-quality", "prompt-contract-S1.json");
@@ -780,6 +784,7 @@ describe("HappyWan private G5 → G6 → review → G8", () => {
     gates[4].evidence.push({ path: file, sha256: renderSha256(bytes), scope: "complete-text" });
     gates[4].promptContract = promptContractSummary([compiled.contract]); gates[5].promptContract = gates[4].promptContract;
     gates[5].renderEligibility = { eligible: true };
+    if (productId) prompts.productBindingId = gates[4].productBindingId = gates[5].productBindingId = productId;
     if (pin) prompts.sceneArchiveSha256 = gates[4].sceneArchiveSha256 = gates[5].sceneArchiveSha256 = pin.sha256;
     const current = verifyCurrentPromptContracts({ shots: [{
       source: { ...source, fields: compiled.fieldValues }, compile,
@@ -790,7 +795,7 @@ describe("HappyWan private G5 → G6 → review → G8", () => {
     return compiled.contract;
   }
 
-  async function grant(source: unknown, pin?: SceneManifestPin) {
+  async function grant(source: unknown, pin?: SceneManifestPin, product?: NodeJS.ProcessEnv) {
     const cwd = path.resolve(import.meta.dirname, "../../../..");
     const sourceFile = path.join(dir, "source.json"), scopeFile = path.join(dir, "scope.json"), decision = path.join(dir, "decision.txt");
     await writeFile(sourceFile, JSON.stringify(source)); await writeFile(decision, "Offline Test Only");
@@ -798,7 +803,7 @@ describe("HappyWan private G5 → G6 → review → G8", () => {
       resolution: "480p", aspectRatio: "16:9", generateAudio: true, expiresAt: new Date(Date.now() + 600_000).toISOString() }));
     const run = spawnSync(process.execPath, ["--import", "tsx", "scripts/tools/render-task-grant.mts",
       "--source", sourceFile, "--scope", scopeFile, "--decision", decision], { cwd, encoding: "utf8", timeout: 20_000,
-      env: { HR_SCENE_ARCHIVE_MANIFEST: pin?.path, HR_SCENE_ARCHIVE_SHA256: pin?.sha256, PATH: process.env.PATH, TMPDIR: process.env.TMPDIR, HR_WORK_DIR: dir,
+      env: { ...product, HR_SCENE_ARCHIVE_MANIFEST: pin?.path, HR_SCENE_ARCHIVE_SHA256: pin?.sha256, PATH: process.env.PATH, TMPDIR: process.env.TMPDIR, HR_WORK_DIR: dir,
         HAPPYWAN_WORKSPACE_ID: enforced.HAPPYWAN_WORKSPACE_ID, HR_PORTRAIT_REUSE_MANIFEST: process.env.HR_PORTRAIT_REUSE_MANIFEST,
         HR_REAL_PORTRAIT_TASK_ID: process.env.HR_REAL_PORTRAIT_TASK_ID, HR_REAL_PORTRAIT_MANIFEST_SHA256: process.env.HR_REAL_PORTRAIT_MANIFEST_SHA256 } });
     if (run.error) throw run.error;
@@ -1059,6 +1064,66 @@ describe("HappyWan private G5 → G6 → review → G8", () => {
     expect(calls).toHaveLength(0);
     expect(pool.qualifications).toHaveLength(0);
   });
+
+  it.each(["product", "portrait+product+scene"])("binds %s to a live grant and refuses a suspended image after G8", async kind => {
+    const { shop, settings, revision, sha256, data } = productFixture(dir, scope, "P1");
+    const pin = kind === "product" ? undefined : sceneFixture(dir, { ...scope, projectId: "P1", shotIds: ["S1"],
+      modelId: "happywan", aspectRatio: "16:9" });
+    const { outputs } = await portraitShot(pin, !pin, settings);
+    await bindMarketingFacts();
+    const runtime = { ...enforced, ...settings, HR_SCENE_ARCHIVE_MANIFEST: pin?.path, HR_SCENE_ARCHIVE_SHA256: pin?.sha256 };
+    const deps = { app: pool.asPool(), scope, projectId: "P1", workDir: dir, env: runtime };
+    const listed = await listProductionShots(deps);
+    const card = listed.shots[0]!, ordinal = pin ? outputs.length + 1 : 1;
+    expect(card.productReference).toMatchObject({ origin: "catalog", view: "side", revisionId: revision.revisionId,
+      sha256, shotId: card.shotId, bindingId: listed.productBindingId });
+    const order = pin ? [...outputs.map(file => file.sha256), sha256, card.sceneReference!.sha256] : [sha256];
+    expect(card.happyWanReferenceImages?.map(item => item.sha256)).toEqual(order);
+    await expect(issue({ modelId: "happywan", params: {}, env: enforced })).rejects.toThrow("PRODUCT_CONFIG_MISSING");
+    await expect(issue({ modelId: "happywan", params: { productReference: { sha256, bindingSha256: sha256 } },
+      env: runtime })).rejects.toThrow("PROMPT_CONTRACT_REQUEST_MISMATCH");
+    const task = await grant(listed, pin, settings);
+    const first = await issue({ modelId: "happywan", params: {}, env: runtime });
+    expect(first.payloadHash).toBe(task.shots[0].payloadHash);
+    expect(first.params).not.toHaveProperty("productReference");
+    const input = { ...deps, qualificationToken: first.qualificationToken,
+      ...await loadQualifiedRenderInput(deps.app, scope, first.qualificationToken, runtime) };
+    const native = { ...input, actor: "MEM-ORIGINAL", actorRole: "owner", estimatedCny: 1.5, allowOverage: false };
+    const binding = g8ApprovalBinding({ qualificationId: first.qualificationId, requestHash: first.requestHash,
+      payloadHash: first.payloadHash, modelId: "happywan", shotId: "S1", durationSec: 5, estimatedCny: 1.5, allowOverage: false });
+    expect(matchRenderTask(JSON.stringify(task), native, binding)?.shot.payloadHash).toBe(first.payloadHash);
+    await expect(authorizeRenderSubmission(input)).rejects.toThrow("G8_APPROVAL_REQUIRED");
+    vi.mocked(gatewayAppendOnClient).mockResolvedValue({ eventId: "EV-G8-FIXTURE" } as never);
+    const { approvalId } = await requireOrConsumeG8Approval(native);
+    pool.approvalRows[0]!.status = "approved";
+    await requireOrConsumeG8Approval({ ...native, approvalId });
+    const approved = await authorizeRenderSubmission(input);
+    try {
+      const sent: string[] = [];
+      vi.stubGlobal("fetch", vi.fn(async (_url: string, init: RequestInit) => {
+        sent.push(String(init.body));
+        return Response.json({ output: { task_id: "offline-test" } });
+      }));
+      const provider = buildVideoGenPool({ env: runtime }).get("happywan")!;
+      const request = { prompt: approved.script.md, params: { ...approved.params, providerModel: "happywan" }, estimatedUnits: 5 };
+      await expect(submitHappyWanReference(provider, request, { ...approved.compiled, productReference: undefined }))
+        .rejects.toThrow("缺少匹配");
+      await submitHappyWanReference(provider, request, approved.compiled);
+      expect(sent).toEqual([approved.compiled.bodyJson]);
+      const wire = JSON.parse(sent[0]!).input;
+      expect(wire.media[ordinal - 1].url).toBe("data:image/jpeg;base64," + data.toString("base64"));
+      expect(wire.prompt).toContain("【商品参考】@图" + ordinal + " 雪耳兔摆件（side）");
+      if (pin) expect(wire.prompt).toContain("【场景参考】@图" + order.length);
+      expect(wire.prompt).not.toContain(revision.revisionId);
+      const review = await reviewFor(first.qualificationId);
+      expect(review.referenceImages.product).toMatchObject({ ordinal, origin: "catalog", view: "side" });
+      expect(JSON.stringify([review, task, first, listed, calls])).not.toContain("data:image/");
+    } finally { await approved.release(); }
+    shop.suspend({ revisionId: revision.revisionId, view: "side", reason: "test", reviewer: "fixture" });
+    await expect(authorizeRenderSubmission(input)).rejects.toThrow("PRODUCT_VIEW_UNAVAILABLE");
+    await expect(grant(listed, pin, settings)).rejects.toThrow("RENDER_TASK_INVALID");
+    expect(await listProductionShots(deps)).toEqual(listed);
+  }, 60_000);
 
   it.each(["portrait", "scene", "portrait+scene"])("binds %s to the grant, review and actual adapter POST without exposing image bytes", async kind => {
     const pin = kind === "portrait" ? undefined : sceneFixture(dir, { ...scope, projectId: "P1", shotIds: ["S1"],

@@ -5,15 +5,22 @@
   python3 scripts/tools/pdf-deck-extract.py --file <产品介绍.pdf> --out <工作目录> [--min-px 600]
 
 产出（供 product-archive.mts import-pdf 消费）：
-  <out>/pages.json   [{ page, text, images:[{file,width,height,bytes}] }]
+  <out>/pages.json   {source,sourceSha256,pages:[{page,text,images:[{file,width,height,bytes,sha256}]}]}
   <out>/pages/p-XX.png  （每页渲染图，150dpi，兜底证据）
   <out>/images/*.png|jpg（PDF 内嵌图片原件，按页归属）
 
 为什么用 Python：仓库已有 Python 工具先例（talkcraft-asr-words.py / generate-model-02-seedream.py）；
 PDF 文本与内嵌图解析用 pdfplumber/pypdf 最稳，Node 侧只负责"按规则建档"（唯一事实源在 product-archive.ts）。
 """
-import argparse, io, json, os, subprocess, sys
+import argparse, hashlib, json, subprocess, sys
 from pathlib import Path
+
+def digest(path: Path) -> str:
+    value = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            value.update(block)
+    return value.hexdigest()
 
 def main() -> int:
     ap = argparse.ArgumentParser()
@@ -31,6 +38,7 @@ def main() -> int:
         return 2
 
     src = Path(args.file)
+    source_sha256 = digest(src)
     out = Path(args.out)
     (out / "images").mkdir(parents=True, exist_ok=True)
     (out / "pages").mkdir(parents=True, exist_ok=True)
@@ -68,7 +76,8 @@ def main() -> int:
     for index, page in enumerate(reader.pages, 1):
         try:
             images = list(page.images)
-        except Exception:
+        except Exception as exc:
+            print(f"第 {index} 页内嵌图解析失败，该页仅保留文本证据：{exc}", file=sys.stderr)
             images = []
         for n, image in enumerate(images, 1):
             data = image.data
@@ -80,9 +89,14 @@ def main() -> int:
                 continue
             name = f"images/p{index:02d}-{n:02d}.{ext}"
             (out / name).write_bytes(data)
-            pages[index - 1]["images"].append({"file": name, "width": width, "height": height, "bytes": len(data)})
+            pages[index - 1]["images"].append({"file": name, "width": width, "height": height, "bytes": len(data),
+                                               "sha256": hashlib.sha256(data).hexdigest()})
 
-    (out / "pages.json").write_text(json.dumps({"source": src.name, "pages": pages}, ensure_ascii=False, indent=1), encoding="utf-8")
+    if source_sha256 != digest(src):
+        print("解析期间原件发生变化，请使用固定版本重新解析。", file=sys.stderr)
+        return 1
+    result = {"source": src.name, "sourceSha256": source_sha256, "pages": pages}
+    (out / "pages.json").write_text(json.dumps(result, ensure_ascii=False, indent=1), encoding="utf-8")
     total_images = sum(len(p["images"]) for p in pages)
     print(f"解析完成：{len(pages)} 页 · 内嵌图 {total_images} 张（≥{args.min_px}px 且 ≥50KB）→ {out/'pages.json'}")
     return 0

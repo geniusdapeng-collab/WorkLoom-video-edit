@@ -20,6 +20,7 @@ import {
 import { verifyMarketingFacts } from "./marketing-authority.js";
 import { verifyApprovedSourceAdoption } from "./approved-source-plan.js";
 import { archiveWorkDir, projectRunLockKey } from "./archive-host.js";
+import { verifiedProduct } from "./product-binding.js";
 import { sceneManifest, sceneMedia, verifiedScene } from "./scene-binding.js";
 import { ScenePolicyRenderGateError, verifyScenePolicyProductionSource, type ScenePolicySourceDecision } from "./scene-policy-render-gate.js";
 import { verifyHappyWanMedia, type HappyWanReference } from "./gen/happywan-reference.js";
@@ -358,6 +359,23 @@ async function sourceForShot(
   const happyWanReferenceImages = promptContract?.request.provider === "happywan"
     ? happyWanPortraitBinding(promptContract, shot, g5, path.join(await realpath(workDir), "workspaces", component(scope.workspaceId)))
     : undefined;
+  const productBindingId = prompts.productBindingId;
+  if (productBindingId !== undefined || promptContract?.productReference || shotFields.productReferences !== undefined
+    || gates.some(g => g.productBindingId !== undefined)) {
+    if (typeof productBindingId !== "string" || !/^[a-f0-9]{64}$/u.test(productBindingId)
+      || !promptContract || !happyWanReferenceImages || ["G6_PROMPT", "G7_FINAL"].some(id =>
+        gates.find(g => g.gate === id)?.productBindingId !== productBindingId)) {
+      fail("PROMPT_CONTRACT_ASSET_INVALID", "商品缺少 G6 和 G7 一致的绑定或正式合同");
+    }
+    const product = promptContract.productReference;
+    if (product && product.bindingId !== productBindingId) fail("PROMPT_CONTRACT_ASSET_INVALID", "商品绑定已改变");
+    if (purpose === "model-input") {
+      verifiedProduct({ env, scope: { ...scope, projectId }, shots, round: row.attempt, shotId: String(shot.shotId),
+        bindingId: productBindingId, product, field: shotFields.productReferences });
+    }
+    if (product) happyWanReferenceImages.push({ role: "reference_image", mediaType: "image/jpeg",
+      bytes: product.bytes, sha256: product.sha256 });
+  }
   if (prompts.sceneArchiveSha256 !== undefined || promptContract?.sceneReference || shotFields.sceneReferences !== undefined) {
     const digest = prompts.sceneArchiveSha256;
     if (typeof digest !== "string" || !/^[0-9a-f]{64}$/.test(digest) || !promptContract || !happyWanReferenceImages
@@ -443,7 +461,7 @@ function happyWanPortraitBinding(contract: PromptContract, shot: JsonRecord, g5:
   }
   const empty = !!compound || /^(?:本镜|画面|全片)?(?:无(?:任何|人类)?(?:人物|角色)(?:出场|出镜|入镜)?|无人|NONE)(?:[，,。；;、]|$)/iu.test(character);
   if (!visible) {
-    if (binding?.assetApplicability !== "not_applicable" || contract.request.inputMode !== (contract.sceneReference ? "reference-image" : "text")
+    if (binding?.assetApplicability !== "not_applicable" || contract.request.inputMode !== (contract.sceneReference || contract.productReference ? "reference-image" : "text")
       || fields.portraits !== "NONE" || !empty || (shot.portraits !== undefined && shot.portraits !== "NONE")) {
       fail("PROMPT_CONTRACT_ASSET_INVALID", "角色镜头不得缺图或改为纯文生");
     }
@@ -528,6 +546,15 @@ async function bindContractParams(source: Source, scope: Scope, workDir: string,
     ...(typeof p.format === "string" ? { outputFormat: p.format } : {}),
   };
   const urls = await contractAssetUrls(source, scope, workDir);
+  if (contract.productReference) {
+    const image = verifiedProduct({ env, scope: { ...scope, projectId: source.row.project_id },
+      shots: source.prompts.shots as JsonRecord[], shotId: contract.shotId, round: source.row.attempt,
+      bindingId: source.prompts.productBindingId, product: contract.productReference,
+      field: record(source.shot.fields, "商品字段缺失").productReferences });
+    if (!image || model.provider !== "happywan") fail("PROMPT_CONTRACT_ASSET_INVALID", "商品原图或通道已改变");
+    urls.push(image.url);
+    expected.productReference = image.purpose;
+  } else if (supplied.productReference !== undefined) fail("PROMPT_CONTRACT_REQUEST_MISMATCH", "不得追加未审核的商品图");
   if (contract.sceneReference) {
     const pin = sceneManifest(env);
     if (!pin || pin.sha256 !== source.prompts.sceneArchiveSha256 || model.provider !== "happywan") {
@@ -719,8 +746,9 @@ export async function listProductionShots(input: {
 }): Promise<{ projectId: string; sourceStageRunId: string; sourceAttempt: number; promptsSha256: string;
   approvedSourceRepair?: ApprovedSourceRepairDescriptor;
   sceneArchiveSha256?: string;
+  productBindingId?: string;
   shots: Array<{ shotId: string; durationSec: number; prompt: string; fields: JsonRecord; promptSha256: string;
-    sceneReference?: PromptContract["sceneReference"]; happyWanReferenceImages?: HappyWanReference[] }> }> {
+    productReference?: PromptContract["productReference"]; sceneReference?: PromptContract["sceneReference"]; happyWanReferenceImages?: HappyWanReference[] }> }> {
   const source = await sourceForShot(input.app, input.scope, input.projectId, null, input.workDir ?? archiveWorkDir(input.env), input.env, "archive-read");
   const seen = new Set<string>();
   const shots = [];
@@ -740,10 +768,12 @@ export async function listProductionShots(input: {
     }
     shots.push({ shotId: shot.shotId, durationSec: shot.durationSec, prompt: shot.prompt,
       fields: record(shot.fields, "镜头字段缺失"), promptSha256: renderSha256(shot.prompt),
+      ...(current.promptContract?.productReference ? { productReference: current.promptContract.productReference } : {}),
       ...(current.promptContract?.sceneReference ? { sceneReference: current.promptContract.sceneReference } : {}),
       ...(current.happyWanReferenceImages?.length ? { happyWanReferenceImages: current.happyWanReferenceImages } : {}) });
   }
   return { projectId: input.projectId, sourceStageRunId: source.row.id, sourceAttempt: source.row.attempt, promptsSha256: source.promptsHash, shots,
+    ...(typeof source.prompts.productBindingId === "string" ? { productBindingId: source.prompts.productBindingId } : {}),
     ...(typeof source.prompts.sceneArchiveSha256 === "string" ? { sceneArchiveSha256: source.prompts.sceneArchiveSha256 } : {}),
     ...(source.approvedSourceRepair ? { approvedSourceRepair: { ...source.approvedSourceRepair } } : {}) };
 }
@@ -937,12 +967,13 @@ export async function qualifyProductionShot(input: QualificationInput & { respon
       ? await currentHappyWanQualification(leased.app, scope, source, input.shotId) : undefined;
     const boundAssets = source.promptContract?.bindings.flatMap(binding => binding.assets ?? []) ?? [];
     const privateReferences = model.provider === "happywan" && Boolean(source.happyWanReferenceImages?.length);
-    if (input.params.sceneReference !== undefined || (model.provider === "happywan" && input.params.referenceImageUrls !== undefined)) {
+    if (input.params.productReference !== undefined || input.params.sceneReference !== undefined
+      || (model.provider === "happywan" && input.params.referenceImageUrls !== undefined)) {
       fail("PROMPT_CONTRACT_REQUEST_MISMATCH", "HappyWan 参考图只能由服务从 G6 已审资产读取");
     }
     const publicParams = (values: VideoGenParams) => {
       if (!privateReferences) return values;
-      const { referenceImageUrls: _privateImages, sceneReference: _scene, ...safe } = values;
+      const { referenceImageUrls: _privateImages, sceneReference: _scene, productReference: _product, ...safe } = values;
       return safe;
     };
     const wireLimit = privateReferences ? QUALIFICATION_REQUEST_MAX_BYTES : SEEDANCE_WIRE_MAX_BYTES;
@@ -1029,10 +1060,16 @@ export async function qualifyProductionShot(input: QualificationInput & { respon
       if (marketingText) Object.assign(reviewView, marketingShotReview(source, source.promptContract!));
       if (source.happyWanReferenceImages?.length) {
         reviewView.referenceImages = { count: source.happyWanReferenceImages.length, images: source.happyWanReferenceImages,
+          ...(source.promptContract?.productReference ? { product: {
+            ordinal: source.happyWanReferenceImages.length - Number(!!source.promptContract.sceneReference),
+            name: source.promptContract.productReference.name, origin: source.promptContract.productReference.origin,
+            view: source.promptContract.productReference.view, bindingSha256: params.productReference!.bindingSha256 } } : {}),
           ...(source.promptContract?.sceneReference ? { scene: { ordinal: source.happyWanReferenceImages.length,
             spaceId: source.promptContract.sceneReference.spaceId, viewId: source.promptContract.sceneReference.viewId,
             bindingSha256: source.promptContract.sceneReference.bindingSha256 } } : {}),
-          verification: source.promptContract?.sceneReference
+          verification: source.promptContract?.productReference
+            ? "人物图如有则按 G5 顺序排在前面。商品图按指定版本、视图与实际字节独立核验，catalog 表示商品目录图。场景图如有则排在末尾。参考图不作为首帧。"
+            : source.promptContract?.sceneReference
             ? "末图为独立核验的场景参考，其余图片为 G5 已验人物参考。G6 绑定与实际媒体顺序和摘要一致。参考图不作为首帧。"
             : "G5 已验原件、G6 绑定和 input.media 解码的张数、顺序、角色及摘要一致。定妆照字段按原顺序转换为图1至图N，仅替换本地参考标识。由画面与动作约束决定取景，参考图不作为首帧。" };
       }
@@ -1064,7 +1101,9 @@ export async function qualifyProductionShot(input: QualificationInput & { respon
     reviewView.wireRequest = { schemaVersion: "workloom.qualification-review-view/v1", ref: requestRef,
       sha256: requestSha256, payloadHash: built.compiled.payloadHash, bodyJsonSha256,
       ...(wire ? { bodyRef: wire.ref, bodyBytes: wire.bytes } : {}),
-      mediaEvidence: source.promptContract?.sceneReference ? "场景档案、G6 与实际图片摘要一致，人物另验 G5。文本评审不承担图片视觉质检"
+      mediaEvidence: source.promptContract?.productReference
+        ? "商品档案、G6 与实际参考图摘要一致，人物和场景另验。文本评审不承担图片视觉质检"
+        : source.promptContract?.sceneReference ? "场景档案、G6 与实际图片摘要一致，人物另验 G5。文本评审不承担图片视觉质检"
         : source.promptContract ? "已通过 G5 且 G6 资产当前 SHA256/字节数一致；文本评审不承担图片视觉质检"
         : "wire-bytes-only：仅绑定本次请求内联媒体字节；保留 off 既有资格策略，不声称 G5/G6 资产审查或图片视觉质检" };
     const reviewRef = `qualifications/${id}.review.json`, reviewFile = path.join(source.root, reviewRef);

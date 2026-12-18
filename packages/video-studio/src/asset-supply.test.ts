@@ -1,0 +1,92 @@
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { EditAssetSupply } from "./asset-supply.js";
+
+const {privateKey,publicKey} = generateKeyPairSync("ed25519");
+const fingerprint = publicKey.export({format:"der",type:"spki"}).subarray(-32).toString("hex");
+const sha = (b:string|Buffer) => createHash("sha256").update(b).digest("hex");
+const options = {tenantId:"tenant",workspaceId:"space",endpoint:"http://127.0.0.1:8751",
+  consumer:"edit",actor:"actor",publicKey:fingerprint,token:"fixture-only"};
+const request = {tenantId:"tenant",workspaceId:"space",kind:"product" as const,truth:"factual" as const,
+  fields:{skuId:"K35",packId:"B"},assetId:"asset",revisionId:"rev",projectId:"P",purpose:"edit.reference",view:"front"};
+function serve(fault="") {
+  const bytes = Buffer.from("fixture");
+  const media = {sha256:sha(bytes),role:"front",ordinal:0,renditionId:"media",origin:"photo",bytes:bytes.length,mime:"image/jpeg"};
+  const row = {assetId:"asset",revisionId:"rev",kind:"product",truth:"verified",name:"壶",gaps:[],candidates:[media],grantIds:["grant"]};
+  const context = {contextRef:"P",purpose:"edit.reference",consumer:"edit",actor:"actor",provider:"internal",region:"internal",
+    channel:"local-layered",packageId:"pkg"};
+  const manifest = {...context,schema:"asset.package/v1",items:[row]};
+  const raw = Buffer.from(JSON.stringify(manifest));
+  const bundle = {manifest,packageId:"pkg",manifestHash:sha(raw),canonical:raw.toString("base64"),
+    keyId:sha(JSON.stringify(fingerprint)),signature:sign(null,raw,privateKey).toString("hex")};
+  const endpoint = vi.fn(async (url:string, init:RequestInit)=>{
+    expect(init.redirect).toBe("error");
+    const body = JSON.parse(String(init.body || "{}"));
+    const path = new URL(url).pathname.slice(4);
+    switch (path) {
+      case "me": return Response.json({tenant:"tenant",workspace:"space",consumer:"edit",actor:"actor",
+        role:fault==="admin"?"admin":"consumer",publicKey:fingerprint});
+      case "search": return Response.json({eligible:[{...row,...media,renditionId:fault==="another"?"another":media.renditionId}],bounded:true});
+      case "resolve": {
+        if (fault==="restricted" && body.items[0].fields) return new Response("",{status:403});
+        const ok = body.items[0].packId==="B";
+        return Response.json({resolveId:"res",status:ok?"ready":"blocked",items:[row]});
+      }
+      case "packages": return Response.json({...bundle,signature:fault==="signature"?"0".repeat(128):bundle.signature});
+      case "packages/pkg/authorize":
+        if (fault==="withdrawn") return new Response("",{status:403});
+        return Response.json({...context,...body,contextRef:fault==="scope"?"elsewhere":"P",decisionId:"d",
+          expiresAt:new Date(Date.now()+(fault==="expired"?-120000:120000)).toISOString(),
+          files:[{renditionId:"media",path:fault==="redirect"?"https://invalid.example":"/v1/decisions/d/files/media"}]});
+      case "decisions/d/files/media": return new Response(fault==="changed"?"changed":bytes);
+      case "usages": case "supplements": return Response.json(body);
+      default: throw new Error("unexpected request "+path);
+    }
+  });
+  vi.stubGlobal("fetch",endpoint);
+  return endpoint;
+}
+afterEach(()=>vi.unstubAllGlobals());
+describe("optional Assets application",()=>{
+  it("filters visible candidates by the exact SKU and pack, retaining boundedness", async()=>{
+    serve();
+    const app = new EditAssetSupply(options);
+    expect(await app.search(request)).toMatchObject({bounded:true,eligible:[{revisionId:"rev"}]});
+    expect((await app.search({...request, fields:{...request.fields,packId:"A"}})).eligible).toEqual([]);
+  });
+  it("verifies each use, refreshes the decision and only reports requested fields",async()=>{
+    const requests = serve();
+    const app = new EditAssetSupply(options);
+    const result = await app.fetch(request,"plan");
+    expect(result.sha256).toBe(sha("fixture"));
+    await app.fetch(request,"plan");
+    const calls = requests.mock.calls.filter(([url])=>url.endsWith("/authorize"));
+    expect(calls).toHaveLength(2);
+    expect(calls[0]![1].body).toBe(calls[1]![1].body);
+    expect(calls[0]![1].headers).not.toEqual(calls[1]![1].headers);
+    expect(await app.usage("d","adopted",result.sha256)).toEqual({decisionId:"d",stage:"edit.adopted",resultHash:result.sha256});
+    expect(await app.supplement({...request,role:"back",note:"补背面"})).toMatchObject({assetId:"asset",contextRef:"P"});
+  });
+  it.each(["signature","scope","expired","changed","redirect","withdrawn","admin"])("blocks %s",async fault=>{
+    serve(fault);
+    await expect(new EditAssetSupply(options).fetch(request,"bind")).rejects.toThrow("ASSET_SUPPLY_");
+  });
+  it("never downloads for a proposal and refuses unapproved fields, other purposes and mismatched photos",async()=>{
+    const endpoint=serve();
+    const app=new EditAssetSupply(options);
+    expect(await app.preview(request)).toEqual({sha256:sha("fixture")});
+    expect(endpoint.mock.calls.every(([url])=>/me$|resolve$/.test(url))).toBe(true);
+    await expect(app.preview({...request,purpose:"internal-preview"})).rejects.toThrow("PURPOSE");
+    await expect(app.usage("d","submitted","e".repeat(64))).rejects.toThrow("RESULT");
+    serve("restricted");
+    expect((await app.search(request)).eligible).toEqual([]);
+    await expect(app.fetch(request,"read")).rejects.toThrow("403");
+    serve("another");
+    expect((await app.search(request)).eligible).toEqual([]);
+  });
+  it("rejects a non-loopback cleartext host and unrecognized constraints",async()=>{
+    expect(()=>new EditAssetSupply({...options,endpoint:"http://example.com"})).toThrow("ENDPOINT");
+    serve();
+    await expect(new EditAssetSupply(options).fetch({...request,fields:{extra:"field"}},"bind")).rejects.toThrow("CONSTRAINT");
+  });
+});
