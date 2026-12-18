@@ -12,6 +12,7 @@ import { realPortraitReuseFixture } from "./real-portrait-reuse.test-support.js"
 import { canonicalRenderJson } from "./gen/compiled-request.js";
 import { attachProductBindings, productPin, productSelectionMetadata } from "./product-binding.js";
 import { productFixture } from "./product-binding.test-support.js";
+import { SEMANTIC_QUALITY_CHECK_IDS, SEMANTIC_QUALITY_POLICY_VERSION } from "./prompt-quality-gate.js";
 import type { ProjectLease } from "./archive-host.js";
 import { nativeArtifacts, prepareG3Resume, recordMarketingProviderRefusal, recordMarketingFusionFailure, reconcileG3Result,
   saveMarketingG4Approval, type G3ResumeContext } from "./g3-resume-runner.js";
@@ -164,7 +165,7 @@ async function fixture(actor?: "valid" | "foreign" | "product") {
   const summaries = person?.summaries ?? contracts;
   const initial = f.gateFiles[0]!;
   const g1 = { path: initial.path, scope: "complete-text", sha256: initial.sha256 };
-  const gate = async (key: string, dir: string, passed = true): Promise<Row> => {
+  const gate = async (key: string, dir: string, passed = true, mode = ""): Promise<Row> => {
     const file = key === "G1_DOSSIER" ? g1 : await save(join(dir, key + ".md"),
       person && key === "G4_PRD" ? person.g4 : key + String(passed) + dir);
     const ok = { status: "passed" as const, detail: "offline", evidenceRef: file.path };
@@ -178,13 +179,20 @@ async function fixture(actor?: "valid" | "foreign" | "product") {
       const write = (name: string, data: unknown) => save(join(dir, "prompt-quality", name + ".json"), JSON.stringify(data));
       const body = person?.contract ?? { ...contracts[0], prompt: shot.prompt }, status = passed ? "passed" : "rejected";
       const contract = await write("prompt-contract-S1", body);
+      const schemaVersion = SEMANTIC_QUALITY_POLICY_VERSION;
       const decision = await write("prompt-quality-decision", { id: decisionId, status, artifactManifestHash: sha256Json(summaries),
+        authority: "llm_review", reviewer: { model: "synthetic" }, checkSetVersion: schemaVersion, rubricVersion: schemaVersion,
         runId: binding.runId, stageRunId: binding.runId + ":g6", gateId: key });
-      const semantic = await write("semantic-quality-report", { shotOutcomes: [{ shotId: "S1",
+      const report = { shotId: "S1", valid: true, errors: [], commonSense: [{ verdict: "plausible" }],
+        checks: SEMANTIC_QUALITY_CHECK_IDS.map(id => ({ id, pass: mode !== "conflicting approval" })),
+        ...(mode === "invented reuse" ? { resumed: true, frozenReview: { shotId: "S1" } } : {}) };
+      const semantic = await write("semantic-quality-report", { schemaVersion,
+        reports: mode === "absent review" ? [] : mode === "duplicate review" ? [report, report] : [report],
+        shotOutcomes: [{ shotId: "S1", findingCodes: passed ? [] : ["TIMELINE_MISSING_ACTION"],
         status: passed ? "accepted" : "needs_upstream", nextAction: passed ? "continue" : "fix_upstream" }] });
-      return { ...proof, productBindingId: person?.pack.productBindingId, via: "llm", decisionId, promptContract: summaries, evidence: [contract, semantic, decision],
-        promptQuality: { mode: "enforce", status, g6Eligible: passed, decisionId, evidence: {
-          mode: "enforce", status, contracts: [{ ...contract, shotId: "S1", contract: body }],
+      return { ...proof, productBindingId: person?.pack.productBindingId, via: "llm", model: "synthetic", decisionId, promptContract: summaries, evidence: [contract, semantic, decision],
+        promptQuality: { schemaVersion, mode: "enforce", status, g6Eligible: passed, renderEligible: false, decisionId, evidence: {
+          schemaVersion, mode: "enforce", status, contracts: [{ ...contract, shotId: "S1", contract: body }],
           semanticReportPath: semantic.path, decisionPath: decision.path,
           sha256: { decision: decision.sha256, semanticReport: semantic.sha256,
             contracts: sha256Json([{ shotId: "S1", sha256: contract.sha256 }]) } } } };
@@ -1042,4 +1050,127 @@ describe("marketing G3 continuation", () => {
       await saved.lease.release();
       await expect(open()).rejects.toThrow();
     });
+});
+
+describe("signed marketing portrait after a recorded G6 or G7 denial", () => {
+  const calls = [{ shotId: "S1", operation: "review", dispatchOutcome: "verified-complete",
+    nativeCompleted: true, usage: { promptTokens: 100, completionTokens: 42 } }];
+
+  async function denied(target: "G6_PROMPT" | "G7_FINAL", mode = "") {
+    const f = await initialFailure("G2_THEME", false, "product");
+    const saved = await open(), dir = saved.continuationDir;
+    const final = target === "G7_FINAL";
+    const run = saved.runner.run("preproduction", f.stageInput, async () => {
+      const fresh = await Promise.all(gatesInOrder.slice(1, 4).map(key => f.gate(key, dir)));
+      await recordInputs(dir, "G6_PROMPT", true);
+      const g4ApprovalSha256 = await saveMarketingG4Approval(identity(f.lease), proofMap([...saved.passedGates, ...fresh]), saved);
+      const card = structuredClone(f.person!.handoff.shots[0]!);
+      if (mode === "foreign scene") card._workloomNarrativePortrait.sceneId = "other";
+      if (mode === "reversed images") card.portraitBindings[0]!.portraits.reverse();
+      if (mode === "extra actor") Object.assign(card, { characters: [f.person!.real.brief.character, "another"] });
+      await snapshot(dir, "script-1", { validation: { passed: true } });
+      await snapshot(dir, "blueprint-1", { scenes: ["scene"] });
+      if (mode !== "missing production") await snapshot(dir, "production-1", { success: true, degraded: false,
+        stages: {}, shots: [card], prompts: [card] });
+      if (mode !== "missing source") await snapshot(dir, "g6-source-1", [mode === "bound repair"
+        ? { ...card, prompt: "draft", fields: { ...card.fields, action: "before revision" } } : card]);
+      if (mode === "bound repair") Object.assign(card, { promptCharCount: card.prompt.length });
+      if (mode === "changed draft") Object.assign(card.fields, { action: "changed after review" });
+      if (mode === "changed marker") Object.assign(card._workloomNarrativePortrait, { angles: [...card._workloomNarrativePortrait.angles].reverse() });
+      if (mode !== "missing reviewed") await snapshot(dir, "g6-reviewed-1", [card]);
+      const g6 = await f.gate("G6_PROMPT", dir, final, mode);
+      if (mode === "product replaced") g6.productBindingId = sha("other");
+      const extra = final ? [g6, await f.gate("G7_FINAL", dir, false)] : [g6];
+      const result = f.result(saved, [...fresh, ...extra]);
+      Object.assign(result.output.vendorConfirmations, { prompts: { approved: final || mode === "contradictory approval" },
+        ...(final ? { preproduction: { approved: false } } : {}) });
+      const observed = ["missing receipt", "invented reuse"].includes(mode) ? [] : mode === "wrong shot" ? [{ ...calls[0], shotId: "foreign" }]
+        : mode === "incomplete" ? [{ ...calls[0], nativeCompleted: false }]
+          : mode === "no usage" ? [{ ...calls[0], usage: null }] : calls;
+      return { ...result, output: { ...result.output, g4ApprovalSha256, modelCallOutcomes: observed,
+        ...(mode === "pending" ? { marketingDispatches: { ...dispatched, pending: 1 } } : {}) } };
+    });
+    await expect(run).resolves.toMatchObject({ success: false });
+    await saved.lease.release();
+    expect(f.candidate.error_class).toBe("GATE_REJECTED");
+    return { f, dir };
+  }
+
+  it.each(["G6_PROMPT", "G7_FINAL"] as const)("keeps the original signed G4 and resumes at %s only", async target => {
+    const { f, dir } = await denied(target);
+    const saved = await open();
+    expect(saved).toMatchObject({ resumeGate: target, runId: binding.runId, stageRunId: f.candidate.id, attempt: binding.attempt });
+    expect(saved.previousOutput.g4ApprovalSha256).toBe(sha(await readFile(join(dir, "g4-approval.json"))));
+    expect(saved.passedGates.map(g => g.gate)).toEqual(gatesInOrder.slice(0, gatesInOrder.indexOf(target)));
+    const original = await f.store.readBytes(ref);
+    const run = saved.runner.run("preproduction", f.stageInput, async ctx => {
+      const gates: Row[] = [];
+      if (target === "G6_PROMPT") gates.push({ ...await f.gate(target, saved.continuationDir),
+        supersedesDecisionId: saved.failure.decisionId });
+      gates.push(await f.gate("G7_FINAL", saved.continuationDir));
+      return success(f, saved, ctx, gates);
+    });
+    await expect(run).resolves.toMatchObject({ success: true });
+    await saved.lease.release();
+    expect(f.candidate.status).toBe("done");
+    expect(await f.store.readBytes(stem + ".failed-" + saved.failure.outputSha256 + ".output.json")).toEqual(original);
+    expect(append.mock.calls.filter(c => c[2].decision.action === "video.preproduction.marketing_g4_approved")).toHaveLength(1);
+    if (target === "G7_FINAL") await expect(stat(join(saved.continuationDir, "G6_PROMPT.md"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(f.person!.real.options.fetchImpl).not.toHaveBeenCalled();
+    await expect(open()).rejects.toThrow();
+  });
+
+  it.each(["G6_PROMPT", "G7_FINAL"] as const)("accepts a contract-bound repair at %s", async target => {
+    const { f } = await denied(target, "bound repair");
+    const saved = await open();
+    expect(saved.resumeGate).toBe(target);
+    await saved.lease.release();
+    expect(f.person!.real.options.fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it.each(["same", "unreviewed", "repeated review"])("requires the original G6 on a second G7 denial (%s)", async mode => {
+    const { f, dir } = await denied("G7_FINAL");
+    const saved = await open(), current = saved.continuationDir;
+    const run = saved.runner.run("preproduction", f.stageInput, async () => {
+      for (const step of ["production-1", "g6-reviewed-1"]) {
+        const prior = JSON.parse(await readFile(join(dir, "native", step + ".json"), "utf8"));
+        if (mode === "unreviewed" && step === "production-1") prior.shots[0].prompt = "edited";
+        await snapshot(current, step, prior);
+      }
+      const result = f.result(saved, [await f.gate("G7_FINAL", current, false)]);
+      return { ...result, output: { ...result.output, vendorConfirmations: saved.previousOutput.vendorConfirmations,
+        g4ApprovalSha256: saved.previousOutput.g4ApprovalSha256, ...(mode === "repeated review" ? { modelCallOutcomes: calls } : {}) } };
+    });
+    await expect(run).resolves.toMatchObject({ success: false });
+    await saved.lease.release();
+    if (mode === "same") {
+      const next = await open();
+      expect(next.resumeGate).toBe("G7_FINAL");
+      expect(next.passedGates).toEqual(saved.passedGates);
+      await next.lease.release();
+    } else await expect(open()).rejects.toThrow("G7_REPLAY");
+    expect(f.person!.real.options.fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it.each(["missing source", "missing reviewed", "missing receipt", "changed draft", "foreign scene", "changed marker", "reversed images",
+    "extra actor", "product replaced", "contradictory approval", "wrong shot", "pending", "incomplete", "no usage",
+    "withdrawn image", "changed G4", "existing G7", "existing G5", "missing production", "changed approved fields",
+    "wrong task", "lost event", "changed contract", "invented reuse", "absent review",
+    "duplicate review", "conflicting approval"])("stops before the next durable claim on %s", async mode => {
+    const { f, dir } = await denied(["missing production", "changed approved fields", "absent review",
+      "duplicate review", "conflicting approval"].includes(mode) ? "G7_FINAL" : "G6_PROMPT",
+      mode === "changed approved fields" ? "changed draft" : mode);
+    if (mode === "withdrawn image") await writeFile(f.person!.real.proof.outputs[0]!.path, "changed");
+    if (mode === "wrong task") vi.stubEnv("HR_REAL_PORTRAIT_TASK_ID", "foreign");
+    if (mode === "changed G4") await save(join(dir, "G4_PRD.md"), "changed");
+    if (mode === "existing G7") await save(join(dir, "G7_FINAL.md"), "unaccounted");
+    if (mode === "existing G5") await save(join(dir, "G5_PORTRAIT.md"), "unaccounted");
+    if (mode === "changed contract") await save(join(dir, "prompt-quality", "prompt-contract-S1.json"), "{}");
+    if (mode === "lost event") append.mockClear();
+    const prior = append.mock.calls.length;
+    await expect(open()).rejects.toThrow();
+    expect(append).toHaveBeenCalledTimes(prior);
+    await expect(stat(join(dirname(dir), f.candidate.output_sha256))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(f.person!.real.options.fetchImpl).not.toHaveBeenCalled();
+  });
 });

@@ -13,7 +13,8 @@ import { verifiedResumeRequest, type PreproductionResumeRequest } from "./archiv
 import { bindG3Result, bindMarketingG4, readG3ContinuationCandidate, commitG3ContinuedStage } from "./continue-stage-commit.js";
 import { restoreApprovedMarketingFactsSource, verifyMarketingFacts, type PreparedMarketingFacts } from "./marketing-authority.js";
 import { checkProductSelection, productMediaReader, productPin } from "./product-binding.js";
-import { verifyMarketingPortraitResume } from "./marketing-portrait-resume.js";
+import { SEMANTIC_QUALITY_CHECK_IDS } from "./prompt-quality-gate.js";
+import { verifyMarketingPortraitResume, verifyPortraitReviewCards } from "./marketing-portrait-resume.js";
 import { marketingPortraitBinding, marketingPortraitScenes, verifyMarketingPortraitGate,
   verifyMarketingPortraitHandoff, type MarketingPortraitBinding } from "./marketing-portrait-handoff.js";
 
@@ -477,6 +478,10 @@ async function verifyStep(output: Row, outputSha256: string, binding: Binding, e
     await verifyMarketingG4(binding, dir, prior?.outputSha256 ?? null, snapshots, reviews.slice(0, 4), g4ApprovalSha256);
   }
   const last = reviews.at(-1)!;
+  if (binding.portrait && prior?.resumeGate === "G6_PROMPT" && prior.gates[4]?.approved === false) {
+    check(reviews[4]?.supersedesDecisionId === prior.decisionId
+      && reviews[4].productBindingId === prior.gates[4].productBindingId, "G6_PREDECESSOR");
+  }
   if (output.success === true) {
     check(prior && !output.insightInterruption && reviews.length === ordered.length && last.approved === true
       && portraits.length === 1, "INCOMPLETE");
@@ -610,6 +615,88 @@ async function verifyEarlyPortraitFiles(gate: "G2_THEME" | "G3_INSIGHT" | "G4_PR
     "render-eligibility.json"]) await absent(join(dir, name));
 }
 
+/** A locally invalid card can fail without a model call. A successful
+ * review needs either its current dispatch or the exact frozen approval
+ * retained by the preceding G6 on this same, verified chain. */
+async function verifyPortraitReviewDispatch(g6: Row, calls: Row[], predecessor?: Row) {
+  const semantic = async (gate: Row) => {
+    const quality = row(gate.promptQuality), proof = row(quality.evidence);
+    const bytes = await read(String(proof.semanticReportPath));
+    const review = parse(bytes);
+    check(digest(bytes) === row(proof.sha256).semanticReport && review.schemaVersion === proof.schemaVersion
+      && proof.schemaVersion === quality.schemaVersion && Array.isArray(review.reports)
+      && Array.isArray(review.shotOutcomes), "RECONCILE_REQUIRED");
+    return { reports: review.reports.map(row), outcomes: review.shotOutcomes.map(row) };
+  };
+  const { reports, outcomes } = await semantic(g6);
+  check(new Set(reports.map(r => r.shotId)).size === reports.length, "RECONCILE_REQUIRED");
+  const prior = predecessor?.approved === false && reports.some(r => r.resumed === true)
+    ? await semantic(predecessor) : undefined;
+  for (const report of reports) {
+    const id = report.shotId;
+    check(outcomes.some(o => o.shotId === id), "RECONCILE_REQUIRED");
+    if (report.resumed === true) {
+      check(prior && row(report.frozenReview).shotId === id
+        && prior.outcomes.some(o => o.shotId === id && o.nextAction === "continue")
+        && prior.reports.some(old => old.shotId === id && equal(old.frozenReview, report.frozenReview)
+          && equal(old.checks, report.checks) && equal(old.commonSense, report.commonSense)), "RECONCILE_REQUIRED");
+    } else check(calls.some(call => call.shotId === id && call.operation === "review"), "RECONCILE_REQUIRED");
+  }
+  for (const outcome of outcomes) {
+    if (outcome.nextAction !== "continue") continue;
+    const report = reports.find(r => r.shotId === outcome.shotId);
+    check(report?.valid === true && equal(outcome.findingCodes, []) && equal(report.errors, [])
+      && Array.isArray(report.commonSense) && report.commonSense.length
+      && report.commonSense.every(item => row(item).verdict === "plausible")
+      && Array.isArray(report.checks) && report.checks.length === SEMANTIC_QUALITY_CHECK_IDS.length
+      && SEMANTIC_QUALITY_CHECK_IDS.every(id => (report.checks as Row[]).some(c => c.id === id && c.pass === true)),
+      "RECONCILE_REQUIRED");
+  }
+}
+
+/** The initial G6 captures both arrays. A deterministic G7 retry
+ * copies only the exact G6-reviewed array and the native production. */
+async function verifyPortraitDenial(dir: string, point: Point, output: Row, portrait: MarketingPortraitBinding,
+  gateDir: string, identity: GateScope, pinnedProduct: boolean, predecessor?: Row, priorFinal?: Row) {
+  const final = point.resumeGate === "G7_FINAL";
+  const files = output.insightArtifacts as NativeFiles;
+  const original = async (step: string) => {
+    const matching = files.filter(f => basename(f.path).startsWith(step + "-"));
+    const file = matching[0];
+    check(file && matching.length === 1 && file.path === join(dir, "native", step + "-1.json"), "NATIVE_ARCHIVE");
+    const bytes = await read(file.path, 32 * 1024 * 1024);
+    check(digest(bytes) === file.sha256 && bytes.length === file.bytes && !bytes.includes('"[redacted]"'), "NATIVE_ARCHIVE");
+    return JSON.parse(new TextDecoder("utf8", { fatal: true }).decode(bytes)) as unknown;
+  };
+  await absent(join(dir, "G5_PORTRAIT.md"));
+  if (!final) {
+    await absent(join(dir, "G7_FINAL.md"));
+    await absent(join(dir, "render-eligibility.json"));
+  }
+  const g6 = point.gates[4]!;
+  const production = row(await original("production")), reviewed = await original("g6-reviewed");
+  const source = priorFinal ? undefined : await original("g6-source");
+  check(production.success === true && production.degraded === false && !production._degraded
+    && Array.isArray(reviewed) && reviewed.length && (priorFinal || Array.isArray(source))
+    && [production.shots, production.prompts].every(list => Array.isArray(list) && list.length === reviewed.length
+      && list.map(row).every((card, i) => (card.shotId ?? card.shot_id) === row(reviewed[i]).shotId
+        && !card._degraded && !card.degraded && card.status !== "degraded")), "REVIEWED_CARDS");
+  if (priorFinal) {
+    const previous = priorFinal.insightArtifacts as NativeFiles;
+    check(final && output.modelCallOutcomes === undefined && files.length === 2
+      && files.every(file => previous.some(old => basename(old.path) === basename(file.path) && old.sha256 === file.sha256)),
+      "G7_REPLAY");
+    await absent(join(dir, "G6_PROMPT.md"));
+    await absent(join(dir, "prompt-quality"));
+  } else {
+    await verifyPortraitReviewDispatch(g6, (output.modelCallOutcomes ?? []) as Row[], predecessor);
+  }
+  const scenes = await approvedPortraitScenes(portrait, gateDir, point.passedGates[3]!);
+  verifyPortraitReviewCards(portrait, scenes, identity, g6, Array.isArray(source) ? source.map(row) : undefined,
+    reviewed.map(row), pinnedProduct);
+  return scenes;
+}
+
 async function recover(identity: Identity, expectedClaim?: Buffer, published?: Map<string, string>) {
   const { scope, projectId, runId, attempt } = identity;
   const prior = await readG3ContinuationCandidate(identity, !expectedClaim);
@@ -670,7 +757,8 @@ async function recover(identity: Identity, expectedClaim?: Buffer, published?: M
     errorClass = row(receipt.row).error_class;
   }
   const previousOutput = chain[0]!.output;
-  let point: Point | undefined;
+  let point: Point | undefined, previousFinal: Row | undefined;
+  let portraitScenes: ReturnType<typeof marketingPortraitScenes> | undefined;
   for (const saved of chain.reverse()) {
     if (point) {
       const dir = directory(binding, point);
@@ -684,6 +772,15 @@ async function recover(identity: Identity, expectedClaim?: Buffer, published?: M
     }
     const next = await verifyStep(saved.output, saved.sha256, binding, saved.errorClass, point);
     check(next, "FAILED_ONLY");
+    if (binding.portrait && (next.resumeGate === "G6_PROMPT" || next.resumeGate === "G7_FINAL")
+      && saved.errorClass === "GATE_REJECTED") {
+      verifyMarketingPortraitResume({ ...next, projectId, previousOutput: saved.output,
+        failure: { errorClass: saved.errorClass, errorMsg: null, decisionId: next.decisionId, outputSha256: next.outputSha256 } },
+      binding.portrait.archive, project);
+      portraitScenes = await verifyPortraitDenial(point ? directory(binding, point) : gateDir, next, saved.output,
+        binding.portrait, gateDir, identity, request.metadata._requiredProductSelection !== undefined, point?.gates[4], previousFinal);
+      previousFinal = next.resumeGate === "G7_FINAL" ? saved.output : undefined;
+    }
     point = next;
   }
   check(point, "BREAKPOINT");
@@ -705,13 +802,12 @@ async function recover(identity: Identity, expectedClaim?: Buffer, published?: M
     g1Content: original.toString("utf8"), g1ContentSha256: digest(original), g1ArtifactPath, proof: g1 });
   const failure = { errorClass: prior.error_class, errorMsg: prior.error_msg, decisionId: point.decisionId,
     outputSha256: prior.output_sha256 };
-  let portraitScenes: ReturnType<typeof marketingPortraitScenes> | undefined;
   if (binding.portrait) {
     verifyMarketingPortraitResume({ ...point, projectId, previousOutput, failure }, binding.portrait.archive, project);
     const pin = productPin(process.env);
     check(request.metadata._requiredProductSelection === pin?.digest, "PRODUCT_CHANGED");
     if (pin) checkProductSelection(pin, project);
-    if (point.resumeGate === "G6_PROMPT") {
+    if (point.resumeGate === "G6_PROMPT" && failure.errorClass !== "GATE_REJECTED") {
       const files = previousOutput.insightArtifacts as NativeFiles;
       check(["script", "blueprint"].every(step => files.some(file => basename(file.path) === step + "-1.json"))
         && !files.some(file => /^(?:production|g6-)/u.test(basename(file.path))), "PORTRAITS");

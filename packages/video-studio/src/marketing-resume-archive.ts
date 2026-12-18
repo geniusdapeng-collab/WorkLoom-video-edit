@@ -56,8 +56,8 @@ function createArchiveWriter(directory: string, archive?: ArchivedPortraitCharac
 }
 
 /** Retain the exact G6-reviewed array even when this G7 attempt is rejected. */
-export function archiveReviewedMarketingPrompts(directory: string, prompts: unknown, production?: Obj) {
-  const save = createArchiveWriter(directory);
+export function archiveReviewedMarketingPrompts(directory: string, prompts: unknown, production?: Obj, archive?: ArchivedPortraitCharacters) {
+  const save = createArchiveWriter(directory, archive);
   return { reviewed: save("g6-reviewed", prompts), production: production && save("production", production) };
 }
 

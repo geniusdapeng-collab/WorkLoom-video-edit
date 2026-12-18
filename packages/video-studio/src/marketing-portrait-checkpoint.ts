@@ -1,6 +1,6 @@
 import type { MarketingResume } from "./marketing-g3-resume.js";
 
-const sequence = ["G1_DOSSIER", "G2_THEME", "G3_INSIGHT", "G4_PRD", "G6_PROMPT"];
+const sequence = ["G1_DOSSIER", "G2_THEME", "G3_INSIGHT", "G4_PRD", "G6_PROMPT", "G7_FINAL"];
 const row = (value: unknown) => value && typeof value === "object" && !Array.isArray(value)
   ? value as Record<string, unknown> : undefined;
 
@@ -15,7 +15,7 @@ export function portraitCheckpointAllowed(gate: MarketingResume["resumeGate"], p
   if (prefix < 1 || !Array.isArray(gates) || gates.length !== prefix + (interrupted ? 0 : 1)) return false;
   for (let i = 0; i < gates.length; i++) {
     const saved = row(gates[i]);
-    if (!saved || saved.gate !== sequence[i] || saved.degraded !== false || saved.via !== "llm") return false;
+    if (!saved || saved.gate !== sequence[i] || saved.degraded !== false || saved.via !== (saved.gate === "G7_FINAL" ? "deterministic" : "llm")) return false;
     if (i < prefix ? saved.approved !== true || saved.status !== "passed"
       : saved.approved !== false || (saved.status !== "failed" && saved.status !== "blocked")) return false;
   }
@@ -23,8 +23,21 @@ export function portraitCheckpointAllowed(gate: MarketingResume["resumeGate"], p
     const interruption = row(previous.insightInterruption);
     if (interruption?.gate !== gate || interruption.dispatchOutcome !== "not-dispatched") return false;
   }
-  if (gate === "G6_PROMPT") {
-    return interrupted && typeof previous.g4ApprovalSha256 === "string" && /^[a-f0-9]{64}$/u.test(previous.g4ApprovalSha256);
+  if (gate === "G6_PROMPT" || gate === "G7_FINAL") {
+    if (typeof previous.g4ApprovalSha256 !== "string" || !/^[a-f0-9]{64}$/u.test(previous.g4ApprovalSha256)) return false;
+    if (interrupted) return gate === "G6_PROMPT";
+    const g6 = row(gates[4]), quality = row(g6?.promptQuality);
+    const final = gate === "G7_FINAL";
+    const confirmations = row(previous.vendorConfirmations), prompts = row(confirmations?.prompts);
+    return previous.marketingDispatches === undefined && !previous.receiptUnverified
+      && previous.providerRecovery === undefined && previous.fusionRecovery === undefined
+      && confirmations?.hostPortraits == null && confirmations?.hostQualification == null
+      && prompts?.approved === final && prompts.skipped !== true
+      && (final ? row(confirmations?.preproduction)?.approved === false && row(row(gates[5])?.renderEligibility)?.eligible === false
+        && row(gates[5])?.productBindingId === g6?.productBindingId : confirmations?.preproduction == null)
+      && typeof g6?.decisionId === "string" && !!g6.decisionId && quality?.decisionId === g6.decisionId
+      && quality.mode === "enforce" && quality.renderEligible === false && quality.g6Eligible === final
+      && (final ? quality.status === "passed" : quality.status === "rejected" || quality.status === "stalled");
   }
   return previous.g4ApprovalSha256 === undefined && previous.marketingDispatches === undefined;
 }

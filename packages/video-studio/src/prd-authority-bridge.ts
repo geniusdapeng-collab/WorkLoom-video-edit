@@ -202,6 +202,79 @@ export function currentPortraitProductReference(): string | undefined {
   });
 }
 
+function approvedSpokenPortraitPlan(scope: Scope) {
+  const source = realPortraitSource(scope.authority);
+  if (scope.authority.profile.speechPolicy === "none" || !source || !currentPortraitProductReference()) return;
+  const contract = scope.contract!;
+  const actor = contract.cast.characters[0];
+  if (contract.cast.mode !== "builtin" || contract.cast.characters.length !== 1
+    || actor?.id !== source.characterId || actor.name !== source.name) {
+    prdFail("PRD_CAST_UNVERIFIED", "真人融合缺少本轮已审的唯一授权人物");
+  }
+  const scenes = contract.scenes.map(scene => {
+    if (!scene.actions.length || scene.actions.some(a => ![source.characterId, "$product", "$scene"].includes(a.actorId))) {
+      prdFail("PRD_SCENE_UNVERIFIED", "本次真人出镜的动作主体不明确");
+    }
+    const visible = scene.actions.some(action => action.actorId === source.characterId);
+    return { scene_id: scene.id, characters: visible ? [source.characterId] : [] };
+  });
+  return { source, scenes };
+}
+
+type SpokenPortraitPlan = NonNullable<ReturnType<typeof approvedSpokenPortraitPlan>>;
+
+/** The native parser replaces even an empty scene cast with validIds.slice(0, 1).
+ * Require the writer's complete, ordered declarations before any normalization.
+ * On the native result permit only that one known expansion of a verified []. */
+function checkedPortraitScript(value: unknown, plan: SpokenPortraitPlan, native: boolean) {
+  const script = requirementRecord(value, "本次剧本");
+  const actors = requirementRecord(script.character_system, "剧本角色系统").characters;
+  const { source, scenes } = plan;
+  if (!Array.isArray(actors) || actors.length !== 1 || actors[0]?.character_id !== source.characterId
+    || actors[0].name !== source.name || (actors[0].id !== undefined && actors[0].id !== source.characterId)) {
+    prdFail("PRD_CAST_UNVERIFIED", "剧本角色与本次已审真人不一致");
+  }
+  const rows = requirementRecord(script.structure, "剧本结构").scenes;
+  if (!Array.isArray(rows) || rows.length !== scenes.length) prdFail("PRD_SCENE_UNVERIFIED", "剧本场次与已审合同不一致");
+  const expanded: RequirementRecord[] = [];
+  for (const [index, expected] of scenes.entries()) {
+    const row = requirementRecord(rows[index], "本次剧本场景");
+    const ids = row.characters;
+    if (row.scene_id !== expected.scene_id || [row.source_scene_id, row.sceneId, row.shotId, row.shot_id].some(
+      id => id !== undefined && id !== expected.scene_id)
+      || !Array.isArray(ids) || ids.length > 1 || (ids.length === 1 && ids[0] !== source.characterId)) {
+      prdFail("PRD_SCENE_UNVERIFIED", "剧本场次、镜号或人物声明与已审合同不一致");
+    }
+    if (ids.length === expected.characters.length) continue;
+    if (!native || ids.length !== 1) prdFail("PRD_SCENE_UNVERIFIED", "剧本原始出镜名单与本次已审动作不一致");
+    expanded.push(row);
+  }
+  return expanded;
+}
+
+/** Marketing uses the G4 scene id as the native shot id. The resolver scans
+ * the entire rendered prompt for a name, including exclusions and narration.
+ * Constrain the writer only. G5 and G6 must still verify its actual output. */
+function spokenPortraitDirection(scope: Scope, shotId: string, batch: unknown): string {
+  const plan = approvedSpokenPortraitPlan(scope);
+  if (!plan) return "";
+  const { source, scenes } = plan;
+  const shot = Array.isArray(batch) && batch.length === 1 ? requirementRecord(batch[0], "本镜融合输入") : undefined;
+  const scene = scenes.find(scene => scene.scene_id === shotId);
+  if (!shot || shot.shotId !== shotId || [shot.shot_id, shot.scene_id, shot.source_scene_id].some(id => id !== undefined && id !== shotId)
+    || !scene) {
+    prdFail("PRD_SCENE_UNVERIFIED", "本次真人融合镜号或动作主体无法对应已审场景");
+  }
+  return "\n\n## 本镜已审出镜要求\n镜号 " + JSON.stringify(scene.scene_id) + "。"
+    + (scene.characters.length
+      ? "仅此人出镜。character 字段明确写出本人完整姓名 " + JSON.stringify(source.name)
+        + "，按本镜已审动作写明姿态和在画面中的位置，保持已选服装和造型。不得只写代称、职业或编号。"
+      : "本镜无人。character 必须以“无人物出场，”开头，只描述实际可见的物件与环境。服装和化妆填写“无角色出场，不适用”，portraits 只填“NONE”，这三项不计字数。"
+        + "bright_constraint 写明主体明亮、细节清晰可见。character_constraint 明确写“无人物入镜”，不得要求单人出场。"
+        + "所有字段均不得出现人物姓名，包括画外声源说明、角色约束、一致性、负面约束与转场。不得引入肢体、倒影或人物动作。")
+    + "只填写原有字段，不编造图片路径。出镜约束不授予声音使用权，不增删已审台词或改变说话人、发声位置。\n";
+}
+
 /** Private host identity only. A vendor-supplied model name cannot authorize draft reuse. */
 export function marketingFusionRouteSha256(): string | undefined {
   const scope = current();
@@ -1283,6 +1356,7 @@ export function installVendorPrdAuthorityBridge(constructor: { prototype: object
 
 interface ProductionDependencies {
   systemPrototype: RequirementRecord;
+  scriptGeneratorPrototype?: RequirementRecord;
   productionPrototype: RequirementRecord;
   phase1Prototype: RequirementRecord;
   sceneDesignPrototype?: RequirementRecord;
@@ -1432,6 +1506,52 @@ export function installPrdProductionBridge(deps: ProductionDependencies): () => 
     const base: Method = original?.value ?? function () { return true; };
     changes.push({ owner, key, original, patched: wrap(base) });
   };
+  if (deps.scriptGeneratorPrototype) {
+    const scriptPlan = (receiver: RequirementRecord, intent: unknown) => {
+      const scope = productionScope(receiver, false);
+      if (scope?.g4Decision !== "approved" || !realPortraitSource(scope.authority)) return;
+      return guard(scope, () => {
+        check(scope);
+        const plan = approvedSpokenPortraitPlan(scope);
+        if (!plan) return;
+        const metadata = requirementRecord(requirementRecord(intent, "本次剧本输入").metadata, "剧本制作依据");
+        const cast = metadata.characters;
+        if (metadata._prd !== scope.reviewedResult || !Array.isArray(cast) || cast.length !== 1
+          || (cast[0]?.character_id ?? cast[0]?.id) !== plan.source.characterId || cast[0].name !== plan.source.name) {
+          prdFail("PRD_REVIEW_UNVERIFIED", "剧本未使用本次真实 G4 和已审人物");
+        }
+        return { scope, plan };
+      });
+    };
+    add(deps.scriptGeneratorPrototype, "_buildGenerationPrompt", original => function (intent, ...args) {
+      const active = scriptPlan(this, intent);
+      const prompt = Reflect.apply(original, this, [intent, ...args]);
+      if (!active) return prompt;
+      return guard(active.scope, () => {
+        const { source, scenes } = active.plan;
+        if (typeof prompt !== "string") prdFail("PRD_VENDOR_UNAVAILABLE", "本次编剧输入不是文本");
+        return prompt + "\n\n## 已审场景与出镜名单\n本次 structure.scenes 必须恰好有 " + scenes.length
+          + " 项，逐项按下表保留 scene_id、顺序和 characters 数组。采用本次已审分场，优先于模板的数量与全片出镜建议。"
+          + "不得重新编号、拆分、合并或省略空数组。沿用各场已审时长和原定台词。\n" + JSON.stringify(scenes)
+          + "\ncharacter_system.characters 中唯一人物的 character_id 和 name 依次为 "
+          + JSON.stringify([source.characterId, source.name])
+          + "。空数组表示本场无人出镜，不在画面说明中写姓名、肢体或人物动作。声音安排不改变出镜名单。";
+      });
+    });
+    add(deps.scriptGeneratorPrototype, "_parseLLMResponse", original => function (response, intent, ...args) {
+      const active = scriptPlan(this, intent);
+      if (!active) return Reflect.apply(original, this, [response, intent, ...args]);
+      return guard(active.scope, () => {
+        const raw = typeof response === "string" && parseStrictSceneJsonObject(response);
+        if (!raw) prdFail("PRD_SCENE_UNVERIFIED", "真人剧本必须为完整且键名唯一的 JSON 对象");
+        checkedPortraitScript(raw, active.plan, false);
+        const result = Reflect.apply(original, this, [response, intent, ...args]);
+        check(active.scope);
+        for (const scene of checkedPortraitScript(result, active.plan, true)) scene.characters = [];
+        return result;
+      });
+    });
+  }
   const frozenCuts = (scope: Scope) => scope.authority.metadata.brief === undefined ? undefined
     : frozenSegmentContract(requirementRecord(scope.authority.metadata.brief, "已审冻结分段 Brief"),
       scope.authority.profile.targetDuration);
@@ -2082,7 +2202,14 @@ export function installPrdProductionBridge(deps: ProductionDependencies): () => 
           }
           prompt = prompt.replace(native, `constraint 固定为"${aspectRatio}画幅，${resolution}分辨率，${frameRate}fps，MP4格式"（帧率为最终交付要求）`);
         }
-        if (speechPolicy !== "none") return prompt;
+        if (speechPolicy !== "none") {
+          const fusion = primaryFusion.getStore();
+          if (!fusion || fusion.scope !== scope || fusion.receiver !== this || fusion.started) return prompt;
+          const direction = spokenPortraitDirection(scope, fusion.shotId, args[0]);
+          if (!direction) return prompt;
+          if (typeof prompt !== "string") prdFail("PRD_VENDOR_UNAVAILABLE", "PromptFusion 真人单镜输入不是文本");
+          return prompt + direction;
+        }
         const fused = bindSilentFusionBatch(prompt);
         if (!Array.isArray(args[0]) || args[0].length !== 1) return fused;
         const shot = args[0][0] as RequirementRecord;
@@ -2329,6 +2456,7 @@ export function installVendorPrdProductionBridge(constructor: { prototype: objec
     const refinerPrototype = load("engines/production-engine/agents/field-content-refiner.js", "FieldContentRefiner");
     for (const key of ["refinePrompt", "refineFields"]) method(refinerPrototype, key);
     return installPrdProductionBridge({ systemPrototype: requirementRecord(constructor.prototype, "受控 system prototype"),
+      scriptGeneratorPrototype: load("engines/script-engine/core/script-generator.js", "ScriptGenerator"),
       productionPrototype: load("engines/production-engine/production-engine.js", "ProductionEngine"),
       phase1Prototype: load("engines/production-engine/phases/phase-1-scene-design.js", "Phase1SceneDesign"),
       sceneDesignPrototype: load("engines/production-engine/agents/scene-design-agent.js", "SceneDesignAgent"),
