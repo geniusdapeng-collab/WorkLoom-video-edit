@@ -60,7 +60,7 @@ const reserveCost = peak(context - maxOutput, maxOutput);
 const caps = { llmCalls: null, llmGrossTokens: null, imageCalls: null, videoCalls: null, minVideoSeconds: 4,
   maxVideoSeconds: 30, totalVideoSeconds: null, microCny: null, windowMs: null, llmEstimatedMaxMicroCny: null, mediaMicroCny: null };
 
-function replay(bytes, expected, start, end) {
+function replay(bytes, expected, start, end, textPaths) {
   const lines = new TextDecoder("utf8", { fatal: true }).decode(bytes).split("\n");
   requireProof(lines.pop() === "" && lines.length === 5);
   const [open, ...events] = lines.map(line => {
@@ -76,7 +76,7 @@ function replay(bytes, expected, start, end) {
     const { wireSha256, hash } = reserve;
     requireProof(typeof wireSha256 === "string" && /^[a-f0-9]{64}$/u.test(wireSha256)
       && !receipts.some(item => item.wireSha256 === wireSha256)
-      && ["/chat/completions", "/responses"].some(path => sha(path + "\n" + wireSha256) === hash)
+      && textPaths.some(path => sha(path + "\n" + wireSha256) === hash)
       && previous <= reserve.at && reserve.at <= settle.at && settle.at <= end
       && equal(reserve, { type: "reserve", hash, wireSha256, at: reserve.at, claim })
       && equal(settle, { type: "settle", hash, at: settle.at, usage }));
@@ -114,8 +114,9 @@ export async function verifyA1Budget({ journal, scopePath, scopeVideo, taskId, a
     requireProof(integer(scopeVideo.seconds, 1) && ["9:16", "16:9", "1:1"].includes(scopeVideo.ratio)
       && scopeVideo.resolution === "480p" && equal(scope, { video: scopeVideo, inlineImageSha256: [] }));
     const schema = "workloom.provider-budget-wal/v2", profile = "workflow-v2";
+    const { DEEPSEEK_CHAT_PATH, DEEPSEEK_RESPONSES_PATH } = await import("./provider-budget-policy.ts");
     const facts = replay(ledger.bytes, { schema, type: "open", task: taskId, port, scope, profile, caps,
-      approval: { approvedMicroCny, textOnly: true } }, start, end);
+      approval: { approvedMicroCny, textOnly: true } }, start, end, [DEEPSEEK_CHAT_PATH, DEEPSEEK_RESPONSES_PATH]);
     const { openedAt, receipts, cost, input, output } = facts;
     const live = await liveStatus(port, token);
     const tokens = input + output;

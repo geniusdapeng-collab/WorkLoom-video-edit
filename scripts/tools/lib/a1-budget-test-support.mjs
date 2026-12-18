@@ -1,3 +1,4 @@
+import { DEEPSEEK_CHAT_PATH, DEEPSEEK_RESPONSES_PATH } from "./provider-budget-policy.ts";
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { once } from "node:events";
@@ -33,7 +34,7 @@ export async function fixture(t) {
   const rows = [{ schema: journalSchema, type: "open", task, port, at: openedAt, scope, profile, caps,
     approval: { approvedMicroCny, textOnly: true } }];
   const receipts = [];
-  for (const [i, path] of ["/chat/completions", "/responses"].entries()) {
+  for (const [i, path] of [DEEPSEEK_CHAT_PATH, DEEPSEEK_RESPONSES_PATH].entries()) {
     const wireSha256 = String(i).repeat(64), at = openedAt + 1000 * (i + 1);
     const hash = createHash("sha256").update(path + "\n" + wireSha256).digest("hex");
     rows.push({ type: "reserve", hash, wireSha256, at,
