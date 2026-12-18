@@ -10,9 +10,10 @@ import { noMusic } from "../../../packages/video-studio/src/narrative-prd-contra
 import { normalizePrdProductionProfile } from "../../../packages/video-studio/src/prd-authority.ts";
 import { admitFilmBudget, FilmContinuationError, filmRuntimeEnv } from "./codex-video-film-admission.mjs";
 import { HAPPY_WAN_REQUIRED, requiresHappyWanService } from "./codex-video-route.mjs";
-import { copyServiceSources, verifyServiceSources } from "./service-film-receipt.mts";
-import { assertFilmCoverProof } from "./film-cover-proof.mjs";
-import { validateCoverCopyDeck } from "./cover-delivery-policy.mjs";
+import { copyServiceSources, verifyServiceSignature, verifyServiceSources } from "./service-film-receipt.mts";
+import { verifyProductLabelSource } from "./film-product-label.mjs";
+import { assertFilmCoverProof, verifyLabelPlan } from "./film-cover-proof.mjs";
+import { parseCoverIntroSeconds, validateCoverCopyDeck } from "./cover-delivery-policy.mjs";
 export { FilmContinuationError };
 
 const HASH = /^[a-f0-9]{64}$/u;
@@ -223,8 +224,8 @@ function coverInput(job, file, maxBytes) {
 
 /** The designer supplies files beside the private receipt. Freeze the exact
  * bytes so a later edit to the working copy cannot change the Film input. */
-function prepareCover(job, profile, planFile, layerFile) {
-  if (planFile === undefined && layerFile === undefined) return [];
+function prepareCover(job, profile, planFile, layerFile, handoff, serviceProof, signing) {
+  if (planFile === undefined && layerFile === undefined) return { args: [] };
   requireMatch(profile.coverDelivery !== "none" && planFile !== undefined, "FILM_COVER_INPUT_CONFLICT");
   const bytes = coverInput(job, planFile, MAX_BYTES);
   let plan;
@@ -244,16 +245,35 @@ function prepareCover(job, profile, planFile, layerFile) {
   requireMatch(layer ? profile.openWithCover !== false && HASH.test(expected ?? "") && hash(layer) === expected
     && layer.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex")) : expected === undefined,
   "FILM_COVER_TITLE_LAYER_INVALID");
+  let productLabel;
+  if (Object.hasOwn(plan, "productLabel")) {
+    try {
+      productLabel = verifyLabelPlan(plan);
+      const seconds = parseCoverIntroSeconds(profile.coverIntroSeconds);
+      const fps = profile.frameRate ?? 30;
+      requireMatch(layer && serviceProof?.publicKey && serviceProof.publicKey === signing?.publicKey
+        && profile.subtitleMode === "none" && seconds > 0 && !profile.persistentSubtitleText
+        && Math.max(1, Math.round(seconds * fps)) < handoff.shotDurations[0] * fps,
+      "FILM_COVER_PRODUCT_LABEL_INVALID");
+      const payload = verifyServiceSignature(serviceProof.bytes, signing.publicKey);
+      const shotlist = JSON.parse(handoff.bytes);
+      requireMatch(payload.shotlistSha256 === handoff.source.shotlistSha256 && !Object.hasOwn(shotlist, "rhythmPlan")
+        && payload.shots.length === shotlist.shots.length, "FILM_COVER_PRODUCT_LABEL_INVALID");
+      const shots = new Map(payload.shots.map(clip => [clip.shotId, clip]));
+      verifyProductLabelSource({ label: productLabel, serviceSources: { shots }, shotlist });
+    } catch { throw new FilmContinuationError("FILM_COVER_PRODUCT_LABEL_INVALID"); }
+  }
   const snapshot = join(job, "film-cover-plan-" + hash(bytes) + ".json");
   prepareFile(snapshot, bytes);
   // Film defaults to a portrait inset. A single full-frame source (which
   // may itself show a person) must use its subject layout instead.
   const args = ["--cover-plan", snapshot];
   if (layer || plan.person?.enabled === false) args.push("--cover-hero", "subject");
-  if (!layer) return args;
+  if (!layer) return { args };
   const image = join(job, "film-cover-title-" + expected + ".png");
   prepareFile(image, layer);
-  return [...args, "--cover-title-layer", image];
+  if (productLabel) args.push("--xfade", "0");
+  return { args: [...args, "--cover-title-layer", image], productLabel };
 }
 
 function child({ command, args, root, env, logFile, input }) {
@@ -341,6 +361,12 @@ async function inspect(journal, { root, env, logFile, job, delivery, quality, se
   requireMatch(hash(bytes) === report.manifestSha256 && manifest?.projectId === journal.projectId
     && manifest.sourceShotlistSha256 === journal.shotlistSha256, "DELIVERY_SOURCE_CHANGED");
   requireMatch(manifest.schemaVersion === "workloom.generation-delivery/v1", "DELIVERY_EVIDENCE_UNVERIFIED");
+  const labelFile = join(job, "film-product-label.json");
+  const label = existsSync(labelFile) ? JSON.parse(readRegular(labelFile, 4096)) : undefined;
+  const burned = manifest.coverProof?.productLabel;
+  requireMatch((journal.productLabel === undefined || isDeepStrictEqual(journal.productLabel, label))
+    && (label === undefined && burned === undefined || object(label) && object(burned) && serviceProof?.publicKey),
+  "DELIVERY_PRODUCT_LABEL_UNVERIFIED");
   if (serviceProof || journal.serviceReceiptSha256 || manifest.assembly?.serviceReceiptSha256) {
     const bytes = readRegular(join(job, "system-shotlist.json"));
     const file = join(job, "service-sources.json");
@@ -352,6 +378,14 @@ async function inspect(journal, { root, env, logFile, job, delivery, quality, se
     const { shots } = verifyServiceSources({ path: file, postOnly: true, publicKey: serviceProof.publicKey,
       projectId: journal.projectId, shotlist: JSON.parse(bytes), shotlistSha256: hash(bytes),
       clipDir: join(job, "film-work", "clips", journal.projectId) });
+    if (label) {
+      const shotlist = JSON.parse(bytes);
+      try { verifyProductLabelSource({ label, serviceSources: { shots }, shotlist }); }
+      catch { throw new FilmContinuationError("DELIVERY_PRODUCT_LABEL_UNVERIFIED"); }
+      const endFrame = shotlist.shots[0].duration * journal.frameRate;
+      requireMatch(manifest.coverProof.fps === journal.frameRate && isDeepStrictEqual(burned,
+        { ...label, startFrame: manifest.coverProof.coverFrames, endFrame }), "DELIVERY_PRODUCT_LABEL_UNVERIFIED");
+    }
     const pinned = manifest.generationQuality?.sources;
     requireMatch(Array.isArray(pinned) && pinned.length === shots.size
       && [...shots].every(([id, clip], index) => pinned[index]?.id === id && pinned[index].sha256 === clip.sha256),
@@ -449,7 +483,12 @@ export async function continueNativeFilm({ receipt, receiptPath, archiveReceipt,
       const current = await readFilmContinuation({ receipt, receiptPath, root, env, quality, serviceProof });
       requireMatch(isDeepStrictEqual(current, prior), "FILM_COVER_DRAFT_CHANGED");
     } else requireMatch(!existsSync(run.journal) && !existsSync(run.work) && !existsSync(run.delivery), "FILM_JOB_ALREADY_USED");
-    const design = prepareCover(serviceProof && designDirectory ? designDirectory : job, profile, coverPlan, coverTitleLayer);
+    const { args: design, productLabel } = prepareCover(serviceProof && designDirectory ? designDirectory : job,
+      profile, coverPlan, coverTitleLayer, handoff, serviceProof, service.videoStudio.renderSigning);
+    const labelFile = join(run.job, "film-product-label.json");
+    requireMatch((prior?.productLabel === undefined || isDeepStrictEqual(productLabel, prior.productLabel))
+      && (!existsSync(labelFile) || isDeepStrictEqual(JSON.parse(readRegular(labelFile, 4096)), productLabel)),
+    "FILM_COVER_SOURCE_CHANGED");
     const budget = prior || serviceProof ? null : await admission({ env, shotDurations: handoff.shotDurations, aspect, resolution });
     if (refreshSource) {
       const current = await refreshSource();
@@ -480,6 +519,9 @@ export async function continueNativeFilm({ receipt, receiptPath, archiveReceipt,
       }
       requireMatch(readRegular(signed).equals(serviceProof.bytes), "SERVICE_SOURCE_MISMATCH");
     }
+    // Cover completion may follow an already journaled clean draft. Keep its
+    // label immutable without rewriting the original dispatch record.
+    if (productLabel) prepareFile(labelFile, bytesOf(productLabel));
     const shotlist = join(run.job, "system-shotlist.json");
     const brief = join(run.job, "film-brief.json");
     if (prior) {
@@ -493,7 +535,7 @@ export async function continueNativeFilm({ receipt, receiptPath, archiveReceipt,
         targetDuration: receipt.durationSeconds, frameRate, durationToleranceFrames,
         ...(serviceProof ? { serviceReceiptSha256: hash(serviceProof.bytes), budget: { localPostOnly: true, paidCalls: 0 } }
           : { budget: budget.evidence }),
-        ...handoff.source, startedAt: new Date().toISOString() };
+        ...(productLabel ? { productLabel } : {}), ...handoff.source, startedAt: new Date().toISOString() };
       freezeFile(run.journal, bytesOf(journal));
     }
     const args = ["--shots", shotlist, "--brief", brief, "--project", receipt.projectId, "--route-kind", receipt.pipeline,

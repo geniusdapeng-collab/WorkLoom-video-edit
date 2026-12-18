@@ -19,19 +19,21 @@ function run(tool: string, args: string[]) {
 function digest(path: string) {
   return createHash("sha256").update(readFileSync(path)).digest("hex");
 }
-function setup(t: TestContext, rate = "24", audio = "48000", sar = "1/1") {
+function setup(t: TestContext, rate = "24", audio = "48000", sar = "1/1", portrait = false) {
   const dir = mkdtempSync(join(tmpdir(), "film-cover-测 '试-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const source = join(dir, "main.mp4"), cover = join(dir, "poster.png"), path = join(dir, "layer.png");
   const card = join(dir, "card.mp4"), output = join(dir, "out.mp4");
   const lavfi = (filter: string) => ["-f", "lavfi", "-i", filter];
-  run(ffmpeg, [...lavfi("color=navy:s=854x480:d=3:r=" + rate + ",setsar=" + sar + ":max=65535"),
+  const width = portrait ? 480 : 854, height = portrait ? 854 : 480;
+  const size = width + "x" + height;
+  run(ffmpeg, [...lavfi("color=" + (portrait ? "gray" : "navy") + ":s=" + size + ":d=3:r=" + rate + ",setsar=" + sar + ":max=65535"),
     ...(audio ? [...lavfi("sine=frequency=580:duration=3:sample_rate=" + audio), "-c:a", "aac"] : ["-an"]),
     "-c:v", "libx264", "-preset", "ultrafast", "-video_track_timescale", "90000", source]);
-  run(ffmpeg, [...lavfi("color=green:s=1920x1080:d=0.1"), "-frames:v", "1", cover]);
-  run(ffmpeg, [...lavfi("color=white@0:s=854x480:d=0.1,format=rgba,drawbox=x=80:y=80:w=120:h=120:color=red@1:t=fill:replace=1"),
+  run(ffmpeg, [...lavfi("color=green:s=" + (portrait ? "1080x1920" : "1920x1080") + ":d=0.1"), "-frames:v", "1", cover]);
+  run(ffmpeg, [...lavfi("color=white@0:s=" + size + ":d=0.1,format=rgba,drawbox=x=80:y=80:w=120:h=120:color=red@1:t=fill:replace=1"),
     "-frames:v", "1", path]);
-  const base: FilmCoverOptions = { ffmpeg, ffprobe, width: 854, height: 480, fps: rate === "24" ? 24 : 30000 / 1001,
+  const base: FilmCoverOptions = { ffmpeg, ffprobe, width, height, fps: rate === "24" ? 24 : 30000 / 1001,
     seconds: 1.5, source, cover, card, output };
   const titleLayer = { path, sha256: digest(path) };
   const overlay: FilmCoverOptions = { ...base, mode: "overlay", titleLayer, seconds: 2.5 };
@@ -176,5 +178,60 @@ test("无效时长、错尺寸、错帧率、路径冲突、工具缺失时不�
   assert.throws(() => burnFilmCover(base), /OUTPUT_INVALID/);
   assert.equal(digest(base.source), before);
   assert.equal(existsSync(base.card), false);
+  assert.ok(readdirSync(dir).every(name => !name.startsWith(".cover-")));
+});
+
+test("竖屏商品标注从第 43 帧无缝接替完整片头，半开区间内逐帧可见，保留原声与画幅", t => {
+  const { overlay } = setup(t, "24", "48000", "1/1", true);
+  const before = [overlay.source, overlay.titleLayer!.path, overlay.cover].map(digest);
+  for (const [text, endFrame] of [["样品 X-10.2 Pro", 54], ["测".repeat(24), 72], ["A", 44]] as const) {
+    const receipt = burnFilmCover({ ...overlay, seconds: 1.8, productLabel: { text, startFrame: 43, endFrame } });
+    assert.deepEqual(receipt, { mode: "overlay", sourceFrames: 72, outputFrames: 72, coverFrames: 43,
+      fadeFrames: 0, introSeconds: 0, durationSec: 3, hasAudio: true });
+    assert.deepEqual(audioPackets(overlay.output), audioPackets(overlay.source));
+    const colors = rgb(overlay.output);
+    assert.equal(colors.length, 72);
+    assert.ok(colors.slice(0, 43).every(c => c.red > 240 && c.green < 8));
+    assert.ok(colors.slice(43).every(c => c.red - c.green < 12));
+    const band = run(ffmpeg, ["-i", overlay.output, "-vf", "crop=480:160:0:0,format=gray", "-f", "rawvideo", "-"]);
+    const area = 480 * 160;
+    assert.equal(band.length, area * 72);
+    for (let n = 43; n < 72; n++) {
+      const frame = band.subarray(n * area, (n + 1) * area);
+      if (n >= endFrame) {
+        assert.ok(frame.every(luma => luma > 112 && luma < 144), "超出标注区间仍有叠字");
+        continue;
+      }
+      assert.ok(frame.filter(luma => luma > 210).length >= 50, "缺少白字 " + n);
+      assert.ok(frame.filter(luma => luma < 70).length >= 100, "缺少深色底 " + n);
+      assert.ok(frame.every((luma, i) => (i >= 480 * 60 && i % 480 >= 54 && i % 480 < 426)
+        || (luma > 112 && luma < 144)), "标注越过顶部或两侧安全区");
+    }
+    assert.equal(existsSync(overlay.card), false);
+    assert.deepEqual([overlay.source, overlay.titleLayer!.path, overlay.cover].map(digest), before);
+  }
+});
+
+test("拒绝未支持文字、滤镜指令、非叠字模式、非连续或越界标注，保留旧输出", t => {
+  const { base, overlay, dir } = setup(t);
+  writeFileSync(base.output, "prior");
+  const label = { text: "样品 X-10", startFrame: 60, endFrame: 72 };
+  const rejected = (options: FilmCoverOptions, expected: RegExp) => assert.throws(() => burnFilmCover(options), expected);
+  rejected({ ...base, productLabel: label }, /PRODUCT_LABEL_MODE/);
+  const untrusted = { ...label, font: "/tmp/customer-font.otf" };
+  rejected({ ...overlay, productLabel: untrusted }, /PRODUCT_LABEL_INVALID/);
+  rejected({ ...overlay, productLabel: JSON.parse("null") }, /PRODUCT_LABEL_INVALID/);
+  for (const text of ["", "  ", "-", ".-", " X", "X ", "A 2\nB", "A\u0000B", "X📷", "X₂", "X＆",
+    "A“.B”", "A,drawbox", "X%{pts}", "A:reload=1", "A'B", "A[B]", "A;B", "A\\B", "测".repeat(25)]) {
+    rejected({ ...overlay, productLabel: { ...label, text } }, /PRODUCT_LABEL_TEXT/);
+  }
+  for (const [startFrame, endFrame] of [[59, 72], [61, 72], [60, 60], [60, 59], [60, 73], [60, 71.5],
+    [60, Infinity], [NaN, 72]] as const) {
+    rejected({ ...overlay, productLabel: { ...label, startFrame, endFrame } }, /PRODUCT_LABEL_CLOCK/);
+  }
+  const noDrawtext = join(dir, "ffmpeg-no-drawtext");
+  writeFileSync(noDrawtext, "#!/bin/sh\necho ' T.. drawbox V->V'\n", { mode: 0o700 });
+  rejected({ ...overlay, productLabel: label, ffmpeg: noDrawtext }, /PRODUCT_LABEL_DRAWTEXT/);
+  assert.equal(readFileSync(base.output, "utf8"), "prior");
   assert.ok(readdirSync(dir).every(name => !name.startsWith(".cover-")));
 });

@@ -56,6 +56,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import YAML from "yaml";
 import { selectBgmForPost, type PostMusicRequest, type PostMusicSelection } from "./lib/bgm-post-selection.mts";
 import { filmCoverProof } from "./lib/film-cover-proof.mjs";
+import { resolveFilmProductLabel } from "./lib/film-product-label.mjs";
 import { filmReviewContracts, loadOrCreateFilmAuthorContext, reviewFilmStage, isPostRenderFilmStage, postRenderFilmStageVerdict } from "../../packages/video-studio/src/film-contracts.js";
 import { acceptRenderedShot, findRenderedShotAcceptance, RENDERED_SHOT_ACCEPTANCE_POLICY, type RenderedShotAcceptance } from "../../packages/video-studio/src/rendered-shot-acceptance.js";
 import { buildProducerReviewContract, reviewStage as reviewProducerStage, type ProducerGateOptions } from "../../packages/video-studio/src/producer-gate.js";
@@ -6740,6 +6741,11 @@ if (STAGES.has("cover") && existsSync(colored)) {
     }
     filmCoverOverlay = { path, sha256 };
   }
+  const productLabel = resolveFilmProductLabel({
+    plan, serviceSources, shotlist: sourceDocument, shotIds: shots.map(shot => shot.shotId),
+    stages: STAGES, overlay: Boolean(filmCoverOverlay), orderPolicy: ORDER_POLICY, composeOrder: COMPOSE_ORDER,
+    cutTransition: EFFECTIVE_CUT_TRANSITION, xfade: XFADE, clock: authoredClock, fps: FPS, seconds: COVER_INTRO_SECONDS,
+  });
   const bgPick = { atSec: plan.background.atSec };
   /**
    * 小图层（次要画面）与几何——必须在 `bgShot` 定稿**之后**再定：
@@ -7029,12 +7035,17 @@ if (STAGES.has("cover") && existsSync(colored)) {
         width: OUTPUT_SIZE.width, height: OUTPUT_SIZE.height, fps: FPS, seconds: COVER_INTRO_SECONDS,
         alreadyApplied: reviewMasterIntro > 0 || scored === withCover,
         ...(filmCoverOverlay ? { mode: "overlay", titleLayer: filmCoverOverlay } : { mode: "prepend", zoom: true }),
+        ...(productLabel ? { productLabel: {
+          text: productLabel.text, startFrame: productLabel.startFrame, endFrame: productLabel.endFrame,
+        } } : {}),
       });
       reviewMasterIntro = applied.introSeconds;
       scored = withCover;
       if (applied.mode === "prepend") expectedMasterFrames += applied.coverFrames;
       expectedMasterSeconds = expectedMasterFrames / FPS;
-      const note = applied.mode === "overlay"
+      const note = productLabel
+        ? `原片前 ${applied.coverFrames} 帧完整显示封面标题，随后标注商品至首镜结束，保留原声与片长`
+        : applied.mode === "overlay"
         ? `原片前 ${applied.coverFrames} 帧叠加封面标题，末 ${applied.fadeFrames} 帧淡出，保留原声与片长`
         : `静音封面片头 ${applied.coverFrames} 帧（${applied.introSeconds.toFixed(3)}s）后接正片`;
       log(`  ⇢ ${note}，总时长 ${applied.durationSec.toFixed(3)}s：${withCover}`);
@@ -7043,6 +7054,7 @@ if (STAGES.has("cover") && existsSync(colored)) {
         artifact: withCover,
         evidence: {
           coverPng, withCover, ...applied,
+          ...(productLabel ? { productLabel } : {}),
           ...(filmCoverOverlay ? { titleLayerSha256: filmCoverOverlay.sha256 } : { card }),
           introAudio: applied.mode === "overlay" ? "original" : "silent", note,
         }, verdict: null, note,

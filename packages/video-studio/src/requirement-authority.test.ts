@@ -253,7 +253,7 @@ describe("current requirement authority and original transport", () => {
     expect(prompt).not.toContain(f.upstream.target_audience);
   });
 
-  it.each(["structured", "generate", "chat"] as const)("passes the full story and authority last, once, through all four native agents via %s", async mode => {
+  it.each(["structured", "generate", "chat"] as const)("passes the full story and authority once before only the current role's format via %s", async mode => {
     install(); const f = fixture(mode); const approved = f.approve();
     const expected = payloads(f.discovery.sceneStructure), model = fakeEngine(mode, expected);
     const engine = new RequirementDiscoveryEngine({ llmEngine: model.engine, timeoutMs: 1000, agentTimeoutMs: 100 });
@@ -267,9 +267,18 @@ describe("current requirement authority and original transport", () => {
     expect(model.calls).toHaveLength(4);
     expect(model.calls.map(call => call.method)).toEqual(mode === "structured" ? ["reasonStructured", "reason", "reasonStructured", "reasonStructured"] : Array(4).fill(mode));
     const context = requirementAuthorityPrompt(f.authority, approved);
-    for (const call of model.calls) {
+    for (const [index, call] of model.calls.entries()) {
       expect(call.receiver).toBe(model.engine);
-      expect(call.prompt.endsWith(context)).toBe(true);
+      const parts = call.prompt.split(context);
+      expect(parts).toHaveLength(2);
+      if (index < 2) expect(parts[1]).toBe("");
+      else {
+        const role = index === 2 ? "RiskAssessor" : "ReferenceCurator";
+        expect(parts[1]!.startsWith("\n## " + role + " 本次 JSON 输出\n")).toBe(true);
+        expect(parts[1]!.endsWith("只返回这一个 JSON 对象。")).toBe(true);
+        expect(parts[1]!.split("本次 JSON 输出")).toHaveLength(2);
+        expect(parts[1]).not.toContain(index === 2 ? "filmReferences" : "technicalRisks");
+      }
       expect(call.prompt.split(f.authority.marketing.g1Artifact.content)).toHaveLength(2);
       expect(call.prompt).toContain(f.upstream._originalStoryText);
       expect(call.prompt.indexOf(f.upstream._originalStoryText)).toBeLessThan(call.prompt.indexOf(context));
@@ -288,6 +297,7 @@ describe("current requirement authority and original transport", () => {
     expect(markdown).toContain(f.upstream._originalStoryText);
     expect(markdown).not.toContain(f.authority.marketing.g1Artifact.content);
     expect(markdown).not.toContain("本次宿主需求权威输入");
+    expect(markdown).not.toContain("本次 JSON 输出");
   });
 
   it("retains the actual adapter's structured-to-reason delegation and the native agent retry budget", async () => {
