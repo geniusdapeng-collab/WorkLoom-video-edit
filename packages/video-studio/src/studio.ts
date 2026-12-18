@@ -12,13 +12,13 @@
 
 import { createRequire } from "node:module";
 import { createHash, randomUUID } from "node:crypto";
-import { readFileSync, realpathSync, statSync } from "node:fs";
+import { bindCurrentPortraits, verifiedReusedPortraitCount } from "./marketing-portrait-replay.js";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { runWithConfirmationHandler, type ConfirmationHandler } from "./confirmation.js";
 import { resolveGate, type GateVerdict } from "./gates.js";
 import { WorkloomLLMEngine } from "./llm-adapter.js";
-import { createPortraitRuntime, type PortraitIndex, type PortraitInputReceipt, type PortraitRuntimeOptions } from "./portrait-runtime.js";
+import { createPortraitRuntime, type PortraitRuntimeOptions } from "./portrait-runtime.js";
 import { installPortraitArchivePlanBridge, withPortraitArchivePlan } from "./portrait-archive-plan.js";
 import { acquireVendorRequirementEntry } from "./vendor-requirement-entry.js";
 import {
@@ -90,51 +90,6 @@ interface HyperrealitySystemLike {
 
 interface HyperrealitySystemCtor {
   new (options: Record<string, unknown>): HyperrealitySystemLike;
-}
-
-/** Count current, project-bound archive copies, never a self-reported reuse total. */
-function verifiedReusedPortraitCount(index: PortraitIndex, projectId: string): number {
-  const seen = new Set<string>();
-  const verifyFile = (receipt: PortraitInputReceipt): void => {
-    if (!receipt || typeof receipt.path !== "string" || typeof receipt.realPath !== "string"
-      || !/^[a-f0-9]{64}$/i.test(receipt.sha256) || !Number.isSafeInteger(receipt.bytes) || receipt.bytes <= 0) {
-      throw new Error("PORTRAIT_REUSE_COUNT_INVALID: 文件回执不完整");
-    }
-    const realPath = realpathSync(receipt.path);
-    const stat = statSync(realPath);
-    const bytes = readFileSync(realPath);
-    if (!stat.isFile() || realPath !== receipt.realPath || stat.size !== receipt.bytes || bytes.length !== receipt.bytes
-      || createHash("sha256").update(bytes).digest("hex") !== receipt.sha256 || realpathSync(receipt.path) !== realPath) {
-      throw new Error("PORTRAIT_REUSE_COUNT_INVALID: 当前文件与复用回执不一致");
-    }
-  };
-  for (const entry of Object.values(index.characters)) {
-    for (const [angle, receipt] of Object.entries(entry.reuseReceipts ?? {})) {
-      const identity = JSON.stringify([entry.id, angle]);
-      if (seen.has(identity) || index.projectId !== projectId || receipt.projectId !== projectId
-        || receipt.schemaVersion !== "workloom.portrait-reuse/v1" || receipt.kind !== "character"
-        || receipt.id !== entry.id || receipt.angle !== angle || receipt.generationCount !== 0
-        || !Number.isSafeInteger(receipt.version) || receipt.version <= 0
-        || entry.pinnedVersion !== receipt.version || entry.portraitVersion !== receipt.version
-        || entry.files[angle] !== receipt.output?.path || !entry.artifacts?.[angle]
-        || entry.artifacts[angle]?.path !== receipt.output?.path
-        || entry.artifacts[angle]?.realPath !== receipt.output?.realPath
-        || entry.artifacts[angle]?.sha256 !== receipt.output?.sha256
-        || entry.artifacts[angle]?.bytes !== receipt.output?.bytes) {
-        throw new Error("PORTRAIT_REUSE_COUNT_INVALID: 角色、版本、角度或项目绑定不匹配");
-      }
-      verifyFile(receipt.output);
-      verifyFile(receipt.source);
-      verifyFile(receipt.profile);
-      if (receipt.source.sha256 !== receipt.output.sha256 || receipt.source.bytes !== receipt.output.bytes
-        || !receipt.manifest || typeof receipt.manifest.path !== "string"
-        || createHash("sha256").update(readFileSync(receipt.manifest.path)).digest("hex") !== receipt.manifest.sha256) {
-        throw new Error("PORTRAIT_REUSE_COUNT_INVALID: 归档来源或清单字节不匹配");
-      }
-      seen.add(identity);
-    }
-  }
-  return seen.size;
 }
 
 export interface PreproductionResult {
@@ -348,12 +303,15 @@ export class VideoStudio {
         if (portraitArchive?.realPersonConsent) {
           // Earlier checkpoints must earn a fresh G4 signature. A post-G4
           // continuation still needs the signed original and pending G5/G6.
-          if (portraitSources.length !== 1 || portraitSources[0]?.ownerAuthorization.basis !== "task-bound-real-person-consent"
+          if (!cfg.portraits || cfg.portraits.enabled === false || cfg.portraits.apiKey || cfg.portraits.model
+            || cfg.portraits.referenceImages?.length || cfg.portraits.characterAnchorImages?.length
+            || portraitSources.length !== 1 || portraitSources[0]?.ownerAuthorization.basis !== "task-bound-real-person-consent"
             || !portraitCheckpointAllowed(cfg.marketingResume.resumeGate, cfg.marketingResume.previousOutput)) {
-            throw new Error("MARKETING_G3_RESUME_INVALID: 实名续办需要连续通过的前序原件，且 G5 与 G6 均未验收");
+            throw new Error("MARKETING_G3_RESUME_INVALID: 实名续办需要连续通过的前序原件与可核验的退修或中断记录");
           }
         }
-        resume = prepareMarketingG3Resume(cfg.marketingResume, prdAuthority);
+        resume = prepareMarketingG3Resume(cfg.marketingResume, prdAuthority, portraitArchive?.realPersonConsent
+          ? { archive: portraitArchive, workDir: cfg.workDir } : undefined);
         prdAuthority.marketingReviewSupplement = resume.supplement;
         if (cfg.marketingResume.researchProfiles?.length) {
           prdAuthority.marketingResearchProfiles = structuredClone(cfg.marketingResume.researchProfiles);
@@ -523,7 +481,7 @@ export class VideoStudio {
       try {
         if (resume?.final) {
           validateRequirementAuthority?.();
-          if (realPortraits) throw new Error("MARKETING_G3_RESUME_INVALID: 终审续办缺少本轮人物核验");
+          if (Boolean(realPortraits) !== resume.portraitReplay) throw new Error("MARKETING_G3_RESUME_INVALID: 终审续办缺少本轮人物核验");
           runId = prdAuthority!.marketing.scope.runId;
           reviewedSilence = speechDirection.mode === "preferred" && approvedStorySilence(resume.final.approvedPrd);
           await emit({ kind: "pipeline.started", projectId: input.projectId, runId });
@@ -820,7 +778,10 @@ export class VideoStudio {
             if (realPortraits && (!index || verifiedReusedPortraitCount(index, input.projectId) !== archive?.approvedSelection.expectedPortraits)) {
               throw new Error("NARRATIVE_PORTRAIT_UNVERIFIED: 本次真人定妆照没有完整复用回执");
             }
-            resume?.restorePrompts?.(prompts);
+            if (resume?.portraitReplay && (!realPortraits || !resume.restorePrompts)) {
+              throw new Error("MARKETING_G3_RESUME_INVALID: 缺少实名退修原稿或当前人物绑定");
+            }
+            if (!resume?.portraitReplay) resume?.restorePrompts?.(prompts);
             if (input.isMarketing && !frozenSegments && !resume?.final && !realPortraits) {
               for (const shot of prompts) {
                 const edits = alignMarketingNarration(shot);
@@ -828,7 +789,8 @@ export class VideoStudio {
               }
             }
             const placedPortraitReferences = realPortraits && index
-              ? realPortraits.bind(prompts, index) : bindApprovedPrdPortraitSelection(prompts);
+              ? bindCurrentPortraits(realPortraits, prompts, index, resume?.portraitReplay ? resume.restorePrompts : undefined)
+              : bindApprovedPrdPortraitSelection(prompts);
             const report = this._generatePromptsReport!(prompts)
               + (placedPortraitReferences ? `\n\n## ${realPortraits ? "本次授权的真人" : "本次 G4 批准的"}定妆参考绑定（等待 G6 读取当前文件）\n\n${JSON.stringify(placedPortraitReferences)}\n` : "");
             const verdict = await handler({

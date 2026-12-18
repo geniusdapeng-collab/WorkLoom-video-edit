@@ -12,6 +12,8 @@ import type { PrdAuthority } from "./prd-authority.js";
 import type { ConfirmationHandler } from "./confirmation.js";
 import { promptContractManifestHash, sha256Json, validatePromptContract, type PromptContract } from "./prompt-contract.js";
 import { archiveReviewedMarketingPrompts } from "./marketing-resume-archive.js";
+import { portraitCheckpointAllowed } from "./marketing-portrait-checkpoint.js";
+import { preparePortraitReplay, type PortraitReplay, type PortraitReplayContext } from "./marketing-portrait-replay.js";
 import { legacyG6DraftProjection } from "./marketing-g6-draft.js";
 
 /** Private server input. The server verifies the source output digest before handing it to Studio. */
@@ -331,9 +333,10 @@ function approvedQuality(content: string) {
 
 /** Reuse completed model work, never a prior G6 decision. The live G6 handler
  * still enforces rendering policy, repairs, equipment and review contracts. */
-function completedProduction(previous: RequirementRecord, dir: string, rejection?: ReturnType<typeof rejectedPrompts>) {
+function completedProduction(previous: RequirementRecord, dir: string, rejection?: ReturnType<typeof rejectedPrompts>, portrait?: PortraitReplay) {
   const source = hasSnapshot(previous, "g6-source") ? nativeBytes(previous, dir, "g6-source") : undefined;
   const revision = hasSnapshot(previous, "g6-reviewed") ? nativeBytes(previous, dir, "g6-reviewed") : undefined;
+  if (portrait && (!source || !revision || !rejection)) fail("真人退修缺少原生送审稿、审后稿或退修决定");
   if (revision && (!source || !rejection)) fail("已存 G6 退修包缺少原送审稿或退修决定");
   if (!hasSnapshot(previous, "production")) {
     if (source || previous.insightInterruption === undefined) fail("G6 已送审但缺少制作原件，禁止重做生产");
@@ -359,15 +362,20 @@ function completedProduction(previous: RequirementRecord, dir: string, rejection
   if (requirementHash(identity(result.prompts)) !== ids
     || (source && requirementHash(identity(source.data)) !== ids)) fail("G6 镜头、提示词和送审包不一致");
   if (revision && requirementHash(identity(revision.data)) !== ids) fail("G6 退修镜头和送审包不一致");
-  const verifyRepairs = revision && source && rejection && requirementHash(revision.data) !== requirementHash(source.data)
+  const changed = revision && source && requirementHash(revision.data) !== requirementHash(source.data);
+  const verifyRepairs = revision && source && rejection && (portrait || changed)
     ? repairedPrompts(dir, rejection, source.data as RequirementRecord[], revision.data as RequirementRecord[]) : undefined;
-  const draft = verifyRepairs ? revision : source;
+  if (portrait && source && revision) {
+    portrait.verify(result.shots, source.data as RequirementRecord[]);
+    if (changed) portrait.verify(result.shots, revision.data as RequirementRecord[]);
+  }
+  const draft = verifyRepairs && changed ? revision : source;
   // An approved package belongs exclusively to finalReview. No editing or
   // reusing a contradictory native approval on a rejected/interrupted G6.
   const confirmed = requirementRecord(previous.vendorConfirmations ?? {}, "原始确认记录").prompts;
   if (confirmed != null && requirementRecord(confirmed, "G6 原始决定").approved === true
     || rejection?.quality.g6Eligible === true || rejection?.quality.status === "passed") fail("不得重送已批准的 G6 镜头");
-  const project = source && legacyG6DraftProjection(blueprint.data, source.data as RequirementRecord[]);
+  const project = source && !portrait ? legacyG6DraftProjection(blueprint.data, source.data as RequirementRecord[]) : undefined;
   const verify = () => { blueprint.verify(); production.verify(); source?.verify(); revision?.verify(); verifyRepairs?.(); };
   let reused = false, reviewed = false;
   const bind = (system: RequirementRecord, ready: () => unknown) => {
@@ -494,7 +502,7 @@ function interruptedPrd(previous: RequirementRecord, dir: string, resumeGate: st
 }
 
 function prepareApprovedPrd(previous: RequirementRecord, dir: string, content: string, initial: boolean,
-  authority: PrdAuthority, ready: () => boolean, rejection?: ReturnType<typeof rejectedPrompts>, recheck = false) {
+  authority: PrdAuthority, ready: () => boolean, rejection?: ReturnType<typeof rejectedPrompts>, recheck = false, portrait?: PortraitReplay) {
   const generated = nativeSnapshot(previous, dir, "prd");
   const approval = nativeSnapshot(previous, dir, "G4");
   const decision = approval.data, final = requirementRecord(decision.prd, "G4 批准稿");
@@ -507,7 +515,7 @@ function prepareApprovedPrd(previous: RequirementRecord, dir: string, content: s
   }
   const quality = approvedQuality(content);
   const script = hasSnapshot(previous, "script") ? nativeSnapshot(previous, dir, "script") : undefined;
-  const production = completedProduction(previous, dir, rejection);
+  const production = completedProduction(previous, dir, rejection, portrait);
   const scenes = (script?.data.adapted as RequirementRecord | undefined)?.scenes;
   const reusableScript = script && Array.isArray(scenes) && scenes.length && script.data.report
     && !script.data.degraded && !script.data._degraded
@@ -617,7 +625,7 @@ function finalDirections(prompts: RequirementRecord[], production?: RequirementR
  * G6 contract to the native, post-repair array before and after the G7 callback.
  * No vendor creation, model dispatch or G6 review is needed on this path. */
 function finalReview(previous: RequirementRecord, gates: RequirementRecord[], authority: PrdAuthority,
-  prior: string, directory: string) {
+  prior: string, directory: string, portrait?: PortraitReplay) {
   const root = path.dirname(authority.marketing.g1Artifact.path), { scope } = authority.marketing;
   const g6 = requirementRecord(gates[4], "G6 逐镜审核");
   const quality = requirementRecord(g6.promptQuality, "G6 质量决定");
@@ -707,6 +715,7 @@ function finalReview(previous: RequirementRecord, gates: RequirementRecord[], au
   // When the original native cards exist, retain their per-shot metadata.
   // The only approved prompt and fields come from the G6-reviewed package.
   const production = hasSnapshot(previous, "production") ? nativeSnapshot(previous, prior, "production") : undefined;
+  if (portrait && !production) fail("真人终审缺少同轮原生制作镜头");
   const originalShots = production?.data.shots;
   if (production && (production.data.success !== true || production.data.degraded !== false || production.data._degraded
     || !Array.isArray(originalShots) || originalShots.length !== prompts.length)) fail("缺少对应的原生制作镜头");
@@ -730,7 +739,8 @@ function finalReview(previous: RequirementRecord, gates: RequirementRecord[], au
     verify();
     if (entered) fail("禁止重复进入终审");
     entered = true;
-    const saved = archiveReviewedMarketingPrompts(directory, prompts, production?.data);
+    portrait?.verify(shots, prompts);
+    const saved = archiveReviewedMarketingPrompts(directory, prompts, production?.data, portrait?.archive);
     const checkCopy = () => {
       if (readOriginal(saved.reviewed.file, saved.reviewed.sha256, 32 * 1024 * 1024) !== reviewed.verify()
         || saved.production && readOriginal(saved.production.file, saved.production.sha256, 32 * 1024 * 1024) !== production?.verify()) {
@@ -755,6 +765,14 @@ function finalReview(previous: RequirementRecord, gates: RequirementRecord[], au
     const checked = guard.check(structuredClone(prompts));
     if (checked.pass !== true || !Array.isArray(checked.errors) || checked.errors.length) fail("原生渲染前检查未通过");
     stages.pipelineGuard = { ...checked, errorCount: checked.errors.length, warningCount: checked.warnings.length };
+    if (portrait) {
+      // Check the existing copies on both sides of G7. These counts describe
+      // bytes on disk. The host must still issue an independent G5 decision.
+      const { timing, count } = portrait.verify(shots, prompts);
+      timing.handoff(shots, prompts);
+      stages.portraitStudio = { status: "completed", characters: 1, products: 0, completedPortraits: count,
+        pendingPortraits: 0, reusedPortraits: count, generatedPortraits: 0 };
+    }
     stages.directorSkills = directorSkills;
     stages.productionEngine = { shots, prompts, mode: "same-attempt-g7" };
     return { ...result, success: true, shots, prompts };
@@ -762,7 +780,7 @@ function finalReview(previous: RequirementRecord, gates: RequirementRecord[], au
   return { verify, run, approvedPrd: confirmations.prd ? requirementRecord(confirmations.prd, "原 G4").prd : undefined };
 }
 
-export function prepareMarketingG3Resume(input: MarketingResume, authority: PrdAuthority) {
+export function prepareMarketingG3Resume(input: MarketingResume, authority: PrdAuthority, portraits?: PortraitReplayContext) {
   const { directory, note } = input;
   const { scope, g1Artifact } = authority.marketing;
   const previous = structuredClone(input.previousOutput);
@@ -807,11 +825,15 @@ export function prepareMarketingG3Resume(input: MarketingResume, authority: PrdA
     ? gateOriginal(gates[2], "G3_INSIGHT", authority, atPrd, g3Dir) : undefined;
   const g4 = atPrd && (atPrompts || !interrupted)
     ? gateOriginal(gates[3], "G4_PRD", authority, atPrompts, g4Dir) : recheck;
-  const final = atFinal ? finalReview(previous, gates, authority, prior, directory) : undefined;
+  const real = authority.portraitSources?.some(item => item.ownerAuthorization.basis === "task-bound-real-person-consent");
+  if ((real || portraits) && (!real || !portraitCheckpointAllowed(resumeGate, previous)
+    || atPrompts && !interrupted && !portraits)) fail("真人续办缺少真实授权、原件或可核验的退修断点");
+  const replay = atPrompts && !interrupted && portraits ? preparePortraitReplay(portraits, authority, g4!.content) : undefined;
+  const final = atFinal ? finalReview(previous, gates, authority, prior, directory, replay) : undefined;
   const g6 = atPrompts && !atFinal && !interrupted ? rejectedPrompts(gates[4], prior, scope.runId) : undefined;
   const insight = atPrd && !atFinal ? prepareApprovedInsight(previous, prior, authority, g3!.content, g3Dir === root) : undefined;
   const prd = (atPrompts || recheck) && !atFinal
-    ? prepareApprovedPrd(previous, prior, g4!.content, g4Dir === root, authority, insight!.approved, g6, !!recheck) : undefined;
+    ? prepareApprovedPrd(previous, prior, g4!.content, g4Dir === root, authority, insight!.approved, g6, !!recheck, replay) : undefined;
   const facts = requirementRecord(JSON.parse(g1.content).facts, "G1 事实");
   // The server's toJennyMarketingRaw projection binds source URLs before assembly.
   // Its separate digest is checked in Studio; it is not the original G1 raw hash.
@@ -949,5 +971,5 @@ export function prepareMarketingG3Resume(input: MarketingResume, authority: PrdA
       }),
     } : undefined;
   return { directory, supplement, verify, bind, reviseTheme, createDossierStore, final, fusionSource, restoreApproval: insight?.restoreApproval,
-    restorePrompts: prd?.restorePrompts };
+    portraitReplay: !!replay, restorePrompts: prd?.restorePrompts };
 }
