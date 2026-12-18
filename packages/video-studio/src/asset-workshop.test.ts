@@ -436,4 +436,114 @@ describe("local workshop", () => {
       expect(() => new AssetWorkshop({ root: link, ...identity })).toThrow("WORKSHOP_STORAGE_NOT_PRIVATE");
     }
   });
+
+  it("compares three types across versions and counts a shot once across views, rounds and matching targets", () => {
+    const actor = { kind: "character" as const, assetId: "host", fields: { lookId: "summer" } };
+    const place = { kind: "scene" as const, assetId: "place", fields: { spaceId: "shop", stateId: "day" } };
+    const character = publish({ ...draft, ...actor, views: [
+      image, picture("threeQuarter", 2), picture("side", 3), picture("closeup", 4),
+    ] });
+    const scene = publish({ ...draft, ...place });
+    const before = publish();
+    const plan = { ...scope, shots: [
+      { shotId: "s1", items: [{ ...actor, views: ["front", "three-quarter"] },
+        { ...product, views: ["front"] }, { ...place, views: ["front"] }] },
+      { shotId: "s2", items: [{ ...product, views: ["front"] }] },
+    ] };
+    const first = lock(plan);
+    const ref = { ...row, bindingId: first.bindingId };
+    const stage = (ordinal: number, shotId: string, n: number) => {
+      const source = { ...ref, ordinal, shotId, sha256: sceneHash(image.data), evidence: "private description" };
+      const result = { ...source, sha256: "a".repeat(64) };
+      shop.usage({ ...source, stage: "composited" });
+      if (n >= 1) shop.usage({ ...result, stage: "received" });
+      if (n >= 2) shop.usage({ ...result, stage: "reviewed" });
+      if (n >= 3) shop.usage({ ...result, stage: "adopted" });
+    };
+    stage(0, "s1", 3);
+    stage(2, "s1", 2);
+    stage(3, "s1", 0);
+    stage(0, "s2", 1);
+    shop.feedback({ ...ref, text: "private note 1", archiveCorrect: false });
+    shop.feedback({ ...ref, text: "private note 2", archiveCorrect: false });
+    shop.feedback({ ...ref, ordinal: 1, text: "odd", expectedRevisionId: "other" });
+    const after = publish({ ...draft, previousRevisionId: before.revisionId, views: [picture("front", 9)] });
+    lock(plan, 2);
+    lock({ ...plan, projectId: "film-b" });
+    shop.suspend({ revisionId: before.revisionId, reason: "archive", reviewer: "review" });
+    const local = (revisionId: string, view?: string) => ({ source: "local" as const, revisionId, view });
+    const targets = [local(character.revisionId), local(character.revisionId, "three-quarter"),
+      local(before.revisionId), local(after.revisionId), local(scene.revisionId), local(scene.revisionId, "rear")];
+    const report = shop.impactReport({ targets });
+    expect(report.totals).toEqual({ referenced: 4, received: 2, reviewed: 1, adopted: 1, feedback: 1,
+      feedbackCauses: { archive: 1, selection: 1 } });
+    expect(report.items.map(r => r.revisionId)).toEqual(targets.map(t => t.revisionId));
+    const [person, angle, oldProduct, newProduct, location, missing] = report.items;
+    expect(person?.counts).toMatchObject({ referenced: 2, received: 1, reviewed: 1, adopted: 1, feedback: 1 });
+    expect(person?.shots.map(s => s.views.length)).toEqual([4, 2]);
+    expect(person?.shots[0]?.views[0]).toEqual({ bindingId: first.bindingId, round: 1, ordinal: 0,
+      kind: "character", assetId: "host", view: "front", received: true, reviewed: true, adopted: true,
+      feedbackCauses: ["archive"] });
+    expect(angle).toMatchObject({ view: "threeQuarter", counts: { referenced: 2, received: 0, feedbackCauses: { selection: 1 } } });
+    expect(angle?.shots[0]?.views.map(v => [v.round, v.ordinal])).toEqual([[1, 1], [2, 1]]);
+    expect(oldProduct?.counts).toMatchObject({ referenced: 2, received: 2, reviewed: 1, adopted: 0 });
+    expect(newProduct?.counts).toMatchObject({ referenced: 4, received: 0, reviewed: 0, adopted: 0 });
+    expect(location?.counts).toMatchObject({ referenced: 2, received: 0 });
+    expect(missing).toMatchObject({ counts: { referenced: 0, received: 0, reviewed: 0, adopted: 0, feedback: 0 }, shots: [] });
+    expect(JSON.stringify(report)).not.toMatch(/private|decisionId|sha256|useId|evidence|fields|thumbnail/);
+    const scoped = shop.impactReport({ targets, projectId: "film-b" });
+    expect(scoped.totals).toEqual({ referenced: 2, received: 0, reviewed: 0, adopted: 0, feedback: 0, feedbackCauses: {} });
+    expect(scoped.items[2]?.shots).toEqual([]);
+    expect(JSON.stringify(scoped)).not.toContain("film-a");
+    for (const change of [{ tenantId: "other" }, { workspaceId: "other" }]) {
+      const isolated = new AssetWorkshop({ root, ...identity, ...change });
+      expect(isolated.impactReport({ targets }).totals.referenced).toBe(0);
+    }
+  });
+
+  it("never resolves or downloads a report target and keeps the same identifier in different sources separate", () => {
+    const { revisionId } = publish();
+    let calls = 0;
+    const live = new AssetWorkshop({ root, ...identity, resolveRemote: () => {
+      calls++;
+      return { data: image.data, sha256: sceneHash(image.data), decisionId: "hidden" };
+    } });
+    const local = { ...product, revisionId, views: ["front"], source: "local" as const };
+    const team = { ...local, source: "assets" as const };
+    const plan = { ...scope, shots: [{ shotId: "local-shot", items: [local] }, { shotId: "team-shot", items: [team] }] };
+    live.bind({ ...plan, round: 1, planHash: live.plan(plan).planHash });
+    const before = calls;
+    const targets = [{ revisionId, source: team.source }, { revisionId, source: local.source }];
+    const result = live.impactReport({ targets });
+    expect(result).toEqual(shop.impactReport({ targets }));
+    expect(calls).toBe(before);
+    expect(result.items.map(r => r.shots.map(s => s.shotId))).toEqual([["team-shot"], ["local-shot"]]);
+    expect(JSON.stringify(result)).not.toContain("hidden");
+    expect(result.totals).toMatchObject({ referenced: 2, received: 0, reviewed: 0, adopted: 0 });
+  });
+
+  it("checks empty, oversized, ambiguous and malformed batch inputs and preserves zero rows", () => {
+    const one = { revisionId: "未使用-0", source: "assets" as const };
+    const targets = Array.from({ length: 128 }, (_, n) => ({ ...one, revisionId: "未使用-" + n }));
+    const report = shop.impactReport({ targets });
+    expect(report.items).toHaveLength(128);
+    expect(report.items.every(r => r.counts.referenced === 0 && !r.shots.length)).toBe(true);
+    for (const input of [{}, { targets: null }, { targets: [] }, { targets: [...targets, { ...one, revisionId: "extra" }] },
+      { targets: [{ revisionId: "r" }] }, { targets: [{ ...one, source: "both" }] },
+      { targets: [{ ...one, view: "" }] }, { targets: [{ ...one, revisionId: "" }] },
+      { targets: [one], projectId: "*" }, { targets: [one], tenantId: "other" },
+      { targets: [one], workspaceId: "other" }, { targets: [{ ...one, projectId: "other" }] }]) {
+      expect(() => shop.impactReport(input as never)).toThrow("WORKSHOP_INVALID");
+    }
+    expect(() => shop.impactReport({ targets: [{ ...one, view: "three-quarter" },
+      { ...one, view: "threeQuarter" }] })).toThrow("WORKSHOP_DUPLICATE_TARGET");
+  });
+
+  it("rejects altered historical joins rather than attributing another view or project", () => {
+    const { revisionId } = publish();
+    lock();
+    const db = new DatabaseSync(file());
+    try { db.exec("UPDATE selection SET view='other'"); } finally { db.close(); }
+    expect(() => shop.impactReport({ targets: [{ source: "local", revisionId }] })).toThrow("WORKSHOP_RECORD_CHANGED");
+  });
 });

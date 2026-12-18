@@ -4,7 +4,7 @@ import { dirname, join, resolve, relative, isAbsolute } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createHash } from "node:crypto";
 import { parseArgs } from "node:util";
-import { AssetWorkshop, WorkshopError, type WorkshopDraftInput, type WorkshopRemoteRequest,
+import { AssetWorkshop, WorkshopError, type WorkshopDraftInput, type WorkshopImpactReportInput, type WorkshopRemoteRequest,
   type WorkshopRemoteResult, type WorkshopPlanInput } from "../../packages/video-studio/src/asset-workshop.js";
 import { auditAssetViews, deriveAssetMedia, inspectAssetMedia } from "../../packages/video-studio/src/asset-media.js";
 import { receiveProductShots } from "./lib/asset-film-usage.mjs";
@@ -14,7 +14,7 @@ import { coordinateAssets, missingWork } from "../../packages/video-studio/src/a
 import { assetEngine } from "./lib/asset-engine.mjs";
 
 const commands = ["coordinate","replace-view","engine","draft","candidate","candidates","supplement","publish","suspend","search","similar","plan","bind",
-  "binding","read","impacts","usage","feedback","history","inspect","derive","audit","team-search","team-supplement","team-replies","team-report","receive-film"];
+  "binding","read","impacts","impact-report","usage","feedback","history","inspect","derive","audit","team-search","team-supplement","team-replies","team-report","receive-film"];
 function required(name: string) {
   const value = process.env[name]?.trim();
   if (!value) throw new WorkshopError("MISSING_" + name);
@@ -84,6 +84,13 @@ export async function runWorkshop(command:string, input:Record<string,unknown>, 
     return auditAssetViews(input.views.map(({file,...item})=>({...item,data:read(file)})),input.requiredViews as string[]);
   }
   const scope = {tenantId:required("EDIT_ASSET_TENANT_ID"),workspaceId:required("EDIT_ASSET_WORKSPACE_ID")};
+  if (command === "impact-report") {
+    const projectId = process.env.EDIT_ASSET_PROJECT_ID === undefined ? input.projectId : required("EDIT_ASSET_PROJECT_ID");
+    if (input.projectId !== undefined && input.projectId !== projectId) throw new WorkshopError("WORKSHOP_PROJECT_MISMATCH",403);
+    // Reporting has no media reader or remote resolver, even for platform references.
+    const local = new AssetWorkshop({...scope,root:required("EDIT_ASSET_WORKSHOP_ROOT")});
+    return local.impactReport({...input,projectId} as WorkshopImpactReportInput);
+  }
   if (command === "receive-film") {
     if (typeof input.file !== "string" || typeof input.projectId !== "string") throw new WorkshopError("INVALID_INPUT");
     return receiveProductShots({...scope,root:required("EDIT_ASSET_WORKSHOP_ROOT")},input.projectId,read(input.file),

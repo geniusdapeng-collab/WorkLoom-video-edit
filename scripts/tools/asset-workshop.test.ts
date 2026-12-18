@@ -16,7 +16,32 @@ beforeEach(()=>{
   execFileSync(process.env.WL_FFMPEG ?? "ffmpeg",["-v","error","-f","lavfi","-i","testsrc=size=360x320",
     "-threads","1","-frames:v","1",join(temp,"sample.png")]);
 });
-afterEach(()=>{ vi.unstubAllEnvs(); rmSync(temp,{recursive:true,force:true}); });
+afterEach(()=>{ vi.unstubAllEnvs(); vi.unstubAllGlobals(); rmSync(temp,{recursive:true,force:true}); });
+it("limits impact reports to the host project and never queries Assets or input files", async () => {
+  const network=vi.fn();
+  vi.stubGlobal("fetch",network);
+  vi.stubEnv("EDIT_ASSET_PROJECT_ID",undefined);
+  const draft=await runWorkshop("draft",{...query,name:"fixture",purpose:scope.purpose,requiredViews:["wide"],
+    views:[{view:"wide",origin:"generated",file:"sample.png",evidence:"fixture"}]}) as {draftId:string};
+  const {revisionId}=await runWorkshop("publish",{draftId:draft.draftId,...review}) as {revisionId:string};
+  for (const projectId of ["A","B"]) {
+    const request={...scope,projectId,shots:[{shotId:"s",items:[{...query,views:["wide"]}]}]};
+    const {planHash}=await runWorkshop("plan",request) as {planHash:string};
+    await runWorkshop("bind",{...request,planHash,round:1});
+  }
+  vi.stubEnv("EDIT_ASSET_INBOX",undefined).stubEnv("ASSETS_URL",undefined);
+  const targets=[{source:"local",revisionId},{source:"assets",revisionId}];
+  expect(await runWorkshop("impact-report",{targets})).toMatchObject({projectId:null,totals:{referenced:2},
+    items:[{counts:{referenced:2}},{counts:{referenced:0},shots:[]}]});
+  vi.stubEnv("EDIT_ASSET_PROJECT_ID","A");
+  expect(await runWorkshop("impact-report",{targets})).toMatchObject({projectId:"A",totals:{referenced:1},
+    items:[{shots:[{projectId:"A",shotId:"s"}]},{shots:[]}]});
+  await expect(runWorkshop("impact-report",{targets,projectId:"B"})).rejects.toThrow("WORKSHOP_PROJECT_MISMATCH");
+  await expect(runWorkshop("impact-report",{targets,root:"/other"})).rejects.toThrow("WORKSHOP_INVALID");
+  vi.stubEnv("EDIT_ASSET_PROJECT_ID"," ");
+  await expect(runWorkshop("impact-report",{targets})).rejects.toThrow("MISSING_EDIT_ASSET_PROJECT_ID");
+  expect(network).not.toHaveBeenCalled();
+});
 it("works with no Assets configuration from import through reuse, review and feedback",async()=>{
   vi.stubEnv("ASSETS_URL",undefined);
   const views=[{view:"wide",origin:"generated",file:"sample.png",evidence:"local fixture"}];
