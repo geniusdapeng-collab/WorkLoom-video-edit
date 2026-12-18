@@ -1,3 +1,4 @@
+import type { PrdAuthority } from "./prd-authority.js";
 import { resolveSpeechDirection } from "./speech-direction.js";
 import { visualDirection } from "./visual-grounding.js";
 import { noCastNarrative } from "./no-cast-projection.js";
@@ -15,6 +16,47 @@ const isRecord = (value: unknown): value is RecordValue =>
   Boolean(value && typeof value === "object" && !Array.isArray(value));
 const text = (value: unknown): string => typeof value === "string" ? value.trim() : "";
 const list = (value: unknown): unknown[] => Array.isArray(value) ? value : [];
+
+/** The service verifies both sources before Studio installs its theme view.
+ * The product pin belongs to G1. The hydrated cast only exists in Studio. */
+export function marketingPortraitStyleRequired(authority: PrdAuthority): boolean {
+  const { metadata, portraitSources } = authority;
+  const source = portraitSources?.length === 1 && portraitSources[0];
+  const brief = metadata.brief, cast = list(metadata.characters), actor = cast[0];
+  if (!source || source.ownerAuthorization.basis !== "task-bound-real-person-consent"
+    || !isRecord(metadata.pipelineRoute) || metadata.pipelineRoute.kind !== "marketing"
+    || !isRecord(brief) || brief.videoModelId !== "happywan" || !marketingVisualStyle(metadata).direction
+    || !isRecord(metadata.builtinCharacterSelection) || metadata.builtinCharacterSelection.mode !== "builtin"
+    || cast.length !== 1 || !isRecord(actor) || actor.kind !== "authorized-real"
+    || actor.id !== source.characterId || actor.name !== source.name) return false;
+  const g1 = JSON.parse(authority.marketing.g1Artifact.content);
+  const request = g1.requestedMetadata, pin = request?._requiredProductSelection;
+  if (pin === undefined || [request, request.brief, metadata, brief].some(item =>
+    item?.products !== undefined || item?.productHero !== undefined)) return false;
+  if (typeof pin !== "string" || !/^[a-f0-9]{64}$/u.test(pin)
+    || (metadata._requiredProductSelection !== undefined && metadata._requiredProductSelection !== pin)
+    || !text(brief.product) || brief.product !== request.brief?.product || brief.product !== g1.facts?.productQuery?.name
+    || marketingVisualStyle(request).direction !== marketingVisualStyle(metadata).direction) {
+    throw new Error("CREATIVE_THEME_UNVERIFIED: 本次商品或摄影简报与 G1 原件不一致");
+  }
+  return true;
+}
+
+/** Observe the actual extraction before the native generator can fill a
+ * missing visual_style with its type template. Preserve its receiver so the
+ * existing authority checks, prompts, retries and model calls remain intact. */
+export function marketingPortraitStyleView(generator: RecordValue) {
+  const extract = generator._extractFieldsWithLLM;
+  if (typeof extract !== "function") throw new Error("CREATIVE_THEME_UNVERIFIED: 缺少原生创意提取入口");
+  const receiver = Object.create(generator) as RecordValue;
+  let visualStyle = "";
+  receiver._extractFieldsWithLLM = async function(this: RecordValue, ...args: unknown[]) {
+    const authored = await Reflect.apply(extract, this, args);
+    visualStyle = isRecord(authored) && !authored._degraded ? text(authored.visual_style) : "";
+    return authored;
+  };
+  return { receiver, read: () => ({ visualStyle }) };
+}
 
 export function portraitNarrative(metadata: RecordValue): boolean {
   const brief = metadata.brief, selection = metadata.builtinCharacterSelection;
@@ -280,10 +322,14 @@ export function normalizeCreativeThemeContract(
   resultValue: RecordValue,
   metadataValue: unknown,
   usageBoundary = "",
+  photography?: { visualStyle: string },
 ): CreativeThemeNormalization {
   if (!isRecord(metadataValue)) return { result: resultValue, applied: false, changes: [] };
   const tasks = list(resultValue.tasks).filter(isRecord);
   const portrait = portraitNarrative(metadataValue);
+  if (photography && (tasks.length !== 1 || list(resultValue.tasks).length !== 1 || tasks[0]!._degraded)) {
+    throw new Error("CREATIVE_THEME_UNVERIFIED: 缺少唯一的非降级营销主题");
+  }
   if (portrait) {
     if (tasks.length !== 1 || list(resultValue.tasks).length !== 1) throw new Error("CREATIVE_THEME_UNVERIFIED: 缺少唯一的真人创意结果");
     checkPortraitProposal(tasks[0], false);
@@ -412,7 +458,9 @@ export function normalizeCreativeThemeContract(
     }
 
     const proposed = text(task.visual_style);
-    const style = marketingStyle?.direction || proposed;
+    // The complete Brief is already a separate G2 attachment. Never turn its
+    // component or image requests into assertions in the executable proposal.
+    const style = photography ? photography.visualStyle : marketingStyle?.direction || proposed;
     const approvedNames = [intent, text(result._originalStoryText), text(brief.requirements), text(brief.description)];
     const namedStyle = marketingStyle ? marketingStyle.withoutUnrequestedDirectors(style) : noCastNarrative(metadata) ? style.replace(
       /(^|[，,。；;、\s])参考\s*((?:[\p{Script=Han}]{1,8}·){1,3}[\p{Script=Han}]{1,10}?)式的?/gu,
@@ -423,9 +471,9 @@ export function normalizeCreativeThemeContract(
       .replace(/(?:禁止|不得|不要)(?:出现|展示|添加)?(?:人物|角色)(?:出镜|入镜|出场)?/gu, "");
     const limited = marketingStyle && noPerson && (!normalizedStyle || incompatibleMarketingVisual(visualActions));
     const boundStyle = limited ? "按简报让观众辨认主体，清楚呈现动作、过程和结果。" : normalizedStyle;
-    if (boundStyle !== proposed) {
+    if (boundStyle !== proposed || (photography && task.visual_style !== boundStyle)) {
       task.visual_style = boundStyle;
-      if (style !== proposed) changes.push("marketing-visual-style-bound");
+      if (style !== proposed) changes.push(photography ? "marketing-author-style-restored" : "marketing-visual-style-bound");
       if (namedStyle !== style) changes.push("unrequested-cinematographer-reference-removed");
       if (normalizedStyle !== namedStyle) changes.push("unrequested-external-title-removed");
       if (limited) changes.push("marketing-unverified-visuals-limited");
@@ -438,6 +486,8 @@ export function normalizeCreativeThemeContract(
       portraitNarrative(metadata) ? portraitContinuity : "",
       noPerson ? "" : speech.instruction,
       "不得新增客户原文未提供的导演、影片或作品名",
+      photography ? "对照冻结简报逐项审核摄影方案，必须保留客户指定的风格和硬性要求。未核实的商品细节、图片资格只供核对，研究图片不得入镜。遗漏、矛盾或证据不足须明确指出并退修" : "",
+      photography && !boundStyle ? "本次作者未提供可执行的摄影方案，须退修，不得用附件或模板代替" : "",
       marketingStyle?.direction ? "简报视觉风格仅限定摄影手法，不授予素材使用、复刻或人物出镜权限，不证明商品事实" : "",
       narrative ? visualDirection : "不得把未经 G1 核验的用户痛点、操作命令、使用效果或收益承诺写成既有事实",
       claims.length ? `本次 G1 核验官方主张（以“官方仓库/官方主张”归属）：${claims.join("；")}` : "",
@@ -460,7 +510,7 @@ export function normalizeCreativeThemeContract(
     };
   }
 
-  const protectedText = portrait && typeof result._originalStoryText === "string" ? result._originalStoryText : usageBoundary;
+  const protectedText = (portrait || photography) && typeof result._originalStoryText === "string" ? result._originalStoryText : usageBoundary;
   if (normalizeDisplayPlaceholders(result, protectedText)) changes.push("display-placeholders-normalized");
   if (usageBoundary) for (const task of list(result.tasks).filter(isRecord)) {
     const notes = text(task.special_notes);

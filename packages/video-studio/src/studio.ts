@@ -42,7 +42,7 @@ import { reviseNarrativeDraft, type CutDirection, type NarrativeDraft } from "./
 import { assertNarrativeRhythm, nativePackageCheck, NarrativeTiming } from "./narrative-timing.js";
 import { NarrativePortraitTiming } from "./narrative-portrait.js";
 import { narrativeProductionView, normalizeNarrativePrdContract } from "./narrative-prd-contract.js";
-import { creativeThemeInputView, normalizeCreativeThemeContract, portraitNarrative } from "./creative-theme-contract.js";
+import { creativeThemeInputView, marketingPortraitStyleRequired, marketingPortraitStyleView, normalizeCreativeThemeContract, portraitNarrative } from "./creative-theme-contract.js";
 import {
   buildMarketingPreproductionReport,
   isAbstractMarketingIntent,
@@ -865,7 +865,8 @@ export class VideoStudio {
         // The native create loop catches generator errors and then enters
         // the truth gate before discovery. Stop there with the original cause,
         // without manufacturing any approval, rejection or replacement draft.
-        const requirePortraitTheme = !prdAuthority && portraitNarrative(metadata);
+        const useAuthorStyle = Boolean(prdAuthority && realPortraits && marketingPortraitStyleRequired(prdAuthority));
+        const requirePortraitTheme = useAuthorStyle || (!prdAuthority && portraitNarrative(metadata));
         let blockedTheme: { error: unknown } | undefined;
         if (requirePortraitTheme) {
           const instance = system as unknown as Record<string, unknown>;
@@ -886,10 +887,12 @@ export class VideoStudio {
         ): Promise<Record<string, unknown>> {
           if (blockedTheme) throw blockedTheme.error;
           try {
-            const receiver = prdAuthority ? this : creativeThemeInputView(this, metadata);
+            const photography = useAuthorStyle ? marketingPortraitStyleView(this) : undefined;
+            const receiver = photography?.receiver ?? (prdAuthority ? this : creativeThemeInputView(this, metadata));
             const generated = await Reflect.apply(originalThemeGenerate, receiver, [themeInput]);
             validateRequirementAuthority?.();
-            const normalized = normalizeCreativeThemeContract(generated, metadata, prdAuthority ? requirementThemeUsageBoundary(prdAuthority) : "");
+            const normalized = normalizeCreativeThemeContract(generated, metadata,
+              prdAuthority ? requirementThemeUsageBoundary(prdAuthority) : "", photography?.read());
             if (normalized.changes.length > 0) {
               log(`[studio] 创意主题合同归一：${normalized.changes.join("、")}`);
             }
