@@ -64,6 +64,7 @@ import { regionalSourceContext, regionalSourceNote } from "./g3-regional-source.
 import { composeG3Repair, interruptedMarketingGate, individualCheckStatus } from "./g3-repair.js";
 import { reviewRecoveredPackage } from "./g6-resume-review.js";
 import { awaitSceneManifest, sceneInbox } from "@hyperreality/video-studio";
+import { attachProductBindings, checkProductSelection, productPin, productSelectionMetadata } from "./product-binding.js";
 import { attachSceneBindings, sceneManifest } from "./scene-binding.js";
 import { readApprovedProductionPlan } from "./approved-production-plan.js";
 import { startApprovedSourceRepairWorker } from "./approved-source-worker.js";
@@ -841,7 +842,8 @@ export async function startResumedRun(
   try {
     if (await verifyPreproductionResumeSource(scope, lease, source)) {
       // Ownership transfers to the worker only after a verified start.
-      return { kind: "started", runId: startRunWithLease(scope, input, lease) };
+      const archived = !("kind" in source && source.kind === "project-start");
+      return { kind: "started", runId: startRunWithLease(scope, input, lease, undefined, archived) };
     }
   } catch (error) {
     try { await lease.release(); }
@@ -884,14 +886,16 @@ export async function continuePromptCheckpoint(scope: Scope, input: {
   }
 }
 
-function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: ProjectLease, checkpoint?: G6ResumeContext | G3ResumeContext): string {
+function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: ProjectLease,
+  checkpoint?: G6ResumeContext | G3ResumeContext, archivedRequest = Boolean(checkpoint)): string {
+  const product = productPin(process.env);
   const insight = checkpoint && "kind" in checkpoint ? checkpoint : undefined;
   let background: string | undefined;
   const resumeRequest = {
     intent: input.intent,
     rawIntent: input.rawIntent ?? input.intent,
     isMarketing: input.isMarketing === true,
-    metadata: structuredClone(input.metadata ?? {}),
+    metadata: productSelectionMetadata(input.metadata ?? {}, product, archivedRequest),
   };
   // 补跑/恢复同样经过选型；歧义或知识库损坏在任何供应商调用之前同步失败。
   const selectedScenePolicy = input.selectedScenePolicy
@@ -935,6 +939,13 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
     && resumeRequest.metadata._requiredSceneArchive !== sceneRequirement) throw new Error("SCENE_RESUME_CONFIG_CHANGED");
   delete resumeRequest.metadata._requiredSceneArchive;
   if (sceneRequirement) resumeRequest.metadata._requiredSceneArchive = sceneRequirement;
+  let productBindingId: string | undefined;
+  if (product) {
+    if (effectivePolicy.promptContract !== "enforce" || contractModelFor(resolvedMetadata).id !== "happywan") {
+      throw new Error("PRODUCT_MODEL_UNSUPPORTED: 商品档案要求正式 HappyWan 提示词合同");
+    }
+    checkProductSelection(product, { ...scope, projectId: input.projectId });
+  }
   const sceneDeadline = Date.now() + TOTAL_DEADLINE_MS;
   if ((inbox || scenePin) && (effectivePolicy.promptContract !== "enforce" || contractModelFor(resolvedMetadata).id !== "happywan")) {
     throw new Error("SCENE_MODEL_UNSUPPORTED: 场景档案要求正式 HappyWan 提示词合同");
@@ -1295,6 +1306,8 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
             });
           }
           attachSceneBindings(scenePin, { ...scope, projectId: input.projectId }, packageShots);
+          productBindingId = attachProductBindings(product, { ...scope, projectId: input.projectId },
+            stageRef.attempt, packageShots);
           const priorGate = checkpoint?.gates.find(proof => proof.gate === "G6_PROMPT" && proof.approved === false);
           if (checkpoint && !insight) {
             if (!priorGate?.promptCheckpoint) throw new Error("G6_RESUME_MISSING_CHECKPOINT");
@@ -1406,6 +1419,12 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
             verifyRealPortraitPromptShots(archiveCopies, currentShots, runWorkDir);
           }
           attachSceneBindings(scenePin, { ...scope, projectId: input.projectId }, currentShots);
+          const productId = gateProofs.get("G6_PROMPT")?.productBindingId;
+          if (product ? typeof productId !== "string" || !productId : productId !== undefined) {
+            throw new Error("G7_PRODUCT_BINDING_MISSING");
+          }
+          productBindingId = attachProductBindings(product, { ...scope, projectId: input.projectId },
+            stageRef.attempt, currentShots, typeof productId === "string" ? productId : undefined);
           const currentness = verifyCurrentPromptContracts({
             shots: currentShots,
             ...(promptContractMode === "enforce" ? { maxFinalPromptChars: fieldSpec().lengths.hardMax } : {}),
@@ -1695,6 +1714,7 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
         evidence: [...(producerVerdict?.evidence ?? []), ...promptQualityEvidenceFiles.filter((item) =>
           !(producerVerdict?.evidence ?? []).some((existing) => existing.path === item.path))],
         autoApproval: auto.receipt,
+        ...(productBindingId && (gate === "G6_PROMPT" || gate === "G7_FINAL") ? { productBindingId } : {}),
         ...(scenePin && (gate === "G6_PROMPT" || gate === "G7_FINAL") ? { sceneArchiveSha256: scenePin.sha256 } : {}),
         ...(gate === "G6_PROMPT" && promptQualityForGate ? {
           ...(promptCheckpoint ? { promptCheckpoint } : {}),
@@ -1756,7 +1776,7 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
     onEvent,
     totalDeadlineMs: TOTAL_DEADLINE_MS,
     // 片型硬闸必须在 G8 之前审完整分镜，禁止 env 让 vendor 在审计前直接渲染。
-    deferRender: inbox || scenePin || realArchive || selectedScenePolicy.policy ? true : (process.env.HR_DEFER_RENDER ?? "1") !== "0",
+    deferRender: inbox || scenePin || product || realArchive || selectedScenePolicy.policy ? true : (process.env.HR_DEFER_RENDER ?? "1") !== "0",
     portraits: portraitOptions,
     /** 营销路由 → 情报五站真跑（叙事路由不装配，vendor 也不会进情报层） */
     dataMining: input.isMarketing ? undefined : dataMiningConfigFor(runInput.metadata, llm, scope.workspaceId),
@@ -1856,6 +1876,7 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
             }),
           },
           async (ctx) => {
+            productBindingId = undefined;
             gateProofs.clear();
             startedReviews.clear();
             modelCallOutcomes.length = 0;
@@ -1929,7 +1950,7 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
               marketingDossierRef = path.posix.join("archive", scope.workspaceId, input.projectId, marketing.prefix + "-dossier");
             } else if (input.isMarketing) {
               marketing = await prepareMarketingFacts({ scope: { ...scope, projectId: input.projectId, runId: entry.runId, attempt: ctx.attempt },
-                root: archive.root, metadata: input.metadata ?? {}, intent: input.intent, llm });
+                root: archive.root, metadata: resumeRequest.metadata, intent: resumeRequest.intent, llm });
               const verdict = await onApproval({ runId: entry.runId, gate: "G1_DOSSIER", vendorType: "host-source-dossier",
                 title: "本次营销来源正文与逐主张事实审核", contentMd: marketing.g1Content });
               const proof = gateProofs.get("G1_DOSSIER");
@@ -2116,6 +2137,7 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
                   scenePolicy: selectedScenePolicy.decision,
                   generatedAt: new Date().toISOString(),
                   shotCount: shots.length,
+                  ...(productBindingId ? { productBindingId } : {}),
                   ...(scenePin ? { sceneArchiveSha256: scenePin.sha256 } : {}),
                   totalPromptChars: shots.reduce((sum, shot) => sum + String(shot.prompt ?? "").length, 0),
                   ...(activePromptQuality ? {

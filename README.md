@@ -42,6 +42,12 @@ flowchart LR
 
 AI 生成可从 PC / Agent 提交 Brief，经 Studio 保存前期结果后进入正式 Film 生产。素材剪辑和真人口播精剪从剪辑 CLI 进入可校验时间轴。口播解说有独立的服务与命令行入口。 [生成路由](apps/server/src/video/router.ts) · [正式 Film 执行器](scripts/tools/full-chain-film.mts) · [剪辑引擎](packages/video-studio/src/edit/) · [解说服务](apps/server/src/video/explainer/)
 
+## 人物、商品与场景
+
+[数字资产中心](docs/asset-workshop.md)支持从空库建档、查找原图、按视角补件、审核发版、按镜头锁定和反查影响。运行 `pnpm asset:board` 打开本机工作台。批量制作、资料提取及可选的团队资产调用使用 `pnpm asset:workshop`。本地档案独立运行，工作区不需要连接 Assets。
+
+在人物讲解片里使用真实商品时，按[正式商品参考流程](docs/product-reference.md)固定商品版本和视图，再由服务核对每个镜头的发图顺序和原件。出镜权限、监制和费用仍按[任务授权](docs/video-task-authorization.md)执行。
+
 ## 素材剪辑与真人口播精剪
 
 这条生产线接收实拍或已有 AI 镜头。模型可辅助理解素材和组织叙事，剪辑引擎按已校验的帧级时间轴本地执行合成和后期，保留每一步的产物与回执。以下参数和默认交付节奏适用于素材剪辑与真人口播精剪。
@@ -211,7 +217,7 @@ NATS/Redis 的事件总线库可在源码中找到，但当前主业务入口未
 同名岗位由主包 `composition.presetOwners` 裁决：`ads-optimizer`、`publish-operator`、`review-analyst` 归 `geo-growth`，`company-ceo` 归 `hotel`。下方数量从 manifest 和岗位标识自动派生，避免手工维护另一套总数。当前三包均为 `candidate`；稳定包签名校验能力的存在不能变成“这些候选包已经完成生产验收”的结论。
 
 <!-- CAPABILITIES:BEGIN -->
-<!-- 本区块由 scripts/generate-capabilities.mjs 自动生成（2026-12-17），请勿手改；重跑 pnpm capabilities 更新 -->
+<!-- 本区块由 scripts/generate-capabilities.mjs 自动生成（2026-12-18），请勿手改；重跑 pnpm capabilities 更新 -->
 
 ## 代码与资产速览（自动生成）
 

@@ -1,0 +1,14 @@
+[project]
+name = "workloom-edit-asset-core"
+version = "1.0.0"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "pillow>=11", "numpy>=2", "opencv-python-headless>=4.10,<5", "pypdf>=6", "defusedxml>=0.7.1"
+]
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

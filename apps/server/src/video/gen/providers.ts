@@ -284,7 +284,8 @@ class HappyWanProvider implements GenProvider {
     const compiled = compileProviderRequest(this.providerId, req, { workspaceId: this.workspaceId });
     if (approved || (compiled.body.input as { media?: unknown }).media !== undefined) {
       if (!approved || compiled.payloadHash !== approved.payloadHash || compiled.bodyJson !== approved.bodyJson
-        || compiled.endpoint !== approved.endpoint || !isDeepStrictEqual(compiled.sceneReference, approved.sceneReference)) {
+        || compiled.endpoint !== approved.endpoint || !isDeepStrictEqual(compiled.sceneReference, approved.sceneReference)
+        || !isDeepStrictEqual(compiled.productReference, approved.productReference)) {
         throw new ProviderError("BAD_REQUEST", "HappyWan 图片任务缺少匹配的受审请求");
       }
       verifyHappyWanMedia(JSON.parse(compiled.bodyJson), happyWanReferences(req.params?.referenceImageUrls));

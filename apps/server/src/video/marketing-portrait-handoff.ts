@@ -128,8 +128,8 @@ export function verifyMarketingPortraitHandoff(binding: MarketingPortraitBinding
       && contract.prompt === prompt.prompt && card.duration === prompt.durationSec && card.duration === contract.request.parameters.duration_sec
       && contract.request.shotId === contract.shotId && contract.request.modelId === "happywan"
       && contract.request.provider === "happywan" && contract.request.providerModel === "happywan"
-      && contract.request.inputMode === (scene.visible || contract.sceneReference ? "reference-image" : "text")
-      && contract.bindings.every(b => b.assets === undefined || b.field === "portraits" || b.field === "sceneReferences")
+      && contract.request.inputMode === (scene.visible || contract.sceneReference || contract.productReference ? "reference-image" : "text")
+      && contract.bindings.every(b => b.assets === undefined || b.field === "portraits" || b.field === "productReferences" || b.field === "sceneReferences")
       && contract.bindings.every(b => Object.hasOwn(fields, b.field) && sha256Json(fields[b.field]) === b.valueSha256));
     const bindingAssets = contract.bindings.find(b => b.field === "portraits")?.assets ?? [];
     const assets = bindingAssets.map(asset => ({ ...asset, field: "portraits" as const }));

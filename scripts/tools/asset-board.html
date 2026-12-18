@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>数字资产中心 · WorkLoom Edit</title>
+  <link rel="stylesheet" href="/asset-board.css">
+  <script src="/asset-board.js" defer></script>
+</head>
+<body>
+  <svg class="sprites" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="mark" viewBox="0 0 32 32"><path fill="currentColor" d="M2 4h6l5 14 4-10h5L13 29zm28 0h-6L13 29h6z"/></symbol>
+    <symbol id="plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="reload" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2 6m2-13v7h-7"/></symbol>
+    <symbol id="padlock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 4v3"/></symbol>
+    <symbol id="search" viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/></symbol>
+    <symbol id="image" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="10" r="2"/><path d="m5 19 6-5 3 2 4-5 3 3"/></symbol>
+    <symbol id="character" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21v-2a8 6 0 0 1 16 0v2"/></symbol>
+    <symbol id="product" viewBox="0 0 24 24"><path d="m3 7 9-5 9 5v10l-9 5-9-5zm0 0 9 5 9-5m-9 5v10M7 5l9 5"/></symbol>
+    <symbol id="scene" viewBox="0 0 24 24"><path d="M2 20 9 6l5 9 3-5 5 10z"/><circle cx="17" cy="5" r="2"/></symbol>
+    <symbol id="expand" viewBox="0 0 24 24"><path d="M4 9V4h5m6 0h5v5M4 15v5h5m6 0h5v-5"/></symbol>
+  </svg>
+  <div id="entry" class="entry">
+    <section>
+      <div class="brand"><svg><use href="#mark"/></svg>WorkLoom <b>Edit</b></div>
+      <h1>数字资产中心</h1>
+      <p>使用启动终端中的本机访问码，查看和维护本项目的角色、商品与场景档案。</p>
+      <label>临时访问码<input type="password" id="key" autocomplete="off" maxlength="128" autofocus></label>
+      <p id="entryError" role="alert"></p>
+      <button class="primary full" id="enter">进入工作台</button>
+      <small>仅在本机使用。刷新页面后需重新输入。</small>
+    </section>
+  </div>
+  <div id="board" hidden>
+    <header>
+      <div class="brand"><svg><use href="#mark"/></svg>WorkLoom <b>Edit</b></div>
+      <h1>数字资产中心</h1>
+      <span class="spacer"></span>
+      <span class="local">本机</span>
+      <span id="scope"></span>
+      <button id="refresh" title="刷新档案" aria-label="刷新档案"><svg><use href="#reload"/></svg></button>
+      <button id="lock" title="锁定工作台" aria-label="锁定工作台"><svg><use href="#padlock"/></svg></button>
+      <button class="primary" id="create"><svg><use href="#plus"/></svg>新建档案</button>
+    </header>
+    <div id="feedback" role="status" hidden></div>
+    <main>
+      <nav aria-label="档案检索">
+        <div class="row"><h2>资产库 <span id="count"></span></h2>
+          <select id="phase" aria-label="筛选档案状态">
+            <option value="">所有状态</option><option value="gap">待补图</option>
+            <option value="review">待审核</option><option value="live">已发布</option>
+          </select>
+        </div>
+        <div class="row">
+          <label class="query"><svg><use href="#search"/></svg><input id="filter" type="search" placeholder="名称、编号、属性" aria-label="搜索档案"></label>
+          <button id="similar" aria-label="以图查找" title="以图查找"><svg><use href="#image"/></svg></button>
+        </div>
+        <div id="kinds" aria-label="按类型筛选">
+          <button data-kind="" aria-pressed="true">全部</button>
+          <button data-kind="character">角色</button>
+          <button data-kind="product">商品</button>
+          <button data-kind="scene">场景</button>
+        </div>
+        <button id="clearMatches" hidden>退出以图查找 ×</button>
+        <div id="library"></div>
+      </nav>
+      <section id="empty" hidden>
+        <div>
+          <svg><use href="#image"/></svg>
+          <h2 id="emptyTitle"></h2>
+          <p id="emptyHelp"></p>
+          <button id="emptyAction" class="primary"></button>
+        </div>
+      </section>
+      <section id="viewer" aria-label="档案视图">
+        <div class="heading">
+          <div><small id="subtitle"></small><h2 id="title"></h2></div>
+          <button id="zoom" title="放大查看" aria-label="放大查看"><svg><use href="#expand"/></svg></button>
+        </div>
+        <figure>
+          <img id="picture" hidden alt="">
+          <p id="notice" role="status"></p>
+        </figure>
+        <div class="legend"><strong id="viewTitle"></strong><span id="metrics"></span></div>
+        <div id="strip" aria-label="选择视图"></div>
+      </section>
+      <aside id="details" aria-label="档案详情">
+        <section>
+          <div class="row"><h2>档案信息</h2><span id="state"></span></div>
+          <dl id="properties"></dl>
+        </section>
+        <section>
+          <h3>视图来源</h3>
+          <dl id="source"></dl>
+          <p id="quality"></p>
+        </section>
+        <section>
+          <h3 id="actionTitle"></h3>
+          <div id="actions"></div>
+        </section>
+      </aside>
+    </main>
+  </div>
+  <dialog id="editor" aria-labelledby="dialogTitle">
+    <form id="form" autocomplete="off">
+      <h2 id="dialogTitle"></h2>
+      <p id="hint"></p>
+      <div id="fields"></div>
+      <p id="error" role="alert"></p>
+      <footer><button type="button" id="cancel">取消</button><button class="primary" id="submit">保存</button></footer>
+    </form>
+  </dialog>
+  <dialog id="lightbox" aria-label="全屏预览">
+    <button id="close">关闭</button><img id="large" alt="">
+  </dialog>
+</body>
+</html>

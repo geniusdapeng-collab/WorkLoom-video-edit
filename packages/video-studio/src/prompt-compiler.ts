@@ -9,6 +9,13 @@ import {
   SHOT_FIELD_SCHEMA_V1,
   SHOT_FIELD_SCHEMA_V2,
   SCENE_PROMPT_LABEL,
+  PRODUCT_PROMPT_LABEL,
+  productDescription,
+  productFieldProjection,
+  productAssetBinding,
+  productFieldBinding,
+  isProductReference,
+  type ProductReference,
   SCENE_NO_PORTRAIT,
   sceneAssetBinding,
   sceneFieldBinding,
@@ -32,7 +39,7 @@ import { FROZEN_NO_SPEECH_AUDIO_DISCIPLINE } from "./frozen-speech-policy.js";
 import { AUDIO_DISCIPLINE_CLAUSE } from "./shot-spec.js";
 
 export interface PromptCompileAsset extends PromptAssetBinding {
-  field: "portraits" | "sceneReferences";
+  field: "portraits" | "productReferences" | "sceneReferences";
 }
 
 export interface PromptCompileShot {
@@ -59,6 +66,7 @@ export interface PromptCompileOptions {
   assets?: PromptCompileAsset[];
   /** Resolved from the pinned archive by the service, never from generated text. */
   sceneReference?: SceneReference;
+  productReference?: ProductReference;
   /** Explicit production profile. An opening action does not imply a title card. */
   titleCard?: boolean;
   /** G6 only. Replace the pinned vendor's technical template using the frozen delivery. */
@@ -273,6 +281,13 @@ export function compilePromptShot(
   };
   const auxiliary = new Set([...DEFAULT_AUXILIARY_KEYS, ...(options.allowAuxiliaryFieldKeys ?? [])]);
   const scene = isSceneReference(options.sceneReference) ? options.sceneReference : undefined;
+  const product = isProductReference(options.productReference) ? options.productReference : undefined;
+  if (shot.productReference !== undefined || shot.productReferences !== undefined) {
+    add("HARD_PRODUCT_PROJECTION_MISMATCH", "productReferences", "镜头卡不得自行指定商品图片");
+  }
+  if (options.productReference !== undefined && (!product || product.shotId !== shot.shotId)) {
+    add("HARD_PRODUCT_REFERENCE_INVALID", "productReferences", "商品档案字段或镜号错误");
+  }
   if (shot.sceneReference !== undefined || shot.sceneReferences !== undefined) {
     add("HARD_SCENE_PROJECTION_MISMATCH", "sceneReferences", "镜头卡不得自行指定场景图片");
   }
@@ -280,6 +295,12 @@ export function compilePromptShot(
     add("HARD_SCENE_REFERENCE_INVALID", "sceneReferences", "场景档案字段不完整或格式错误");
   }
   for (const key of Object.keys(shot.fields ?? {})) {
+    if (key === "productReferences") {
+      if (!product || !isDeepStrictEqual(shot.fields[key], productFieldProjection(product))) {
+        add("HARD_PRODUCT_PROJECTION_MISMATCH", key, "商品投影与本镜已锁定的实物不符");
+      }
+      continue;
+    }
     if (key === "sceneReferences") {
       if (!scene || !isDeepStrictEqual(shot.fields[key], sceneFieldProjection(scene))) {
         add("HARD_SCENE_PROJECTION_MISMATCH", key, "场景投影与当前镜头已锁定的档案不符");
@@ -294,7 +315,7 @@ export function compilePromptShot(
   const fieldText = new Map<string, string>();
   const nativePreview = happyWanPreview(options);
   const explicitNoPeople = shot.noPeople === true
-    || (scene !== undefined && /^(?:本镜|画面|全片)?(?:无(?:任何|人类)?(?:人物|角色)(?:出场|出镜|入镜)?|无人|NONE)(?:[，,。；;、]|$)/iu
+    || ((scene || product) && /^(?:本镜|画面|全片)?(?:无(?:任何|人类)?(?:人物|角色)(?:出场|出镜|入镜)?|无人|NONE)(?:[，,。；;、]|$)/iu
       .test(readable(fieldValue(shot, "character"))))
     || (nativePreview && /^(?:本镜|画面|全片)?无(?:人类)?角色出场/u.test(readable(fieldValue(shot, "character"))))
     || /全片无人|无人物|无角色|no\s+(?:people|person|characters?)|product[- ]only/i.test(
@@ -334,7 +355,7 @@ export function compilePromptShot(
       && (value === undefined || (Array.isArray(value) && value.length === 0) || isNotApplicablePortrait(value)
         || (nativePreview && negativePortrait(value)))) {
       fieldValues.set("portraits", "NONE");
-      fieldText.set("portraits", scene ? SCENE_NO_PORTRAIT : "NONE（本镜明确无人物，不绑定参考图）");
+      fieldText.set("portraits", scene || product ? SCENE_NO_PORTRAIT : "NONE（本镜明确无人物，不绑定参考图）");
       continue;
     }
     if (placeholder(value)) {
@@ -361,9 +382,15 @@ export function compilePromptShot(
   const portraitAssets = assets.filter(asset => asset.field === "portraits");
   const sceneAssets = assets.filter(asset => asset.field === "sceneReferences");
   for (const asset of assets) {
-    if (asset.field !== "portraits" && asset.field !== "sceneReferences") {
+    if (asset.field !== "portraits" && asset.field !== "productReferences" && asset.field !== "sceneReferences") {
       add("HARD_ASSET_FIELD_UNKNOWN", asset.field, "资产只能绑定已声明资产字段");
     }
+  }
+  const productCount = assets.filter(asset => asset.field === "productReferences").length;
+  const productMatched = product && productCount === 1
+    && isDeepStrictEqual(assets[portraitAssets.length], { field: "productReferences", ...productAssetBinding(product) });
+  if ((product || productCount) && !productMatched) {
+    add("HARD_PRODUCT_ASSET_MISMATCH", "productReferences", "商品图须唯一且位于人物图之后、场景图之前");
   }
   const sceneMatched = scene && sceneAssets.length === 1
     && isDeepStrictEqual(assets.at(-1), { field: "sceneReferences", ...sceneAssetBinding(scene) });
@@ -417,7 +444,8 @@ export function compilePromptShot(
     "所有字段来自同一版镜头卡；禁止静默删除、截断或改写字段值。",
   ];
   const { prompt: body, spans } = buildPromptText(fieldText, policy.fields, requiredClauses);
-  const prompt = scene ? body + "\n" + SCENE_PROMPT_LABEL + scene.description : body;
+  const withProduct = product ? body + "\n" + PRODUCT_PROMPT_LABEL + productDescription(product) : body;
+  const prompt = scene ? withProduct + "\n" + SCENE_PROMPT_LABEL + scene.description : withProduct;
   if (prompt.length > options.model.maxPromptChars) {
     add("HARD_PROMPT_TOO_LONG", null, `提示词 ${prompt.length} 字符超过模型上限 ${options.model.maxPromptChars}`);
   }
@@ -439,9 +467,13 @@ export function compilePromptShot(
     }
     return [binding];
   });
+  if (product) {
+    fieldValues.set("productReferences", productFieldProjection(product));
+    if (productMatched) bindings.push(productFieldBinding(product, body.length + 1));
+  }
   if (scene) {
     fieldValues.set("sceneReferences", sceneFieldProjection(scene));
-    if (sceneMatched) bindings.push(sceneFieldBinding(scene, body.length + 1));
+    if (sceneMatched) bindings.push(sceneFieldBinding(scene, withProduct.length + 1));
   }
   const fieldsSha256 = promptFieldsHash(bindings, policy.schemaVersion);
   const contract: PromptContract = {
@@ -456,6 +488,7 @@ export function compilePromptShot(
     request,
     requestSha256: sha256Json(request),
     bindings,
+    ...(product ? { productReference: structuredClone(product) } : {}),
     ...(scene ? { sceneReference: structuredClone(scene) } : {}),
     modelCapabilities: structuredClone(options.model),
     createdAt: options.createdAt ?? new Date().toISOString(),

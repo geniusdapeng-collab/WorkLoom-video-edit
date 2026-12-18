@@ -1,7 +1,7 @@
 /** 最终供应商请求的唯一编译器：监制看到的 JSON 字节就是适配器 POST 的字节。 */
 import { createHash } from "node:crypto";
 import type { GenRequest } from "@workloom/base/model-router";
-import { providerRejectsCameraFixed, SCENE_PROMPT_LABEL } from "@hyperreality/video-studio";
+import { providerRejectsCameraFixed, SCENE_PROMPT_LABEL, PRODUCT_PROMPT_LABEL } from "@hyperreality/video-studio";
 import type { MediaModel, VideoGenParams } from "./types.js";
 import type { Scope } from "./db.js";
 import type { RenderScriptLike } from "./submit.js";
@@ -20,6 +20,7 @@ export interface CompiledProviderRequest {
   bodyJson: string;
   /** Authorization only. Identical wire bytes can belong to different scene revisions. */
   sceneReference?: VideoGenParams["sceneReference"];
+  productReference?: VideoGenParams["productReference"];
   payloadHash: string;
 }
 export interface ProviderEndpointOptions { workspaceId?: string; baseUrl?: string; webhookUrl?: string }
@@ -45,10 +46,11 @@ export function renderSha256(value: string | Buffer): string { return createHash
 export function supportsCompiledRequest(provider: string): boolean { return ["happywan", "seedance", "seedream", "higgsfield", "muapi"].includes(provider); }
 
 function providerPayloadHash(
-  { provider, providerModel, endpoint, method, sceneReference }: Pick<CompiledProviderRequest, "provider" | "providerModel" | "endpoint" | "method" | "sceneReference">,
+  { provider, providerModel, endpoint, method, sceneReference, productReference }: Pick<CompiledProviderRequest,
+    "provider" | "providerModel" | "endpoint" | "method" | "sceneReference" | "productReference">,
   body: Record<string, unknown>,
 ): string {
-  return renderSha256(canonicalRenderJson({ provider, providerModel, endpoint, method, body, sceneReference }));
+  return renderSha256(canonicalRenderJson({ provider, providerModel, endpoint, method, body, sceneReference, productReference }));
 }
 
 /** Read the prompt actually in the POST, not a script label or a negative
@@ -60,18 +62,21 @@ export function verifiedProviderPrompt(request: CompiledProviderRequest, payload
     : body.prompt;
   const media = (body.input as { media?: unknown } | undefined)?.media;
   const scene = request.sceneReference;
-  assertSceneProvider(request.provider, source, { sceneReference: scene });
-  if (scene !== undefined) {
+  const product = request.productReference;
+  assertSceneProvider(request.provider, source, { sceneReference: scene, productReference: product });
+  if (scene !== undefined || product !== undefined) {
     if (request.providerModel !== "happywan" || body.model !== "happywan" || !Array.isArray(media)
       || (body.parameters as { reference_task_type?: unknown })?.reference_task_type !== "reference"
+      || Object.hasOwn(body, "productReference") || Object.hasOwn(body.input as object, "productReference")
       || Object.hasOwn(body, "sceneReference") || Object.hasOwn(body.input as object, "sceneReference")) {
       throw new SubmissionError("HAPPYWAN_REFERENCE_INVALID", "场景请求缺少受审图片或模型不符");
     }
     const refs = happyWanReferences(media.map(item =>
       item?.type === "reference_image" && Object.keys(item).length === 2 ? item.url : undefined));
-    verifyScenePurpose(scene, refs.at(-1)?.sha256);
+    if (scene !== undefined) verifyScenePurpose(scene, refs.at(-1)?.sha256);
+    if (product !== undefined) verifyScenePurpose(product, refs.at(scene ? -2 : -1)?.sha256);
   }
-  const expected = request.provider === "happywan" ? happyWanWirePrompt(source, Array.isArray(media) ? media.length : 0, scene) : source;
+  const expected = request.provider === "happywan" ? happyWanWirePrompt(source, Array.isArray(media) ? media.length : 0, scene, product) : source;
   if (!expected || text !== expected || request.method !== "POST" || request.schemaVersion !== "workloom.provider-request/v1"
     || request.payloadHash !== payloadHash || request.bodyJson !== canonicalRenderJson(body)
     || providerPayloadHash(request, body) !== payloadHash) {
@@ -168,6 +173,7 @@ export function compileProviderRequest(provider: string, req: GenRequest, option
   if (!["https:", "http:"].includes(target.protocol) || target.username || target.password || target.hash) throw new SubmissionError("REQUEST_INVALID", "供应商地址非法或含秘密");
   const bodyJson = canonicalRenderJson(body);
   const targetRequest = { provider, providerModel: model, endpoint, method: "POST" as const,
+    ...(p.productReference ? { productReference: { ...p.productReference } } : {}),
     ...(p.sceneReference ? { sceneReference: { ...p.sceneReference } } : {}) };
   const canonicalBody = JSON.parse(bodyJson) as Record<string, unknown>;
   return { schemaVersion: "workloom.provider-request/v1", ...targetRequest, body: canonicalBody, bodyJson,
@@ -185,6 +191,9 @@ export function buildRenderPrompt(script: Pick<RenderScriptLike, "md">, model: M
 /** 正式参数不得用 extra 替换源提示词、模型、素材或渲染身份。所有剩余值仍进入完整审核。 */
 export function validateProductionParams(params: VideoGenParams): void {
   submissionRequestHash(params);
+  if (params.extra?.productReference !== undefined || params.extra?.productReferences !== undefined) {
+    throw new SubmissionError("REQUEST_INVALID", "extra 不能声明商品参考图");
+  }
   if (params.extra?.sceneReference !== undefined || params.extra?.sceneReferences !== undefined) {
     throw new SubmissionError("REQUEST_INVALID", "extra 不能声明场景参考图");
   }
@@ -206,16 +215,27 @@ export function compileRenderRequest(input: {
   validateProductionParams(input.params);
   const prompt = buildRenderPrompt(input.script, input.model);
   const scene = input.params.sceneReference;
+  const product = input.params.productReference;
   const fields = input.script.fields;
+  if (fields?.productReferences !== undefined && !product) {
+    throw new SubmissionError("HAPPYWAN_REFERENCE_INVALID", "镜头已绑定商品，不得移除参考图");
+  }
   if (fields?.sceneReferences !== undefined && !scene) {
     throw new SubmissionError("HAPPYWAN_REFERENCE_INVALID", "镜头已绑定场景，不得移除参考图");
   }
-  if (scene && fields) {
+  if ((scene || product) && fields) {
     const count = input.params.referenceImageUrls?.length ?? 0;
-    const portraits = count === 1 ? "NONE" : /^09\.【定妆照】([^\n]+)$/mu.exec(prompt)?.[1]?.split(/[,，；;]/u).map(name => name.trim());
+    const portraits = count === Number(!!product) + Number(!!scene) ? "NONE" : /^09\.【定妆照】([^\n]+)$/mu.exec(prompt)?.[1]?.split(/[,，；;]/u).map(name => name.trim());
     const description = prompt.slice(prompt.lastIndexOf("\n") + 1 + SCENE_PROMPT_LABEL.length);
+    if (product) {
+      const line = prompt.split("\n").at(scene ? -2 : -1);
+      const projection = { description: line?.slice(PRODUCT_PROMPT_LABEL.length), bindingSha256: product.bindingSha256 };
+      if (!fields.productReferences || canonicalRenderJson(fields.productReferences) !== canonicalRenderJson(projection)) {
+        throw new SubmissionError("HAPPYWAN_REFERENCE_INVALID", "商品声明与镜头字段不一致");
+      }
+    }
     if ((fields.portraits !== undefined && canonicalRenderJson(fields.portraits) !== canonicalRenderJson(portraits ?? null))
-      || (fields.sceneReferences !== undefined && canonicalRenderJson(fields.sceneReferences) !== canonicalRenderJson({ description, bindingSha256: scene.bindingSha256 }))) {
+      || (fields.sceneReferences !== undefined && canonicalRenderJson(fields.sceneReferences) !== canonicalRenderJson({ description, bindingSha256: scene?.bindingSha256 }))) {
       throw new SubmissionError("HAPPYWAN_REFERENCE_INVALID", "人物或场景声明与镜头字段不一致");
     }
   }

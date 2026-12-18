@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual, types } from "node:util";
 import {
-  canonicalJson, compilePromptShot, SCENE_PROMPT_LABEL, sceneFieldProjection, type SceneReference, promptFieldPolicy, sha256Json, validatePromptContract,
+  canonicalJson, compilePromptShot, PRODUCT_PROMPT_LABEL, productDescription, productFieldProjection, type ProductReference,
+  SCENE_PROMPT_LABEL, sceneFieldProjection, type SceneReference, promptFieldPolicy, sha256Json, validatePromptContract,
   PROMPT_CONTRACT_SCHEMA_VERSION, PROMPT_CONTRACT_POLICY_VERSION, PROMPT_CONTRACT_REQUEST_SCHEMA_VERSION,
   SHOT_FIELD_SCHEMA_V1, SHOT_FIELD_SCHEMA_V2, WorkloomLLMEngine, nativeReasonCompleted, nativeChatJsonSyntaxRouteCurrent,
   type PromptCompileOptions, type PromptCompileShot, type PromptContract, type LLMReasonOptions,
@@ -111,6 +112,7 @@ export interface RecoverContractFieldsInput {
   archivedFields?: JsonRecord;
   /** Only same-attempt recovery supplies a freshly verified scene pin. */
   verifiedScene?: SceneReference;
+  verifiedProduct?: ProductReference;
   sceneMetadata?: { sceneId?: string; sceneType?: string; noPeople?: boolean };
   /** Only the adopting host's original G6 report can establish a canonical omission. */
   missingEvidence?: readonly VerifiedFieldArtifact[];
@@ -143,7 +145,8 @@ function pathValue(value: unknown, path: string): unknown {
 }
 function reconstructOptions(contract: PromptContract, lastEnd: number): PromptCompileOptions {
   const parameters = contract.request.parameters;
-  const suffix = contract.sceneReference ? "\n" + SCENE_PROMPT_LABEL + contract.sceneReference.description : "";
+  const suffix = (contract.productReference ? "\n" + PRODUCT_PROMPT_LABEL + productDescription(contract.productReference) : "")
+    + (contract.sceneReference ? "\n" + SCENE_PROMPT_LABEL + contract.sceneReference.description : "");
   if (!contract.prompt.endsWith(suffix)) return fail("SCENE_TAIL_INVALID");
   const tail = contract.prompt.slice(lastEnd, contract.prompt.length - suffix.length);
   const lines = tail ? tail.slice(1).split("\n") : [];
@@ -160,9 +163,11 @@ function reconstructOptions(contract: PromptContract, lastEnd: number): PromptCo
       format: "mp4", generateAudio: parameters.generate_audio, ...(contract.request.inputMode === "first-frame" ? { firstFrame: true } : {}),
     },
     model: structuredClone(contract.modelCapabilities),
+    ...(contract.productReference ? { productReference: structuredClone(contract.productReference) } : {}),
     ...(contract.sceneReference ? { sceneReference: structuredClone(contract.sceneReference) } : {}),
     assets: contract.bindings.flatMap(binding => (binding.assets ?? []).map(asset => ({
-      field: binding.field === "sceneReferences" ? "sceneReferences" as const : "portraits" as const, ...asset,
+      field: binding.field === "sceneReferences" ? "sceneReferences" as const :
+        binding.field === "productReferences" ? "productReferences" as const : "portraits" as const, ...asset,
     }))),
     downstreamSpec: Object.fromEntries(contract.bindings.flatMap(binding => binding.downstreamSpec ? [[binding.field, binding.downstreamSpec]] : [])),
     requiredClauses: lines.map(line => line.slice("【编译纪律】".length)),
@@ -197,7 +202,9 @@ export function recoverContractFields(input: RecoverContractFieldsInput): Recove
   const contract = parsed as unknown as PromptContract;
   const policy = promptFieldPolicy(contract.fieldSchema, contract.fieldCount === 30);
   if (!isDeepStrictEqual(contract.sceneReference, input.verifiedScene)) return fail("SCENE_UNVERIFIED");
-  const numbered = contract.sceneReference ? contract.bindings.slice(0, -1) : contract.bindings;
+  if (!isDeepStrictEqual(contract.productReference, input.verifiedProduct)) return fail("PRODUCT_UNVERIFIED");
+  const extras = Number(!!contract.sceneReference) + Number(!!contract.productReference);
+  const numbered = extras ? contract.bindings.slice(0, -extras) : contract.bindings;
   if (contract.fieldCount !== policy.fieldCount || numbered.length > policy.fields.length) return fail("FIELD_COUNT_INVALID");
   const missingDiagnoses = sourceMissingDiagnoses(input.missingEvidence ?? [], contract.shotId);
   const bindingByField = new Map<string, JsonRecord>();
@@ -271,6 +278,7 @@ export function recoverContractFields(input: RecoverContractFieldsInput): Recove
     offset = Number(span.end);
     if (index < policy.fields.length - 1 && contract.prompt[offset++] !== "\n") return fail("FIELD_SEPARATOR_INVALID");
   }
+  if (input.verifiedProduct) fields.productReferences = productFieldProjection(input.verifiedProduct);
   if (input.verifiedScene) fields.sceneReferences = sceneFieldProjection(input.verifiedScene);
   const compileOptions = reconstructOptions(contract, offset);
   let recompiled: ReturnType<typeof compilePromptShot>;
@@ -315,7 +323,7 @@ export interface PlanFieldAuthoringInput {
   diagnosedFindings: readonly VerifiedFieldArtifact[];
   truncationEvidence?: readonly VerifiedFieldArtifact[];
 }
-const immutableFields = new Set(["sceneReferences", "portraits", "constraint", "baseline", "dialogue", "negative", "consistency", "bright_constraint", "audio"]);
+const immutableFields = new Set(["sceneReferences", "productReferences", "portraits", "constraint", "baseline", "dialogue", "negative", "consistency", "bright_constraint", "audio"]);
 function validateRecoveredShot(shot: RecoveredPromptShot): RecoveredPromptShot {
   const recovered = recoverContractFields({ contractBytes: Buffer.from(shot.sourceContractText),
     expectedSha256: shot.sourceContractSha256, archivedFields: shot.fields,

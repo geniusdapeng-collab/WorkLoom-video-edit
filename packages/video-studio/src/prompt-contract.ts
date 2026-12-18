@@ -102,6 +102,7 @@ export interface PromptContract {
   requestSha256: string;
   bindings: FieldBinding[];
   sceneReference?: SceneReference;
+  productReference?: ProductReference;
   modelCapabilities: PromptModelCapabilities;
   createdAt: string;
 }
@@ -248,6 +249,58 @@ export interface PromptContractValidation {
   errors: Array<{ code: string; field: string | null; detail: string }>;
 }
 
+/** A single original photo, pinned to this shot in the host's workshop.
+ * The binding id covers workspace, project, production round and ordered shot plan.
+ * None of these ids or filenames are sent to the model. */
+export interface ProductReference {
+  bindingId: string;
+  shotId: string;
+  assetId: string;
+  revisionId: string;
+  name: string;
+  view: string;
+  skuId: string;
+  packId: string;
+  origin: "photo" | "catalog";
+  sha256: string;
+  bytes: number;
+}
+
+export const PRODUCT_PROMPT_LABEL = "【商品参考】";
+export function productDescription(ref: Pick<ProductReference, "name" | "view">) {
+  return ref.name + "（" + ref.view + "）";
+}
+
+export function isProductReference(value: unknown): value is ProductReference {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const ref = value as ProductReference;
+  const hash = (s: unknown) => typeof s === "string" && /^[a-f0-9]{64}$/u.test(s);
+  const key = (s: unknown) => typeof s === "string" && /^[\p{L}\p{N}_][\p{L}\p{N}_.:-]{0,159}$/u.test(s);
+  const label = (s: unknown) => typeof s === "string" && s.length > 0 && s.length <= 512
+    && s.trim() === s && !/[\p{C}\p{Zl}\p{Zp}]/u.test(s);
+  return Object.keys(ref).sort().join(",") === "assetId,bindingId,bytes,name,origin,packId,revisionId,sha256,shotId,skuId,view"
+    && (ref.origin === "photo" || ref.origin === "catalog")
+    && hash(ref.bindingId) && hash(ref.revisionId) && hash(ref.sha256)
+    && key(ref.shotId) && key(ref.assetId) && key(ref.view)
+    && label(ref.name) && !/[@＠【】\/\\]/u.test(ref.name) && label(ref.skuId) && label(ref.packId)
+    && Number.isSafeInteger(ref.bytes) && ref.bytes > 0 && ref.bytes <= 25 * 1024 * 1024;
+}
+
+export function productFieldProjection(product: ProductReference) {
+  return { description: productDescription(product), bindingSha256: sha256Json(product) };
+}
+
+export function productAssetBinding({ sha256, bytes, bindingId, shotId }: ProductReference): PromptAssetBinding {
+  return { role: "reference_image", mediaType: "image/jpeg", sha256, bytes, sourceRef: "workshop:" + bindingId + ":" + shotId + ":0" };
+}
+
+export function productFieldBinding(product: ProductReference, start: number): FieldBinding {
+  const end = start + PRODUCT_PROMPT_LABEL.length + productDescription(product).length;
+  return { field: "productReferences", valueSha256: sha256Json(productFieldProjection(product)),
+    channels: ["prompt", "asset", "eligibility"], promptSpan: { label: PRODUCT_PROMPT_LABEL, start, end },
+    assetApplicability: "required", assets: [productAssetBinding(product)] };
+}
+
 export const SCENE_PROMPT_LABEL = "【场景参考】";
 export const SCENE_NO_PORTRAIT = "NONE（本镜明确无人物，不绑定人物参考图）";
 
@@ -290,8 +343,25 @@ export function sceneFieldBinding(scene: SceneReference, start: number): FieldBi
   };
 }
 
+function validateProductBinding(contract: PromptContract, errors: PromptContractValidation["errors"]): void {
+  const { productReference: product, sceneReference: scene, prompt, bindings } = contract;
+  const marker = prompt.indexOf(PRODUCT_PROMPT_LABEL);
+  const selected = bindings.filter(binding => binding.field === "productReferences");
+  if (product === undefined && marker === -1 && !selected.length) return;
+  const index = scene ? -2 : -1;
+  if (!isProductReference(product) || product.shotId !== contract.shotId
+    || marker < 1 || prompt[marker - 1] !== "\n" || prompt.indexOf(PRODUCT_PROMPT_LABEL, marker + 1) !== -1
+    || prompt.slice(marker) !== PRODUCT_PROMPT_LABEL + productDescription(product)
+      + (scene ? "\n" + SCENE_PROMPT_LABEL + scene.description : "")
+    || selected.length !== 1 || !isDeepStrictEqual(bindings.at(index), productFieldBinding(product, marker))
+    || (scene && scene.sha256 === product.sha256)) {
+    errors.push({ code: "HARD_PRODUCT_BINDING_MISMATCH", field: "productReferences",
+      detail: "商品必须与本镜已审实物、版本和视角一致，位于人物图后及场景图前" });
+  }
+}
+
 function validateSceneBinding(contract: PromptContract, errors: PromptContractValidation["errors"]): void {
-  const { sceneReference: scene, bindings, prompt, modelCapabilities: model, request } = contract;
+  const { sceneReference: scene, bindings, prompt } = contract;
   const fail = (code: string, detail: string) => errors.push({ code, field: "sceneReferences", detail });
   const sceneBindings = bindings.filter(binding => binding.field === "sceneReferences");
   const marker = prompt.indexOf(SCENE_PROMPT_LABEL);
@@ -309,12 +379,20 @@ function validateSceneBinding(contract: PromptContract, errors: PromptContractVa
   if (sceneBindings.length !== 1 || !isDeepStrictEqual(bindings.at(-1), sceneFieldBinding(scene, marker))) {
     fail("HARD_SCENE_BINDING_MISMATCH", "场景参考图、字段定位或档案摘要与已审声明不一致");
   }
+}
+
+function validateMediaOrder(contract: PromptContract, errors: PromptContractValidation["errors"]): void {
+  const { sceneReference: scene, productReference: product, bindings, prompt, modelCapabilities: model, request } = contract;
+  if (!scene && !product) return;
+  const fail = (code: string, detail: string) => errors.push({ code, field: scene ? "sceneReferences" : "productReferences", detail });
   const portraits = bindings.find(binding => binding.field === "portraits");
   const images = portraits?.assets ?? [];
   const portraitLine = prompt.slice(portraits?.promptSpan?.start, portraits?.promptSpan?.end);
   const values = portraitLine.slice("09.【定妆照】".length).split(/[,，；;]/u);
-  if (bindings.some(binding => binding.field !== "portraits" && binding.field !== "sceneReferences" && binding.assets !== undefined)
-    || images.some(asset => asset.sha256 === scene.sha256 || asset.sourceRef === scene.sourceRef
+  if (bindings.some(binding => !["portraits", "productReferences", "sceneReferences"].includes(binding.field) && binding.assets !== undefined)
+    || /[\r\u2028\u2029]|[@＠]\s*(?:图|image)\s*[\d０-９一二三四五六七八九十]/iu.test(prompt)
+    || images.some(asset => asset.sha256 === scene?.sha256 || asset.sha256 === product?.sha256
+      || (scene && asset.sourceRef === scene.sourceRef) || (product && asset.sourceRef === productAssetBinding(product).sourceRef)
       || asset.role !== "reference_image" || asset.mediaType !== "image/jpeg")
     || prompt.match(/【定妆照】/gu)?.length !== 1 || !portraitLine.startsWith("09.【定妆照】")
     || new Set(images.map(asset => asset.sha256)).size !== images.length
@@ -323,15 +401,15 @@ function validateSceneBinding(contract: PromptContract, errors: PromptContractVa
     || (!images.length && (portraits?.assetApplicability !== "not_applicable"
       || portraits.valueSha256 !== sha256Json("NONE")
       || portraitLine !== "09.【定妆照】" + SCENE_NO_PORTRAIT))) {
-    fail("HARD_SCENE_PORTRAIT_CONFLICT", "人物与场景须独立绑定，空镜须明确无人物参考");
+    fail(scene ? "HARD_SCENE_PORTRAIT_CONFLICT" : "HARD_PRODUCT_PORTRAIT_CONFLICT", "人物、商品与场景须独立绑定，空镜须明确无人物参考");
   }
   if (contract.policyVersion !== PROMPT_CONTRACT_POLICY_VERSION || contract.fieldSchema !== SHOT_FIELD_SCHEMA_V2
     || request.schemaVersion !== PROMPT_CONTRACT_REQUEST_SCHEMA_VERSION
     || request.shotId !== contract.shotId || request.inputMode !== "reference-image"
     || [request, model].some(item => item?.provider !== "happywan" || item.modelId !== "happywan" || item.providerModel !== "happywan")
     || !model.modes.some(mode => mode === "r2v" || mode === "reference-image")
-    || !Number.isSafeInteger(model.maxReferenceImages) || images.length + 1 > Math.min(model.maxReferenceImages, 50)) {
-    fail("HARD_SCENE_MODEL_UNSUPPORTED", "场景参考需要同一镜头的 HappyWan 参考图请求且不能超出张数上限");
+    || !Number.isSafeInteger(model.maxReferenceImages) || images.length + Number(!!product) + Number(!!scene) > Math.min(model.maxReferenceImages, 50)) {
+    fail(scene ? "HARD_SCENE_MODEL_UNSUPPORTED" : "HARD_PRODUCT_MODEL_UNSUPPORTED", "实物与场景参考需要同一镜头的 HappyWan 参考图请求且不能超出张数上限");
   }
 }
 
@@ -348,12 +426,15 @@ export function validatePromptContract(contract: PromptContract): PromptContract
   }
   const expected = new Map(policy.fields.map((field) => [field.key, field]));
   validateSceneBinding(contract, errors);
+  validateProductBinding(contract, errors);
+  validateMediaOrder(contract, errors);
   const seen = new Set<string>();
   for (const binding of contract.bindings) {
     if (seen.has(binding.field)) add("HARD_FIELD_DUPLICATE", binding.field, "字段绑定重复");
     seen.add(binding.field);
     if (binding.field === "sceneReferences") continue;
     if (binding.sceneReferenceSha256 !== undefined) add("HARD_SCENE_BINDING_MISMATCH", binding.field, "场景摘要不得附加到其他字段");
+    if (binding.field === "productReferences") continue;
     const definition = expected.get(binding.field);
     if (!definition) {
       add("HARD_FIELD_UNKNOWN", binding.field, "字段不在当前字段策略中");
@@ -403,6 +484,7 @@ export function validatePromptContract(contract: PromptContract): PromptContract
 export function samePromptContractBinding(left: PromptContract, right: PromptContract): boolean {
   return left.shotId === right.shotId
     && isDeepStrictEqual(left.sceneReference, right.sceneReference)
+    && isDeepStrictEqual(left.productReference, right.productReference)
     && left.fieldSchema === right.fieldSchema
     && left.fieldCount === right.fieldCount
     && left.fieldsSha256 === right.fieldsSha256

@@ -1,5 +1,5 @@
 /** Beijing standard text or G6-bound reference images. No generic endpoint, automatic duration or implicit resolution. */
-import { promptFieldPolicy, validScenePortraits, SCENE_NO_PORTRAIT, SCENE_PROMPT_LABEL as sceneLabel, SHOT_FIELD_SCHEMA_V2 } from "@hyperreality/video-studio";
+import { promptFieldPolicy, validScenePortraits, SCENE_NO_PORTRAIT, SCENE_PROMPT_LABEL as sceneLabel, PRODUCT_PROMPT_LABEL as productLabel, SHOT_FIELD_SCHEMA_V2 } from "@hyperreality/video-studio";
 import { HAPPY_WAN_MAX_REFERENCE_IMAGES, happyWanReferences } from "./happywan-reference.js";
 import type { VideoGenParams } from "./types.js";
 import { SubmissionError } from "./submission-ledger.js";
@@ -63,6 +63,10 @@ type ScenePurpose = NonNullable<VideoGenParams["sceneReference"]>;
 
 /** No other renderer may silently change a scene into an actor or a text-only request. */
 export function assertSceneProvider(provider: string, source: string, params: VideoGenParams): void {
+  if (params.extra?.productReference !== undefined || params.extra?.productReferences !== undefined
+    || (provider !== "happywan" && (params.productReference !== undefined || source.includes(productLabel)))) {
+    throw new SubmissionError("PRODUCT_MODEL_UNSUPPORTED", "商品图只能通过 HappyWan 的受审商品参数提交");
+  }
   if (params.extra?.sceneReference !== undefined || params.extra?.sceneReferences !== undefined
     || (provider !== "happywan" && (params.sceneReference !== undefined || source.includes(sceneLabel)))) {
     throw new SubmissionError("SCENE_MODEL_UNSUPPORTED", "场景图只能通过 HappyWan 的受审场景参数提交");
@@ -70,7 +74,7 @@ export function assertSceneProvider(provider: string, source: string, params: Vi
 }
 
 function sceneError(): never {
-  throw new SubmissionError("HAPPYWAN_REFERENCE_INVALID", "场景须为已审末图，人物和场景声明必须唯一且与图片顺序一致");
+  throw new SubmissionError("HAPPYWAN_REFERENCE_INVALID", "场景须为已审末图，人物、商品和场景声明必须唯一且与图片顺序一致");
 }
 
 export function verifyScenePurpose(scene: ScenePurpose, lastSha256: string | undefined): void {
@@ -80,41 +84,51 @@ export function verifyScenePurpose(scene: ScenePurpose, lastSha256: string | und
     || !digest(scene.sha256) || !digest(scene.bindingSha256) || scene.sha256 !== lastSha256) sceneError();
 }
 
-/** Only the compiler assigns ordinals. One trailing line binds the last image to space, never to a face. */
-function sceneWirePrompt(source: string, count: number, portrait: RegExpExecArray | null): string {
-  const last = source.slice(source.lastIndexOf("\n") + 1);
-  const description = last.slice(sceneLabel.length);
-  if (count < 1 || !portrait || source.match(/【定妆照】/gu)?.length !== 1
-    || !last.startsWith(sceneLabel) || source.indexOf(sceneLabel) !== source.length - last.length
-    || !description || description.length > 300 || description.trim() !== description
-    || /[\p{C}\p{Zl}\p{Zp}@＠\/\\【】]/u.test(description)
+/** Only the compiler assigns ordinals. A product is never a portrait or a scene. */
+function mediaWirePrompt(source: string, count: number, portrait: RegExpExecArray | null, scene: boolean, product: boolean): string {
+  const actors = count - Number(scene) - Number(product);
+  if (actors < 0 || !portrait || source.match(/【定妆照】/gu)?.length !== 1
     || /[\r\u2028\u2029]|[@＠]\s*(?:图|image)\s*[\d０-９一二三四五六七八九十]/iu.test(source)) sceneError();
+  const takeLast = (label: string, limit: number) => {
+    const marker = source.lastIndexOf("\n") + 1;
+    const last = source.slice(marker);
+    const description = last.slice(label.length);
+    if (!marker || !last.startsWith(label) || source.indexOf(label) !== marker
+      || !description || description.length > limit || description.trim() !== description
+      || /[\p{C}\p{Zl}\p{Zp}@＠\/\\【】]/u.test(description)) sceneError();
+    source = source.slice(0, marker - 1);
+    return description;
+  };
+  const space = scene ? takeLast(sceneLabel, 300) : "";
+  const goods = product ? takeLast(productLabel, 674) : "";
   const value = portrait[1]!.trim();
-  if (count === 1) {
+  if (actors === 0) {
     if (value !== "NONE" && value !== SCENE_NO_PORTRAIT) sceneError();
   } else {
     const values = value.split(/[,，；;]/u);
-    if (values.length !== count - 1 || !validScenePortraits(values)) sceneError();
+    if (values.length !== actors || !validScenePortraits(values)) sceneError();
     const ordinals = values.map((_, index) => "@图" + (index + 1)).join("、");
     const extra = values.length > 4 ? "，其余为本人的其他角度和表情" : "";
     source = source.replace(portrait[0], "09.【定妆照】" + ordinals
       + "（同一人，前四张依次为正面全身、斜侧面、正脸近照、侧面全身" + extra + "。只参考人物身份和造型，不带入定妆照背景。）");
   }
-  return source.slice(0, -last.length) + sceneLabel + "@图" + count
-    + " 仅用于锁定空间布局、固定陈设和视角，不引入人物。动作以本镜为准。" + description;
+  if (product) source += "\n" + productLabel + "@图" + (actors + 1)
+    + " " + goods + "。仅锁定实物的外形、色彩、比例及细节，不引入参考图背景和人物。";
+  if (scene) source += "\n" + sceneLabel + "@图" + count
+    + " 仅用于锁定空间布局、固定陈设和视角，不引入人物。动作以本镜为准。" + space;
+  return source;
 }
 
 /** Use provider ordinals only for the reviewed metadata field. Never send local file paths to the renderer. */
-export function happyWanWirePrompt(source: string, count: number, scene?: ScenePurpose): string {
+export function happyWanWirePrompt(source: string, count: number, scene?: ScenePurpose, product?: VideoGenParams["productReference"]): string {
   const portrait = /^09\.【定妆照】([^\n]+)$/mu.exec(source);
   if (!Number.isSafeInteger(count) || count < 0 || count > HAPPY_WAN_MAX_REFERENCE_IMAGES
     || (count > 4 && (!portrait || source.match(/^09\.【定妆照】/gmu)?.length !== 1))) {
     throw new SubmissionError("HAPPYWAN_REFERENCE_INVALID", "参考图数量无效或多图缺少唯一的定妆照字段");
   }
-  if (scene !== undefined) {
-    source = sceneWirePrompt(source, count, portrait);
-  } else if (source.includes(sceneLabel)) {
-    sceneError();
+  if (source.includes(sceneLabel) !== (scene !== undefined) || source.includes(productLabel) !== (product !== undefined)) sceneError();
+  if (scene !== undefined || product !== undefined) {
+    source = mediaWirePrompt(source, count, portrait, scene !== undefined, product !== undefined);
   } else if (portrait) {
     const value = portrait[1]!.trim();
     const none = /^(?:NONE(?:（本镜明确无人物，不绑定参考图）)?|N\/?A|NOT_APPLICABLE|不适用|无|全片无人|无角色)$/iu.test(value);
@@ -142,7 +156,7 @@ export function happyWanBody(model: string, source: string, p: VideoGenParams): 
     reject("标准版须指定 2–45 整秒、480p 和明确画幅");
   }
   const allowed = new Set(["providerModel", "durationSec", "resolution", "aspectRatio", "generateAudio", "watermark",
-    "returnLastFrame", "outputFormat", "cameraFixed", "negativePrompt", "referenceImageUrls", "referenceVideoUrls", "referenceAudioUrls", "sceneReference"]);
+    "returnLastFrame", "outputFormat", "cameraFixed", "negativePrompt", "referenceImageUrls", "referenceVideoUrls", "referenceAudioUrls", "sceneReference", "productReference"]);
   for (const [key, value] of Object.entries(p)) {
     if (value !== undefined && !allowed.has(key)) reject("请求含有该档位不支持的参数");
   }
@@ -152,11 +166,12 @@ export function happyWanBody(model: string, source: string, p: VideoGenParams): 
   if (p.referenceImageUrls !== undefined && !Array.isArray(p.referenceImageUrls)) reject("参考图参数格式无效");
   const images = p.referenceImageUrls ?? [];
   const refs = images.length ? happyWanReferences(images) : [];
+  if (p.productReference !== undefined) verifyScenePurpose(p.productReference, refs.at(p.sceneReference ? -2 : -1)?.sha256);
   if (p.sceneReference !== undefined) verifyScenePurpose(p.sceneReference, refs.at(-1)?.sha256);
   if (p.cameraFixed !== undefined && p.cameraFixed !== false) reject("固定机位必须由受审提示词表达");
   if (p.outputFormat !== undefined && p.outputFormat !== "mp4") reject("仅接受 MP4");
   if ([p.generateAudio, p.watermark, p.returnLastFrame].some(v => v !== undefined && typeof v !== "boolean")) reject("音轨、水印和尾帧开关必须是布尔值");
-  const prompt = happyWanWirePrompt(source, images.length, p.sceneReference);
+  const prompt = happyWanWirePrompt(source, images.length, p.sceneReference, p.productReference);
   if (p.negativePrompt !== undefined && (!p.negativePrompt.trim() || !prompt.includes("【负面约束】" + p.negativePrompt))) {
     reject("负面约束须完整出现在受审提示词中");
   }

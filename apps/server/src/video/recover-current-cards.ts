@@ -3,6 +3,7 @@ import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual as same } from "node:util";
 import { compilePromptShot, promptContractManifestHash, sha256Json, type PromptCompileShot } from "@hyperreality/video-studio";
+import { productPin, productMediaReader } from "./product-binding.js";
 import { sceneBindings, sceneManifest } from "./scene-binding.js";
 import { recoverContractFields } from "./approved-source-fields.js";
 import { readCurrentPortraitArchiveCopies, verifyRealPortraitPromptShots } from "./portrait-reuse-acceptance.js";
@@ -123,6 +124,11 @@ export function recoverCurrentCards(input: CurrentCardsInput) {
   const scenesByShot = archivePin ? sceneBindings(archivePin, { tenantId, workspaceId, projectId },
     originalShots.map(s => ({ shotId: s.shotId })),
     String(row(row(row(entries[0]!.contract).request).parameters).aspect_ratio), "happywan") : undefined;
+  const selected = productPin(process.env);
+  check(selected ? typeof g6.productBindingId === "string" && g6.productBindingId : g6.productBindingId === undefined,
+    "PRODUCT_BINDING_CHANGED");
+  const productMedia = selected && productMediaReader(process.env, { tenantId, workspaceId, projectId },
+    originalShots, attempt, g6.productBindingId);
   const actor = copies.character;
   let elapsed = 0, previousScene = -1;
   const originals = structuredClone(originalShots).map((draft, i) => {
@@ -148,6 +154,7 @@ export function recoverCurrentCards(input: CurrentCardsInput) {
     const file = artifact("prompt-contract-" + fileId + ".json", entry.path, entry.sha256);
     check(typeof entry.sha256 === "string", "CONTRACT_HASH");
     const recovered = recoverContractFields({ contractBytes: file.bytes, expectedSha256: entry.sha256,
+      verifiedProduct: productMedia?.(shotId)?.ref,
       verifiedScene: scenesByShot?.get(shotId), archivedFields: row(draft.fields), sceneMetadata: { sceneId: scene.sceneId, sceneType: draft.sceneType, noPeople: !visible } });
     const { sourceContract: contract, compileOptions, fields, duration, prompt } = recovered;
     check(contract.shotId === shotId && same(entry.contract, contract)
@@ -156,7 +163,7 @@ export function recoverCurrentCards(input: CurrentCardsInput) {
       && row(draft.timing).duration === duration && row(draft.timing).end === elapsed + duration)), "TIMING");
     elapsed += duration;
     // Keep the scene projection inside fields. Only the host supplies a scene asset.
-    const { sceneReferences: _projection, ...numbered } = fields;
+    const { sceneReferences: _projection, productReferences: _product, ...numbered } = fields;
     const source: PromptCompileShot = { ...draft, ...numbered, shotId, duration, fields, sceneId: scene.sceneId,
       sceneType: draft.sceneType, noPeople: !visible, prompt, promptCharCount: prompt.length,
       directorInstruction: fields.director_instruction };

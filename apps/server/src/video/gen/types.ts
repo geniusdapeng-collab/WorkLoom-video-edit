@@ -105,6 +105,8 @@ export interface VideoGenParams {
   referenceImageUrls?: string[];
   /** G6 校验后的末张场景图及档案绑定摘要。仅用于本地授权，不透传给供应商。 */
   sceneReference?: { sha256: string; bindingSha256: string };
+  /** G6 审核的商品实物，位于人物图之后和场景图之前。只用于本地授权。 */
+  productReference?: { sha256: string; bindingSha256: string };
   /** 视频参考（v2v/omni 参考任务；role 由调用方给出，默认 reference_video） */
   referenceVideoUrls?: string[];
   /** 音频参考（音频驱动口播；role 默认 reference_audio） */
