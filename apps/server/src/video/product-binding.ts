@@ -3,7 +3,7 @@
 import { isAbsolute } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
-  AssetWorkshop, isProductReference, productAssetBinding, productFieldProjection, sha256Json,
+  AssetWorkshop, isProductReference, productAssetBinding, productFieldProjection, productMentionMatcher, sha256Json,
   type ProductReference, type PromptCompileOptions, type WorkshopPlanInput,
 } from "@hyperreality/video-studio";
 import { happyWanReferences } from "./gen/happywan-reference.js";
@@ -62,23 +62,10 @@ export function checkProductSelection(pin: Pin, scope: Scope) {
 function visualMatch(product: ReturnType<typeof lookup>["product"]) {
   const { fields, name } = product;
   const aliases = [name, fields.skuId, fields.model, ...(fields.aliases ?? "").split(/[,，、|]/u)];
-  const patterns = aliases.flatMap(alias => {
-    const normalized = alias?.normalize("NFKC").replace(/\s+/gu, "");
-    if (!normalized) return [];
-    const text = Array.from(normalized).map(ch => ch.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")).join("\\s*");
-    const before = /^[a-z0-9]/iu.test(normalized) ? "(?<![a-z0-9])" : "";
-    const after = /[a-z0-9]$/iu.test(normalized) ? "(?![a-z0-9])" : "";
-    return [new RegExp(before + text + after, "iu")];
-  });
+  const mentions = productMentionMatcher(aliases);
   const matches = (value: unknown, depth = 0): boolean => {
     if (depth > 4) return false;
-    if (typeof value === "string") {
-      const text = value.normalize("NFKC");
-      return patterns.some(pattern => {
-        const match = pattern.exec(text);
-        return match && !/(?:无|不含|没有|不出现|不得出现|禁止出现|不展示|不显示|不拍摄|不包括|排除|\bwithout|\bno)\s*$/iu.test(text.slice(0, match.index));
-      });
-    }
+    if (typeof value === "string") return mentions(value);
     if (Array.isArray(value)) return value.some(item => matches(item, depth + 1));
     if (!value || typeof value !== "object") return false;
     const object = value as Record<string, unknown>;
