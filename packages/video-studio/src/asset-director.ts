@@ -27,13 +27,50 @@ const themes = [
   [/民俗|庆典|仪式|风土人情/u,"地域风土人情","community period occasion tool action","区分节庆与日常，核对服饰与器具"],
 ] as const;
 const compact = (s:string) => s.normalize("NFKC").toLowerCase();
+
+function literalName(needle: string) {
+  const literal = Array.from(needle).map(c => c.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")).join("\\s*");
+  return (/^[a-z0-9]/u.test(needle) ? "(?<![a-z0-9])" : "") + literal
+    + (/[a-z0-9]$/u.test(needle) ? "(?![a-z0-9])" : "");
+}
+
+// A negative applies to the adjacent name, never to all later occurrences.
+// Match concrete absence/exclusion phrases. Bare 不 and "not only" can introduce a positive action.
+const negativeBefore = /(?:无|没有|未见|看不到|看不见|不含有?|不包括|排除|去掉|移除|(?:没有|禁止|不得|不能|不许|避免|不要|不准|不允许|不|未)(?:出现|入镜|出镜|入画|露出|展示|显示|呈现|拍摄|拍到|包含|放置|使用|佩戴|拍|带入))(?:任何|这款|该款|这副|该)?$/u;
+const negativeAfter = /^(?:禁止|不得|不能|不许|避免|不要|不准|不允许|没有|不|未)(?:出现|入镜|出镜|入画|露出|展示|显示|呈现|在画面|在镜头|可见)/u;
+const englishBefore = /\b(?:without|no|not|exclude|excluding|omit|avoid|(?:not|never|[a-z]+n['’]t)\s+(?:show|display|include|feature|wear|use|film|showing|displaying|including))(?:\s+(?:the|an?|any))?$/u;
+const englishAfter = /^(?:(?:(?:is|are|was|were)\s+)?(?:absent|excluded|off[- ]screen)|(?:(?:is|are|was|were|does|do|should|must|will|can)\s+not|(?:is|are|was|were|does|do|should|must|wo|ca)n['’]t|cannot|not|never)\s+(?:be\s+)?(?:shown|displayed|visible|included|featured|appear|in\s+(?:the\s+)?(?:frame|shot)))\b/u;
+
+/** Compile once per product. The regex chooses the earliest start, then the longest
+ * literal at that start. Consuming a whole name also consumes any nested SKU or alias,
+ * even when the whole occurrence is excluded. No mutable lastIndex survives a read. */
+export function productMentionMatcher(names: readonly (string | undefined)[]) {
+  const unique = new Set(names.flatMap(name => {
+    const needle = name && compact(name).replace(/\s+/gu, "");
+    return needle ? [needle] : [];
+  }));
+  if (!unique.size) return () => false;
+  const alternatives = [...unique].sort((a, b) => b.length - a.length).map(literalName);
+  const pattern = new RegExp(alternatives.join("|"), "gu");
+  return (visual: string) => {
+    const text = compact(visual);
+    for (const hit of text.matchAll(pattern)) {
+      // Limit the lookaround work per occurrence to the adjacent phrase, even in long lists.
+      const before = text.slice(0, hit.index).trimEnd().slice(-128).replace(/["'“‘「『(]$/u, "").trimEnd();
+      const after = text.slice(hit.index + hit[0].length).trimStart().slice(0, 128).replace(/^["'”’」』)]/u, "").trimStart();
+      if (!negativeBefore.test(before) && !negativeAfter.test(after)
+        && !englishBefore.test(before) && !englishAfter.test(after)) return true;
+    }
+    return false;
+  };
+}
+
+// Preserve the existing character and scene rules.
 function mentions(visual:string,name:string) {
   const needle=compact(name).replace(/\s+/gu,"");
   const text=compact(visual);
   if (!needle || !text.includes(needle[0]!)) return false;
-  const literal=Array.from(needle).map(c=>c.replace(/[.*+?^${}()|[\]\\]/gu,"\\$&")).join("\\s*");
-  const regex=new RegExp((/^[a-z0-9]/u.test(needle)?"(?<![a-z0-9])":"")+literal+
-    (/[a-z0-9]$/u.test(needle)?"(?![a-z0-9])":""),"gu");
+  const regex=new RegExp(literalName(needle),"gu");
   return Array.from(text.matchAll(regex)).some(m=>!/(?:禁止出现|不得出现|不展示|没有|无|不含|without|\bno)\s*$/u.test(text.slice(0,m.index)));
 }
 
@@ -47,8 +84,10 @@ export function coordinateAssets(raw:unknown) {
     if (!identity[kind].every(key=>Object.hasOwn(fields,key))) throw new WorkshopError("WORKSHOP_IDENTITY_INCOMPLETE");
     if (source==="assets" && !revisionId) throw new WorkshopError("WORKSHOP_REMOTE_NEEDS_EXACT_ID");
   }
+  const matches=subjects.map(({kind,names})=>kind==="product" ? productMentionMatcher(names)
+    : (visual:string)=>names.some(name=>mentions(visual,name)));
   const request:WorkshopPlanInput={projectId,purpose,shots:shots.map(({shotId,visual,select})=>{
-    const chosen=select ?? subjects.flatMap(({names},index)=>names.some(name=>mentions(visual,name))?[{index,views:undefined}]:[]);
+    const chosen=select ?? matches.flatMap((match,index)=>match(visual)?[{index,views:undefined}]:[]);
     if (new Set(chosen.map(item=>item.index)).size!==chosen.length) throw new WorkshopError("WORKSHOP_DUPLICATE_INPUT");
     return {shotId,items:chosen.map(({index,views})=>{
       const subject=subjects[index];

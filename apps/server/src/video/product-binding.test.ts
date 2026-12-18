@@ -2,7 +2,7 @@ import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { beforeEach, afterEach, describe, expect, it } from "vitest";
-import { compilePromptShot, promptFieldPolicy, validatePromptContract, type PromptCompileOptions } from "@hyperreality/video-studio";
+import { compilePromptShot, coordinateAssets, promptFieldPolicy, validatePromptContract, type PromptCompileOptions } from "@hyperreality/video-studio";
 import { attachProductBindings, checkProductSelection, productPin, productSelectionMetadata, verifiedProduct } from "./product-binding.js";
 import { productFixture } from "./product-binding.test-support.js";
 
@@ -57,6 +57,41 @@ describe("workshop product placement", () => {
     expect(validatePromptContract(contract).valid).toBe(false);
     first.compile.assets = [];
     expect(compilePromptShot(first.source, first.compile).hardErrors.map(e => e.code)).toContain("HARD_PRODUCT_ASSET_MISMATCH");
+  });
+
+  it("shares full-name negation and later positive matches with the director, including nested visual fields", () => {
+    const { shop, data, settings } = productFixture(dir, scope, scope.projectId);
+    const name = "千问AI眼镜N1 Pro", fields = { skuId: "N1PRO", packId: "case", model: "N1 Pro", aliases: "Qwen N1 Pro" };
+    const draft = shop.draft({ projectId: scope.projectId, assetId: "glasses", purpose: "edit.reference", kind: "product",
+      name, fields, requiredViews: ["front"], views: [{ view: "front", origin: "photo", data, evidence: "test fixture" }] });
+    const revision = shop.publish({ draftId: draft.draftId, reviewer: "offline-test", note: "synthetic only" });
+    const env = { ...settings, EDIT_PRODUCT_ASSET_ID: revision.assetId, EDIT_PRODUCT_VIEW: "front",
+      EDIT_PRODUCT_REVISION_ID: revision.revisionId };
+    const pin = productPin(env)!;
+    const visual = ["不出现"+name, "禁止出现"+name, "镜头里不出现N1 Pro", "不出现N1 Pro，之后转向桌上的 N1 Pro",
+      "仅展示 "+name, "Qwen N1 Pro must not appear", "Without Qwen N1 Pro, then show Qwen N1 Pro", "N1 Pro 不入镜"];
+    const shots = visual.map((text, i) => shot("S"+i, [{ string: text }]));
+    shots.push(shot("S8", { negative: name, dialogue: name, audio: name, _note: name }));
+    const expected = ["S3", "S4", "S6"];
+    const id = attachProductBindings(pin, scope, 1, shots)!;
+    expect(shots.filter(s => s.compile.productReference).map(s => s.source.shotId)).toEqual(expected);
+    const proposal = coordinateAssets({ projectId: scope.projectId, purpose: "edit.reference",
+      subjects: [{ kind: "product", assetId: revision.assetId, truth: "factual", fields, views: ["front"],
+        names: [name, fields.model, fields.skuId, fields.aliases] }],
+      shots: visual.map((text, i) => ({ shotId: "S"+i, visual: text })) });
+    expect(proposal.request.shots.filter(s => s.items.length).map(s => s.shotId)).toEqual(expected);
+    expect(() => attachProductBindings(pin, scope, 2, [shot("S0", "不出现"+name)])).toThrow("PRODUCT_SHOT_MISSING");
+    const original = shop.binding({ projectId: scope.projectId, bindingId: id });
+    // A historical plan might include an image on a now-negative shot. Never reuse it for a new request.
+    const old = shots[4]!;
+    const replay = shots.map(s => s === old ? shot("S4", "禁止出现"+name).source : s.source);
+    expect(() => verifiedProduct({ env, scope, round: 1, bindingId: id, shotId: "S4", shots: replay,
+      product: old.compile.productReference, field: compilePromptShot(old.source, old.compile).fieldValues.productReferences }))
+      .toThrow("PRODUCT_BINDING_CHANGED");
+    const changed = shots.map(s => shot(s.source.shotId, s.source.shotId === "S0" ? name : s.source.fields.props));
+    expect(() => attachProductBindings(pin, scope, 1, changed, id)).toThrow("PRODUCT_BINDING_CHANGED");
+    expect(() => attachProductBindings(pin, scope, 1, changed)).toThrow("WORKSHOP_LOCKED");
+    expect(shop.binding({ projectId: scope.projectId, bindingId: id })).toEqual(original);
   });
 
   it("fails closed on a missing or cross-scope product, view, partial config and zero matches", () => {
