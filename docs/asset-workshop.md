@@ -33,9 +33,30 @@
 | inspect、audit、derive | 单图传 file，套图传 views 和 requiredViews，单项含 id、view、file 和可选 time。加工传 files 和 recipe，输出单个新 PNG。像素坐标从左上起，顺序为左、上、宽、高，支持 crop、cutout、composite 与 protect。配方见 [asset-media-derive.ts](../packages/video-studio/src/asset-media-derive.ts) |
 | coordinate、plan、bind | 用分镜生成建议、预查缺项、明确选择后锁定。两个项目不能共用一个绑定。相同项目和轮次的绑定不可替换。正式服务会单独执行自己的选档，避免预占服务生产轮次 |
 | binding、read、impacts | 前两者用 projectId、bindingId。取件另给 shotId 和从零起的 ordinal，输出到私有新文件。反查传 revisionId，可加 source 和 view |
+| impact-report | 一次核对多个版本或视图的镜头影响。传 targets 和可选 projectId，见下文 |
 | usage、history、feedback | 以取件的四字段定位。使用事件另传 stage、sha256、evidence。反馈另传 text 及可证实的 archiveCorrect、expectedRevisionId、inputSha256、sourceCorrect、finalCorrect。按证据区分档案、选版、提交、生成、剪辑及待核。纯投诉不自动换版或下单 |
 
 原件 photo、厂商商品目录 catalog、生成图 generated 和加工图 derived 分别登记。目录图须有公开 HTTPS 证据和原图 parentSha256，转换时填写 recipe。只支持商品外观。不能据此推断拍摄事实、效果和广告参数。衍生图要有父摘要、配方，生成与派生图使用 creative。声明 claims 分别保存 field、value 和 evidence，不同来源有冲突时先处理冲突。工作区审核不会授予真人出镜权。
+
+### 批量核对版本影响
+
+准备换版或排查返修时，用 `pnpm asset:workshop impact-report --input request.json`。下例同时查一个本地版本及一个平台版本的正面图。请替换为实际镜头所用的版本号。
+
+```json
+{
+  "projectId": "short-01",
+  "targets": [
+    {"source": "local", "revisionId": "50eb6df83affbf0ca7fb09ab264211a5ea40eb65f61091bcf9e52fab47e46630"},
+    {"source": "assets", "revisionId": "rev_example", "view": "front"}
+  ]
+}
+```
+
+- 一次传 1–128 项。每项必须有 source 和 revisionId，不传 view 时覆盖该版所有已引用视图。来源及版号精确匹配。three-quarter 统一记为 threeQuarter，归一后重复的同一查询报 WORKSHOP_DUPLICATE_TARGET。整版和该版单个视图可并列对照。
+- 设置了 EDIT_ASSET_PROJECT_ID 的进程只能查该项目，输入其他项目报 WORKSHOP_PROJECT_MISMATCH。受信工作区操作员在未限定项目的环境中可用 projectId 缩小范围，省略时查询当前租户的当前工作区。请求不能指定或切换租户、工作区和库路径。
+- items 按请求顺序返回。每项 counts 和整批 totals 都按“项目、镜号”去重。referenced 表示绑定过，received 表示已有结果回执，reviewed 表示已有复核记录，adopted 表示已有采用记录。任一匹配视图在任一轮次达到该阶段，该镜在该阶段就计一次。没有命中的目标保留零计数及空 shots。
+- shots 中每个镜号的 views 保留匹配的各轮绑定、序号、档案类型、资产编号、视图及各阶段状态。feedback 统计有反馈的镜头数。feedbackCauses 按原因给出受影响的镜头数，视图明细中列出原因。一个镜头可有多种原因，同一原因只计一次。原因有 archive 档案、selection 选版、submission 实发输入、generation 生成、edit 剪辑及 unresolved 待核。
+- 报告在本地同一只读事务内核对历史记录。已失效、停用或撤回的版本仍可查到历史绑定。报告不判断当前可用性，不下载图像，不授予素材访问权，也不返回反馈原文、媒体数据或平台取件凭据。
 
 ## 离线制作和资料提取
 
@@ -81,3 +102,5 @@
 - team-report 传上述四个取件定位字段和真实 usage 的 eventId，按该镜实际取件决定上报。仅限内部合成及后续验收，不上送原片。失败后用同一事件重试。解绑时移除专用进程的配置，保留本地历史引用，不重发在途订单。
 
 遇到 WORKSHOP_AMBIGUOUS 时补充版号或变体。WORKSHOP_VERSION_CONFLICT 提示核对前版，WORKSHOP_LOCKED 提示检查现有轮次。WORKSHOP_SUSPENDED 需查看受影响镜头。ASSET_SUPPLY 或 REMOTE 错误时先核对授权、地址及版本。未选团队素材的本地项目仍可独立继续。
+
+团队服务连接失败或读响应时中断会返回 ASSET_SUPPLY_UNAVAILABLE，等待超时返回 ASSET_SUPPLY_TIMEOUT。二者均无法说明服务端是否收到请求。核对原绑定和事件，恢复连接后以原事件补报。明确拒绝的 HTTP 状态仍单独返回，例如 ASSET_SUPPLY_HTTP_403。计划预查无法核验时保留 WORKSHOP_REMOTE_UNVERIFIED 缺口，不换用同名素材。

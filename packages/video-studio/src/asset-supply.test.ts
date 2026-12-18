@@ -48,6 +48,39 @@ function serve(fault="") {
 }
 afterEach(()=>vi.unstubAllGlobals());
 describe("optional Assets application",()=>{
+  it.each([
+    ["unavailable", "ASSET_SUPPLY_UNAVAILABLE"],
+    ["timeout", "ASSET_SUPPLY_TIMEOUT"],
+    ["interrupted", "ASSET_SUPPLY_UNAVAILABLE"],
+    ["forbidden", "ASSET_SUPPLY_HTTP_403"],
+    ["oversize", "ASSET_SUPPLY_SIZE"],
+  ])("reports %s without exposing transport details or retrying an operation", async (fault, code) => {
+    const endpoint = vi.fn(async () => {
+      if (fault === "forbidden") return new Response("private diagnostic", { status: 403 });
+      if (fault === "oversize") return new Response("large", { headers: { "content-length": "9999999" } });
+      const error = new TypeError("private endpoint and credentials");
+      if (fault === "interrupted") return new Response(new ReadableStream({ start(controller) {
+        controller.error(error);
+      } }));
+      if (fault === "timeout") error.name = "TimeoutError";
+      throw error;
+    });
+    vi.stubGlobal("fetch", endpoint);
+    const app = new EditAssetSupply(options);
+    await expect(app.fetch(request, "read")).rejects.toMatchObject({ message: code });
+    await expect(app.usage("decision", "adopted", sha("result"))).rejects.toMatchObject({ message: code });
+    expect(endpoint).toHaveBeenCalledTimes(2);
+  });
+  it("leaves an interrupted receipt pending after the identity check", async () => {
+    const endpoint = vi.fn()
+      .mockResolvedValueOnce(Response.json({ ...options, tenant: "tenant", workspace: "space", role: "consumer" }))
+      .mockRejectedValueOnce(new TypeError("socket closed"));
+    vi.stubGlobal("fetch", endpoint);
+    await expect(new EditAssetSupply(options).usage("decision", "adopted", sha("result")))
+      .rejects.toThrow("ASSET_SUPPLY_UNAVAILABLE");
+    expect(endpoint).toHaveBeenCalledTimes(2);
+    expect(endpoint.mock.calls[1]?.[0]).toMatch(/\/usages$/);
+  });
   it("filters visible candidates by the exact SKU and pack, retaining boundedness", async()=>{
     serve();
     const app = new EditAssetSupply(options);

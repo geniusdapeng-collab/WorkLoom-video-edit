@@ -11,8 +11,11 @@ const variants = new Set(["roleId", "lookId", "setId", "skuId", "variantId", "pa
 const digest = (b: string | Buffer) => createHash("sha256").update(b).digest("hex");
 const hash = (v: unknown) => digest(JSON.stringify(v));
 const limit = 25 * 1024 * 1024;
+class SupplyError extends Error {
+  constructor(code: string) { super("ASSET_SUPPLY_" + code); }
+}
 function check(ok: unknown, code: string): asserts ok {
-  if (!ok) throw new Error("ASSET_SUPPLY_" + code);
+  if (!ok) throw new SupplyError(code);
 }
 function id(v: unknown): string {
   check(typeof v === "string" && /^[a-zA-Z0-9_-]{1,150}$/.test(v), "ID");
@@ -58,14 +61,24 @@ export class EditAssetSupply {
   }
 
   async #call(path: string, body?: object, binary = false, timeoutMs = 12000) {
-    const r = await fetch(this.#options.endpoint + "/v1/" + path, {
-      method: body ? "POST" : "GET", redirect: "error", signal: AbortSignal.timeout(timeoutMs),
+    const signal = AbortSignal.timeout(timeoutMs);
+    const init: RequestInit = {
+      method: body ? "POST" : "GET", redirect: "error", signal,
       headers: { authorization: "Bearer " + this.#options.token, "content-type": "application/json",
         // Refresh a short-lived decision without changing the use, action or order.
         "idempotency-key": "edit." + (path.endsWith("/authorize") || path==="resolve" || path==="search" ? randomUUID() : hash([path, body])) },
       body: body ? JSON.stringify(body) : undefined,
-    });
-    return bounded(r, binary ? limit : 4 * 1024 * 1024);
+    };
+    try {
+      const response = await fetch(this.#options.endpoint + "/v1/" + path, init);
+      return await bounded(response, binary ? limit : 4 * 1024 * 1024);
+    } catch (error) {
+      // A broken connection, including while reading a body, does not tell us
+      // whether an order was accepted. Keep explicit HTTP and validation errors.
+      if (error instanceof SupplyError) throw error;
+      throw new SupplyError(signal.aborted || (error instanceof Error && error.name === "TimeoutError")
+        ? "TIMEOUT" : "UNAVAILABLE");
+    }
   }
 
   async #json(path: string, body?: object, ms?: number) {

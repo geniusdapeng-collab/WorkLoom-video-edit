@@ -64,6 +64,11 @@ const remoteSchema = z.strictObject({
 });
 const remotePreview = z.strictObject({ sha256: hash });
 const impactSchema = z.strictObject({ revisionId: token, view: view.optional(), source: z.enum(["local", "assets"]).optional() });
+const impactTarget = impactSchema.required({ source: true });
+const impactReportSchema = z.strictObject({
+  projectId: token.optional(),
+  targets: z.array(impactTarget).min(1).max(128),
+});
 
 export type WorkshopDraftInput = z.input<typeof draftSchema>;
 export type WorkshopSearchInput = z.input<typeof searchSchema>;
@@ -72,6 +77,7 @@ export type WorkshopBindInput = z.input<typeof bindingSchema>;
 export type WorkshopUsageInput = z.input<typeof usageSchema>;
 export type WorkshopDeliveryInput = z.input<typeof deliverySchema>;
 export type WorkshopFeedbackInput = z.input<typeof feedbackSchema>;
+export type WorkshopImpactReportInput = z.input<typeof impactReportSchema>;
 export type WorkshopKind = z.infer<typeof kind>;
 type Truth = z.infer<typeof truth>;
 type Inspection = ReturnType<typeof inspectAssetMedia>;
@@ -114,6 +120,39 @@ export interface WorkshopBinding extends WorkshopPlan { bindingId: string; round
 type Scope = { projectId: string; purpose: string };
 type Selection = z.input<typeof selectionKey>;
 type EventBody = WorkshopUsageInput | (WorkshopFeedbackInput & { stage: "feedback"; cause: string });
+
+export interface WorkshopImpactShot {
+  projectId: string;
+  shotId: string;
+  views: Array<Pick<WorkshopItem, "kind" | "assetId" | "view" | "ordinal"> & {
+    bindingId: string; round: number; received: boolean; reviewed: boolean; adopted: boolean; feedbackCauses: string[];
+  }>;
+}
+
+// A shot can span multiple views, revisions and production rounds. Keep each
+// occurrence for inspection but count a project/shot only once per stage.
+function impactCounts(shots: Iterable<WorkshopImpactShot>) {
+  const referenced = new Set<string>(), received = new Set<string>(), reviewed = new Set<string>();
+  const adopted = new Set<string>(), feedback = new Set<string>();
+  const byCause = new Map<string, Set<string>>();
+  for (const { projectId, shotId, views } of shots) {
+    const key = JSON.stringify([projectId, shotId]);
+    referenced.add(key);
+    for (const input of views) {
+      if (input.received) received.add(key);
+      if (input.reviewed) reviewed.add(key);
+      if (input.adopted) adopted.add(key);
+      for (const cause of input.feedbackCauses) {
+        feedback.add(key);
+        const affected = byCause.get(cause) ?? new Set<string>();
+        affected.add(key);
+        byCause.set(cause, affected);
+      }
+    }
+  }
+  return { referenced: referenced.size, received: received.size, reviewed: reviewed.size, adopted: adopted.size,
+    feedback: feedback.size, feedbackCauses: Object.fromEntries([...byCause].map(([cause, affected]) => [cause, affected.size])) };
+}
 
 function selectionId(key: Selection) {
   return digest([key.projectId, key.bindingId, key.shotId, key.ordinal]);
@@ -633,6 +672,65 @@ export class AssetWorkshop {
       bindingId: String(row.bindingId), projectId: String(row.projectId), round: Number(row.round),
       shotId: String(row.shotId), ordinal: Number(row.ordinal), view: String(row.view),
     })));
+  }
+
+  /** Historical metadata only. Neither a download nor a grant. All targets
+   * and event histories are read from the same workspace snapshot. */
+  impactReport(input: WorkshopImpactReportInput) {
+    const { targets, projectId } = parse(impactReportSchema, input);
+    const key = (source: string, revision: string, angle?: string) => JSON.stringify([source, revision, angle]);
+    const groups = new Map<string, Map<string, WorkshopImpactShot>>();
+    const reports = targets.map(target => {
+      const id = key(target.source, target.revisionId, target.view);
+      check(!groups.has(id), "WORKSHOP_DUPLICATE_TARGET");
+      const shots = new Map<string, WorkshopImpactShot>();
+      groups.set(id, shots);
+      return { target, shots };
+    });
+    return this.store.run(false, db => {
+      // Only placeholder groups vary. OR also collapses overlapping whole-version
+      // and single-view targets before reading the binding or any event.
+      const filters = targets.map(() => "(s.source=? AND s.revision=? AND (? IS NULL OR s.view=?))").join(" OR ");
+      const params = targets.flatMap(t => [t.source, t.revisionId, t.view ?? null, t.view ?? null]);
+      const rows = db.prepare(`
+        SELECT b.id, b.project, b.round, s.shot, s.ordinal, s.source, s.revision, s.view
+        FROM selection s JOIN binding b ON b.id=s.binding
+        WHERE (? IS NULL OR b.project=?) AND (${filters})
+        ORDER BY b.rowid, s.rowid
+      `).all(projectId ?? null, projectId ?? null, ...params);
+      let prior: WorkshopBinding | undefined;
+      const inputs = new Map<string, WorkshopItem[]>();
+      for (const row of rows) {
+        const bindingId = String(row.id), project = String(row.project), shotId = String(row.shot), ordinal = Number(row.ordinal);
+        if (prior?.bindingId !== bindingId) {
+          prior = this.pinned(db, project, bindingId);
+          inputs.clear();
+          for (const shot of prior.shots) inputs.set(shot.shotId, shot.items);
+        }
+        const item = inputs.get(shotId)?.[ordinal];
+        check(item && prior.round === row.round && item.ordinal === ordinal && item.source === row.source
+          && item.revisionId === row.revision && item.view === row.view, "WORKSHOP_RECORD_CHANGED", 409);
+        const events = this.events(db, { bindingId, projectId: project, shotId, ordinal });
+        check(events.every(e => e.bindingId === bindingId && e.projectId === project && e.shotId === shotId
+          && e.ordinal === ordinal), "WORKSHOP_RECORD_CHANGED", 409);
+        const stages = new Set(events.map(e => e.stage));
+        const occurrence = { bindingId, round: prior.round, ordinal, kind: item.kind, assetId: item.assetId, view: item.view,
+          received: stages.has("received"), reviewed: stages.has("reviewed"), adopted: stages.has("adopted"),
+          feedbackCauses: [...new Set(events.flatMap(e => e.stage === "feedback" ? [e.cause] : []))] };
+        const shotKey = JSON.stringify([project, shotId]);
+        for (const angle of [undefined, item.view]) {
+          const shots = groups.get(key(item.source, item.revisionId, angle));
+          if (!shots) continue;
+          const shot = shots.get(shotKey) ?? { projectId: project, shotId, views: [] };
+          shot.views.push(occurrence);
+          shots.set(shotKey, shot);
+        }
+      }
+      const items = reports.map(({ target, shots }) => ({
+        ...target, counts: impactCounts(shots.values()), shots: [...shots.values()],
+      }));
+      return { projectId: projectId ?? null, totals: impactCounts(items.flatMap(item => item.shots)), items };
+    });
   }
 
   private events(db: DatabaseSync, key: z.input<typeof selectionKey>) {
