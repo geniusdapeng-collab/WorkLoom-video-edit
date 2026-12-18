@@ -65,7 +65,11 @@ node --import tsx scripts/tools/codex-video-workflow.mjs --continue --service-po
 
 - **叙事片 G6** 沿用本次已核验的定妆照、人物清单及镜头卡。新版服务公布 `videoStudio.narrativeCheckpoint=1` 时，每次新退修均按新的原件摘要申请一次，保留运行和轮次。旧版仅首次兼容，不得补造历史摘要。接续后仍须通过 G6 与 G7。
 - **无人营销片** 按服务验证的断点接续。G2 复用已审 G1，G3 核对需求，G4 核对制作规格，G6 核对提示词，G7 复核同轮已审 G6 原件。缺少原件、来源冲突或上次请求结果不明时停止。G7 不得用临时拼接的镜头卡替代已审包。
-- **单人实名营销片** 仅适用已绑定 HappyWan 原图的项目。原服务须保有本次 G4 独立签收、剧本和蓝图，G5 尚未验收，G6 尚未送审。沿用原任务、原话、角色版本和选图顺序，按[实名接续条件](PRODUCTION-ARCHIVE.md#实名营销片的接续条件)核验。缺少授权或项目绑定时停止，不补办绑定或生成替代图片。
+- **单人实名营销片** 仅适用已绑定 HappyWan 原图、尚无 G5 验收的项目。G2 主题、G3 需求与场景或 G4 制作规格被明确退回，或原档案能证明该步在送审前因本地准备失败而停止时，可申请从该步接续。只保留从 G1 开始连续通过的前序审核。例如 G3 退回时，先核对原商品事实和已审主题，再修订分场并送审。缺失审核结果不能证明没有派发。
+
+实名片若已签收 G4，仅按原有条件接续 **G6 送审前** 的准备中断。已有 G5 验收、G6 或 G7 已退回时，保留现场并核对原任务，不能套用无人片的退修流程。沿用原授权、原话、角色版本、选图顺序及任务账本，按[实名接续条件](PRODUCTION-ARCHIVE.md#实名营销片的接续条件)核验。缺少授权或项目绑定时停止，不补办绑定或生成替代图片。
+
+核对上述条件和本次可用额度后，用原回执申请同轮接续。
 
 ```sh
 node --import tsx scripts/tools/codex-video-workflow.mjs --continue --resume-preproduction --receipt "$RECEIPT"
@@ -110,7 +114,7 @@ node --import tsx scripts/tools/codex-video-workflow.mjs --continue --restart-pr
 | `A1_RESTART_EVIDENCE_UNVERIFIED` | 原服务、工作单、角色与商品绑定、失败原件或来源引文未能互证。核对原始记录，保留退回结果。 |
 | `A1_RESTART_BUDGET_UNVERIFIED` | 预算账本和网关状态不满足重做条件。停止新增派发，查原账本、逐单结算、剩余额度及在途状态。 |
 | `PREPRODUCTION_CHECKPOINT_UNSUPPORTED` | 服务未声明新版绑定能力或未启用延迟渲染。用原单查状态，核对服务版本和配置，勿直调旧版重开。 |
-| `PREPRODUCTION_CHECKPOINT_UNVERIFIED`、`PREPRODUCTION_FAILED_REQUIRED` | 核对连续轮次、运行编号、未决事项与前期状态。G2 失败见[真人创意说明](narrative-speech-policy.md#真人创意的输入与失败处理)。 |
+| `PREPRODUCTION_CHECKPOINT_UNVERIFIED`、`PREPRODUCTION_FAILED_REQUIRED` | 核对连续轮次、运行编号、未决事项与前期状态。实名营销片见[实名接续条件](PRODUCTION-ARCHIVE.md#实名营销片的接续条件)。叙事片 G2 失败见[真人创意说明](narrative-speech-policy.md#真人创意的输入与失败处理)。 |
 | `PREPRODUCTION_RENDER_ACTIVITY_UNVERIFIED`、`PREPRODUCTION_HAS_FILM` | 回读原片、提交及后期记录，已有操作或证据不足时停止重开。 |
 
 服务端路由、绑定参数及接续证据位置见[制片档案手册](PRODUCTION-ARCHIVE.md#33-恢复)。

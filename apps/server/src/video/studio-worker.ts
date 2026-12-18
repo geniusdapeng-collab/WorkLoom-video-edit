@@ -2029,11 +2029,13 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
                   if (marketingDispatches.pending || marketingDispatches.unverified
                     || (code !== "PHASE3_EXECUTION_FAILED" && marketingDispatches.verified <= verifiedBeforeProduction)) throw error;
                 }
-                // On a first failure the native theme is in the hash-bound archive.
+                // A new G2 decision is in this invocation’s native archive.
+                // Never overlay it with the rejected theme from the last attempt.
                 const prior = jsonRecord(insight?.previousOutput.vendorConfirmations);
+                const theme = jsonRecord(prior?.creativeTheme);
                 return {
                   success: false, stages: {},
-                  confirmations: prior?.creativeTheme ? { creativeTheme: structuredClone(prior.creativeTheme) } : {},
+                  confirmations: theme?.approved === true && insight?.resumeGate !== "G2_THEME" ? { creativeTheme: structuredClone(theme) } : {},
                   errors: [{ message: [error.message, projectionFailure].filter(Boolean).join(" ").slice(0, 500) }],
                 };
               }) : {

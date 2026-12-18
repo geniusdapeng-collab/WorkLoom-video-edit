@@ -5,11 +5,13 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { evaluateVideoSystemAutoApproval } from "@hyperreality/video-pipeline";
 import { compilePromptShot, preparePrdPortraitSources, promptFieldPolicy, promptFieldsHash, SHOT_FIELD_SCHEMA_V2,
-  sha256Json, type StageContext } from "@hyperreality/video-studio";
+  sha256Json, type PromptCompileOptions, type StageContext } from "@hyperreality/video-studio";
 import { approvedSourceFixture, fixtureHash as sha } from "./approved-source-plan.test-support.js";
 import { createPreproductionResumeSnapshot } from "./archive-resume.js";
 import { realPortraitReuseFixture } from "./real-portrait-reuse.test-support.js";
 import { canonicalRenderJson } from "./gen/compiled-request.js";
+import { attachProductBindings, productPin, productSelectionMetadata } from "./product-binding.js";
+import { productFixture } from "./product-binding.test-support.js";
 import type { ProjectLease } from "./archive-host.js";
 import { nativeArtifacts, prepareG3Resume, recordMarketingProviderRefusal, recordMarketingFusionFailure, reconcileG3Result,
   saveMarketingG4Approval, type G3ResumeContext } from "./g3-resume-runner.js";
@@ -99,11 +101,14 @@ function decisions(target: string, local = false) {
 const portrait = { gate: "G5_PORTRAIT", approved: true, status: "not_applicable", degraded: false,
   via: "deterministic", evidence: [], basis: "no-characters-or-products" };
 
-async function portraitCase(f: Awaited<ReturnType<typeof approvedSourceFixture>>, badCast: boolean) {
+async function portraitCase(f: Awaited<ReturnType<typeof approvedSourceFixture>>, badCast: boolean, withProduct: boolean) {
   await rm(join(f.runDir, "characters", binding.projectId, "portrait-index.json"));
   const real = await realPortraitReuseFixture(f.runDir, binding.projectId, scope);
   const { brief, rawIntent, metadata, copies, stage } = real;
-  const request = { ...f.request, rawIntent, metadata: { brief } };
+  const product = withProduct ? productFixture(root, scope, binding.projectId) : undefined;
+  if (product) for (const [key, value] of Object.entries(product.settings)) vi.stubEnv(key, value);
+  const pin = product && productPin(product.settings);
+  const request = { ...f.request, rawIntent, metadata: productSelectionMetadata({ brief }, pin, false) };
   const envelope = JSON.parse(f.sourceInputBytes.toString("utf8"));
   envelope.input.resumeSnapshot = createPreproductionResumeSnapshot({
     scope: { ...scope, projectId: binding.projectId, runId: binding.runId }, projectCreatedAt: createdAt, request });
@@ -123,18 +128,22 @@ async function portraitCase(f: Awaited<ReturnType<typeof approvedSourceFixture>>
   const fields = { ...Object.fromEntries(promptFieldPolicy(SHOT_FIELD_SCHEMA_V2, false).fields.map(
     field => [field.key, "完整" + field.label + "，仅供离线验证。"])), portraits, character: copies.character.name,
     dialogue: "无台词。", constraint: "16:9画幅，480p分辨率，24fps，MP4格式" };
-  const compiled = compilePromptShot({ shotId: "S1", duration: 5, fields }, {
+  if (product) Object.assign(fields, { props: "展示雪耳兔摆件" });
+  const source = { shotId: "S1", duration: 5, fields };
+  const compile: PromptCompileOptions = {
     schemaVersion: SHOT_FIELD_SCHEMA_V2, titleCard: false, createdAt,
     assets: copies.outputs.map(output => ({ field: "portraits", role: "reference_image", mediaType: "image/jpeg",
       sourceRef: relative(f.runDir, output.path), bytes: output.bytes, sha256: output.sha256 })),
     delivery: { aspectRatio: "16:9", resolution: "480p", fps: 24, format: "mp4", generateAudio: true },
     model: { modelId: "happywan", provider: "happywan", providerModel: "happywan", version: "v1", modes: ["t2v", "r2v"],
       durationSec: { min: 2, max: 45 }, aspectRatios: ["16:9"], resolutions: ["480p"], maxReferenceImages: 50, maxPromptChars: 25000 },
-  });
+  };
+  const productBindingId = attachProductBindings(pin, binding, binding.attempt, [{ source, compile }]);
+  const compiled = compilePromptShot(source, compile);
   expect(compiled.hardErrors).toEqual([]);
   const { shotId, fieldsSha256, promptSha256, fieldSchema, fieldCount, requestSha256, prompt } = compiled.contract;
   const summaries = [{ shotId, fieldsSha256, promptSha256, fieldSchema, fieldCount, requestSha256 }];
-  const review = { shotId, prompt, fields };
+  const review = { shotId, prompt, fields: product ? compiled.fieldValues : fields };
   const common = { ...review, portraits,
     _workloomNarrativePortrait: { characterId: brief.character, portraitVersion: 2, visible: true, sceneId: "S1", angles } };
   const card = { ...common, duration: 5, portraitBindings: [{ mode: "studio", character: copies.character.name,
@@ -143,15 +152,15 @@ async function portraitCase(f: Awaited<ReturnType<typeof approvedSourceFixture>>
   const handoff = { characters: cast.characters, metadata, character: { id: brief.character, name: copies.character.name,
     source: { kind: "host-selected-character", selection: cast.selection } },
     preproduction: { stages: { portraitStudio: stage } }, shots: [card] };
-  const pack = { promptContract: { contracts: summaries }, shots: [{ ...common, durationSec: 5 }],
+  const pack = { productBindingId, promptContract: { contracts: summaries }, shots: [{ ...common, durationSec: 5 }],
     promptQuality: { mode: "enforce", status: "passed", g6Eligible: true, decisionId } };
   const gate = { gate: "G5_PORTRAIT", approved: true, status: "passed", via: "archive-reuse-acceptance", degraded: false,
     model: null, evidence: real.evidence, archiveReuse: real.proof };
   return { real, review, gate, pack, handoff, summaries, contract: compiled.contract, g4 };
 }
-async function fixture(actor?: "valid" | "foreign") {
+async function fixture(actor?: "valid" | "foreign" | "product") {
   const f = await approvedSourceFixture({ workDir: root, scope: binding, createdAt });
-  const person = actor && await portraitCase(f, actor === "foreign");
+  const person = actor && await portraitCase(f, actor === "foreign", actor === "product");
   const summaries = person?.summaries ?? contracts;
   const initial = f.gateFiles[0]!;
   const g1 = { path: initial.path, scope: "complete-text", sha256: initial.sha256 };
@@ -173,7 +182,7 @@ async function fixture(actor?: "valid" | "foreign") {
         runId: binding.runId, stageRunId: binding.runId + ":g6", gateId: key });
       const semantic = await write("semantic-quality-report", { shotOutcomes: [{ shotId: "S1",
         status: passed ? "accepted" : "needs_upstream", nextAction: passed ? "continue" : "fix_upstream" }] });
-      return { ...proof, via: "llm", decisionId, promptContract: summaries, evidence: [contract, semantic, decision],
+      return { ...proof, productBindingId: person?.pack.productBindingId, via: "llm", decisionId, promptContract: summaries, evidence: [contract, semantic, decision],
         promptQuality: { mode: "enforce", status, g6Eligible: passed, decisionId, evidence: {
           mode: "enforce", status, contracts: [{ ...contract, shotId: "S1", contract: body }],
           semanticReportPath: semantic.path, decisionPath: decision.path,
@@ -184,7 +193,7 @@ async function fixture(actor?: "valid" | "foreign") {
       const eligibility = await save(join(dir, "render-eligibility.json"), JSON.stringify({
         schemaVersion: "workloom.video-render-eligibility/v2", ...binding, g6DecisionId: decisionId,
         eligible: passed, current: passed, promptContracts: summaries }));
-      return { ...proof, via: "deterministic", evidence: [eligibility], promptContract: summaries,
+      return { ...proof, productBindingId: person?.pack.productBindingId, via: "deterministic", evidence: [eligibility], promptContract: summaries,
         renderEligibility: { ...eligibility, eligible: passed } };
     }
     return { ...proof, ...dispatch(file.path), evidence: key === "G1_DOSSIER" ? [file] : [file, g1] };
@@ -283,7 +292,7 @@ async function success(f: Pick<Awaited<ReturnType<typeof fixture>>, "person" | "
     promptsSha256: a!.sha256, cliShotlistSha256: b!.sha256, marketingFactsRef, marketingFactsSha256: bundle.sha256 } };
 }
 
-async function initialFailure(target: string, local = false, actor?: "valid" | "foreign") {
+async function initialFailure(target: string, local = false, actor?: "valid" | "foreign" | "product") {
   const f = await fixture(actor), index = gatesInOrder.indexOf(target);
   // approvedSourceFixture is a G6 rejection. An interrupted production
   // fixture cannot retain that other scenario's completed prompt review.
@@ -315,6 +324,136 @@ const partial = async (dir: string, position: number, script = "script", bluepri
   await snapshot(dir, "fusion-" + position, { position });
   await snapshot(dir, "fusion-input-" + sha("input-" + position), { position });
 };
+describe("authorized marketing portrait before G4 approval", () => {
+  async function early(target: string, local = false, actor: "valid" | "foreign" | "product" = "valid") {
+    const f = await initialFailure(target, local, actor);
+    if (!local && target !== "G2_THEME") {
+      const key = target === "G3_INSIGHT" ? "G3" : "G4";
+      const denied = { approved: false, reason: "declined" };
+      await snapshot(f.gateDir, key + "-1", denied);
+      Object.assign(f.output.vendorConfirmations as Row, { [key === "G3" ? "requirementList" : "prd"]: denied });
+      f.output.insightArtifacts = await nativeArtifacts(f.gateDir);
+      await f.update();
+    }
+    return f;
+  }
+  it.each(gatesInOrder.slice(1, 4).flatMap(target => [false, true].map(local => ({ target, local }))))(
+    "keeps only the verified prefix for $target (local $local) through a fresh G4, G6, G7 and G5", async ({ target, local }) => {
+      const f = await early(target, local, target === "G2_THEME" && !local ? "product" : "valid");
+      const source = await f.store.readBytes(ref), saved = await open();
+      const start = gatesInOrder.indexOf(target);
+      expect(saved.passedGates).toEqual(f.gates.slice(0, start));
+      expect(saved.marketing.g1Content).toBe(await readFile(f.gateFiles[0]!.path, "utf8"));
+      expect(saved.resumeGate).toBe(target);
+      const dir = saved.continuationDir;
+      const run = saved.runner.run("preproduction", f.stageInput, async ctx => {
+        const fresh = await Promise.all(gatesInOrder.slice(start, 4).map(key => f.gate(key, dir)));
+        await recordInputs(dir, "G6_PROMPT", true);
+        const g4ApprovalSha256 = await saveMarketingG4Approval(identity(f.lease), proofMap([...saved.passedGates, ...fresh]), saved);
+        const result = await success(f, saved, ctx, [...fresh, await f.gate("G6_PROMPT", dir), await f.gate("G7_FINAL", dir)]);
+        result.output.g4ApprovalSha256 = g4ApprovalSha256;
+        return result;
+      });
+      await expect(run).resolves.toMatchObject({ success: true });
+      expect(f.candidate.status).toBe("done");
+      expect(await f.store.readBytes(stem + ".failed-" + saved.failure.outputSha256 + ".output.json")).toEqual(source);
+      await expect(stat(join(dir, "G1_DOSSIER.md"))).rejects.toMatchObject({ code: "ENOENT" });
+      expect(f.person!.real.options.fetchImpl).not.toHaveBeenCalled();
+      await saved.lease.release();
+    });
+
+  it("retains one signed G4 across multiple G2 and G3 rejections and a pre-G6 interruption", async () => {
+    const f = await early("G2_THEME", false, "product");
+    for (const target of ["G2_THEME", "G3_INSIGHT", "G3_INSIGHT", "G4_PRD"]) {
+      const saved = await open(), dir = saved.continuationDir;
+      const start = gatesInOrder.indexOf(saved.resumeGate), end = gatesInOrder.indexOf(target);
+      const run = saved.runner.run("preproduction", f.stageInput, async () => {
+        await recordInputs(dir, target);
+        const extra = await Promise.all(gatesInOrder.slice(start, end + 1).map(key => f.gate(key, dir, key !== target)));
+        const result = f.result(saved, extra);
+        if (target !== "G2_THEME") {
+          const denied = { approved: false, reason: "declined" };
+          await snapshot(dir, target === "G3_INSIGHT" ? "G3-1" : "G4-1", denied);
+          Object.assign(result.output.vendorConfirmations, { [target === "G3_INSIGHT" ? "requirementList" : "prd"]: denied });
+        }
+        return result;
+      });
+      await expect(run).resolves.toMatchObject({ success: false });
+      await saved.lease.release();
+    }
+    const saved = await open(), dir = saved.continuationDir;
+    expect(saved.resumeGate).toBe("G4_PRD");
+    const run = saved.runner.run("preproduction", f.stageInput, async () => {
+      await recordInputs(dir, "G6_PROMPT", true);
+      const g4 = await f.gate("G4_PRD", dir);
+      const signature = await saveMarketingG4Approval(identity(f.lease), proofMap([...saved.passedGates, g4]), saved);
+      await partial(dir, 1);
+      const result = f.result(saved, [g4], "G6_PROMPT");
+      return { ...result, output: { ...result.output, g4ApprovalSha256: signature, marketingDispatches: dispatched } };
+    });
+    await expect(run).resolves.toMatchObject({ success: false });
+    await saved.lease.release();
+    const next = await open();
+    expect(next.resumeGate).toBe("G6_PROMPT");
+    expect(next.previousOutput.g4ApprovalSha256).toBe(sha(await readFile(join(dir, "g4-approval.json"))));
+    await expect(next.runner.run("preproduction", f.stageInput, async ctx =>
+      success(f, next, ctx, [await f.gate("G6_PROMPT", next.continuationDir), await f.gate("G7_FINAL", next.continuationDir)])))
+      .resolves.toMatchObject({ success: true });
+    await next.lease.release();
+    expect(append.mock.calls.filter(call => call[2].decision.action === "video.preproduction.marketing_g4_approved")).toHaveLength(1);
+    expect(f.candidate.status).toBe("done");
+    expect(f.person!.real.options.fetchImpl).not.toHaveBeenCalled();
+  }, 30000);
+
+  it.each(["late file", "G5", "approved draft", "unverified", "wrong class", "outcome", "unknown dispatch",
+    "no claim", "changed product", "wrong task", "ambiguous gate", "changed source", "late approval"])(
+    "does not launch on an invalid portrait checkpoint (%s)", async mode => {
+      const f = await early("G2_THEME", false, mode === "changed product" ? "product" : "valid");
+      if (mode === "late file") await save(join(f.gateDir, "G6_PROMPT.md"), "unexpected");
+      if (mode === "G5") f.gates.push(f.person!.gate);
+      if (mode === "approved draft") await snapshot(f.gateDir, "G4-1", { approved: true });
+      if (mode === "unverified") f.gates[1]!.dispatchEvidence = { invocations: 1, receiptUnverified: true };
+      if (mode === "wrong class") f.candidate.error_class = "BUG";
+      if (mode === "outcome") f.output.modelCallOutcomes = [{ dispatchOutcome: "verified-complete" }];
+      if (mode === "unknown dispatch") f.output.marketingDispatches = { ...dispatched, unverified: 1 };
+      if (mode === "no claim") await rm(f.person!.real.proof.projectBinding!.path);
+      if (mode === "changed product") vi.stubEnv("EDIT_PRODUCT_VIEW", "rear");
+      if (mode === "wrong task") vi.stubEnv("HR_REAL_PORTRAIT_TASK_ID", "other-task");
+      if (mode === "ambiguous gate") f.output.insightInterruption = { gate: "G2_THEME", dispatchOutcome: "not-dispatched" };
+      if (mode === "changed source") await save(f.sourceTextPath, "altered");
+      if (mode === "late approval") (f.output.vendorConfirmations as Row).prd = { approved: true };
+      f.output.insightArtifacts = await nativeArtifacts(f.gateDir);
+      await f.update();
+      await expect(open()).rejects.toThrow();
+      expect(append).not.toHaveBeenCalled();
+      expect(f.person!.real.options.fetchImpl).not.toHaveBeenCalled();
+    });
+
+  it.each(["no G4 signature", "foreign G4", "G5 waiver", "G7 product drift", "no G4 event"])(
+    "refuses to commit when the new reviews do not prove the bound role and product (%s)", async mode => {
+      const f = await early("G2_THEME", false, mode === "foreign G4" ? "foreign" : mode === "G7 product drift" ? "product" : "valid");
+      const saved = await open(), dir = saved.continuationDir;
+      const run = saved.runner.run("preproduction", f.stageInput, async ctx => {
+        const fresh = await Promise.all(gatesInOrder.slice(1, 4).map(key => f.gate(key, dir)));
+        await recordInputs(dir, "G6_PROMPT", true);
+        const signature = mode === "no G4 signature" ? undefined
+          : await saveMarketingG4Approval(identity(f.lease), proofMap([...saved.passedGates, ...fresh]), saved);
+        if (mode === "no G4 event") append.mockClear();
+        if (mode === "G5 waiver") Object.assign(f.person!.gate, portrait);
+        const g7 = await f.gate("G7_FINAL", dir);
+        if (mode === "G7 product drift") g7.productBindingId = sha("different");
+        const result = await success(f, saved, ctx, [...fresh, await f.gate("G6_PROMPT", dir), g7]);
+        result.output.g4ApprovalSha256 = signature;
+        return result;
+      });
+      await expect(run).rejects.toThrow(/PORTRAIT|G4_|PRODUCT/u);
+      expect(f.candidate.status).toBe("failed");
+      expect(f.person!.real.options.fetchImpl).not.toHaveBeenCalled();
+      await saved.lease.release();
+      await expect(open()).rejects.toThrow();
+    });
+});
+
 describe("authorized marketing portrait from a signed G4", () => {
   async function prepare(mode: string) {
     const f = await initialFailure("G6_PROMPT", true, mode === "foreign" ? "foreign" : "valid");
