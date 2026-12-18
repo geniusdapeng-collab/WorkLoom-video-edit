@@ -175,6 +175,63 @@ const frozenSilentRiskBoundary = "商品身份、型号及用途以本次 G1 已
   + "不得从受众推测新增事实、数字或动作节拍。叙事风险和缓解须对照下附本次实际场景草案与冻结分段，"
   + "保持现有动作、先后、原生声音和后期文字要求。待确认内容留在技术风险，不能写成 businessConstraints。";
 
+// Only strip the exact terminal vendor examples. Their enum strings are
+// invalid values and the native film example falls below its own minimum.
+const discoveryFormatDigests = {
+  risk: "d0f13daf54d4f79c7e041b65c1e6fcf02d01666e7339591475a9326a2938c3d5",
+  reference: "9d3299268c5f23bd45f4979a626a23d0c0828f45c0e279a451dcdaea001cf7c5",
+};
+function withoutDiscoveryExample(prompt: string, role: keyof typeof discoveryFormatDigests): string {
+  const at = prompt.lastIndexOf("\n\n请输出 JSON 格式：");
+  if (at < 0 || createHash("sha256").update(prompt.slice(at)).digest("hex") !== discoveryFormatDigests[role]) {
+    requirementAuthorityFailure("REQUIREMENT_VENDOR_UNAVAILABLE", role + " 原生输出示例发生变化");
+  }
+  return prompt.slice(0, at);
+}
+
+/** Describe the effective native fields without adding an example response
+ * that the model might copy into a marketing deliverable. */
+function discoveryOutputGuide(label: string, value: unknown): string {
+  const invalid = (): never => requirementAuthorityFailure("REQUIREMENT_VENDOR_UNAVAILABLE", label + " 输出结构发生变化");
+  const schema = requirementRecord(value, label);
+  const arrays = requirementRecord(schema.properties, label);
+  const keys = Object.keys(arrays);
+  if (schema.type !== "object" || schema.additionalProperties !== false || keys.length !== 3
+    || requirementHash(keys) !== requirementHash(schema.required)) invalid();
+  const rules = keys.map(key => {
+    const array = requirementRecord(arrays[key], key);
+    const { minItems, maxItems } = array;
+    if (array.type !== "array" || typeof minItems !== "number" || typeof maxItems !== "number"
+      || !Number.isSafeInteger(minItems) || !Number.isSafeInteger(maxItems) || minItems < 0 || maxItems < minItems) return invalid();
+    if (maxItems === 0) return key + " 必须为 []。";
+    const count = key + " 为 " + minItems + "–" + maxItems + " 项，每项是";
+    const item = requirementRecord(array.items, key);
+    if (item.type === "string") return count + "字符串。";
+    const fields = requirementRecord(item.properties, key);
+    const names = Object.keys(fields);
+    if (item.type !== "object" || requirementHash(names) !== requirementHash(item.required)) return invalid();
+    const choices = names.flatMap(name => {
+      const field = requirementRecord(fields[name], name);
+      if (field.type !== "string") return invalid();
+      if (!field.enum) return [];
+      if (!Array.isArray(field.enum) || !field.enum.length || field.enum.some(v => typeof v !== "string")) return invalid();
+      return [name + " 只选 " + field.enum.join("、") + " 之一。"];
+    });
+    return count + "仅含 " + names.join("、") + " 的对象，值均为字符串。" + choices.join("");
+  });
+  const content = label === "RiskAssessor"
+    ? "只写本片具体风险及影响、真实业务约束和可行的缓解措施。建议与风险对应，涉及场次时在句内说明。"
+    : (requirementRecord(arrays.filmReferences, label).maxItems === 0
+      ? "只在 styleReferences 里写可执行的无品牌摄影、剪辑和声音手法。"
+      : "title 和 brand 只写匿名类型，不得填写具体片名、人名或商标。keyTakeaway 只写本片可用的手法。");
+  return "\n## " + label + " 本次 JSON 输出\n"
+    + "输入资料结束。遵守上文的创作和使用限制。商品、人物、场景及退修记录供核对，不复制其结构。"
+    + "顶层必须且只能有 " + keys.join("、") + " 三个数组，每个键恰出现一次。\n"
+    + rules.join("\n") + "\n" + content
+    + "输出数据实例，不输出 Schema 定义，不加外层包裹。禁止附加说明、证据、场景或审核字段。"
+    + "提交前逐个核对键名、数组长度、类型、枚举和转义，写完第三个数组就闭合对象。只返回这一个 JSON 对象。";
+}
+
 function verifiedNativeRiskSchema(value: unknown) {
   const schema = requirementRecord(structuredClone(value), "RiskAssessor 原始 schema");
   const properties = requirementRecord(schema.properties, "RiskAssessor 原始 schema 属性");
@@ -496,13 +553,17 @@ export function installRequirementContractBridge(
           }
         });
       };
+      // Local to this discovery call, even when concurrent projects share
+      // the same native agents. No change to approved or cached source data.
+      const outputGuides = new Map<string, string>();
       const guardedAgents = Object.fromEntries(Object.entries(agents).map(([name, value]) => {
         const agent = requirementRecord(value, `洞察 agent ${name}`);
         const call = method(agent, "_callLLM"), fallback = method(agent, "_fallback");
         const view = Object.create(agent) as RequirementRecord;
         if (scope.authority) {
           const protect = <T>(operation: () => T) => protectModel(scope, () => { requireActiveScope(); return operation(); });
-          view.llmEngine = protect(() => scopedRequirementEngine(agent.llmEngine, protect, () => promptContext(scope), () => {
+          const context = () => promptContext(scope) + (outputGuides.get(name) ?? "");
+          view.llmEngine = protect(() => scopedRequirementEngine(agent.llmEngine, protect, context, () => {
             const upstream = requirementRecord(input, "原始洞察来源");
             const story = upstream._originalStoryText || upstream.original_story_text || "";
             if (typeof story !== "string") requirementAuthorityFailure("REQUIREMENT_DISCOVERY_CHANGED", "本次原始故事不是完整文本");
@@ -541,6 +602,9 @@ export function installRequirementContractBridge(
             const riskSchema = name === "risk" && scope.riskResponsesSchema
               ? guard(scope, () => verifiedNativeRiskSchema(schema)) : undefined;
             const effectiveSchema = riskSchema ?? (techniqueReference ? techniqueReferenceSchema(schema) : schema);
+            if (scope.authority && name !== "audience") {
+              outputGuides.set(name, guard(scope, () => discoveryOutputGuide(label, effectiveSchema)));
+            }
             const runView = Object.create(this) as RequirementRecord;
             let pendingFeedback = "", attemptFeedback = "";
             let started = false, correctionUsed = false;
@@ -676,6 +740,9 @@ export function installRequirementContractBridge(
                   + "无法消除的关键风险留在风险字段供独立 G3 裁决。"
                   + (frozenSilent ? frozenSilentRiskBoundary : "")
                   + original.slice(format);
+              }
+              if (scope.authority && name !== "audience" && !techniqueReference) {
+                prompt = guard(scope, () => withoutDiscoveryExample(prompt, name));
               }
               if (techniqueReference) {
                 const boundary = original.lastIndexOf("\n\n【推荐心法】");

@@ -11,7 +11,8 @@ import { noMusic } from "../../../packages/video-studio/src/narrative-prd-contra
 import { invokeEditWorkflow, selectEditAgentEnvironment } from "./edit-agent-workflow.mjs";
 import { latestProjectRun, preproductionMetrics, readServiceProgress, requireRenderSigning, serviceFilmContinuation } from "./service-film-workflow.mjs";
 import { copyServiceSources, verifyServiceSources } from "./service-film-receipt.mts";
-import { continueNativeFilm } from "./codex-video-film.mjs";
+import { productFieldProjection } from "../../../packages/video-studio/src/prompt-contract.ts";
+import { continueNativeFilm, readFilmContinuation } from "./codex-video-film.mjs";
 
 const hash = value => createHash("sha256").update(value).digest("hex");
 const root = resolve(import.meta.dirname, "../../..");
@@ -565,4 +566,61 @@ test("real local Film produces a current signed master, links a second job, and 
   const clip = join(job, "film-work", "clips", projectId, "S-1.mp4");
   writeFileSync(clip, Buffer.alloc(f.media.length));
   assert.equal((await serviceFilmContinuation({ ...options, execute: false })).delivered, false);
+});
+
+function signedProductFixture(t, real) {
+  const test = coverFixture(t, real);
+  const { f, plan } = test;
+  const { shotlist, stage, input, proof } = f;
+  const product = { shotId: "S-1", assetId: "sample", name: plan.headline, view: "front", bindingId: hash("binding"),
+    revisionId: hash("revision"), skuId: "SKU-10", packId: "pack", origin: "catalog", sha256: hash("fixture"), bytes: 2048 };
+  const projected = productFieldProjection(product);
+  plan.productLabel = { shotId: product.shotId, text: product.name, bindingSha256: projected.bindingSha256 };
+  const dir = input.archive.archiveRoot, out = join(dir, stage.outputRef);
+  const metadata = JSON.parse(readFileSync(out));
+  metadata.productionEvidence.pipelineKind = input.receipt.pipeline = "marketing";
+  shotlist.shots[0].fields = { productReferences: projected };
+  writeFileSync(join(dir, metadata.cliShotlistRef), digest(shotlist));
+  proof.payload.shotlistSha256 = metadata.cliShotlistSha256 = hash(digest(shotlist));
+  writeFileSync(out, digest(metadata));
+  proof.payload.outputSha256 = stage.outputSha256 = hash(digest(metadata));
+  proof.payload.shots[0].productReference = { ...product, bindingSha256: projected.bindingSha256, ordinal: 1, visualReview: "unverified" };
+  input.serviceProof.bytes = digest(signServiceSources(f.signEnv, proof.payload));
+  writeFileSync(f.check.path, input.serviceProof.bytes);
+  return test;
+}
+
+test("a product label requires the signed opening, exact version and derived clock before local Film", async t => {
+  const { f, plan, coverPlan, coverTitleLayer } = signedProductFixture(t, false);
+  const input = { ...f.input, coverPlan, coverTitleLayer, film: () => assert.fail("worker forbidden") };
+  for (const change of [{ text: "日出" }, { bindingSha256: hash("replacement") }, { startFrame: 8 }, { shotId: "other" }]) {
+    writeFileSync(coverPlan, digest({ ...plan, productLabel: { ...plan.productLabel, ...change } }));
+    await assert.rejects(continueNativeFilm(input), { code: "FILM_COVER_PRODUCT_LABEL_INVALID" });
+  }
+  writeFileSync(coverPlan, digest(plan));
+  const bad = { ...input.serviceProof, bytes: digest({ ...f.proof, signature: "invalid" }) };
+  await assert.rejects(continueNativeFilm({ ...input, serviceProof: bad }), { code: "FILM_COVER_PRODUCT_LABEL_INVALID" });
+  assert.equal(existsSync(join(f.folder, "film-continuation.json")), false);
+  assert.equal(existsSync(join(f.folder, "film-work")), false);
+});
+
+test("signed product post freezes label and verifies the actual first cut on independent readback",
+  { timeout: 120_000 }, async t => {
+  const { f, plan, coverPlan, coverTitleLayer } = signedProductFixture(t, true);
+  writeFileSync(coverPlan, digest(plan));
+  const post = await continueNativeFilm({ ...f.input, coverPlan, coverTitleLayer });
+  assert.equal(post.state, "finished", post.errorCode + " " + readFileSync(join(f.folder, "film.log"), "utf8").slice(-1200));
+  const file = join(f.folder, post.delivery.manifestPath);
+  const manifest = JSON.parse(readFileSync(file));
+  assert.deepEqual(manifest.coverProof.productLabel, { ...plan.productLabel, startFrame: 36, endFrame: 120 });
+  writeFileSync(coverPlan, "{}");
+  assert.deepEqual(await readFilmContinuation(f.input), post);
+  const journal = join(f.folder, "film-continuation.json");
+  const original = readFileSync(journal);
+  writeFileSync(journal, digest({ ...JSON.parse(original), productLabel: { ...plan.productLabel, text: "其他" } }));
+  assert.equal((await readFilmContinuation(f.input)).delivered, false);
+  writeFileSync(journal, original);
+  delete manifest.coverProof.productLabel;
+  writeFileSync(file, digest(manifest));
+  assert.equal((await readFilmContinuation(f.input)).delivered, false);
 });

@@ -4,7 +4,8 @@ import { linkSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, w
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { assertFilmCoverProof, filmCoverProof } from "./lib/film-cover-proof.mjs";
+import { filmClock } from "../../bundles/ai-video/connectors/post-bridge/film-clock.mjs";
+import { assertFilmCoverProof, filmCoverProof, verifyLabelPlan } from "./lib/film-cover-proof.mjs";
 
 const sha = bytes => createHash("sha256").update(bytes).digest("hex");
 function fixture(t, mode = "overlay") {
@@ -56,6 +57,158 @@ function fixture(t, mode = "overlay") {
   };
   return { root, profile, manifest, quality, save, issue, edit, read: () => assertFilmCoverProof({ root, manifest, profile }) };
 }
+
+function labelled(t, mode = "overlay") {
+  const f = fixture(t, mode);
+  const label = { shotId: "S1", text: "潮汐 P2", bindingSha256: sha("first shot product binding") };
+  const burned = { ...label, startFrame: 36, endFrame: 192 };
+  const clock = filmClock([8, 22], 24);
+  Object.assign(f.quality, { scope: "master", variantIds: [], frameContract: clock,
+    sources: ["S1", "S2"].map(id => ({ id, ...f.save(id + ".mp4", id) })) });
+  Object.assign(f.manifest, { masterOnly: true, scope: "master", deliveryPolicy: "single-master", variants: [] });
+  for (const row of f.quality.artifacts.filter(a => ["master", "cover-intro"].includes(a.id))) {
+    Object.assign(row, { expectedFrames: clock.programmeFrames, durationSeconds: clock.programmeSeconds });
+    if (row.id === "cover-intro") Object.assign(row, f.save("有封面.mp4", "current film"));
+  }
+  const plan = change => f.edit("cover", row => {
+    const source = JSON.parse(readFileSync(join(f.root, row.inputs[0].path)));
+    change(row.execution.plan, source);
+    row.inputs[0] = f.save(row.inputs[0].path, JSON.stringify(source));
+    row.execution.designSha256 = row.inputs[0].sha256;
+  });
+  plan((executed, source) => {
+    for (const item of [executed, source]) {
+      item.headline = item.copyCandidates[0].text = "看潮汐\nＰ２";
+      item.productLabel = { ...label };
+    }
+  });
+  const burn = change => f.edit("cover-intro", row => change(row.execution));
+  if (mode !== "standalone") burn(execution => { execution.productLabel = { ...burned }; execution.fadeFrames = 0; });
+  f.manifest.coverProof = JSON.parse(JSON.stringify(f.issue()));
+  return { ...f, label, burned, clock, plan, burn };
+}
+
+function rejectsLabel(f) {
+  assert.equal(f.issue().mode, "draft");
+  assert.throws(f.read, /FILM_COVER_/);
+}
+
+test("preflight returns only a validated copy of the optional label", t => {
+  const f = labelled(t);
+  const plan = JSON.parse(readFileSync(join(f.root, "设计.json")));
+  const label = verifyLabelPlan(plan);
+  assert.deepEqual(label, f.label);
+  label.text = "later edit";
+  assert.deepEqual(verifyLabelPlan(plan), f.label);
+  assert.equal(verifyLabelPlan({}), undefined);
+  for (const input of [null, [], { ...plan, productLabel: undefined }, { ...plan, titleLayerSha256: null },
+    { ...plan, person: { enabled: true } }, { ...plan, productLabel: { ...f.label, text: "P-2 ".repeat(7) } }]) {
+    assert.throws(() => verifyLabelPlan(input), /PRODUCT_LABEL_PLAN/);
+  }
+});
+
+test("only labelled masters add the exact half-open interval to the round-tripped proof", t => {
+  const f = labelled(t);
+  assert.deepEqual(f.read().productLabel, f.burned);
+  assert.deepEqual(f.read(), f.manifest.coverProof);
+  assert.equal(f.read().introSeconds, 0);
+  const legacy = fixture(t);
+  assert.equal(Object.hasOwn(legacy.read(), "productLabel"), false);
+  legacy.manifest.coverProof.productLabel = f.burned;
+  assert.throws(legacy.read, /PROOF_MISMATCH/);
+});
+
+test("label is mandatory in all three records once requested and bound to the first shot", t => {
+  for (const change of [
+    f => f.plan(plan => { delete plan.productLabel; }),
+    f => f.plan((_, source) => { delete source.productLabel; }),
+    f => f.burn(x => { delete x.productLabel; }),
+    f => f.plan((plan, source) => { delete plan.productLabel; delete source.productLabel; }),
+    f => f.plan(plan => { plan.productLabel.text = "潮汐"; }),
+    f => f.plan((_, source) => { source.productLabel.bindingSha256 = sha("other"); }),
+    f => f.plan((_, source) => { source.background.shotId = "S2"; }),
+    f => f.plan(plan => { plan.background.atSec = 0.1; }),
+    f => f.edit("cover", row => { row.execution.background = { shotId: "S2", atSec: 0 }; }),
+    f => f.burn(x => { x.productLabel.bindingSha256 = sha("different"); }),
+    f => f.burn(x => { x.productLabel.text = "潮汐"; }),
+    f => f.burn(x => { x.productLabel.shotId = "S2"; }),
+    f => f.burn(x => { x.productLabel.extra = true; }),
+    f => f.burn(x => { x.fadeFrames = 1; }),
+    f => { f.quality.sources.reverse(); },
+    f => { f.quality.sources.pop(); },
+  ]) {
+    const f = labelled(t);
+    change(f);
+    rejectsLabel(f);
+  }
+});
+
+test("rejects bad labels even if plan, execution and burned records were changed together", t => {
+  for (const patch of [null, [], { shotId: "" }, { text: 42 }, { text: "潮汐 P3" }, { text: " " },
+    { text: "潮汐\nP2" }, { text: "潮汐\u200bP2" }, { bindingSha256: "unknown" }, { path: "extra" }]) {
+    const f = labelled(t);
+    const change = item => { item.productLabel = !patch || Array.isArray(patch) ? patch : { ...item.productLabel, ...patch }; };
+    f.plan((plan, source) => { change(plan); change(source); });
+    f.burn(change);
+    rejectsLabel(f);
+  }
+});
+
+test("a product label cannot enter a prepend, poster-only or variant release", t => {
+  for (const mode of ["prepend", "standalone"]) rejectsLabel(labelled(t, mode));
+  for (const change of [
+    f => { f.quality.scope = "delivery"; },
+    f => { f.quality.variantIds = ["cut"]; },
+    f => { f.quality.artifacts.push({ id: "variant:cut" }); },
+  ]) {
+    const f = labelled(t);
+    change(f);
+    rejectsLabel(f);
+  }
+  const f = labelled(t);
+  f.manifest.variants.push({ id: "cut" });
+  assert.throws(f.read, /PRODUCT_LABEL/);
+});
+
+test("label interval follows the authored cut and both master and intro clocks", t => {
+  for (const patch of [{ startFrame: 35 }, { startFrame: 37 }, { startFrame: "36" },
+    { endFrame: 36 }, { endFrame: 191 }, { endFrame: 192.1 }, { endFrame: 193 }, { endFrame: 721 }]) {
+    const f = labelled(t);
+    f.burn(x => Object.assign(x.productLabel, patch));
+    rejectsLabel(f);
+  }
+  for (const change of [
+    f => { delete f.quality.frameContract; },
+    f => { f.clock.fps = 30; },
+    f => { f.clock.programmeFrames--; },
+    f => { f.clock.shots[0].startFrame = 1; },
+    f => { f.clock.shots[0].endFrame++; },
+    f => { f.clock.shots[0].frames--; },
+    f => { f.clock.shots[0].duration = 7; },
+    f => { f.quality.artifacts.find(row => row.id === "master").expectedFrames--; },
+    f => { f.quality.artifacts.find(row => row.id === "cover-intro").fps = 25; },
+    f => { f.quality.artifacts.find(row => row.id === "cover-intro").durationSeconds++; },
+    f => { f.save("有封面.mp4", "old film"); },
+  ]) {
+    const f = labelled(t);
+    change(f);
+    rejectsLabel(f);
+  }
+});
+
+test("a copied or edited top-level label cannot replace processing evidence", t => {
+  for (const change of [
+    x => { delete x.productLabel; },
+    x => { x.productLabel.endFrame++; },
+    x => { x.productLabel.text = "潮汐"; },
+    x => { x.productLabel.bindingSha256 = sha("other"); },
+    x => { x.productLabel.path = "/other"; },
+  ]) {
+    const f = labelled(t);
+    change(f.manifest.coverProof);
+    assert.throws(f.read, /PROOF_MISMATCH/);
+  }
+});
 
 for (const mode of ["overlay", "prepend", "standalone", "none"]) {
   test("cover delivery reads the current source, master and declared contract: " + mode, t => {

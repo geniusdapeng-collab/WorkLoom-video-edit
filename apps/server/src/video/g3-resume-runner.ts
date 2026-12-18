@@ -13,6 +13,7 @@ import { verifiedResumeRequest, type PreproductionResumeRequest } from "./archiv
 import { bindG3Result, bindMarketingG4, readG3ContinuationCandidate, commitG3ContinuedStage } from "./continue-stage-commit.js";
 import { restoreApprovedMarketingFactsSource, verifyMarketingFacts, type PreparedMarketingFacts } from "./marketing-authority.js";
 import { checkProductSelection, productMediaReader, productPin } from "./product-binding.js";
+import { verifyDiscoveryAccounting } from "./g3-discovery-recovery.js";
 import { SEMANTIC_QUALITY_CHECK_IDS } from "./prompt-quality-gate.js";
 import { verifyMarketingPortraitResume, verifyPortraitReviewCards } from "./marketing-portrait-resume.js";
 import { marketingPortraitBinding, marketingPortraitScenes, verifyMarketingPortraitGate,
@@ -539,6 +540,26 @@ async function verifyStep(output: Row, outputSha256: string, binding: Binding, e
       && typeof output.failureMessage === "string" && output.failureMessage.trim()
       && equal(output.insightInterruption, { gate: resumeGate, dispatchOutcome: "not-dispatched" }), "INTERRUPTION");
     await absent(join(dir, resumeGate + ".md"));
+    if (output.discoveryRecovery !== undefined) {
+      const recovery = row(output.discoveryRecovery);
+      const dossier = join(dir, "native-dossier");
+      check(prior?.resumeGate === "G3_INSIGHT" && resumeGate === prior.resumeGate && equal(gates, retained)
+        && gates.length === 2 && hash(recovery.journalSha256) && hash(recovery.diagnosticSha256)
+        && Number.isSafeInteger(recovery.settlements) && Number(recovery.settlements) >= 5 && Number(recovery.settlements) <= 8
+        && recovery.claimSha256 === digest(await read(join(dir, "claim.json")))
+        && recovery.exceptionSha256 === digest(await read(join(dir, "exception.json")))
+        && recovery.nativeSha256 === sha256Json(snapshots) && snapshots.length === 1
+        && snapshots[0]!.path === join(dir, "native", "theme-1.json") && await realpath(dossier) === dossier
+        && (await lstat(dossier)).isDirectory(), "DISCOVERY_PROOF");
+      const theme = parse(await read(snapshots[0]!.path, 32 * 1024 * 1024));
+      const original = row(row(output.vendorConfirmations).creativeTheme);
+      check(original.approved === true && equal(theme, { ...original, waitTimeMs: 0 })
+        && typeof original.reviewedAt === "string" && Number.isFinite(Date.parse(original.reviewedAt))
+        && typeof original.reason === "string" && !original.fatal && original.adjustments == null
+        && equal(original.suggestions, []) && !row(original.theme)._degraded, "DISCOVERY_THEME");
+      await verifyEarlyPortraitFiles("G3_INSIGHT", dir, snapshots, true);
+    }
+
     if (resumeGate === "G6_PROMPT" && g4ApprovalSha256 !== undefined) {
       const calls = row(output.marketingDispatches);
       check(calls.pending === 0 && calls.unverified === 0 && hash(calls.receiptsSha256)
@@ -1127,6 +1148,86 @@ export async function recordMarketingFusionFailure(scope: Scope, input: G3Resume
     return { ...result, committed: true };
   } finally { await lease.release(); }
 }
+
+/** Only the private host can account for a closed discovery failure. No
+ * failure file, missing gate, or operator-supplied digest by itself is a
+ * verdict. Never run the worker, dispatch a call or issue G3 here. */
+export async function recordMarketingDiscoveryFailure(scope: Scope, input: G3ResumeInput & {
+  expectedOutputSha256: string; expectedStageRunId: string;
+  task: string; journalPath: string; journalSha256: string; diagnosticSha256: string;
+  claimSha256: string; exceptionSha256: string; nativeSha256: string; commit: boolean;
+}) {
+  const { projectId, expectedRunId: runId, expectedAttempt: attempt, operatorId, expectedOutputSha256: source } = input;
+  check(archiveEnabled() && [scope.tenantId, scope.workspaceId, projectId, runId, operatorId, input.expectedStageRunId, input.task].every(component)
+    && operatorId !== "GUEST" && Number.isSafeInteger(attempt) && attempt > 0 && typeof input.commit === "boolean"
+    && [source, input.journalSha256, input.diagnosticSha256, input.claimSha256, input.exceptionSha256, input.nativeSha256].every(hash), "INPUT");
+  const tenant = { tenantId: scope.tenantId, workspaceId: scope.workspaceId };
+  const lease = await acquireProjectLease(tenant, projectId);
+  check(lease, "BUSY");
+  try {
+    const identity = { scope: tenant, projectId, runId, attempt, operatorId, lease };
+    const old = await readG3ContinuationCandidate(identity, true);
+    check(old.output_sha256 === source && old.id === input.expectedStageRunId, "DISCOVERY_STALE");
+    const dir = join(await realpath(archiveWorkDir()), "workspaces", tenant.workspaceId, "gates",
+      projectId, "attempt-" + attempt, "g3-continuation", source);
+    const claimBytes = await read(join(dir, "claim.json")), claim = parse(claimBytes);
+    const exception = await read(join(dir, "exception.json")), error = parse(exception);
+    const saved = await recover(identity, claimBytes);
+    const { point, previousOutput, binding } = saved;
+    const original = { stageId: "preproduction", projectId, attempt, runId, operatorId, stageRunId: old.id, continued: true };
+    check(equal(saved.prior, old) && saved.continuationDir === dir && point.resumeGate === "G3_INSIGHT"
+      && point.passedGates.length === 2 && (old.error_class === "GATE_REJECTED" && point.gates.length === 3
+        && point.gates[2]?.approved === false && point.gates[2].gate === "G3_INSIGHT" || old.error_class === "LOCAL_PREPARATION_FAILED"
+        && point.gates.length === 2 && equal(previousOutput.insightInterruption, { gate: "G3_INSIGHT", dispatchOutcome: "not-dispatched" }))
+      && digest(claimBytes) === input.claimSha256 && digest(exception) === input.exceptionSha256
+      && equal(claim, { ...original, ...tenant, inputSha256: saved.inputSha256, resumeGate: point.resumeGate,
+        previousFailure: saved.failure, claimedAt: claim.claimedAt })
+      && equal(error, { ...original, failedAt: error.failedAt, errorClass: "BUG", message: error.message, artifacts: {} }),
+    "DISCOVERY_SCOPE");
+    const diagnostic = join(saved.store.root, "logs", "preproduction.jsonl");
+    const journal = await read(input.journalPath, 32 * 1024 * 1024), log = await read(diagnostic, 32 * 1024 * 1024);
+    check(digest(journal) === input.journalSha256 && digest(log) === input.diagnosticSha256, "DISCOVERY_DIGEST");
+    const settlements = verifyDiscoveryAccounting({ claim, error, journal, diagnostic: log, attempt, task: input.task });
+    const snapshots = await nativeArtifacts(dir);
+    check(sha256Json(snapshots) === input.nativeSha256, "DISCOVERY_NATIVE");
+    const accepted = row(row(previousOutput.vendorConfirmations).creativeTheme);
+    const errorMsg = "本轮需求洞察的文字请求已结清。ReferenceCurator 两次响应含未声明字段，"
+      + "本地结构校验失败，未进入 G3 评审。保留已审来源和主题，重新准备分场并独立送审。";
+    const output = {
+      success: false, degraded: false, resumed: true, failureMessage: errorMsg,
+      productionEvidence: { ...row(previousOutput.productionEvidence), gates: point.passedGates },
+      vendorConfirmations: { creativeTheme: accepted },
+      insightContinuation: lineage(binding, point), insightArtifacts: snapshots,
+      insightInterruption: { gate: point.resumeGate, dispatchOutcome: "not-dispatched" },
+      discoveryRecovery: { settlements, journalSha256: input.journalSha256, diagnosticSha256: input.diagnosticSha256,
+        claimSha256: input.claimSha256, exceptionSha256: input.exceptionSha256, nativeSha256: input.nativeSha256 },
+    };
+    const outcome = { status: "failed", errorClass: "LOCAL_PREPARATION_FAILED", errorMsg };
+    const bytes = json({ output, outcome, written: {} });
+    const next = await verifyStep(output, digest(json(output)), binding, outcome.errorClass, point);
+    check(next?.resumeGate === point.resumeGate && equal(next.passedGates, point.passedGates), "DISCOVERY_BREAKPOINT");
+    if (binding.portrait) verifyMarketingPortraitResume({ ...next, projectId, previousOutput: output,
+      failure: { ...outcome, decisionId: next.decisionId, outputSha256: next.outputSha256 } },
+    binding.portrait.archive, { ...tenant, projectId, workDir: binding.workDir });
+    const result = { projectId, runId, attempt, sourceOutputSha256: source, next: next.resumeGate,
+      outputSha256: next.outputSha256, previousGates: next.passedGates.map(g => g.gate), settlements };
+    const fresh = await recover(identity, claimBytes);
+    check(equal(fresh.prior, old) && equal(fresh.point, point) && fresh.inputSha256 === saved.inputSha256
+      && (await read(input.journalPath, 32 * 1024 * 1024)).equals(journal)
+      && (await read(diagnostic, 32 * 1024 * 1024)).equals(log) && (await read(join(dir, "exception.json"))).equals(exception)
+      && equal(snapshots, await nativeArtifacts(dir))
+      && equal((await readdir(dir)).sort(), ["claim.json", "exception.json", "native", "native-dossier"]), "DISCOVERY_CHANGED");
+    if (!input.commit) return { ...result, committed: false };
+    await bindG3Result(identity, { stageRunId: old.id, sourceOutputSha256: source, inputSha256: saved.inputSha256,
+      claimSha256: digest(claimBytes), resultSha256: digest(bytes) }, "record");
+    await publish(join(dir, "result.json"), bytes);
+    await publish(join(dir, "failure.json"), bytes);
+    const { receipt } = await finishResult(fresh, bytes, claimBytes, new Map(), false);
+    check(receipt.outputSha256 === next.outputSha256, "DISCOVERY_CHANGED");
+    return { ...result, committed: true };
+  } finally { await lease.release(); }
+}
+
 
 /** Commit-only recovery. No stage callback, model, generation, retry or new attempt. */
 export async function reconcileG3Result(scope: Scope, input: G3ResumeInput & { expectedOutputSha256: string }) {

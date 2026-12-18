@@ -2,7 +2,8 @@ import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync, renameSync, rmSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
-import { COVER_DIFF_PSNR_DB } from "../../../packages/video-studio/src/cover-design.js";
+import { fileURLToPath } from "node:url";
+import { COVER_DIFF_PSNR_DB, COVER_FONTS } from "../../../packages/video-studio/src/cover-design.js";
 
 export type FilmTitleLayer = { path: string; sha256: string };
 export interface FilmCoverOptions {
@@ -18,6 +19,8 @@ export interface FilmCoverOptions {
   seconds: number;
   mode?: "prepend" | "overlay";
   titleLayer?: FilmTitleLayer;
+  /** An authorized product name immediately after the opening, in [startFrame, endFrame). */
+  productLabel?: { text: string; startFrame: number; endFrame: number };
   alreadyApplied?: boolean;
   zoom?: boolean;
 }
@@ -37,11 +40,45 @@ function requireCover(condition: unknown, code: string): asserts condition {
   if (!condition) throw new Error("FILM_COVER_" + code);
 }
 
-function execute(bin: string, args: string[]) {
-  return execFileSync(bin, ["-v", "error", ...args], {
+function execute(bin: string, args: string[], cwd?: string) {
+  return execFileSync(cwd && bin.includes("/") ? resolve(bin) : bin, ["-v", "error", ...args], {
+    cwd,
     env: { PATH: process.env.PATH, LANG: "C" },
     stdio: ["ignore", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024, timeout: 1_200_000,
   });
+}
+
+// The bundled Heavy face covers the entire permitted alphabet. Pin the bytes
+// from subtitle-bridge/kit/fonts-pin.json so fontconfig cannot silently fall back.
+const productFont = fileURLToPath(new URL("../../../bundles/ai-video/library/fonts/"
+  + COVER_FONTS["source-han-heavy"].file, import.meta.url));
+const productFontSha256 = "88c749b0a54a0800124ded6544e399302ed224aa49992ea364b88769f825c54c";
+
+function productFilter(o: FilmCoverOptions, coverFrames: number, sourceFrames: number): string {
+  const label = o.productLabel;
+  if (label === undefined) return "";
+  requireCover(o.mode === "overlay", "PRODUCT_LABEL_MODE");
+  requireCover(label && typeof label === "object" && !Array.isArray(label)
+    && Object.keys(label).sort().join(",") === "endFrame,startFrame,text", "PRODUCT_LABEL_INVALID");
+  const { text, startFrame, endFrame } = label;
+  requireCover(typeof text === "string" && text === text.trim() && /^[\u4e00-\u9fffA-Za-z0-9 .-]{1,24}$/u.test(text)
+    && /[\u4e00-\u9fffA-Za-z0-9]/u.test(text), "PRODUCT_LABEL_TEXT");
+  requireCover(startFrame === coverFrames && Number.isSafeInteger(endFrame)
+    && endFrame > startFrame && endFrame <= sourceFrames, "PRODUCT_LABEL_CLOCK");
+  // Every permitted glyph is at most 1 em wide. Reserve both UI rails
+  // and start the backplate below the top 9% of the video canvas.
+  const size = Math.floor(Math.min(o.height * 0.05, o.width * 0.065, o.width * 0.72 / text.length));
+  requireCover(size >= 14, "PRODUCT_LABEL_SIZE");
+  const padding = Math.ceil(size * 0.3);
+  requireCover(/^\s*T\S*\s+drawtext\s+V->V\b/mu.test(execute(o.ffmpeg, ["-filters"]).toString()),
+    "PRODUCT_LABEL_DRAWTEXT_REQUIRED");
+  requireCover(createHash("sha256").update(readFileSync(productFont)).digest("hex") === productFontSha256, "PRODUCT_LABEL_FONT");
+  // Use the fixed font directory as the subprocess cwd. No user path or
+  // arbitrary filter syntax enters the graph, even under a quoted worktree.
+  return ",drawtext=fontfile=" + basename(productFont) + ":text='" + text + "':expansion=none"
+    + ":fontsize=" + size + ":fontcolor=white:box=1:boxcolor=0x101827@0.84:boxborderw=" + padding
+    + ":x=(w-text_w)/2:y=" + (Math.ceil(o.height * 0.09) + padding)
+    + ":enable='between(n," + startFrame + "," + (endFrame - 1) + ")'";
 }
 
 function probe(ffprobe: string, path: string, image = false) {
@@ -136,6 +173,10 @@ export function burnFilmCover(o: FilmCoverOptions) {
   requireCover(overlay ? (layer && layer.path && /^[a-f0-9]{64}$/u.test(layer.sha256)) : !layer, "LAYER_REQUIRED");
   const textures = layer ? [cover, resolve(layer.path)] : [cover];
   const inputs = [source, ...textures];
+  if (o.productLabel !== undefined) {
+    requireCover(lstatSync(productFont, { throwIfNoEntry: false })?.isFile(), "PRODUCT_LABEL_FONT");
+    inputs.push(productFont);
+  }
   const pins = inputs.map(signature);
   checkTarget(output, inputs);
   if (!overlay) checkTarget(card, [...inputs, output]);
@@ -151,13 +192,15 @@ export function burnFilmCover(o: FilmCoverOptions) {
   const coverFrames = Math.max(1, Math.round(o.seconds * fps));
   const sourceFrames = main.frames;
   const outputFrames = sourceFrames + (overlay ? 0 : coverFrames);
-  const fadeFrames = overlay ? Math.min(coverFrames - 1, Math.max(1, Math.round(coverFrames / 4))) : 0;
+  const labelFilter = productFilter(o, coverFrames, sourceFrames);
+  const fadeFrames = overlay && !labelFilter ? Math.min(coverFrames - 1, Math.max(1, Math.round(coverFrames / 4))) : 0;
   const introSeconds = overlay ? 0 : coverFrames / fps;
   const durationSec = outputFrames / fps;
   const hasAudio = Boolean(main.audio);
   requireCover(Math.abs(Number(main.v.duration) - sourceFrames / fps) <= 0.51 / fps
     && Math.abs(Number(main.v.start_time)) <= 0.51 / fps, "SOURCE_TIMELINE");
-  const ff = (args: string[]) => execute(o.ffmpeg, ["-nostdin", "-xerror", "-n", ...args]);
+  const ff = (args: string[]) => execute(o.ffmpeg, ["-nostdin", "-xerror", "-n", ...args],
+    labelFilter ? dirname(productFont) : undefined);
   const frameClock = "settb=" + den + "/" + num + ",setpts=N,setsar=1,format=yuv420p";
   const mark = MARK + mode + ":" + coverFrames;
   const target = (path: string, comment: string) => [
@@ -191,7 +234,8 @@ export function burnFilmCover(o: FilmCoverOptions) {
         + ":nb_frames=" + (fadeFrames + 1) + ":alpha=1" : "";
       const graph = "[0:v:0]" + frameClock + "[body];[1:v:0]trim=end_frame=" + coverFrames
         + ",scale=" + width + ":" + height + ":flags=lanczos,format=rgba,setsar=1,settb=" + den + "/" + num
-        + ",setpts=N" + fade + "[title];[body][title]overlay=eof_action=pass:repeatlast=0:shortest=0,setsar=1[v]";
+        + ",setpts=N" + fade + "[title];[body][title]overlay=eof_action=pass:repeatlast=0:shortest=0,setsar=1"
+        + labelFilter + "[v]";
       ff([...MOV, "-i", source, "-loop", "1", "-framerate", rate, ...IMAGE, "-i", resolve(layer.path),
         "-filter_complex", graph, "-map", "[v]", ...(hasAudio ? ["-map", "0:a:0", "-c:a", "copy"] : ["-an"]),
         ...target(pending, mark)]);

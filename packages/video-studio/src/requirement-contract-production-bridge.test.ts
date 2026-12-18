@@ -244,8 +244,26 @@ function schemaFailure(path: string, keyword: "minimum" | "maximum", observed: n
 }
 function expectCompleteSources(prompt: string, run: ReturnType<typeof privateRun>): void {
   const context = requirementAuthorityPrompt(run.authority, run.approvedTheme);
-  expect(prompt.endsWith(context)).toBe(true);
   expect(prompt.split(context)).toHaveLength(2);
+  const tail = prompt.split(context)[1]!;
+  if (prompt.startsWith("你是一位既懂 AI 视频生成模型")) {
+    expect(tail.startsWith("\n## RiskAssessor 本次 JSON 输出\n")).toBe(true);
+    expect(tail).toContain("顶层必须且只能有 technicalRisks、businessConstraints、mitigationSuggestions 三个数组");
+    expect(tail).toContain("technicalRisks 为 1–5 项，每项是仅含 risk、level、impact 的对象");
+    expect(tail).toContain("level 只选 high、medium、low 之一");
+    expect(tail).toContain("businessConstraints 为 1–4 项，每项是字符串");
+    expect(tail).toContain("mitigationSuggestions 为 1–4 项，每项是字符串");
+    expect(tail).not.toContain("filmReferences");
+  } else if (prompt.startsWith("你是一位泡在片库里的剪辑指导")) {
+    expect(tail.startsWith("\n## ReferenceCurator 本次 JSON 输出\n")).toBe(true);
+    expect(tail).toContain("顶层必须且只能有 filmReferences、adReferences、styleReferences 三个数组");
+    expect(tail).toContain("styleReferences 为 2–4 项，每项是字符串");
+    expect(tail).not.toContain("technicalRisks");
+  } else expect(tail).toBe("");
+  if (tail) {
+    expect(tail.split("本次 JSON 输出")).toHaveLength(2);
+    expect(tail.endsWith("只返回这一个 JSON 对象。")).toBe(true);
+  }
   expect(prompt.split(run.story)).toHaveLength(2);
   expect(prompt.indexOf(run.story)).toBeLessThan(prompt.indexOf(context));
   expect(prompt).toContain(run.authority.marketing.g1Artifact.content);
@@ -284,6 +302,10 @@ describe("actual native scene prompt and strict production response", () => {
     expect(refs).toBeDefined();
     expect(refs!.prompt).not.toMatch(/Apple新春短片|至少一部|影片名称必须带/u);
     expectCompleteSources(refs!.prompt, run);
+    const tail = refs!.prompt.split("## ReferenceCurator 本次 JSON 输出")[1]!;
+    expect(tail).toContain("filmReferences 必须为 []");
+    expect(tail).toContain("adReferences 必须为 []");
+    expect(tail).not.toMatch(/title|brand|keyTakeaway|relevance/u);
     expect(requirementRecord(requirementRecord(refs!.schema, "reference schema").properties, "reference properties"))
       .toMatchObject({ filmReferences: { minItems: 0, maxItems: 0 }, adReferences: { minItems: 0, maxItems: 0 } });
   });
@@ -476,6 +498,42 @@ describe("actual native scene prompt and strict production response", () => {
     expect(reference.prompt).toContain("adReferences 用匿名广告类型");
     expect(reference.prompt).not.toMatch(/Apple新春短片|影片名称必须带|品牌名称/u);
     for (const call of [risk, reference]) expect(call.prompt).not.toContain(JSON.stringify(scene));
+  });
+
+  it.each(["risk", "reference"] as const)("replaces only the pinned %s example while retaining identical customer literals", async role => {
+    installNativeDiscovery();
+    const scene = physicalScene([10, 10, 10]), run = privateRun("literal-" + role, 30, scene);
+    const model = modelFor(run, [scene]), discovery = nativeDiscovery(model.engine);
+    const agent = requirementRecord(requirementRecord(discovery.agents, "agents")[role], role);
+    const build = agent._buildPrompt as NativeMethod;
+    const original = Reflect.apply(build, agent, [run.input]) as string;
+    const suffix = original.slice(original.lastIndexOf("\n\n请输出 JSON 格式："));
+    expect(suffix).toContain("high|medium|low");
+    if (role === "reference") expect(JSON.parse(suffix.split("格式：\n")[1]!.split("\n\n要求：")[0]!).filmReferences).toHaveLength(1);
+    run.input.visual_style += "\n逐字引用" + suffix + "\n原始资料结束𠮷";
+    const hashes = [run.authority, run.input, run.approvedTheme, run.modules].map(requirementHash);
+    const result = await runDiscovery(run, model.engine, discovery);
+    expect(model.calls).toHaveLength(4);
+    const call = model.calls[role === "risk" ? 2 : 3]!;
+    expectCompleteSources(call.prompt, run);
+    expect(call.prompt.split(suffix)).toHaveLength(2);
+    expect(call.prompt).toContain(run.input.visual_style);
+    expect([run.authority, run.input, run.approvedTheme, run.modules].map(requirementHash)).toEqual(hashes);
+    expect(result).toMatchObject({ riskAssessment: run.modules.risk, referenceCases: run.modules.reference });
+    expect(JSON.stringify(result)).not.toContain("本次 JSON 输出");
+  });
+
+  it.each(["risk", "reference"] as const)("refuses a changed %s output template before its dispatch", async role => {
+    installNativeDiscovery();
+    const scene = physicalScene([10, 10, 10]), run = privateRun("drift-" + role, 30, scene);
+    const model = modelFor(run, [scene]), discovery = nativeDiscovery(model.engine);
+    const agent = requirementRecord(requirementRecord(discovery.agents, "agents")[role], role);
+    const build = agent._buildPrompt as NativeMethod;
+    agent._buildPrompt = function (this: RequirementRecord, input: unknown) {
+      return Reflect.apply(build, this, [input]) + "\nchanged vendor format";
+    };
+    await expect(runDiscovery(run, model.engine, discovery)).rejects.toThrow("REQUIREMENT_VENDOR_UNAVAILABLE");
+    expect(model.calls).toHaveLength(role === "risk" ? 2 : 3);
   });
 
   it.each([
@@ -1541,6 +1599,65 @@ describe("frozen SceneArchitect real loopback provider wire", () => {
 describe("actual native non-scene discovery wire recovery", () => {
   beforeEach(() => resetCircuit("video.preproduction.plan"));
   afterEach(() => resetCircuit("video.preproduction.plan"));
+
+  it.each(["valid", "extra again", "unknown", "techniques"] as const)("keeps ReferenceCurator closed after an extra top-level key, then %s", async next => {
+    installNativeDiscovery();
+    const run = privateRun("reference-extra-" + next, 30, physicalScene([10, 10, 10]));
+    if (next === "techniques") withFrozenSegmentBrief(run);
+    run.authority.marketingReviewSupplement = "\n请逐项核对档案、用途和已退修记录。\n";
+    const before = [run.authority, run.approvedTheme, run.input, run.modules].map(requirementHash);
+    const calls: string[] = [];
+    const engine = new WorkloomLLMEngine({
+      baseUrl: "http://127.0.0.1:1", apiKey: "synthetic-local-bearer", model: "deepseek-flash",
+      fetchImpl: async (_url, init) => {
+        const prompt: string = JSON.parse(String(init?.body)).messages[1].content;
+        const intro = prompt.slice(0, 180);
+        const role = intro.includes("受众分析") ? "audience" : intro.includes("技术制片人") ? "risk"
+          : intro.includes("电影导演") ? "scene" : "reference";
+        let content = JSON.stringify(run.modules[role]);
+        if (role === "reference") {
+          calls.push(prompt);
+          if (calls.length === 1 || next === "extra again") {
+            content = JSON.stringify({ ...run.modules.reference, PRIVATE_UNDECLARED_KEY: "PRIVATE_UNDECLARED_VALUE" });
+          } else if (next === "unknown") return Response.json({ error: "UNKNOWN" }, { status: 502 });
+        }
+        return Response.json({ id: role + calls.length, model: "deepseek-flash", choices: [{ finish_reason: "stop", message: { content } }],
+          usage: { prompt_tokens: 100, completion_tokens: 40, total_tokens: 140 } });
+      },
+    });
+    const model = engine as unknown as RequirementRecord, discovery = nativeDiscovery(model);
+    requirementRecord(requirementRecord(discovery.agents, "agents").reference, "reference").maxRetries = 4;
+    const result = runDiscovery(run, model, discovery);
+    const facts = { kind: "schema", path: "ReferenceCurator response", keyword: "additionalProperties" };
+    if (next === "extra again") await expect(result).rejects.toMatchObject({ code: "REQUIREMENT_DISCOVERY_UNVERIFIED", details: facts });
+    else if (next === "unknown") await expect(result).rejects.toThrow("未收到可验证");
+    else expect((await result).referenceCases).toEqual(run.modules.reference);
+    expect(calls).toHaveLength(2);
+    expect(engine.stats.totalCalls).toBe(5);
+    expect(calls[0]).not.toContain("上一次原生需求");
+    expect(promptJson(calls[1]!, "## 上一次原生需求结构校验反馈")).toEqual(facts);
+    for (const prompt of calls) {
+      expect(prompt).not.toMatch(/PRIVATE_UNDECLARED|high\|medium\|low/u);
+      const prefix = prompt.split("\n\n【硬性输出要求】")[0]!;
+      expectCompleteSources(prefix, run);
+      const roleGuide = prefix.split("## ReferenceCurator 本次 JSON 输出")[1]!;
+      expect(roleGuide).toContain("禁止附加说明、证据、场景或审核字段");
+      const schema = JSON.parse(prompt.split("【目标JSON结构示例】\n")[1]!);
+      expect(schema.additionalProperties).toBe(false);
+      expect(schema.required).toEqual(["filmReferences", "adReferences", "styleReferences"]);
+      if (next === "techniques") {
+        expect(roleGuide).toContain("filmReferences 必须为 []");
+        expect(roleGuide).toContain("adReferences 必须为 []");
+        expect(roleGuide).not.toContain("keyTakeaway");
+      } else {
+        expect(roleGuide).toContain("filmReferences 为 2–4 项，每项是仅含 title、relevance、keyTakeaway 的对象");
+        expect(roleGuide).toContain("adReferences 为 1–3 项，每项是仅含 brand、relevance、keyTakeaway 的对象");
+        expect(roleGuide).toContain("relevance 只选 high、medium、low 之一");
+        expect(roleGuide).toContain("只写匿名类型");
+      }
+    }
+    expect([run.authority, run.approvedTheme, run.input, run.modules].map(requirementHash)).toEqual(before);
+  });
 
   it.each([
     { module: "audience", first: "syntax", second: "valid", feedback: " JSON 语法纠正" },

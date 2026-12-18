@@ -14,7 +14,7 @@ import { attachProductBindings, productPin, productSelectionMetadata } from "./p
 import { productFixture } from "./product-binding.test-support.js";
 import { SEMANTIC_QUALITY_CHECK_IDS, SEMANTIC_QUALITY_POLICY_VERSION } from "./prompt-quality-gate.js";
 import type { ProjectLease } from "./archive-host.js";
-import { nativeArtifacts, prepareG3Resume, recordMarketingProviderRefusal, recordMarketingFusionFailure, reconcileG3Result,
+import { nativeArtifacts, prepareG3Resume, recordMarketingProviderRefusal, recordMarketingFusionFailure, recordMarketingDiscoveryFailure, reconcileG3Result,
   saveMarketingG4Approval, type G3ResumeContext } from "./g3-resume-runner.js";
 
 const { acquire, append } = vi.hoisted(() => ({ acquire: vi.fn(), append: vi.fn() }));
@@ -345,6 +345,123 @@ describe("authorized marketing portrait before G4 approval", () => {
     }
     return f;
   }
+  it.each(["current", "product", "CAS", "previous consent", "changed after", "wrong claim", "extra files", "extra native",
+    "replaced theme", "changed task", "wrong attempt", "wrong source", "foreign log", "missing call", "late",
+    "wrong hash", "unmatched settlement", "pending", "duplicate", "log outside", "no second error", "unknown provider",
+    "no terminal", "changed diagnostic", "wrong agent", "unbound proof", "started review", "extra action", "foreign exception",
+    "over cap", "non-text", "wrong budget", "ineligible", "wrong owner", "locked"])(
+    "accounts only complete discovery before reopened G3 (%s)", async mode => {
+      const person = ["product", "previous consent"].includes(mode);
+      const f = await early("G3_INSIGHT", false, person ? "product" : "valid");
+      const original = await f.store.readBytes(ref), saved = await open(), dir = saved.continuationDir;
+      const message = "REQUIREMENT_DISCOVERY_UNVERIFIED: ReferenceCurator response 包含未声明字段；validation "
+        + '{"kind":"schema","path":"ReferenceCurator response","keyword":"additionalProperties"}';
+      const start = Date.now() - 10000, end = start + 9000;
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        vi.setSystemTime(start);
+        await expect(saved.runner.run("preproduction", f.stageInput, async () => {
+          await snapshot(dir, "theme-1", { ...creativeTheme, waitTimeMs: 0,
+            ...(mode === "replaced theme" ? { reason: "another review" } : {}) });
+          await mkdir(join(dir, "native-dossier"));
+          vi.setSystemTime(end);
+          throw new Error(mode === "foreign exception" ? "timeout" : message);
+        })).rejects.toThrow();
+      } finally { vi.useRealTimers(); await saved.lease.release(); }
+      const claim = await readFile(join(dir, "claim.json")), exception = await readFile(join(dir, "exception.json"));
+      const journalPath = join(root, "budget"), task = "fixture-campaign";
+      const ledger: Row[] = [{ type: "open", schema: "workloom.provider-budget-wal/v2", task, at: start - 500 }];
+      const logs: Row[] = [];
+      const log = (at: number, msg: string, level = "info") =>
+        logs.push({ ts: new Date(at).toISOString(), stage: "preproduction", attempt: binding.attempt, msg, level });
+      const agents = ["AudienceProfiler", "SceneArchitect", "RiskAssessor", "RiskAssessor", "ReferenceCurator", "ReferenceCurator"];
+      for (const [i, agent] of agents.entries()) {
+        const at = start + 1000 * i + 10, hash = sha("request-" + i);
+        ledger.push({ type: "reserve", at: at + 10, hash, wireSha256: sha("wire-" + i),
+          claim: { kind: "llm", inputTokens: 20, maxOutputTokens: 20, microCny: 60 } },
+        { type: "settle", at: at + 400, hash, usage: { kind: "llm", inputTokens: 20, outputTokens: 14, microCny: 10 } });
+        log(at, "[DEBUG] Agent=" + agent + ", useSchema=" + (i === 1 ? "null, schemaSize=0" : "provided, schemaSize=12"));
+        const reason = i === 2 ? "REQUIREMENT_DISCOVERY_UNVERIFIED: RiskAssessor response 缺少字段；validation "
+          + '{"kind":"schema","path":"RiskAssessor response/risks","keyword":"required"}' : message;
+        if (i === 2 || i >= 4) log(at + 450, "   [" + agent + "] ⚠️ 第" + (i === 5 ? 2 : 1) + "次失败: " + reason, "warn");
+        else log(at + 450, "   [" + agent + "] ✅ 完成 (443ms)");
+      }
+      log(end - 50, "\n❌ [系统错误] " + message, "error");
+      if (mode === "previous consent") vi.stubEnv("HR_REAL_PORTRAIT_TASK_ID", "unrelated");
+      if (mode === "wrong claim") await writeFile(join(dir, "claim.json"), "{}");
+      if (mode === "extra files") await save(join(dir, "offer.json"), "{}");
+      if (mode === "extra native") await snapshot(dir, "G3-1", { approved: false });
+      if (mode === "started review") await save(join(dir, "G3_INSIGHT.md"), "review");
+      if (mode === "foreign log") logs[0]!.attempt = 12;
+      if (mode === "missing call") ledger.splice(5, 2);
+      if (mode === "late") ledger.at(-1)!.at = end + 1;
+      if (mode === "wrong hash") ledger.at(-1)!.hash = sha("other");
+      if (mode === "unmatched settlement") ledger.shift();
+      if (mode === "pending") ledger.pop();
+      if (mode === "duplicate") ledger[11]!.hash = ledger[12]!.hash = ledger[9]!.hash;
+      if (mode === "log outside") logs[0]!.ts = new Date(start - 100).toISOString();
+      if (mode === "no second error") logs.splice(-2, 1);
+      if (mode === "unknown provider") logs[5]!.msg = "   [RiskAssessor] ⚠️ 第1次失败: unknown dispatch";
+      if (mode === "no terminal") logs.pop();
+      if (mode === "wrong agent") logs[0]!.msg = logs[2]!.msg;
+      if (mode === "extra action") log(end - 5, "G3_INSIGHT");
+      if (mode === "over cap") (ledger[4]!.usage as Row).microCny = 70;
+      if (mode === "non-text") (ledger[3]!.claim as Row).kind = "video";
+      if (mode === "ineligible") f.candidate.error_class = "RECEIPT_UNVERIFIED";
+      if (mode === "locked") acquire.mockResolvedValueOnce(null);
+      const jsonl = (entries: Row[]) => entries.map(e => JSON.stringify(e) + "\n").join("");
+      const journal = await save(journalPath, jsonl(ledger));
+      const diagnostic = await save(join(f.store.root, "logs", "preproduction.jsonl"), jsonl(logs.reverse()));
+      const proof = { ...input, expectedOutputSha256: saved.failure.outputSha256, expectedStageRunId: saved.stageRunId,
+        task, journalPath, journalSha256: journal.sha256, diagnosticSha256: diagnostic.sha256, claimSha256: sha(claim),
+        exceptionSha256: sha(exception), nativeSha256: sha256Json(await nativeArtifacts(dir)), commit: false };
+      if (mode === "changed task") proof.task = "foreign";
+      if (mode === "wrong attempt") proof.expectedAttempt++;
+      if (mode === "wrong source") proof.expectedOutputSha256 = sha("wrong");
+      if (mode === "wrong owner") proof.operatorId = "foreign";
+      if (mode === "changed diagnostic") proof.diagnosticSha256 = sha("changed");
+      if (mode === "unbound proof") proof.nativeSha256 = sha("other");
+      if (mode === "wrong budget") proof.journalSha256 = sha("other");
+      if (!["current", "product", "CAS", "changed after"].includes(mode)) {
+        await expect(recordMarketingDiscoveryFailure(scope, { ...proof, commit: true })).rejects.toThrow();
+        expect(append).not.toHaveBeenCalled();
+        expect(await f.store.readBytes(ref)).toEqual(original);
+        await expect(stat(join(dir, "result.json"))).rejects.toMatchObject({ code: "ENOENT" });
+        return;
+      }
+      const preview = await recordMarketingDiscoveryFailure(scope, proof);
+      expect(preview).toMatchObject({ next: "G3_INSIGHT", committed: false, settlements: 6, previousGates: gatesInOrder.slice(0, 2) });
+      expect(append).not.toHaveBeenCalled();
+      await expect(open()).rejects.toThrow("ALREADY_CLAIMED");
+      if (mode === "CAS") {
+        const run = query.getMockImplementation()!;
+        query.mockImplementation((sql: string, args: unknown[]) => sql.includes("UPDATE production_stage_runs")
+          ? { rowCount: 0, rows: [] } : run(sql, args));
+        await expect(recordMarketingDiscoveryFailure(scope, { ...proof, commit: true })).rejects.toThrow("CAS_FAILED");
+        query.mockImplementation(run);
+        expect(await f.store.readBytes(ref)).toEqual(original);
+        await expect(reconcileG3Result(scope, proof)).resolves.toMatchObject({ outputSha256: preview.outputSha256, success: false });
+      } else await expect(recordMarketingDiscoveryFailure(scope, { ...proof, commit: true })).resolves.toEqual({ ...preview, committed: true });
+      expect(f.candidate.error_class).toBe("LOCAL_PREPARATION_FAILED");
+      expect(await readFile(join(dir, "claim.json"))).toEqual(claim);
+      expect(await readFile(join(dir, "exception.json"))).toEqual(exception);
+      expect(await f.store.readBytes(stem + ".failed-" + proof.expectedOutputSha256 + ".output.json")).toEqual(original);
+      await expect(recordMarketingDiscoveryFailure(scope, { ...proof, commit: true })).rejects.toThrow();
+      if (mode === "changed after") {
+        await writeFile(join(dir, "exception.json"), "{}");
+        return void await expect(open()).rejects.toThrow("DISCOVERY_PROOF");
+      }
+      const next = await open();
+      expect(next.resumeGate).toBe("G3_INSIGHT");
+      expect(next.gates).toEqual(saved.passedGates);
+      expect(next.previousOutput).toMatchObject({ success: false, vendorConfirmations: { creativeTheme },
+        discoveryRecovery: { settlements: 6, journalSha256: proof.journalSha256 },
+        insightInterruption: { gate: "G3_INSIGHT", dispatchOutcome: "not-dispatched" } });
+      expect(next.continuationDir).not.toBe(dir);
+      await next.lease.release();
+      expect(f.person!.real.options.fetchImpl).not.toHaveBeenCalled();
+    });
+
   it.each(gatesInOrder.slice(1, 4).flatMap(target => [false, true].map(local => ({ target, local }))))(
     "keeps only the verified prefix for $target (local $local) through a fresh G4, G6, G7 and G5", async ({ target, local }) => {
       const f = await early(target, local, target === "G2_THEME" && !local ? "product" : "valid");
