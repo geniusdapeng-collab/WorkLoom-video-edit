@@ -132,7 +132,7 @@ function checkedResearch(file: string, requirePhotoDiscovery: boolean): { prepar
       const artifacts = record.extractions.map(reference => bound(root, reference.ref, reference.sha256));
       verifyMarketingExtractionEvidence({ prefix, scope: b.scope, stage, productQuery: b.productQuery, sources: snapshots,
         facts: record.facts, extractions: record.extractions, queries: record.discovery.queries, artifacts,
-        requirePhotoDiscovery: stage === "A1" && requirePhotoDiscovery });
+        taskFocusSha256: record.taskFocusSha256, g1Content: prepared.g1Content, requirePhotoDiscovery: stage === "A1" && requirePhotoDiscovery });
     }
     if (record.facts.claims.length || record.review) {
       const review = record.review, verdict = review?.verdict;

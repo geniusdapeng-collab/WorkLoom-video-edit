@@ -6,6 +6,7 @@ import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readFi
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { continueNativeFilm, FilmContinuationError, readFilmContinuation } from "./lib/codex-video-film.mjs";
 import { HAPPY_WAN_NEXT, HAPPY_WAN_REQUIRED, requiresHappyWanService } from "./lib/codex-video-route.mjs";
+import { verifyA1Restart } from "./lib/preproduction-a1-restart.mjs";
 import { checkpointDiagnosis } from "./lib/preproduction-checkpoint.mjs";
 import { fileURLToPath } from "node:url";
 import { parseEditLoopbackApi, WorkflowError, withVerifiedEditService } from "./lib/edit-service-session.mjs";
@@ -21,6 +22,7 @@ const ARCHIVE = "video.studio.archive";
 const RESUME_PROMPTS = "--resume-preproduction";
 const RESTART = "--restart-preproduction";
 const RECONCILE_PROMPTS = "--reconcile-preproduction";
+const A1_FLAGS = ["--a1-budget-journal", "--a1-budget-scope", "--a1-approved-micro-cny"];
 const CHECKPOINT_FLAGS = [RESUME_PROMPTS, RESTART, RECONCILE_PROMPTS];
 const RECONCILE_ONLY = "--continue --reconcile-preproduction --receipt <原回执> 仅核验并补交已登记的营销片续办结果，不再次调用模型。";
 const CHECKPOINT_NEXT = [
@@ -45,6 +47,7 @@ const USAGE = [
   "node --import tsx scripts/tools/codex-video-workflow.mjs --status --receipt <同一回执绝对路径>",
   "node --import tsx scripts/tools/codex-video-workflow.mjs --continue --receipt <同一回执绝对路径> [--cover-plan <同目录设计稿绝对路径> [--cover-title-layer <同目录透明PNG绝对路径>]]",
   ...CHECKPOINT_NEXT,
+  "仅首次营销 A1 原文语义退修且无阶段输出时，在上述明确重做命令附加 --a1-budget-journal <原账本绝对路径> --a1-budget-scope <原范围绝对路径> --a1-approved-micro-cny <原批准微元>。须核对原工作单、授权及网关。",
   RECONCILE_ONLY,
   "--continue --service-post --receipt <原回执> 只核对当前服务全部原片并执行本机后期。",
   "HappyWan 须明确 brief.videoModelId=happywan、480p/24fps 及完整 productionRequirements。无人用 character=none，不带清单摘要。真人出镜须提供本次 constraints.portraitReuseSha256，点名时用角色 ID，未点名时可省略 character，由 Studio 核验默认角色与清单。渲染走正式服务。",
@@ -61,7 +64,7 @@ function parseArgs(argv) {
   const args = {};
   for (let i = 0; i < argv.length; i++) {
     const flag = argv[i];
-    check(["--intent", "--route", "--brief", "--api", "--receipt", "--execute", "--status", "--continue", "--service-post", "--cover-plan", "--cover-title-layer", ...CHECKPOINT_FLAGS]
+    check(["--intent", "--route", "--brief", "--api", "--receipt", "--execute", "--status", "--continue", "--service-post", "--cover-plan", "--cover-title-layer", ...CHECKPOINT_FLAGS, ...A1_FLAGS]
       .includes(flag) && !Object.hasOwn(args, flag), "ARGUMENTS_INVALID");
     if (["--execute", "--status", "--continue", "--service-post", ...CHECKPOINT_FLAGS].includes(flag)) args[flag] = true;
     else {
@@ -75,6 +78,12 @@ function parseArgs(argv) {
   if (checkpoints.length) {
     check(args["--continue"] && checkpoints.length === 1
       && !args["--service-post"] && !args["--cover-plan"], "ARGUMENTS_INVALID");
+  }
+  if (A1_FLAGS.some(flag => args[flag])) {
+    const [journal, scopePath, amount] = A1_FLAGS.map(flag => args[flag]);
+    check(args[RESTART] && journal && scopePath && isAbsolute(journal) && isAbsolute(scopePath)
+      && journal !== scopePath && /^[1-9]\d*$/u.test(amount) && Number.isSafeInteger(Number(amount)), "ARGUMENTS_INVALID");
+    args.a1 = { journal, scopePath, approvedMicroCny: Number(amount) };
   }
   if (args["--route"]) {
     check(!args["--status"] && !args["--continue"] && ["auto", "narrative", "marketing"].includes(args["--route"]), "ARGUMENTS_INVALID");
@@ -413,9 +422,11 @@ function checkpointReason(diagnosis) {
     + (diagnosis.cause === "local-preparation" ? "本地准备中断，此步未派发。" : "退修。")] : [];
 }
 
-async function dispatchCheckpoint({ call, service, receipt, path, result, archive, reportedAttempt, restart, reconcile }) {
+async function dispatchCheckpoint({ call, service, receipt, path, result, archive, reportedAttempt, studioError, restart, reconcile, a1 }) {
   const { projectId, requestSha256, runId, currentAttempt: attempt } = result;
   const completed = result.state === "preproduction_archived";
+  if (a1) check(restart && result.state === "preproduction_failed" && result.studioStatus === "failed"
+    && receipt.pipeline === "marketing" && attempt === 1 && runId === receipt.runId, "PREPRODUCTION_CHECKPOINT_UNVERIFIED");
   if (!completed && result.state !== "preproduction_failed") return result;
   check(!completed || restart, "PREPRODUCTION_FAILED_REQUIRED");
   // latestProjectRun already verified the continuous history from the original receipt.
@@ -454,7 +465,13 @@ async function dispatchCheckpoint({ call, service, receipt, path, result, archiv
     return envelope("preproduction_reconciled", { ...identity, runId, attempt,
       success: data.success, outputSha256: data.outputSha256, next: RECONCILE });
   }
-  if (!completed && stage.status === "failed") {
+  // The service-only fallback cannot prove an output-less marketing failure.
+  // Require the same proof even if a caller unsets the studio root.
+  if (a1) {
+    check(stage.status === "failed" && !stage.outputRef && !stage.outputSha256, "PREPRODUCTION_CHECKPOINT_UNVERIFIED");
+    if (position?.slot) await verifyA1Restart({ service, receipt, path, archive, stage, studioError, a1, buildStudioInput });
+  } else if (!completed && stage.status === "failed") {
+    check(!marketing || (stage.outputRef && stage.outputSha256), "PREPRODUCTION_CHECKPOINT_UNVERIFIED");
     const diagnosis = checkpointDiagnosis({ service, archive, result });
     check(diagnosis.evidence !== "unverified" && !diagnosis.requiresReconciliation && (restart || diagnosis.action !== "inspect"),
       "PREPRODUCTION_CHECKPOINT_UNVERIFIED");
@@ -521,7 +538,7 @@ async function status(args) {
   // Resolve source identity before opening the short-lived, authenticated Studio connection.
   const sourceCommit = args["--continue"] && !checkpoint ? cleanSourceCommit() : null;
   return withVerifiedEditService(api, token, async (call, service) => {
-    let archive, reportedAttempt;
+    let archive, reportedAttempt, studioError;
     const linked = service.videoStudio?.serviceFilm === 1;
     const supported = linked && service.videoStudio.preproductionCheckpoint === 1 && service.videoStudio.deferRender === true;
     if (checkpoint) {
@@ -530,11 +547,11 @@ async function status(args) {
       check(configuredStudio === undefined || service.videoStudio.workDirSha256 === sha256(configuredStudio),
         "EDIT_STUDIO_HANDOFF_CONFIGURATION_MISMATCH");
     }
-    const result = await readStudioStatus(receipt, token, call, (value, attempt) => {
-      archive = value; reportedAttempt = attempt;
+    const result = await readStudioStatus(receipt, token, call, (value, attempt, error) => {
+      archive = value; reportedAttempt = attempt; studioError = error;
     }, linked);
     if (checkpoint) return dispatchCheckpoint({ call, service, receipt, path, result, archive, reportedAttempt,
-      restart: args[RESTART], reconcile: args[RECONCILE_PROMPTS] });
+      restart: args[RESTART], reconcile: args[RECONCILE_PROMPTS], a1: args.a1, studioError });
     if (result.state === "preproduction_failed" && result.currentAttempt) {
       const first = checkpointSidecar(path, result.currentAttempt);
       const marketing = receipt.pipeline === "marketing";
@@ -682,7 +699,7 @@ async function readStudioStatus(receipt, token, call, observeArchive, linked) {
     return envelope("awaiting_approval", { ...current, next: ["在本机产品页核对并处理当前正式审批，再用原回执回读。"] });
   }
   if (linked && ["failed", "aborted"].includes(studioStatus)) {
-    observeArchive(archive, actual.resultSummary?.attempt);
+    observeArchive(archive, actual.resultSummary?.attempt, actual.error);
     return envelope("preproduction_failed", {
       ...current, next: [ARCHIVE, "核对当前失败记录后通过同一项目的正式恢复入口继续。"],
     });
