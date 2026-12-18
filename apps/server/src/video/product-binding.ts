@@ -28,6 +28,99 @@ export function productPin(env: NodeJS.ProcessEnv) {
 }
 type Pin = NonNullable<ReturnType<typeof productPin>>;
 
+export type ProductReviewEvidence = {
+  schemaVersion: "workloom.product-review-evidence/v1"; selectionSha256: string;
+  assetId: string; revisionId: string; name: string; model: string | null; skuId: string; packId: string;
+  view: string; viewOrdinal: number; origin: "catalog" | "photo"; sourceHost: string | null;
+  sha256: string; bytes: number; parentSha256: string | null; purpose: typeof purpose;
+  researchComparison: {
+    candidates: number; highRisk: number; differentLocations: number; unknownLocations: number; sameHost: number;
+    sameLocations: number; matchingHashes: number;
+  };
+  restrictions: string[];
+};
+
+function record(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+// Compare locations conservatively. Transport, CDN query parameters and
+// fragments cannot turn a restricted image into an independent source.
+function location(value: unknown) {
+  const url = typeof value === "string" ? URL.parse(value) : null;
+  if (!url || !["http:", "https:"].includes(url.protocol)) return undefined;
+  const host = url.hostname.replace(/\.$/u, "");
+  try { return { host, path: decodeURIComponent(url.pathname) }; }
+  catch (error) {
+    if (error instanceof URIError) return undefined;
+    throw error;
+  }
+}
+
+function compareResearch(images: unknown, picture: { evidence: string; sha256: string; parentSha256?: string }) {
+  const source = location(picture.evidence);
+  const candidates = Array.isArray(images) ? images : [];
+  const result = { candidates: candidates.length, highRisk: 0, differentLocations: 0, unknownLocations: 0,
+    sameHost: 0, sameLocations: 0, matchingHashes: 0 };
+  for (const value of candidates) {
+    const row = record(value), target = location(row.url);
+    if (row.license_risk === "high") result.highRisk++;
+    // Search results are provenance, never an authorization decision or a
+    // replacement for the media approved in the local workshop.
+    if ([row.sha256, row.parentSha256, row.parent_sha256].some(hash => typeof hash === "string"
+      && [picture.sha256, picture.parentSha256].includes(hash.trim().toLowerCase()))) result.matchingHashes++;
+    if (!source || !target) { result.unknownLocations++; continue; }
+    if (source.host === target.host) {
+      result.sameHost++;
+      if (source.path === target.path) { result.sameLocations++; continue; }
+    }
+    result.differentLocations++;
+  }
+  return result;
+}
+
+/** Input must be the exact accepted G1 re-read by the host guard. No supplied
+ * summary, reviewer note, URL, raw image or grant is forwarded to the model. */
+export function productReviewEvidence(env: NodeJS.ProcessEnv, scope: Scope, g1Content: string): ProductReviewEvidence | undefined {
+  const pin = productPin(env);
+  let g1: Record<string, unknown>;
+  try { g1 = record(JSON.parse(g1Content)); }
+  catch { throw new Error("PRODUCT_G1_INVALID"); }
+  const metadata = record(g1.requestedMetadata), facts = record(g1.facts), owner = record(facts.scope);
+  check(metadata._requiredProductSelection === pin?.digest, "PRODUCT_RESUME_CONFIG_CHANGED");
+  if (!pin) return undefined;
+  const { tenantId, workspaceId, projectId } = scope;
+  check(owner.tenantId === tenantId && owner.workspaceId === workspaceId && owner.projectId === projectId, "PRODUCT_SCOPE_MISMATCH");
+  const { revision, picture, data, viewOrdinal } = AssetWorkshop.readPublishedView({
+    root: pin.root, tenantId, workspaceId, projectId, purpose, ...pin.selector, view: pin.view,
+  });
+  const { assetId, revisionId, fields, name } = revision;
+  const { skuId, packId, model, aliases } = fields;
+  check(skuId && packId && [name, skuId, packId, model].every(v => !v || !/(?:[?=\\]|:\/\/|(?:^|\s)\/|\.\.\/)/u.test(v)),
+    "PRODUCT_IDENTITY_INVALID");
+  const key = (value: unknown) => typeof value === "string" ? value.normalize("NFKC").toLowerCase().replace(/\s+/gu, "") : "";
+  const names = new Set([name, model, skuId, ...(aliases ?? "").split(/[,，、|]/u)].map(key).filter(Boolean));
+  if (model && !key(name).endsWith(key(model))) names.add(key(name) + key(model));
+  const request = record(facts.productQuery), briefName = record(metadata.brief).product;
+  check(names.has(key(request.name)) && (briefName === undefined || names.has(key(briefName)))
+    && (request.model === undefined || Boolean(model) && key(request.model) === key(model)), "PRODUCT_IDENTITY_MISMATCH");
+  const { origin, sha256, parentSha256, view } = picture;
+  check((origin === "catalog" || origin === "photo") && view === pin.view, "PRODUCT_VIEW_UNAVAILABLE");
+  check(happyWanReferences(["data:image/jpeg;base64," + data.toString("base64")])[0]?.sha256 === sha256, "PRODUCT_BYTES_CHANGED");
+  const sourceHost = origin === "catalog" ? location(picture.evidence)?.host ?? null : null;
+  const researchComparison = compareResearch(record(record(facts.dossier).visual_assets).images, picture);
+  return {
+    schemaVersion: "workloom.product-review-evidence/v1", selectionSha256: pin.digest,
+    assetId, revisionId, name, model: model ?? null, skuId, packId, view, viewOrdinal, origin, sourceHost,
+    sha256, bytes: data.length, parentSha256: parentSha256 ?? null, purpose, researchComparison,
+    restrictions: [
+      "工坊已审版本和所选 JPEG 摘要已核对。图序从 1 开始，按发布档案排列。仅拟用于本项目商品出镜镜头的外观参考，逐镜绑定与提交须另行核验。",
+      "catalog 与 photo 是档案来源标记，原图摘要取自档案。不能据此断言实拍、厂商背书或新增商品事实，不授予商业发布许可。",
+      "G1 研究候选图及其限制保持原样。地址或摘要重合时不能视为独立来源。地址不同不证明图像独立，地址不明不能当作来源已核实。",
+    ],
+  };
+}
+
 /** G1 and the archived resume request must share exactly this selection.
  * A new start ignores client metadata under this key. Resuming an existing
  * snapshot must never silently add, remove or replace a pinned product. */

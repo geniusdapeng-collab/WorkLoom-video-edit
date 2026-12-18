@@ -29,6 +29,7 @@ import { customerImageUseWaiver, customerRestrictionLines, normalizeMarketingDos
 import { canonicalRenderJson, renderSha256 } from "./gen/compiled-request.js";
 import { SubmissionError } from "./gen/submission-ledger.js";
 import { reviewMarketingSupportWithRetry } from "./marketing-review-retry.js";
+import { reviewedProductUse, type MarketingProductBinding } from "./marketing-product-review.js";
 import { regionalSourceNote } from "./g3-regional-source.js";
 
 type RecordValue = Record<string, unknown>;
@@ -813,7 +814,8 @@ async function existsInArchive(file: string) {
 
 async function finalizeRegionalReviews(prepared: PreparedMarketingFacts, shots: MarketingShot[], env: NodeJS.ProcessEnv,
   background: string, verifyCurrent?: () => void | Promise<void>,
-  observeDispatch?: (outcome: MarketingFinalReviewObservation) => void | Promise<void>) {
+  observeDispatch?: (outcome: MarketingFinalReviewObservation) => void | Promise<void>,
+  product?: ReturnType<typeof reviewedProductUse>) {
   const { root, prefix, bundle } = prepared;
   const verify = async () => {
     await verifyCurrent?.();
@@ -850,7 +852,8 @@ async function finalizeRegionalReviews(prepared: PreparedMarketingFacts, shots: 
         deterministic: [{ id: "marketing-current-facts", pass: true, hard: true, detail: "原件、背景及最终完整镜头属于本轮" }],
         requiredCheckIds: ["marketing-current-facts"], rubric: regionalReviewPolicy.rubric, minScore: regionalReviewPolicy.minScore,
         requireVerifiedReceipt: regionalReviewPolicy.requireVerifiedReceipt,
-        context: { purpose: "marketing-final-fact-review", shotId: shot.shotId, scope: bundle.scope } });
+        context: { purpose: "marketing-final-fact-review", shotId: shot.shotId, scope: bundle.scope,
+          ...product?.context(shot.shotId) } });
       const data = canonicalRenderJson(verdict);
       await writeBound(root, stem + "." + renderSha256(data) + ".verdict.json", data);
       await observeDispatch?.(dispatchObservation(shot.shotId, verdict));
@@ -869,7 +872,7 @@ async function finalizeRegionalReviews(prepared: PreparedMarketingFacts, shots: 
 export async function finalizeMarketingFacts(prepared: PreparedMarketingFacts, shots: MarketingShot[], env: NodeJS.ProcessEnv = process.env,
   verifyCurrent?: () => void | Promise<void>,
   observeDispatch?: (outcome: MarketingFinalReviewObservation) => void | Promise<void>,
-  regionalBackground?: string): Promise<{ ref: string; sha256: string }> {
+  regionalBackground?: string, binding?: MarketingProductBinding): Promise<{ ref: string; sha256: string }> {
   if (!shots.length || new Set(shots.map(shot => shot.shotId)).size !== shots.length) fail("MARKETING_PROMPTS_INVALID", "营销镜头为空或镜头标识重复");
   // Look up the authenticated attempt, never a caller-selected alternate stem.
   // The project lease serializes workers. Re-entering through the other
@@ -879,11 +882,15 @@ export async function finalizeMarketingFacts(prepared: PreparedMarketingFacts, s
   if (await existsInArchive(path.join(prepared.root, attempt + opposite))) {
     fail("RECEIPT_UNVERIFIED", "本轮已有另一审核协议的记录，须按原协议核对，禁止切换入口重投");
   }
+  // The original per-shot fields already include the binding digest. Keep the
+  // archived evidence, policy and reservation key byte-identical on replay.
+  const product = binding && reviewedProductUse(env, prepared.bundle.scope, prepared.g1Content, shots, binding);
+  const current = product ? async () => { await verifyCurrent?.(); product.verify(); } : verifyCurrent;
   if (regionalBackground !== undefined) {
     if (shots.some(shot => !shot.shotId.trim() || !shot.prompt.trim() || !shot.fields || typeof shot.fields !== "object" || Array.isArray(shot.fields))) {
       fail("MARKETING_PROMPTS_INVALID", "营销镜头标识、正文或结构字段缺失");
     }
-    return finalizeRegionalReviews(prepared, structuredClone(shots), env, regionalBackground, verifyCurrent, observeDispatch);
+    return finalizeRegionalReviews(prepared, structuredClone(shots), env, regionalBackground, current, observeDispatch, product);
   }
   await verifyMarketingFactSources({ root: prepared.root, scope: prepared.bundle.scope, bundle: prepared.bundle, g1Content: prepared.g1Content });
   for (const [index, item] of shots.entries()) {
@@ -894,11 +901,11 @@ export async function finalizeMarketingFacts(prepared: PreparedMarketingFacts, s
       restrictions: prepared.bundle.restrictions, shot,
     }));
     const currentReview: typeof reviewStage = async (...args) => {
-      await verifyCurrent?.();
+      await current?.();
       await verifyMarketingFactSources({ root: prepared.root, scope: prepared.bundle.scope, bundle: prepared.bundle, g1Content: prepared.g1Content });
       try {
         const verdict = await reviewStage(...args);
-        if (verifyCurrent) {
+        if (current) {
           const observation = dispatchObservation(shot.shotId, verdict);
           await observeDispatch?.(observation);
           if (observation.dispatchOutcome === "unverified") throw new MarketingReviewReceiptUnverified(observation);
@@ -906,7 +913,7 @@ export async function finalizeMarketingFacts(prepared: PreparedMarketingFacts, s
         return verdict;
       }
       finally {
-        await verifyCurrent?.();
+        await current?.();
         await verifyMarketingFactSources({ root: prepared.root, scope: prepared.bundle.scope, bundle: prepared.bundle, g1Content: prepared.g1Content });
       }
     };
@@ -915,8 +922,10 @@ export async function finalizeMarketingFacts(prepared: PreparedMarketingFacts, s
       deterministic: [{ id: "marketing-current-facts", pass: true, hard: true, detail: "本次G1事实包与完整最终镜头同scope/run/attempt" }],
       requiredCheckIds: ["marketing-current-facts"], minScore: 85,
       rubric: finalFactRubric,
-      context: { purpose: "marketing-final-fact-review", shotId: shot.shotId, scope: prepared.bundle.scope },
-    });
+      ...(product ? { requireVerifiedReceipt: true } : {}),
+      context: { purpose: "marketing-final-fact-review", shotId: shot.shotId, scope: prepared.bundle.scope,
+        ...product?.context(shot.shotId) },
+    }, product ? 1 : undefined);
     const verdict = reviewed.verdict;
     if (!accepted(verdict, evidence.path, evidence.sha256)) fail("MARKETING_PROMPT_FACTS_REJECTED", `营销镜头事实未通过：${verdict.reason}`);
     prepared.bundle.outputReviews.push({ shotId: shot.shotId, promptSha256: renderSha256(shot.prompt), fieldsSha256: renderSha256(canonicalRenderJson(shot.fields)),

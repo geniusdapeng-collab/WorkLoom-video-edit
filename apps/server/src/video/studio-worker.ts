@@ -65,6 +65,7 @@ import { composeG3Repair, interruptedMarketingGate, individualCheckStatus } from
 import { reviewRecoveredPackage } from "./g6-resume-review.js";
 import { awaitSceneManifest, sceneInbox } from "@hyperreality/video-studio";
 import { attachProductBindings, checkProductSelection, productPin, productSelectionMetadata } from "./product-binding.js";
+import { g6ProductUse, productAuthorInput } from "./marketing-product-review.js";
 import { attachSceneBindings, sceneManifest } from "./scene-binding.js";
 import { readApprovedProductionPlan } from "./approved-production-plan.js";
 import { startApprovedSourceRepairWorker } from "./approved-source-worker.js";
@@ -1101,6 +1102,7 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
   const promptQualityRef: { current: HandoffQuality | null } = { current: null };
   const currentPromptQuality = (): HandoffQuality | null => promptQualityRef.current;
 
+  const priorGate = checkpoint?.gates.find(proof => proof.gate === "G6_PROMPT" && proof.approved === false);
   const startedReviews = new Set<string>();
   let projectionFailure: string | undefined;
   const onEvent: EventSink = async (e) => {
@@ -1308,7 +1310,10 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
           attachSceneBindings(scenePin, { ...scope, projectId: input.projectId }, packageShots);
           productBindingId = attachProductBindings(product, { ...scope, projectId: input.projectId },
             stageRef.attempt, packageShots);
-          const priorGate = checkpoint?.gates.find(proof => proof.gate === "G6_PROMPT" && proof.approved === false);
+          const marketingSource = product && marketingGateEvidence?.forPrd();
+          const productUse = marketingSource && g6ProductUse(process.env, marketingSource.scope,
+            marketingSource.g1Artifact.content, productBindingId, packageShots, priorGate);
+          if (productUse) baseChecks.push(productUse.check);
           if (checkpoint && !insight) {
             if (!priorGate?.promptCheckpoint) throw new Error("G6_RESUME_MISSING_CHECKPOINT");
             promptCheckpoint = structuredClone(priorGate.promptCheckpoint) as G6CheckpointReceipt;
@@ -1327,6 +1332,7 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
               pipelineKind,
               intent: input.intent,
               brief: runInput.metadata?.brief ?? null,
+              ...productUse?.context,
               ...(realityHints.length ? { realityHints } : {}),
               ...(background ? { regionalBackground: background } : {}),
               ...(approvedProductionPlan ? { approvedProductionPlan } : {}),
@@ -1997,7 +2003,7 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
               ...(narrativeDraft ? { narrativeDraft } : {}), ...(marketing ? { dataMining: {
               mode: "api", storeRoot: marketing.storeRoot, refresh: true,
               verifiedRaw: { projectId: input.projectId, rawJson: verifiedRawJson!, sha256: renderSha256(verifiedRawJson!), productQuery: marketing.bundle.productQuery,
-                prdAuthority: marketingGateEvidence!.forPrd() },
+                prdAuthority: productAuthorInput(marketingGateEvidence!.forPrd(), priorGate) },
             } } : {}) }) : undefined;
             /**
              * 传入 runInput（而不是 input）：它带上了本轮的片型选型结论与注入指引，
@@ -2286,9 +2292,10 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
             const marketingShots = marketing && r.success && promptPack
               ? promptPack.shots.map(shot => ({ shotId: String(shot.shotId ?? ""), prompt: shot.prompt, fields: shot.fields }))
               : undefined;
-            const marketingFacts = marketing && marketingShots ? background === undefined
+            const marketingFacts = marketing && marketingShots ? background === undefined && !product
               ? await finalizeMarketingFacts(marketing, marketingShots)
-              : await finalizeMarketingFacts(marketing, marketingShots, process.env, undefined, undefined, background)
+              : await finalizeMarketingFacts(marketing, marketingShots, process.env, undefined, undefined, background,
+                product ? { bindingId: productBindingId, contracts: activePromptQuality?.shotContracts.map(item => item.contract) ?? [] } : undefined)
               : undefined;
             if (marketing && r.success && !marketingFacts) throw new Error("MARKETING_PROMPTS_UNVERIFIED：营销预生产没有完整最终镜头事实审核");
             return {

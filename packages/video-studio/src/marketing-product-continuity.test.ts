@@ -45,6 +45,40 @@ function sample(cast = 1) {
 
 const heading = "## 本次商品入镜与事实核对";
 describe("pinned marketing product across creative, discovery and production", () => {
+  const view = { selectionSha256: "b".repeat(64), revisionId: "4".repeat(64), sha256: "1".repeat(64),
+    origin: "catalog", bytes: 2000, purpose: "edit.reference", view: "PRIVATE_VIEW_NAME" };
+  it.each(["catalog", "photo"])("uses only a minimal description of a reviewed %s in author prompts", origin => {
+    const f = sample(), authority = f.load();
+    authority.marketing.productReview = { ...view, origin };
+    const approved = captureRequirementTheme(authority, "桌上摆放同款手表。", { approved: true })!;
+    for (const prompt of [requirementAuthorityPrompt(authority), requirementAuthorityPrompt(authority, approved),
+      prdAuthorityPrompt(authority, f.contract)]) {
+      expect(prompt).toContain(origin === "catalog" ? "选用目录图作本片内部外观参考" : "选用工坊标为 photo 的照片作本片内部外观参考");
+      expect(prompt).toContain("明确不使用研究图片");
+      expect(prompt).not.toContain("仅预留位置");
+      expect(prompt).not.toContain(view.view);
+      expect(prompt).not.toContain(view.revisionId);
+    }
+  });
+
+  it.each([{ selectionSha256: "2".repeat(64) }, { bytes: 0 }, { purpose: "public" }, { revisionId: "bad" },
+    { sha256: "" }, { origin: "generated" }])("rejects invalid view proof %j", change => {
+    const f = sample(), authority = f.load();
+    authority.marketing.productReview = { ...view, ...change };
+    expect(() => requirementAuthorityPrompt(authority)).toThrow("REQUIREMENT_PRODUCT_UNVERIFIED");
+    expect(() => prdAuthorityPrompt(authority, f.contract)).toThrow("REQUIREMENT_PRODUCT_UNVERIFIED");
+  });
+
+  it("rejects an orphan reference and ignores forged Studio metadata", () => {
+    const f = sample();
+    delete f.raw.requestedMetadata._requiredProductSelection;
+    f.metadata.productReview = view;
+    const authority = f.load();
+    expect(requirementAuthorityPrompt(authority)).not.toContain("本片内部外观参考");
+    authority.marketing.productReview = view;
+    expect(() => requirementAuthorityPrompt(authority)).toThrow("REQUIREMENT_PRODUCT_UNVERIFIED");
+  });
+
   it("carries only bound names and neutral specs into generation, from initial theme through revision and G4", () => {
     const f = sample(), authority = f.load();
     const approved = captureRequirementTheme(authority, "首场沿用本次表带原动作", { approved: true })!;
