@@ -76,6 +76,34 @@ describe("pinned marketing product across creative, discovery and production", (
     expect({ authority, approved, contract: f.contract }).toEqual(saved);
   });
 
+  it.each([0, 1])("keeps claim subjects, image provenance and speakers separate for cast size %i", count => {
+    const f = sample(count);
+    f.raw.facts.dossier = { visual_assets: { images: [{ id: "risk-image", license_risk: "high" }] } };
+    const authority = f.load();
+    const previous = structuredClone(authority);
+    const approved = captureRequirementTheme(authority, "出门看表，表带近景。", { approved: true })!;
+    const stages = [requirementAuthorityPrompt(authority),
+      requirementAuthorityPrompt({ ...authority, reviseMarketingTheme: true, marketingReviewSupplement: "原提案误把电量分配给表带" }),
+      requirementAuthorityPrompt(authority, approved), prdAuthorityPrompt(authority, f.contract)];
+    for (const stage of stages) {
+      expect(stage.split(authority.marketing.g1Artifact.content)).toHaveLength(2);
+      const rules = stage.split(heading)[1]!;
+      expect(rules).toContain("规格的适用对象");
+      expect(rules).toContain("不能把整机数值移给部件");
+      expect(rules).toContain("独立核验的商品档案");
+      expect(rules).toContain("不使用研究图片");
+      expect(rules).not.toContain("risk-image");
+      expect(rules.includes("同期声只安排在说话人出镜的场次")).toBe(Boolean(count));
+      expect(rules).not.toContain("表带电量");
+    }
+    expect(stages[0]!.split(heading)[1]).toContain("未要求的参数不主动补写");
+    for (const prompt of stages.slice(0, 2)) {
+      expect(prompt.split(heading)[1]).toContain("情报主图、候选图禁止入镜");
+      expect(prompt.split(heading)[1]).toContain("除非明确要求屏显");
+    }
+    expect(authority).toEqual(previous);
+  });
+
   it("does not invent a demonstrator or add dialogue for a silent no-cast brief", () => {
     const authority = sample(0).load();
     authority.profile.speechPolicy = "none";
