@@ -460,15 +460,28 @@ async function verifyStep(output: Row, outputSha256: string, binding: Binding, e
   // rounds the gate may pass with unverified review receipts and residual
   // findings. The gate record is the authorization; do not demand every model
   // dispatch be verified for this declared autoRelease path.
-  const autoReleasedG6 = Array.isArray(evidence.gates) && evidence.gates.some((value) => {
+  let autoReleasedG6 = false;
+  for (const value of Array.isArray(evidence.gates) ? evidence.gates : []) {
     const gate = row(value);
-    if (gate.gate !== "G6_PROMPT" || gate.approved !== true || gate.status !== "passed") return false;
-    const quality = row(gate.promptQuality), auto = quality.autoRelease;
-    if (auto === undefined) return false;
+    if (gate.gate !== "G6_PROMPT" || gate.approved !== true || gate.status !== "passed") continue;
+    const quality = row(gate.promptQuality);
+    let auto = quality.autoRelease;
+    if (auto === undefined) {
+      // Before #339 the gate projection did not carry autoRelease. The pinned
+      // prompt-quality decision of the same pass did; use it as the fallback.
+      try {
+        const evidenceRef = row(quality.evidence), hashes = row(evidenceRef.sha256);
+        if (typeof evidenceRef.decisionPath !== "string" || typeof hashes.decision !== "string") continue;
+        const bytes = await read(evidenceRef.decisionPath);
+        if (digest(bytes) !== hashes.decision) continue;
+        auto = parse(bytes).autoRelease;
+      } catch { continue; }
+    }
+    if (auto === undefined) continue;
     const release = row(auto);
-    return quality.status === "passed" && release.policy === "workloom.g6-bounded-repair-auto-release/v1"
-      && release.afterRounds === 2;
-  });
+    if (quality.status === "passed" && release.policy === "workloom.g6-bounded-repair-auto-release/v1"
+      && release.afterRounds === 2) autoReleasedG6 = true;
+  }
   check(output.degraded === false && !output.promptContinuation && !output.receiptUnverified
     && (callsComplete || blockedWithUnverifiedReview || autoReleasedG6), "RECONCILE_REQUIRED");
   check(prior ? equal(output.insightContinuation, lineage(binding, prior)) : output.insightContinuation === undefined, "LINEAGE");
