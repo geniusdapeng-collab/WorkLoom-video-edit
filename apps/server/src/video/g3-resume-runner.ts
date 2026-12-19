@@ -456,8 +456,21 @@ async function verifyStep(output: Row, outputSha256: string, binding: Binding, e
   const blockedWithUnverifiedReview = blockedG6 && output.success === false
     && Array.isArray(output.modelCallOutcomes) && output.modelCallOutcomes.length > 0
     && output.modelCallOutcomes.every(call => ["verified-complete", "unverified"].includes(String(row(call).dispatchOutcome)));
+  // G6 has an explicit, user-authorized bounded-repair waiver: after both
+  // rounds the gate may pass with unverified review receipts and residual
+  // findings. The gate record is the authorization; do not demand every model
+  // dispatch be verified for this declared autoRelease path.
+  const autoReleasedG6 = Array.isArray(evidence.gates) && evidence.gates.some((value) => {
+    const gate = row(value);
+    if (gate.gate !== "G6_PROMPT" || gate.approved !== true || gate.status !== "passed") return false;
+    const quality = row(gate.promptQuality), auto = quality.autoRelease;
+    if (auto === undefined) return false;
+    const release = row(auto);
+    return quality.status === "passed" && release.policy === "workloom.g6-bounded-repair-auto-release/v1"
+      && release.afterRounds === 2;
+  });
   check(output.degraded === false && !output.promptContinuation && !output.receiptUnverified
-    && (callsComplete || blockedWithUnverifiedReview), "RECONCILE_REQUIRED");
+    && (callsComplete || blockedWithUnverifiedReview || autoReleasedG6), "RECONCILE_REQUIRED");
   check(prior ? equal(output.insightContinuation, lineage(binding, prior)) : output.insightContinuation === undefined, "LINEAGE");
   const gates = evidence.gates.map(row);
   const reviews = gates.filter(g => g.gate !== "G5_PORTRAIT");

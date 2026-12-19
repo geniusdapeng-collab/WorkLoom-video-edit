@@ -1735,6 +1735,7 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
             decisionId: promptQualityForGate.decision.id,
             g6Eligible: promptQualityForGate.g6Eligible,
             renderEligible: promptQualityForGate.renderEligible,
+            ...(promptQualityForGate.autoRelease ? { autoRelease: promptQualityForGate.autoRelease } : {}),
             evidence: promptQualityEvidence,
           },
         } : {}),

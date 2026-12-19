@@ -195,7 +195,12 @@ class RenderPipelineGuard {
           // （旧值 12000 是真源 HARD_MAX 的 4 倍，溢出防护形同虚设）；
           // 1500 仅保留给历史 8 字段旧格式 prompt 的兼容校验。
           const is25Field = /【角色】|【场景】|【动作】|【情绪】|【运镜】|【光影】/.test(text);
-          const maxLength = prompt.maxLength || (is25Field ? PromptLengthConfig.HARD_MAX : 1500);
+          // G6 的完整提示词合同可带 1000 字有界容差（3000 → 4000）。该容忍度
+          // 必须延续到 G7 后的渲染管线检查，否则 G6/G7 刚批准的同一份提示词
+          // 会被这里的 3000 默认值拦死。仅当 WorkLoom 注入了更大的 G6 上限时生效。
+          const g6Max = Number(process.env.WORKLOOM_G6_FINAL_PROMPT_MAX_CHARS);
+          const hardMax = Number.isFinite(g6Max) && g6Max > PromptLengthConfig.HARD_MAX ? g6Max : PromptLengthConfig.HARD_MAX;
+          const maxLength = prompt.maxLength || (is25Field ? hardMax : 1500);
           return {
             pass: text.length <= maxLength,
             message: text.length <= maxLength ? null : `Prompt ${text.length} 字符，超过 ${maxLength} 上限`,
