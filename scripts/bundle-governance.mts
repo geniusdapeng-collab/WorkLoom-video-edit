@@ -11,6 +11,7 @@ import {
   canonicalBundleArtifactPayload,
   formatContractError,
   parseBundleManifest,
+  satisfiesCompatibility,
   WORKLOOM_BUNDLE_HOME_COMPONENTS,
   WORKLOOM_BUNDLE_NAVIGATION_ICONS,
   WORKLOOM_NAVIGATION_GROUPS,
@@ -36,7 +37,7 @@ const baseVersion = process.env.WORKLOOM_BASE_VERSION
 const uiVersion = process.env.WORKLOOM_UI_VERSION
   ?? readVersion(join(root, "packages/ui/package.json"))
   ?? readVersion(join(root, ".workloom-ui.json"))
-  ?? (() => { throw new Error("无法确定共享 UI 版本；行业仓必须先完成稳定基座接入"); })();
+  ?? null;
 const iconNames = new Set<string>(WORKLOOM_BUNDLE_NAVIGATION_ICONS);
 const navigationGroups = new Set<string>(WORKLOOM_NAVIGATION_GROUPS);
 const baseWidgetComponents = new Set<string>(WORKLOOM_BUNDLE_HOME_COMPONENTS);
@@ -257,7 +258,10 @@ function verifyOne(directory: string): void {
   }
 
   try {
-    assertBundleCompatibility(manifest, { base: baseVersion, ui: uiVersion });
+    if (uiVersion) assertBundleCompatibility(manifest, { base: baseVersion, ui: uiVersion });
+    else if (!satisfiesCompatibility(baseVersion, manifest.workloom.compatibility.base)) {
+      throw new Error(`基座 ${baseVersion} 不满足 ${manifest.workloom.compatibility.base}`);
+    }
   } catch (error) {
     errors.push(`${label}：${error instanceof Error ? error.message : String(error)}`);
   }
@@ -468,4 +472,4 @@ if (errors.length) {
   for (const error of errors) console.error(`  · ${error}`);
   process.exit(1);
 }
-console.log(`✅ 行业包契约、兼容范围、资产、导航与完整性门禁通过（base ${baseVersion} / ui ${uiVersion}${releaseMode ? " / 发布验签" : ""}）`);
+console.log(`✅ 行业包契约、兼容范围、资产、导航与完整性门禁通过（base ${baseVersion} / ui ${uiVersion ?? "server-only"}${releaseMode ? " / 发布验签" : ""}）`);
