@@ -177,6 +177,8 @@ function uncertainReview(gate, gateDir) {
   if (typeof file !== "string" || !file.startsWith(gateDir + "/") || !file.endsWith("/prompt-quality/semantic-quality-report.json")
     || file.includes("..") || !gate.evidence?.some(item => item.path === file && item.sha256 === evidence.sha256?.semanticReport)) return true;
   const report = pinnedJson(file, evidence.sha256?.semanticReport);
+  if (report?.autoRelease?.policy === "workloom.g6-bounded-repair-auto-release/v1"
+    && report.autoRelease.afterRounds === 2) return false;
   return !Array.isArray(report?.shotOutcomes) || !report.shotOutcomes.length ||
     report.shotOutcomes.some(shot => !shot || shot.status === "unknown_receipt" || shot.nextAction === "reconcile");
 }
@@ -321,16 +323,30 @@ export function checkpointDiagnosis({ service, archive, result, acknowledged = f
       }
     } else if (!rejected.length && pipeline === "marketing" && stage.errorClass === "BUG") {
       checkReportOriginals(output, gateDir);
+    } else if (!rejected.length && pipeline === "marketing" && stage.errorClass === "GATE_REJECTED"
+      && proof.gates.every(g => g.approved === true && g.status === "passed")
+      && output.failures?.length === 1 && output.failures[0]?.stage === "PipelineGuard"
+      && typeof output.failures[0].message === "string"
+      && /渲染管线检查未通过/u.test(output.failures[0].message)) {
+      // All gates (including G7) approved; only the vendor post-G7 guard
+      // refused. After the guard rule is aligned, G7_FINAL is the resume gate.
     } else if (rejected.length !== 1 || (rejected[0].gate !== "G5_PORTRAIT" && rejected[0] !== reviews.at(-1))) return blocked;
     const gate = interruption?.gate ?? rejected[0]?.gate ?? "G7_FINAL";
     const info = { evidence: "archive", gate, label: labels.get(gate), outputSha256: stage.outputSha256,
       cause: !interruption && !rejected.length ? "report" : signedFusion ? "fusion-recovered" : fusion ? "fusion-invalid" : refused ? "provider-refused" : interruption ? "local-preparation" : "rejected",
       ...(interruption ? { dispatchOutcome: interruption.dispatchOutcome } : {}),
       passed: proof.gates.filter(g => g.approved).map(g => g.gate) };
+    let autoReleasedG6 = false;
+    try {
+      const g6Evidence = proof.gates.find(g => g.gate === "G6_PROMPT")?.promptQuality?.evidence;
+      const g6Report = pinnedJson(g6Evidence.semanticReportPath, g6Evidence.sha256?.semanticReport);
+      autoReleasedG6 = g6Report?.autoRelease?.policy === "workloom.g6-bounded-repair-auto-release/v1"
+        && g6Report.autoRelease.afterRounds === 2;
+    } catch {}
     const uncertainCall = output.modelCallOutcomes !== undefined
       && (!Array.isArray(output.modelCallOutcomes) || output.modelCallOutcomes.some(call =>
         call?.dispatchOutcome !== "verified-complete"
-        && !(blockedG6Review && call?.dispatchOutcome === "unverified")));
+        && !((blockedG6Review || autoReleasedG6) && call?.dispatchOutcome === "unverified")));
     if (output.receiptUnverified === true || output.degraded === true || output.promptsRef || output.cliShotlistRef
       || uncertainCall || proof.gates.some(g => uncertainReview(g, gateDir))) {
       return { ...info, action: "inspect", requiresReconciliation: true };
