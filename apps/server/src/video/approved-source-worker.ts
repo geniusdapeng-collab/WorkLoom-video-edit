@@ -206,7 +206,7 @@ export async function startApprovedSourceRepairWorker(
         }),
         maxFinalPromptChars: g6FinalPromptMaxChars(), repairRounds: 2,
         upstreamContext: { pipelineKind: "marketing", intent: plan.request.intent, brief: plan.request.metadata.brief ?? null,
-          approvedProductionPlan: plan.g4.approvedProductionPlan } });
+          ...(plan.g4.approvedProductionPlan !== undefined ? { approvedProductionPlan: plan.g4.approvedProductionPlan } : {}) } });
       entry.promptQuality = promptQualityRunProjection(quality);
       await verifyCurrent();
       const qualityFiles = writePromptQualityEvidence(path.join(plan.workDir, "gates", projectId, `attempt-${ctx.attempt}`, "prompt-quality"), quality);
@@ -241,9 +241,13 @@ export async function startApprovedSourceRepairWorker(
           compile: shots[index]!.compile })), maxFinalPromptChars: g6FinalPromptMaxChars() }, summary);
         const assignedDrift = current.contracts.filter((contract, index) => finalShots[index]?.prompt !== contract.prompt)
           .map(contract => `FINAL_ASSIGNED_PROMPT_DRIFT:${contract.shotId}`);
-        eligible = current.valid && assignedDrift.length === 0 && quality.approvedProductionPlanSha256 === sha256Json(plan.g4.approvedProductionPlan);
+        const approvedProductionPlanSha256 = plan.g4.approvedProductionPlan !== undefined
+          ? sha256Json(plan.g4.approvedProductionPlan) : undefined;
+        eligible = current.valid && assignedDrift.length === 0
+          && quality.approvedProductionPlanSha256 === approvedProductionPlanSha256;
         const eligibility = { schemaVersion: "workloom.video-render-eligibility/v2", projectId, runId: entry.runId, attempt: ctx.attempt,
-          g6DecisionId: quality.decision.id, approvedProductionPlanSha256: sha256Json(plan.g4.approvedProductionPlan),
+          g6DecisionId: quality.decision.id,
+          ...(approvedProductionPlanSha256 !== undefined ? { approvedProductionPlanSha256 } : {}),
           promptContracts: summary, current: eligible, eligible, reasons: [...current.reasons, ...assignedDrift] };
         const eligibilityArtifact = writeGateArtifact(plan.workDir, path.join(projectId, `attempt-${ctx.attempt}`), "render-eligibility", canonicalRenderJson(eligibility));
         const g7 = await decideGate("G7_FINAL", eligible, { promptContract: summary,
