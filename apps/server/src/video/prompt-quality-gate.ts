@@ -1237,6 +1237,8 @@ export interface EvaluatePromptQualityInput {
   /** Only the service reads this from an authenticated prior G6 result. */
   previousReview?: VerifiedPromptReview;
   maxFinalPromptChars?: number;
+  /** Bounded G6-internal repair rounds. Default 1 preserves the single-round gate contract. */
+  repairRounds?: 1 | 2;
 }
 
 export interface PromptContractSummary {
@@ -1663,7 +1665,7 @@ async function evaluateCompiledShots(
   return { compiled, reports, findings };
 }
 
-export async function evaluatePromptPackage(value: EvaluatePromptQualityInput): Promise<PromptQualityResult> {
+async function evaluatePromptPackageOnce(value: EvaluatePromptQualityInput): Promise<PromptQualityResult> {
   const limit = checkedFinalPromptLimit(value.maxFinalPromptChars);
   const baselineRepairs: NonNullable<PromptQualityResult["baselineRepairs"]> = [];
   // A generated, unsupported surface assertion is not a licence to rewrite a
@@ -2043,6 +2045,29 @@ export async function evaluatePromptPackage(value: EvaluatePromptQualityInput): 
         && SEMANTIC_QUALITY_CHECK_IDS.every((id) => report.checks.find((check) => check.id === id)?.pass === true)),
     renderEligible: false,
   };
+}
+
+/**
+ * A G6 rejection may still leave only repairable semantic findings after its
+ * first field-level repair and re-review. Give that one evaluation up to two
+ * bounded repair rounds, re-reviewing the repaired contracts each time, so a
+ * successful second repair continues to G7 without an operator resume. The
+ * budget is fixed: no third round, and deterministic/no-repair findings never
+ * enter the second round.
+ */
+export async function evaluatePromptPackage(value: EvaluatePromptQualityInput): Promise<PromptQualityResult> {
+  const rounds = value.repairRounds === 2 ? 2 : 1;
+  let result = await evaluatePromptPackageOnce(value);
+  if (rounds === 2 && result.status !== "passed" && result.repairAttempt
+    && result.findings.length > 0 && result.findings.every(finding => finding.repairClass === "semantic")) {
+    const sources = new Map(result.shotContracts.map(item => [item.shotId, item.source]));
+    const shots = value.shots.map(item => {
+      const source = sources.get(String(item.source.shotId ?? ""));
+      return source ? { source, compile: item.compile } : item;
+    });
+    result = await evaluatePromptPackageOnce({ ...value, shots, previousReview: undefined, repairRounds: 1 });
+  }
+  return result;
 }
 
 function safeShotFileName(shotId: string): string {

@@ -29,7 +29,7 @@ interface GatewayOptions {
   /** Explicit operator decision, accepted only while reopening the original journal. */
   retainUnknownCostPath?: string;
   increase?: IncreaseOptions;
-  topup?: IncreaseOptions;
+  topup?: IncreaseOptions | IncreaseOptions[];
   allocation?: IncreaseOptions;
   rebalance?: IncreaseOptions;
   finalWindow?: IncreaseOptions;
