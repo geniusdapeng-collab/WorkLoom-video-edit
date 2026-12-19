@@ -32,6 +32,13 @@ export function verifyMarketingPortraitResume(
   const deniedReview = !beforeProduction && point.failure.errorClass === "GATE_REJECTED";
   const local = point.failure.errorClass === "LOCAL_PREPARATION_FAILED";
   const notDispatched = isDeepStrictEqual(output.insightInterruption, { gate: point.resumeGate, dispatchOutcome: "not-dispatched" });
+  const failedGuard = Array.isArray(output.failures) && output.failures.length === 1
+    ? object(output.failures[0]) : undefined;
+  const pipelineGuardAfterG7 = deniedReview && point.resumeGate === "G7_FINAL" && retained === 5
+    && point.gates.length === retained + 1 && point.gates[retained]?.approved === true
+    && point.gates[retained]?.status === "passed" && point.gates[retained]?.degraded === false
+    && failedGuard?.stage === "PipelineGuard" && typeof failedGuard.message === "string"
+    && /渲染管线检查未通过/u.test(failedGuard.message);
   requirePortrait(consent && consent.tenantId === project.tenantId && consent.workspaceId === project.workspaceId
     && project.projectId === point.projectId && retained > 0
     && point.passedGates.length === retained && isDeepStrictEqual(point.gates.slice(0, retained), point.passedGates)
@@ -55,6 +62,31 @@ export function verifyMarketingPortraitResume(
           && denied.degraded === false && (denied.status === "failed" || denied.status === "blocked")
           && denied.via === "llm" && object(denied.dispatchEvidence)?.receiptUnverified === false
           && object(confirmations[keys[retained - 1]!])?.approved === false));
+  } else if (pipelineGuardAfterG7) {
+    const last = point.gates[retained], g6 = point.gates[4];
+    const quality = object(g6?.promptQuality), confirmations = object(output.vendorConfirmations);
+    const contracts = object(quality?.evidence)?.contracts;
+    const calls = Array.isArray(output.modelCallOutcomes) ? output.modelCallOutcomes : [];
+    requirePortrait(digest(output.g4ApprovalSha256) && output.insightInterruption === undefined
+      && output.marketingDispatches === undefined && output.providerRecovery === undefined && output.fusionRecovery === undefined
+      && Array.isArray(output.insightArtifacts) && isDeepStrictEqual(object(output.productionEvidence)?.gates, point.gates)
+      && last?.gate === "G7_FINAL" && last.approved === true && last.status === "passed"
+      && last.degraded === false && last.via === "deterministic"
+      && g6?.gate === "G6_PROMPT" && g6.via === "llm" && g6.approved === true
+      && quality?.schemaVersion === SEMANTIC_QUALITY_POLICY_VERSION && quality.mode === "enforce"
+      && quality.g6Eligible === true && quality.status === "passed" && quality.renderEligible === false
+      && quality.decisionId === g6.decisionId && typeof g6.decisionId === "string" && g6.decisionId.trim()
+      && last.productBindingId === g6.productBindingId
+      && isDeepStrictEqual(last.promptContract, g6.promptContract)
+      && object(last.renderEligibility)?.eligible === true
+      && confirmations && confirmations.hostPortraits == null && confirmations.hostQualification == null
+      && ["creativeTheme", "requirementList", "prd", "prompts", "preproduction"]
+        .every(key => object(confirmations[key])?.approved === true)
+      && Array.isArray(contracts) && contracts.length > 0 && calls.length > 0 && calls.every(item => {
+        const call = object(item);
+        return (call?.dispatchOutcome === "verified-complete" || call?.dispatchOutcome === "unverified")
+          && contracts.some(ref => object(ref)?.shotId === call.shotId);
+      }));
   } else if (deniedReview) {
     const final = point.resumeGate === "G7_FINAL";
     const last = point.gates[retained], g6 = point.gates[4];
