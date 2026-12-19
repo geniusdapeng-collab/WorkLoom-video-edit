@@ -641,8 +641,8 @@ const vendorRequire = createRequire(import.meta.url);
 const { PromptFusionAgent } = vendorRequire("../../../vendor/supermickey/hyperreality-system/engines/production-engine/agents/prompt-fusion-agent.js");
 const FUSION_FIELD_NAMES = [
   "director_instruction", "constraint", "baseline", "scene", "lighting", "composition", "color_palette",
-  "depth_of_field", "camera_movement", "character", "costume", "makeup", "action", "props", "portraits",
-  "dialogue", "timeline", "mood", "pacing", "transition", "audio", "negative", "bright_constraint",
+  "depth_of_field", "camera_movement", "character", "action", "portraits",
+  "dialogue", "timeline", "mood", "audio", "negative", "bright_constraint",
   "character_constraint", "consistency",
 ];
 
@@ -663,7 +663,7 @@ async function fuseThroughAdapter(reply: string | ((messages: ChatMessage[]) => 
 }
 
 describe("真实 PromptFusion 消费宿主结构化接口", () => {
-  it("实际 SC-05 与全部 25 个字段模板抵达 provider，一次真实消费返回非降级结果", async () => {
+  it("实际 SC-05 与全部 20 个字段模板抵达 provider，一次真实消费返回非降级结果", async () => {
     const { requests, result } = await fuseThroughAdapter(messages => {
       const schema = schemaFromMessages(messages);
       expect(schema.required).toEqual(["shots"]);

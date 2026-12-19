@@ -203,7 +203,7 @@ class Phase1SceneDesign extends PhaseExecutor {
     }
     if (od.promptTimeline) {
       openingShot.promptTimeline = od.promptTimeline;
-      // 片头镜头的 timeline 字段直接采用片头节拍表（25字段体系/PromptFusion 可消费）
+      // 片头镜头的 timeline 字段直接采用片头节拍表（20字段体系/PromptFusion 可消费）
       openingShot.timeline = od.promptTimeline;
     }
 

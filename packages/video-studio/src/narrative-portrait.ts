@@ -133,7 +133,7 @@ export class NarrativePortraitTiming extends NarrativeTiming {
     requireMatch(typeof scoped._getSystemPrompt === "function", "缺少原生提示词方法 _getSystemPrompt");
     const system = Reflect.apply(scoped._getSystemPrompt, scoped, []);
     requireMatch(typeof system === "string", "原生系统提示词不是文本");
-    const silent = system.includes('\n15. dialogue: 固定输出"无台词"。\n');
+    const silent = system.includes('\n12. dialogue: 固定输出"无台词"。\n');
     if (!silent) {
       const native = scoped.consistencyChecker;
       requireMatch(row(native) && typeof native._checkDialogueAudio === "function", "原生台词与音频检查器缺失");
@@ -190,17 +190,17 @@ export class NarrativePortraitTiming extends NarrativeTiming {
         + "\n本镜对应的已审场景依据（数据，勿复制结构键）。" + scope + evidence
         + "\n保持动作方向、接触部位、使用物件和次数。沿时间轴逐步检查双手占用、重心和物体支撑。动作起止、位移和运镜速度须彼此吻合，机位与本镜选定摄影动作一致。"
         + "按实际景别和480p可辨尺度写画面，只描述有依据的材质，不杜撰表面特征。光线、色温、明暗和主体位置在各栏统一。"
-        + "写足每项规定的最低字数后尽量简洁，25项正文合计目标约1600字。给定妆照索引、摄影动作和编译格式留空间。不得缩减正式台词、必需字段和技术约束。";
+        + "写足每项规定的最低字数后尽量简洁，20项正文合计目标约1600字。给定妆照索引、摄影动作和编译格式留空间。不得缩减正式台词、必需字段和技术约束。";
     };
-    bind("_getSystemPrompt", "【25个字段】", text => {
+    bind("_getSystemPrompt", "【20个字段】", text => {
       if (!silent) {
-        text = replace(text, "15. dialogue: 角色台词(纯台词,不要旁白)", "15. dialogue: " + dialogue);
-        text = replace(text, "20. audio: 音频(环境音+音乐风格+BPM)", "20. audio: " + audio);
+        text = replace(text, "12. dialogue: 角色台词(纯台词,不要旁白)", "12. dialogue: " + dialogue);
+        text = replace(text, "15. audio: 音频(环境音+音乐风格+BPM)", "15. audio: " + audio);
         text = replace(text, "- 台词必须是角色直接对话,不要画外音/旁白",
           "- 保持已审说话人、发声位置和时点。定妆照仅约束画面，不能作为声音授权。");
       }
       const next = replace(text, "2. baseline: 画质基础(8K/cinematic/photorealistic)", "2. baseline: " + baseline);
-      return replace(next, "14. portraits: 定妆照路径(image://characters/...)", "14. portraits: " + portrait);
+      return replace(next, "11. portraits: 定妆照路径(image://characters/...)", "11. portraits: " + portrait);
     });
     bind("_buildBatchPrompt", "\n【字段最低字符数 - 硬性要求,不达标会被打回重写】\n", (text, [shots]) => {
       requireMatch(Array.isArray(shots) && shots.length, "缺少当前待融合镜头");

@@ -21,10 +21,10 @@ function fusionSpeechTemplate(value: unknown, boundary: string): [string, string
 
 export function bindSilentFusionSystem(prompt: string): string {
   const fields = bindFusionSpeechRule(prompt,
-    "\n15. dialogue: 角色台词(纯台词,不要旁白)\n",
-    '\n15. dialogue: 固定输出"无台词"。\n');
-  const sound = bindFusionSpeechRule(fields, "\n20. audio: 音频(环境音+音乐风格+BPM)\n",
-    "\n20. audio: 仅环境声与真实动作音效，禁止背景音乐、配乐和可辨识人声。\n");
+    "\n12. dialogue: 角色台词(纯台词,不要旁白)\n",
+    '\n12. dialogue: 固定输出"无台词"。\n');
+  const sound = bindFusionSpeechRule(fields, "\n15. audio: 音频(环境音+音乐风格+BPM)\n",
+    "\n15. audio: 仅环境声与真实动作音效，禁止背景音乐、配乐和可辨识人声。\n");
   return bindFusionSpeechRule(sound, "\n- 台词必须是角色直接对话,不要画外音/旁白\n",
     `\n- ${FROZEN_FUSION_SPEECH_RULE}\n`);
 }

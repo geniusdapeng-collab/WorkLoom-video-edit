@@ -59,7 +59,7 @@ const install = () => installVendorFieldQualityBridge({ log: line => events.push
 
   it("13 字段分 3 批，第二批的 fields.camera_movement 不再导致同批 5 项丢失", () => {
     const result = runInChild(fixture + `
-const names = ["scene","mood","timeline","lighting","baseline", "action","camera_movement","negative","composition","audio", "pacing","costume","props"];
+const names = ["scene","mood","timeline","lighting","baseline", "action","camera_movement","negative","composition","audio", "character","consistency","director_instruction"];
 const shot = { shotId: "S2", duration: 5, camera_movement: "原运镜" };
 const run = async () => {
   let calls = 0;

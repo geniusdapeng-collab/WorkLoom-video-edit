@@ -279,7 +279,7 @@ class RenderingEngine {
       duration: prompt.duration ?? 15, //
       isOpening: this._isOpeningShot(prompt), // 【v2.1.6-fix-bug55】配置化判定,支持多种格式
       // 定妆照引用(v6.37-P0: 优先读标准 portraits 字段,兜底 characterRef)
-      // 【P2-20 修复】25字段标准是 portraits,characterRef 为兼容兜底
+      // 【P2-20 修复】20字段标准是 portraits,characterRef 为兼容兜底
       referenceImages: this._parseCharacterRef(
         prompt.fields?.portraits || prompt.portraits || prompt.characterRef
       ),

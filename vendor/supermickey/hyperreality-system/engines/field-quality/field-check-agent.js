@@ -1,6 +1,6 @@
 /**
  * FieldCheckAgent - 字段内容检查环节（v2.1.14-fix）
- * 负责: 对25字段进行规则+LLM混合检查，输出结构化问题清单
+ * 负责: 对20字段进行规则+LLM混合检查，输出结构化问题清单
  * 位置: PromptFusionAgent之后，FieldGuard之前
  *
  * 【v2.1.14-fix 改动】
@@ -84,14 +84,9 @@ const FIELD_SPECS = [
   { nameCn: '情绪', nameEn: 'mood', priority: Priority.P1, charMin: 10, charMax: 50, required: true },
   { nameCn: '明亮约束', nameEn: 'bright_constraint', priority: Priority.P1, charMin: 15, charMax: 45, required: true },
   { nameCn: '角色约束', nameEn: 'character_constraint', priority: Priority.P1, charMin: 20, charMax: 60, required: true },
-  // P2 增强级（4个，可选）
-  { nameCn: '服装', nameEn: 'costume', priority: Priority.P2, charMin: 40, charMax: 100, required: false },
-  { nameCn: '道具', nameEn: 'props', priority: Priority.P2, charMin: 25, charMax: 80, required: false },
-  { nameCn: '节奏', nameEn: 'pacing', priority: Priority.P2, charMin: 40, charMax: 100, required: false },
+  // P2 增强级（1个，可选）
   { nameCn: '音频', nameEn: 'audio', priority: Priority.P2, charMin: 100, charMax: 150, required: false },
-  // P3 可选级（2个，可选）
-  { nameCn: '化妆', nameEn: 'makeup', priority: Priority.P3, charMin: 25, charMax: 60, required: false },
-  { nameCn: '转场', nameEn: 'transition', priority: Priority.P3, charMin: 20, charMax: 50, required: false },
+  // P3 可选级（0个）：服装/化妆/道具/节奏/转场已在 20 字段策略中移除
 ];
 
 const SPEC_MAP = {};
@@ -172,10 +167,7 @@ const FIELD_REQUIREMENTS = {
   bright_constraint: '必须包含①亮度要求（明亮/光线充足）②可见性（清晰/可见）③面部明亮（面部无阴影/面部明亮）',
   character_constraint: '必须包含①单角色限制（仅出现/只出现指定角色）②禁止分身声明（禁止分身/克隆/重复出现）',
   timeline: '至少 3 个时间分段，每段以 T00:XX 标记（如 T00:00-开场、T00:02-发展、T00:05-收尾）',
-  pacing: '必须采用五段式：整体+开头+中段+高潮+结尾',
-  costume: '分层描述，至少覆盖外套/内搭/下装/鞋履中的 3 类',
   dialogue: '仅以 ，。！？… 五种标点；句末必须用 。！？… 之一收尾；禁止分号冒号引号括号',
-  transition: '必须指定明确转场类型（切镜/淡入/淡出/叠化/划像），禁止模糊表述',
   mood: '情绪词需与导演指令的情绪基调一致',
   scene: '场景描述须与 PRD 的场景要求一致，包含空间/光线/材质/氛围要素',
   character: '须使用 PRD 中定义的角色名，外观描述与定妆照锚定一致',
@@ -220,7 +212,6 @@ const UNOCCUPIED_REQUIREMENTS = {
   character: '保留无人物出场声明，只描述本镜可见主体。',
   action: '仅描述原稿中物件或环境的可见变化，不添加人物动作。',
   consistency: '保持本镜主体、材质与光线一致，不引入人物。',
-  costume: '本镜无人物，不添加服装。',
 };
 
 class Issue {
@@ -267,10 +258,6 @@ class RuleChecker {
     this.positionPatterns = [
       /third/i, /center/i, /symmetr/i, /左侧/i, /右侧/i, /居中/i, /对称/i,
       /positioned at/i, /aligned to/i,
-    ];
-    this.transitionPatterns = [
-      /hard cut/i, /fade in/i, /fade out/i, /dissolve/i, /wipe/i, /zoom/i,
-      /硬切/i, /切镜/i, /淡入/i, /淡出/i, /叠化/i, /划像/i,
     ];
   }
 
@@ -521,20 +508,6 @@ class RuleChecker {
       }
     }
 
-    // 转场：须含明确类型
-    const tr = shot.transition || '';
-    if (tr) {
-      if (!this.transitionPatterns.some(p => p.test(tr))) {
-        issues.push(new Issue({
-          fieldEn: 'transition', fieldCn: '转场',
-          severity: Severity.MINOR, issueType: IssueType.INCOMPLETE,
-          description: '转场字段未指定明确转场类型',
-          suggestion: '须指定具体转场类型（hard cut/fade in/fade out/dissolve/wipe），避免使用 smooth transition 等模糊表述',
-          currentValue: tr.slice(0, 40)
-        }));
-      }
-    }
-
     return issues;
   }
 
@@ -557,24 +530,8 @@ class RuleChecker {
       }
     }
 
-    // 节奏：五段式
-    const pa = shot.pacing || '';
-    if (pa) {
-      const paLower = (pa && typeof pa === "string") ? pa.toLowerCase() : "";
-      const requiredSegs = ['整体', '开头', '中段', '高潮', '结尾'];
-      const missing = requiredSegs.filter(s => !paLower.includes(s) && !paLower.includes(s.toLowerCase()));
-      if (missing.length) {
-        issues.push(new Issue({
-          fieldEn: 'pacing', fieldCn: '节奏',
-          severity: Severity.MINOR, issueType: IssueType.INCOMPLETE,
-          description: `节奏字段缺少段落：${missing.join('、')}`,
-          suggestion: '节奏须采用五段式：整体+开头+中段+高潮+结尾',
-          currentValue: (typeof pa === "string" ? pa.slice(0, 60) : String(pa).slice(0, 60))
-        }));
-      }
-    }
-
-    // 服装：至少含外套/内搭/下装/鞋履中3项
+    // 服装：20 字段策略下不再必填，但旧镜头/服装档案注入仍可能带 costume，
+    // 保留原结构诊断，让已审服装保护的旧路径能识别并处理这一字段。
     const cos = shot.costume || '';
     if (cos) {
       const cosLower = (cos && typeof cos === "string") ? cos.toLowerCase() : "";
@@ -658,9 +615,9 @@ class RuleChecker {
       director_instruction: '3', constraint: '3', baseline: '4',
       scene: '4', lighting: '4', composition: '5', color_palette: '5',
       depth_of_field: '5', camera_movement: '5', character: '6',
-      costume: '6', makeup: '6', action: '6', props: '7',
+      action: '6',
       portraits: '7', consistency: '7', dialogue: '8', timeline: '8',
-      mood: '8', pacing: '8', transition: '9', audio: '9',
+      mood: '8', audio: '9',
       negative: '9', bright_constraint: '10', character_constraint: '10',
     };
     return map[nameEn] || '2';

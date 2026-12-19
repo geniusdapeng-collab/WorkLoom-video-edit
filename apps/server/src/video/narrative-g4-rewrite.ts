@@ -85,7 +85,7 @@ async function report(root: string, relative: string, gate: Row, i: number) {
 export function reviewCuts(source: string, scenes: Row[], contracts: PromptContract[], brief: Row) {
   const [head, ...parts] = source.split("\n\n### ");
   const schema = promptFieldPolicy(SHOT_FIELD_SCHEMA_V2, false).fields;
-  need(head === "# 提示词审核报告\n\n本次不制作片头卡。保留开场动作及每镜 25 个内容字段，以下是逐镜提示词原文。"
+  need(head === "# 提示词审核报告\n\n本次不制作片头卡。保留开场动作及每镜 20 个内容字段，以下是逐镜提示词原文。"
     && parts.length > 0 && parts.length === scenes.length && scenes.length === contracts.length, "REPORT");
   let total = 0;
   const shots = parts.map((part, i) => {
@@ -103,14 +103,14 @@ export function reviewCuts(source: string, scenes: Row[], contracts: PromptContr
       fields[field.key] = line.slice(marker.length);
     }
     const p = ct.request.parameters;
-    need(ct.fieldSchema === SHOT_FIELD_SCHEMA_V2 && ct.fieldCount === 25 && validatePromptContract(ct).valid
+    need(ct.fieldSchema === SHOT_FIELD_SCHEMA_V2 && ct.fieldCount === 20 && validatePromptContract(ct).valid
       && ct.request.inputMode === "text" && ct.request.provider === "happywan" && ct.request.modelId === "happywan"
       && ct.request.providerModel === "happywan" && ct.request.shotId === ct.shotId
       && ct.bindings.every(b => !b.assets?.length) && p.duration_sec === duration && p.aspect_ratio === brief.aspectRatio
       && p.resolution === "480p" && p.fps === 24 && p.generate_audio === true && p.negative_prompt === fields.negative
       && fields.constraint === brief.aspectRatio + "画幅，480p分辨率，24fps，MP4格式"
       && /^无人物出场，/u.test(fields.character!) && fields.dialogue === "无台词。"
-      && [fields.portraits, fields.costume, fields.makeup].every(v => /^无角色出场，(?:本字段)?不适用。?$/u.test(v!)), "LOCK");
+      && /^无角色出场，(?:本字段)?不适用。?$/u.test(fields.portraits!), "LOCK");
     total += duration;
     return { shotId: ct.shotId, duration, sceneType: match[2]!, prompt, fields };
   });

@@ -141,7 +141,7 @@ function discover(engine: RequirementRecord, input: unknown): Promise<Requiremen
 describe("current requirement authority and original transport", () => {
   it("pins the exact native source bodies used by the offline fixtures", () => {
     for (const [relative, hash] of [
-      ["index.js", "9f3bf2942267f3bd861a5db783eca3f2101abd0e208a74a8a73a3a92cff9ce07"],
+      ["index.js", "fe3367f531ba56074aec2dab21a6a2e76f16528df3e61748a0b20743d397fcb6"],
       ["engines/requirement-discovery-engine.js", "b362a5132b998689a6c02d9ce04934dc7714b27506cdd007a0af37c068fdd396"],
       ["skills/creative-theme-generator/index.js", "bf586bbc4d0f057f13d5f3ce2595f1de7f3b311d3729139c95ff268f68920c2a"],
       ["skills/creative-theme-generator/dynamic-type-resolver.js", "ae3c79d26a4808b3fba4cd06efe062577c83b3f763032ca37af57432857ea27f"]

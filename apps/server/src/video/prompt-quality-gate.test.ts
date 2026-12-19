@@ -43,12 +43,7 @@ const fields: Record<string, unknown> = {
   mood: "安静、克制。",
   bright_constraint: "面部与水面反光清晰。",
   character_constraint: "只出现林夏一个主体。",
-  costume: "浅色亚麻衬衫与深色长裤。",
-  props: "木质栏杆、薄雾、水面落叶。",
-  pacing: "前段慢，后段停稳。",
   audio: "水声、鸟鸣、脚步声。",
-  makeup: "自然裸妆。",
-  transition: "硬切入镜。",
 };
 
 const model: PromptCompileOptions["model"] = {
@@ -493,7 +488,7 @@ describe("G6 同次修复的真实模型路由", () => {
         { field: "depth_of_field", value: fields.depth_of_field },
         { field: "mood", value: fields.mood },
       ],
-      readOnlyFields: expect.arrayContaining(["action", "timeline", "portraits", "costume", "dialogue", "audio"]
+      readOnlyFields: expect.arrayContaining(["action", "timeline", "portraits", "dialogue", "audio"]
         .map(field => ({ field, value: fields[field] }))),
     }), expect.anything());
     expect(fixture.requests[3]).toContain("字段合计至少需缩短 1 字符");
@@ -852,22 +847,16 @@ describe("prompt semantic quality gate", () => {
     expect(repair).toHaveBeenCalledTimes(singleActor ? 1 : 0);
   });
 
-  it.each(["both", "entry-positive", "entry-beat", "entry-zero", "consistent", "foreign", "wrong-duration"] as const)(
-    "binds explicit camera framing and hard-cut duration conflicts to the current frozen shot (%s)", async mode => {
+  it.each(["conflict", "consistent", "foreign", "wrong-duration"] as const)(
+    "binds explicit camera framing conflicts to the current frozen shot (%s)", async mode => {
       const checked = currentG4(mode === "foreign" ? "another-shot" : "S01");
       const upstream = { approvedProductionPlan: { ...checked.approvedProductionPlan, scenes: checked.approvedProductionPlan.scenes.map(row => ({
         ...row, interval: { startSec: 0, endSec: mode === "wrong-duration" ? 6 : 5 },
       })) } };
       const camera = "长焦贴地跟拍，车身始终居中而背景高速掠过，落幅时车身完整留在右侧三分线上。";
-      const transition = "硬切，0.2秒，由本镜落幅直接切入下一镜。";
       const fixedCamera = "长焦贴地跟拍，落幅时车身完整留在右侧三分线上。";
-      const fixedTransition = "硬切后保留0.2秒原生环境底声，直接切入下一镜。";
-      const entry = "硬切进入，0.2 秒，自上镜落幅直接切到本镜停车点。";
-      const consistent = ["consistent", "entry-beat", "entry-zero"].includes(mode);
       const shot = { source: { ...source, fields: { ...fields,
-        camera_movement: consistent ? camera.replace("落幅时车身", "落幅时对手车身") : camera,
-        transition: mode === "entry-positive" ? entry : mode === "entry-beat" ? "硬切进入，0.2秒后引擎原声加强。"
-          : mode === "entry-zero" ? "硬切转场，时长0秒，切点保持车位连续。" : mode === "consistent" ? fixedTransition : transition,
+        camera_movement: mode === "consistent" ? camera.replace("落幅时车身", "落幅时对手车身") : camera,
       } }, compile };
       const review = vi.fn<SemanticQualityReviewer["review"]>(async ({ shot: current }) => {
         const actual = (current.fields as Record<string, string>).camera_movement;
@@ -876,19 +865,16 @@ describe("prompt semantic quality gate", () => {
         return row;
       });
       const repair = vi.fn<NonNullable<SemanticQualityReviewer["repair"]>>(async context => {
-        expect(new Set(context.allowedFields)).toEqual(new Set(["camera_movement", "transition"]));
+        expect(new Set(context.allowedFields)).toEqual(new Set(["camera_movement"]));
         expect(context.findings.map(finding => finding.failureCode).sort()).toEqual([
-          "CAMERA_FRAMING_SELF_CONTRADICTION", "TRANSITION_DURATION_BREAKS_HARDCUT",
+          "CAMERA_FRAMING_SELF_CONTRADICTION",
         ]);
-        return { changes: [
-          { field: "camera_movement", value: fixedCamera, reason: "保留实际落幅" },
-          { field: "transition", value: fixedTransition, reason: "去掉错误过渡时长" },
-        ] };
+        return { changes: [{ field: "camera_movement", value: fixedCamera, reason: "保留实际落幅" }] };
       });
       const initial = compilePromptPackage({ shots: [shot] })[0]!.contract;
       const result = await evaluatePromptPackage({ ...input({ review, repair }), shots: [shot], upstreamContext: upstream, maxFinalPromptChars: 3000 });
       expect(result.g6Eligible, result.repairAttempt?.reason).toBe(true);
-      const needsRepair = mode === "both" || mode === "entry-positive";
+      const needsRepair = mode === "conflict";
       expect(repair).toHaveBeenCalledTimes(needsRepair ? 1 : 0);
       expect(review).toHaveBeenCalledTimes(needsRepair ? 2 : 1);
       expect(result.shotContracts[0]!.contract.requestSha256).toBe(initial.requestSha256);
@@ -1016,15 +1002,15 @@ describe("prompt semantic quality gate", () => {
     const shaped: Record<string, string> = {
       lighting: "柔和侧光保留面部细节。", composition: "中景保留栏杆与人物的位置关系。", color_palette: "暖灰与浅木色。",
       depth_of_field: "中景清晰。", mood: "安静。", director_instruction: "纪录摄影，观察动作。",
-      scene: "清晨临水回廊，薄雾贴着水面。", pacing: "先快后稳。", makeup: "自然裸妆。",
+      scene: "清晨临水回廊，薄雾贴着水面。",
     };
-    const sizes = [178, 145, 123, 83, 5, 184, 202, 98, 46];
+    const sizes = [178, 145, 123, 83, 5, 184, 202];
     const draftFields: Record<string, unknown> = { ...fields, ...Object.fromEntries(Object.entries(shaped).map(([key, value], index) =>
       [key, value.repeat(sizes[index]!).slice(0, sizes[index])])) };
     const draft = { source: { ...source, fields: draftFields }, compile };
     const length = compilePromptPackage({ shots: [draft] })[0]!.contract.prompt.length;
     expect(length).toBeLessThan(3619);
-    draftFields.costume = String(draftFields.costume) + "织".repeat(3619 - length);
+    draftFields.character = String(draftFields.character) + "织".repeat(3619 - length);
     expect(compilePromptPackage({ shots: [draft] })[0]!.contract.prompt.length).toBe(3619);
     return { draft, shaped };
   }
@@ -1039,7 +1025,7 @@ describe("prompt semantic quality gate", () => {
     const repair = vi.fn<NonNullable<SemanticQualityReviewer["repair"]>>(async context => {
       expect([...context.allowedFields].sort()).toEqual(Object.keys(shaped).sort());
       expect(context.finalPromptFieldBudget).toMatchObject({ actualChars: 3619, maxFinalPromptChars: 3000, semanticFields: [] });
-      for (const field of ["action", "timeline", "negative", "portraits", "audio", "transition", "costume"]) {
+      for (const field of ["action", "timeline", "negative", "portraits", "audio"]) {
         expect(context.allowedFields).not.toContain(field);
       }
       return { changes: Object.entries(shaped).filter(([field, value]) => value.length < String(draft.source.fields[field]).length)
@@ -1055,7 +1041,7 @@ describe("prompt semantic quality gate", () => {
     expect(after.requestSha256).toBe(before.requestSha256);
     expect(review).toHaveBeenCalledTimes(2);
     expect(repair).toHaveBeenCalledTimes(1);
-    for (const field of ["action", "timeline", "negative", "portraits", "audio", "transition", "costume"]) {
+    for (const field of ["action", "timeline", "negative", "portraits", "audio"]) {
       expect(after.bindings.find(row => row.field === field)?.valueSha256).toBe(before.bindings.find(row => row.field === field)?.valueSha256);
     }
   });
@@ -1070,27 +1056,6 @@ describe("prompt semantic quality gate", () => {
     expect(result.findings).toContainEqual(expect.objectContaining({ code: "HARD_FINAL_PROMPT_TOO_LONG", repairClass: "deterministic" }));
     expect(review).not.toHaveBeenCalled();
     expect(repair).not.toHaveBeenCalled();
-  });
-
-  it.each([false, true])("only permits a current G4 diagnosed transition repair that retains the hard cut (drift=%s)", async drift => {
-    const shot = { source: { ...source, fields: { ...fields, transition: "硬切入镜，末秒冻结画面。" } }, compile };
-    const first = passReview();
-    first.checks[4] = { id: "SQ5_PURPOSE", pass: false, field: "transition", evidence: "末秒冻结画面",
-      failureCode: "REQUIRED_END_MOTION_MISSING", repair: "保留硬切，末态保留自然动作" };
-    const review = vi.fn<SemanticQualityReviewer["review"]>().mockResolvedValueOnce(first).mockResolvedValueOnce(passReview());
-    const repair = vi.fn<NonNullable<SemanticQualityReviewer["repair"]>>(async context => {
-      expect(context.allowedFields).toEqual(["transition"]);
-      return { changes: [{ field: "transition", value: drift ? "叠化入镜，末态保留微动。" : "硬切入镜，末态保留微动。", reason: "去掉冻结" }] };
-    });
-    const prior = compilePromptPackage({ shots: [shot] })[0]!.contract;
-    expect(parseSemanticQualityReview(first, prior, shot.source).errors).toContain("SEMANTIC_REVIEW_FIELD_INVALID:SQ5_PURPOSE");
-    const result = await evaluatePromptPackage({ ...input({ review, repair }), shots: [shot], maxFinalPromptChars: 3000,
-      upstreamContext: currentG4() });
-    expect(result.g6Eligible).toBe(!drift);
-    expect(result.shotContracts[0]!.contract.requestSha256).toBe(prior.requestSha256);
-    expect(repair).toHaveBeenCalledTimes(1);
-    if (drift) expect(result.repairAttempt?.reason).toBe("APPROVED_TRANSITION_REPAIR_DRIFT");
-    else expect(result.shotContracts[0]!.contract.prompt).toContain("硬切入镜，末态保留微动。");
   });
 
   it("G6 and G7 enforce the same inclusive UTF-16 final limit even when an oversized contract summary matches", async () => {
@@ -1437,25 +1402,25 @@ describe("prompt semantic quality gate", () => {
 describe("常识检查与同一轮现场修补", () => {
   const unsupported = "松开的石子在空中悬停，周围没有支撑。";
   const fixed = "石子从松开的手中下落，没入水面。";
-  const observation = { field:"props", evidence:"石子在空中悬停", expectation:"写实镜头中没有支撑的石子松开后应受重力下落。",
+  const observation = { field:"composition", evidence:"石子在空中悬停", expectation:"写实镜头中没有支撑的石子松开后应受重力下落。",
     verdict:"conflict" as const, repair:"保持原构图，让松开的石子落向水面。" };
   it.each(["conflict", "uncertain"] as const)("五个旧问题都通过也能独立检出 %s，只修本镜并继续", async verdict => {
     const f = workerModelFixture({rejectDuplicates:true});
-    f.evaluation.shots[0]!.source = {...source, fields:{...fields,props:unsupported}};
+    f.evaluation.shots[0]!.source = {...source, fields:{...fields,composition:unsupported}};
     f.onReview.mockImplementation(({shotId,fields:current}) => ({
       ...passReview(), shotId, commonSense: current.some((entry:{value:string})=>entry.value===unsupported) ?
         [{...observation,verdict}] : passReview().commonSense,
     }));
     f.onRepair.mockImplementation(({allowedFields,findings})=>{
-      expect(allowedFields).toEqual([{field:"props",value:unsupported}]);
-      expect(findings).toContainEqual(expect.objectContaining({field:"props",failureCode:"COMMON_SENSE_"+verdict.toUpperCase()}));
-      return {changes:[{field:"props",value:fixed,reason:"表现重力下落"}]};
+      expect(allowedFields).toEqual([{field:"composition",value:unsupported}]);
+      expect(findings).toContainEqual(expect.objectContaining({field:"composition",failureCode:"COMMON_SENSE_"+verdict.toUpperCase()}));
+      return {changes:[{field:"composition",value:fixed,reason:"表现重力下落"}]};
     });
     const result=await evaluatePromptPackage(f.evaluation);
     expect(f.calls).toEqual(["review:S01","review:S02","repair:S01","review:S01"]);
     expect(f.requests[0]).toContain("独立常识检查");
     expect(result.g6Eligible).toBe(true);
-    expect(result.shotContracts.map(s=>s.source.fields)).toEqual([{...fields,props:fixed},fields]);
+    expect(result.shotContracts.map(s=>s.source.fields)).toEqual([{...fields,composition:fixed},fields]);
     expect(result.semanticReports[0]?.initialCommonSense?.[0]?.verdict).toBe(verdict);
     expect(result.semanticReports[0]?.commonSense[0]?.verdict).toBe("plausible");
     expect(result.semanticReports[1]?.proofReuse?.sourcePass).toBe(1);
@@ -1466,9 +1431,9 @@ describe("常识检查与同一轮现场修补", () => {
   });
   it("常识复验仍冲突只隔离该镜，保留其他镜头的通过结果", async()=>{
     const f=workerModelFixture({rejectDuplicates:true});
-    f.evaluation.shots[0]!.source={...source,fields:{...fields,props:unsupported}};
+    f.evaluation.shots[0]!.source={...source,fields:{...fields,composition:unsupported}};
     f.onReview.mockImplementation(({shotId})=>({...passReview(),shotId,commonSense:shotId==="S01"?[observation]:passReview().commonSense}));
-    f.onRepair.mockReturnValue({changes:[{field:"props",value:unsupported+"尚未落下。",reason:"错误仍然存在"}]});
+    f.onRepair.mockReturnValue({changes:[{field:"composition",value:unsupported+"尚未落下。",reason:"错误仍然存在"}]});
     const result=await evaluatePromptPackage(f.evaluation);
     expect(result.g6Eligible).toBe(false);
     expect(result.renderEligible).toBe(false);

@@ -1108,7 +1108,7 @@ function finalFixture(kind: "local" | "rejected" | "retained" | "report" = "reje
     const fields = Object.fromEntries(promptFieldPolicy(SHOT_FIELD_SCHEMA_V2, false).fields.map(({ key }) =>
       [key, "实景细节和动作清楚可见"]));
     Object.assign(fields, { dialogue: "Watch the light change.", character: "全片无人", portraits: "NONE",
-      costume: "本片无角色，服装字段不适用", constraint: "9:16画幅，1080p分辨率，30fps，MP4格式" });
+      constraint: "9:16画幅，1080p分辨率，30fps，MP4格式" });
     if (withAnchor) fields.scene = oldCard().scene;
     const item = compilePromptShot({ shotId, duration: 15, fields, noPeople: true }, {
       delivery: { fps: 30, aspectRatio: "9:16", resolution: "1080p", format: "mp4", generateAudio: true },

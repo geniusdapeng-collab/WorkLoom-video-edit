@@ -16,7 +16,7 @@ import {
 } from "./shot-spec.js";
 import { SHOT_FIELD_SCHEMA_V2 } from "./prompt-contract.js";
 
-/** 25 字段的完整内容镜卡片（字段值取自真机形态，长度足够过交付闸） */
+/** 20 字段的完整内容镜卡片（字段值取自真机形态，长度足够过交付闸） */
 function contentCard(shotId = "S2"): Record<string, unknown> {
   const long = (label: string) => `${label}：`.padEnd(1) + "细写".repeat(30);
   return {
@@ -33,18 +33,13 @@ function contentCard(shotId = "S2"): Record<string, unknown> {
     color_palette: `${long("墨绿与冷灰为主，暖木色点缀")}，中等饱和度，柔和对比`,
     depth_of_field: `${long("焦点落在明轩檐角与水面倒影")}，中等景深，前景适度虚化`,
     character: "旁白: human, 画外音, 无实体形象；住客: human, 年轻中性, 轻装, 背影跟拍",
-    costume: `${long("住客身着浅色亚麻衬衫与深色长裤")}，面料质感真实`,
-    makeup: "素颜或淡妆，妆容自然真实，肤色健康",
     action: `${long("住客沿回廊缓步而行，指尖轻触木质栏杆")}，动作自然连贯`,
-    props: `${long("檐下风铃、石阶青苔、池边落叶")}，材质真实，位置符合实景`,
     portraits: ["image://characters/char_002/portraits/char_002-front.png"],
     /** vendor 交付格式：dialogueBlocks → 【台词】[Ns-Ms] 角色 触发, 情绪副词 说:"…" */
     dialogueBlocks: [{ speaker: "旁白", line: "园林的清晨，先醒的是水。", emotion: "平静地", trigger: "看向水面" }],
     dialogue: [{ speaker: "旁白", text: "园林的清晨，先醒的是水。" }],
     timeline: `${long("0-2s 建立空间关系，2-4s 推进到水面倒影")}，5s 收束于亭台轮廓`,
     mood: `${long("安静、通透、有呼吸感")}，眼神与呼吸保持平稳，肩颈放松`,
-    pacing: "整体：沉稳中等节奏；开头：平缓引入；中段：自然推进；结尾：平稳收尾",
-    transition: "自然切换，无特效转场，前后镜光线衔接",
     audio: `${long("环境底噪：水声、鸟鸣、远处人声")}，无明显配乐干扰`,
     negative: "no text anywhere in frame, no watermark, no logo, no subtitle, no blur, no distortion",
     bright_constraint: "bright lighting, well-lit scene, clear visibility",
@@ -55,10 +50,10 @@ function contentCard(shotId = "S2"): Record<string, unknown> {
   };
 }
 
-/** 片头卡片：25 字段 + 主/副标题 + 5 专属字段（= 30 字段体系） */
+/** 片头卡片：20 字段 + 主/副标题 + 5 专属字段（= 30 字段体系） */
 /**
  * 片头卡片（2026-09-26 口径）：**不再要求**主标题等 5 个片头专属字段——
- * 标题与主视觉由后期封面工位产出（`cover` 阶段），生成侧只出 25 个标准字段。
+ * 标题与主视觉由后期封面工位产出（`cover` 阶段），生成侧只出 20 个标准字段。
  * 这里保留 `title/subtitle` 两个内容字段（文案仍可用于封面策划），但不再有 title_* 系列。
  */
 function openingCard(): Record<string, unknown> {
@@ -71,12 +66,12 @@ function openingCard(): Record<string, unknown> {
 }
 
 describe("字段规范真源", () => {
-  it("从 vendor 读取 25 字段与长度口径（片头专属 5 字段已下线，不在 TS 层复制字面值）", () => {
+  it("从 vendor 读取 20 字段与长度口径（片头专属 5 字段已下线，不在 TS 层复制字面值）", () => {
     const spec = fieldSpec();
     expect(spec.p0).toHaveLength(12);
     expect(spec.p1).toHaveLength(7);
-    expect(spec.p2).toHaveLength(4);
-    expect(spec.p3).toHaveLength(2);
+    expect(spec.p2).toHaveLength(1);
+    expect(spec.p3).toHaveLength(0);
     /** 片头不再是 30 字段：主标题/副标题/标题动画/标题字体/开场音频设计 由后期封面承担 */
     expect(spec.openingExclusive).toHaveLength(0);
     expect(OPENING_EXCLUSIVE_FIELDS_LEGACY).toHaveLength(5);
@@ -235,7 +230,7 @@ describe("字段规范真源", () => {
 });
 
 describe("镜头卡交付闸（vendor PromptDeliveryGuard 为准）", () => {
-  it("内容镜头（25 字段齐备）组装出的提示词通过交付闸", () => {
+  it("内容镜头（20 字段齐备）组装出的提示词通过交付闸", () => {
     const report = prepareShotPrompt(contentCard());
     expect(report.isOpening).toBe(false);
     expect(report.missingSpecFields).toEqual([]);
@@ -245,7 +240,7 @@ describe("镜头卡交付闸（vendor PromptDeliveryGuard 为准）", () => {
     expect(report.delivery.pass).toBe(true);
   });
 
-  it("片头镜头不再要求 5 个专属字段：25 字段齐备即过闸（标题由后期封面产出）", () => {
+  it("片头镜头不再要求 5 个专属字段：20 字段齐备即过闸（标题由后期封面产出）", () => {
     const report = prepareShotPrompt(openingCard());
     expect(report.isOpening).toBe(true);
     expect(report.missingOpeningFields).toEqual([]);
@@ -260,7 +255,7 @@ describe("镜头卡交付闸（vendor PromptDeliveryGuard 为准）", () => {
     }
   });
 
-  it("v2 片头恢复五个专属字段并要求 30 字段", () => {
+  it("v2 片头恢复五个专属字段并要求 25 字段", () => {
     const shot = {
       ...openingCard(),
       title_content: "苏州南园宾馆",
@@ -327,12 +322,12 @@ describe("镜头卡交付闸（vendor PromptDeliveryGuard 为准）", () => {
     expect(allowed.redlines).toEqual([]);
   });
 
-  it("规范报告渲染成 Markdown（片头与内容同为 25 字段口径）", () => {
+  it("规范报告渲染成 Markdown（片头与内容同为 20 字段口径）", () => {
     const reports = [prepareShotPrompt(contentCard("S2")), prepareShotPrompt(openingCard())];
     const md = shotSpecMarkdown(reports);
-    /** 片头不再有 5 个专属字段：报告里片头也是 25 字段口径，并在表头写明口径变更 */
-    expect(md).toContain("片头(25)");
-    expect(md).toContain("内容(25)");
+    /** 片头不再有 5 个专属字段：报告里片头也是 20 字段口径，并在表头写明口径变更 */
+    expect(md).toContain("片头(20)");
+    expect(md).toContain("内容(20)");
     expect(md).toContain("字段规范来源");
     expect(md).toContain("片头不再有 5 个专属字段");
   });

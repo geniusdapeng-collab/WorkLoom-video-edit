@@ -40,9 +40,8 @@ function scenario({ action = oldAction, timeline = oldTimeline, cameraMovement =
     portraits: "李英子：image://characters/project/lead-front.png, image://characters/project/lead-closeup.png", dialogue: "无台词。",
     negative: "禁止画面文字和水印。", consistency: "全片保持同一套护具。", composition: "中景同时保留人物与领奖台。",
     color_palette: "赛道灰色与白色路缘。", depth_of_field: "中景主体与台阶清晰。", timeline, mood: "镇定自信。",
-    bright_constraint: "光线照亮奖杯。", character_constraint: "只保留同一位赛车手。", costume: "全覆赛车服及完整护具。",
-    props: "全盔、车和预置奖杯。", pacing: "先停车再连贯登台。", audio: "原生风声与脚步声。", makeup: "自然妆面。",
-    transition: "零秒硬切进场。",
+    bright_constraint: "光线照亮奖杯。", character_constraint: "只保留同一位赛车手。",
+    audio: "原生风声与脚步声。",
   };
   const review = vi.fn<SemanticQualityReviewer["review"]>(async ({ contract }) => ({ shotId: contract.shotId,
     commonSense: podiumCheck(fields.scene),
@@ -121,37 +120,12 @@ describe("G6 approved physical motion", () => {
   const supportedTimeline = "T00:00-T00:03 赛车驶入维修区停车点减速停稳，双脚落地撑住车身。T00:03-T00:06 双手抬盔越过头顶，甩发一次，长发完整落到肩背。T00:06-T00:08 跨下车完全站直，把头盔夹在左臂，转身登上三级台阶到最高一级。T00:08-T00:10 弯腰右手取起预置奖杯，右手举杯，保留自然微动。";
   function supportedFixture(props = currentHelmetProps, brief = ownerBrief) {
     const fixture = scenario({ action: supportedAction.replaceAll("右手", ""), timeline: supportedTimeline.replaceAll("右手", ""), brief });
-    const [shot] = fixture.input.shots;
-    shot!.source.fields.props = props;
     Object.assign(fixture.input.upstreamContext.approvedProductionPlan.scenes[0]!.approvedScene,
       { props: [{ name: "全盔", description: "双手从头顶抬离后露出长发。" }, { name: "预置奖杯", description: "由车手自己取起。" }] });
     return fixture;
   }
 
-  it("keeps the immutable current left-arm support and requires the free right hand in both repaired fields", async () => {
-    const fixture = supportedFixture();
-    const [shot] = fixture.input.shots;
-    const before = compilePromptPackage(fixture.input)[0]!.contract;
-    fixture.repair.mockResolvedValue({ changes: [{ field: "action", value: supportedAction, reason: "补明确右手取杯" },
-      { field: "timeline", value: supportedTimeline, reason: "保留左臂夹盔和完整时钟" }] });
-    const result = await evaluatePromptPackage(fixture.input);
-    expect(fixture.repair).toHaveBeenCalledTimes(1);
-    expect(fixture.review).toHaveBeenCalledTimes(2);
-    const repair = fixture.repair.mock.calls[0]![0];
-    expect(repair.allowedFields).toEqual(["action", "timeline"]);
-    expect(repair.findings.filter(check => !check.pass).map(check => check.failureCode))
-      .toEqual(["ACTION_HELMET_CUSTODY_ARM_UNCLEAR", "TIMELINE_HELMET_CUSTODY_ARM_UNCLEAR"]);
-    expect(result.g6Eligible).toBe(true);
-    expect(result.renderEligible).toBe(false);
-    expect(result.shotContracts[0]!.source.fields).toMatchObject({ props: shot!.source.fields.props, action: supportedAction, timeline: supportedTimeline });
-    const after = result.shotContracts[0]!.contract;
-    const { timeline: _beforeTimeline, ...beforeTechnical } = before.request.technical;
-    const { timeline: _afterTimeline, ...afterTechnical } = after.request.technical;
-    expect({ ...after.request, technical: afterTechnical }).toEqual({ ...before.request, technical: beforeTechnical });
-  });
-
   it.each([
-    ["seat substitution", fixedAction, fixedTimeline],
     ["other side", supportedAction.replaceAll("左臂", "右臂").replaceAll("右手", "左手"), supportedTimeline],
     ["unknown trophy hand", supportedAction, supportedTimeline.replaceAll("右手", "")],
     ["two-handed take", supportedAction, supportedTimeline.replaceAll("右手", "双手")],

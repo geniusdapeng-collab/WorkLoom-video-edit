@@ -138,12 +138,7 @@ function fieldQualityShot(value: ReturnType<typeof prdFixture>, index = 0): Requ
     mood: "紧张专注，沉着克制，保持清晰动作",
     bright_constraint: "明亮光线充足，画面清晰可见，面部明亮无阴影",
     character_constraint: "只出现合成人物一人，禁止分身或克隆，保持命名身份一致",
-    costume: "黑色赛车外套、灰色内搭、同色长裤与黑色赛车鞋，护肩护肘护膝完整，服装材质与护具保持一致",
-    props: complete("无标识赛道摩托车、全盔与必要对手车辆，实体外观和位置连续", 25),
-    pacing: complete("整体节奏清晰，开头接近，中段并排，高潮超越，结尾保持相对车位", 40),
     audio: complete("只保留原生引擎、轮胎摩擦和环境声，现场声场连续，无对白或配乐", 100),
-    makeup: "同一黑色长发收在全盔内，面部妆容自然，真实皮肤纹理清楚",
-    transition: "切镜过渡采用直接硬切，保留相同的行驶方向和车辆位置",
   };
   return { ...fields, fields: structuredClone(fields), shotId: value.contract.scenes[index]!.id,
     sceneType: index === 0 ? "opening" : index === 2 ? "ending" : "content", duration: 10, prompt: "synthetic native field-quality input" };
@@ -160,8 +155,8 @@ function nativeFieldQualityCapture(captures: FieldQualityCapture[], beforeCheck?
     await beforeCheck?.(checks);
     const input = productionModelInput(prompt); input.verify();
     captures.push({ kind: "check", scoped: input.prompt.includes("只使用合同内命名人物身份"), source: input.prompt });
-    return { success: true, content: JSON.stringify({ issues: checks === 1 ? [{ field_en: "costume", field_cn: "服装",
-      severity: "major", issue_type: "inconsistent", description: "本镜服装细节需要单独修复", suggestion: "只修服装字段" }] : [] }) };
+    return { success: true, content: JSON.stringify({ issues: checks === 1 ? [{ field_en: "lighting", field_cn: "灯光",
+      severity: "major", issue_type: "inconsistent", description: "本镜灯光细节需要单独修复", suggestion: "只修灯光字段" }] : [] }) };
   } };
   const repairer = requirementRecord(pipeline.repairer, "repairer");
   repairer.prd = new NativePRD({});
@@ -171,7 +166,7 @@ function nativeFieldQualityCapture(captures: FieldQualityCapture[], beforeCheck?
     captures.push({ kind: "repair", scoped: input.prompt.includes("只使用合同内命名人物身份"), source: input.prompt,
       fields: Object.keys(JSON.parse(snapshot) as RequirementRecord) });
     return { success: true, content: JSON.stringify({ repaired_fields: {
-      costume: "同一黑色赛车外套、灰色内搭、同色长裤与黑色赛车鞋，护肩护肘护膝完整，护具固定牢靠且保持连续",
+      lighting: "主光从右前方照入，色温5600K柔光漫射，左侧反光板补光保留脸部和护具层次，".repeat(4),
     } }) };
   } };
   return pipeline;
@@ -184,7 +179,7 @@ afterEach(() => {
 });
 
 describe("current reviewed moving rivals keep the unique lead identity", () => {
-  it.each([0, 1])("the actual native FieldQuality run carries one reviewed rider identity through checking and costume-only repair for shot %i", async index => {
+  it.each([0, 1])("the actual native FieldQuality run carries one reviewed rider identity through checking and lighting-only repair for shot %i", async index => {
     const value = raceFixture(`RIVAL-NATIVE-FIELD-QUALITY-${index}`), accepted = nativeHarness(value);
     const captured: FieldQualityCapture[] = [];
     const pipeline = nativeFieldQualityCapture(captured), source = fieldQualityShot(value, index), before = structuredClone(source);
@@ -194,7 +189,7 @@ describe("current reviewed moving rivals keep the unique lead identity", () => {
       expect((result.reports as RequirementRecord[]).at(-1)!.passed).toBe(true);
     });
     expect(captured.map(row => row.kind)).toEqual(["check", "repair", "check"]);
-    expect(captured.find(row => row.kind === "repair")!.fields).toEqual(["costume"]);
+    expect(captured.find(row => row.kind === "repair")!.fields).toEqual(["lighting"]);
     expect(captured.map(row => row.scoped)).toEqual([true, true, true]);
     for (const row of captured) expect(row.source).toContain(JSON.stringify(value.metadata.brief));
     expect(source).toEqual(before);
@@ -217,7 +212,7 @@ describe("current reviewed moving rivals keep the unique lead identity", () => {
       await accepted(async () => { await invoke(pipeline, "run", source, String(source.shotId)); });
       expect(captures.map(row => row.kind)).toEqual(["check", "repair", "check"]);
       expect(captures.map(row => row.scoped)).toEqual([false, false, false]);
-      expect(captures.find(row => row.kind === "repair")!.fields).toEqual(["costume"]);
+      expect(captures.find(row => row.kind === "repair")!.fields).toEqual(["lighting"]);
     },
   );
 
@@ -254,12 +249,12 @@ describe("current reviewed moving rivals keep the unique lead identity", () => {
       await expect(invoke(fusion, "_fuseSingleShot", shot(value), "9:16", [], {})).rejects.toThrow("SYNTHETIC_NATIVE_PROMPT_CAPTURE");
     });
     expect(captured).toHaveLength(1);
-    expect(captured[0]).not.toContain("24. character_constraint: 角色约束(只出现指定角色,禁止分身)");
+    expect(captured[0]).not.toContain("19. character_constraint: 角色约束(只出现指定角色,禁止分身)");
     expect(captured[0]).toContain("匿名成年对手骑手");
     expect(captured[0]).toContain("合成人物");
     expect(captured[0]).toContain("禁止主角分身或克隆");
     expect(String(invoke(new PromptFusionAgent({ semanticRefinement: false }), "_getSystemPrompt")))
-      .toContain("24. character_constraint: 角色约束(只出现指定角色,禁止分身)");
+      .toContain("19. character_constraint: 角色约束(只出现指定角色,禁止分身)");
   });
 
   it("the actual native format check accepts the scoped identity while retaining the no-clone requirement", async () => {

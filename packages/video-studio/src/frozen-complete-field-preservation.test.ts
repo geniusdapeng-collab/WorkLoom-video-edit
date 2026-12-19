@@ -260,8 +260,8 @@ describe("complete authored frozen fields at the installed native production sea
     });
   });
 
-  it("keeps complete dialogue and portrait values alongside the other 23 native fields", async () => {
-    expect(authoredFields).toHaveLength(25);
+  it("keeps complete dialogue and portrait values alongside the other 18 native fields", async () => {
+    expect(authoredFields).toHaveLength(20);
     const { harness, run, shot } = frozenRun();
     const values = { dialogue: "无台词。", portraits: ["image://characters/offline/front.png", "image://characters/offline/side.png"] };
     const repairer = Reflect.construct(LLMRepairer, [{ reason: async () => ({ success: true, content: JSON.stringify({ repaired_fields: values }) }) }, 500]) as RequirementRecord;
@@ -276,25 +276,25 @@ describe("complete authored frozen fields at the installed native production sea
   it("preserves equal repaired values across different budgets and keeps Unicode code points intact", async () => {
     const { harness, run, shot } = frozenRun();
     const authored = "原始皮肤与服装细节🙂".repeat(25) + "最后一项完整可见要求。";
-    const values = { costume: authored, makeup: authored };
+    const values = { lighting: authored, composition: authored };
     const repairer = Reflect.construct(LLMRepairer, [{ reason: async () => ({ success: true,
       content: "```json\n" + JSON.stringify({ repaired_fields: values }) + "\n```" }) }, 500]) as RequirementRecord;
     await harness.accepted(run, async () => {
-      const result = requirementRecord(await invoke(repairer, "_repairBatch", { ...shot, costume: "旧服装", makeup: "旧化妆" },
+      const result = requirementRecord(await invoke(repairer, "_repairBatch", { ...shot, lighting: "旧灯光", composition: "旧构图" },
         [], Object.keys(values), new PRD({}), 500, 1, 1), "equal native values");
       const repaired = requirementRecord(result.repaired, "repaired equal text");
-      expect(repaired.costume).toBe(authored);
-      expect(repaired.makeup).toBe(authored);
+      expect(repaired.lighting).toBe(authored);
+      expect(repaired.composition).toBe(authored);
     });
   });
 
   it("retains the native failed model result and leaves the original shot untouched", async () => {
     const { harness, run, shot } = frozenRun();
-    const input = { ...shot, costume: completeValue("costume") }, before = structuredClone(input);
+    const input = { ...shot, lighting: completeValue("lighting") }, before = structuredClone(input);
     const response = vi.fn(async () => ({ success: false, error: "synthetic model failure" }));
     const repairer = Reflect.construct(LLMRepairer, [{ reason: response }, 500]) as RequirementRecord;
     await harness.accepted(run, async () => {
-      expect(await invoke(repairer, "_repairBatch", input, [], ["costume"], new PRD({}), 500, 1, 1))
+      expect(await invoke(repairer, "_repairBatch", input, [], ["lighting"], new PRD({}), 500, 1, 1))
         .toEqual({ repaired: null, actions: [] });
       expect(input).toEqual(before);
       expect(response).toHaveBeenCalledTimes(1);
@@ -311,7 +311,7 @@ describe("complete authored frozen fields at the installed native production sea
     });
   });
 
-  it.each(["costume", "makeup", "consistency", "character"])("does not cut %s during native rule completion or PRD anchoring", async field => {
+  it.each(["lighting", "consistency", "character"])("does not cut %s during native rule completion or PRD anchoring", async field => {
     const { harness, run, shot } = frozenRun(), rule = new RuleRepairer();
     const authored = completeValue(field);
     await harness.accepted(run, async () => {
@@ -327,13 +327,13 @@ describe("complete authored frozen fields at the installed native production sea
     const { harness, run, shot } = frozenRun();
     const body = "整套护具与全覆赛车服保持原样，不露胸、不露腰、拉链闭合至颈部；" + "抬盔后完整托住原头盔并放于指定位置";
     const bracket = "完整动作与主体约束保持原样，最后的作者注记也必须保留；服装护具与道具落点都依照本镜实际动作表达；[作者完整注记仍在当前字段末尾";
-    const fields = { costume: body, makeup: bracket };
+    const fields = { lighting: body, composition: bracket };
     await harness.accepted(run, async () => {
       const refiner = new FieldContentRefiner();
       const refined = requirementRecord(invoke(refiner, "refineFields", fields, { ...shot, fields }), "refined fields");
-      expect(String(refined.costume)).toContain(body);
-      expect(String(refined.makeup)).toContain(bracket);
-      const display = String(invoke(refiner, "refinePrompt", `【服装】${body} | 【化妆】${bracket}`, { ...shot, fields }));
+      expect(String(refined.lighting)).toContain(body);
+      expect(String(refined.composition)).toContain(bracket);
+      const display = String(invoke(refiner, "refinePrompt", `【灯光设计】${body} | 【构图】${bracket}`, { ...shot, fields }));
       expect(display).toContain(body);
       expect(display).toContain(bracket);
     });
@@ -347,7 +347,7 @@ describe("complete authored frozen fields at the installed native production sea
     await harness.accepted(run, async () => {
       const assembledShot = { ...shot, ...fields, fields: structuredClone(fields), sceneType: "scene" };
       const prompt = String(invoke(native, "_assembleStandardPrompt", assembledShot, assembledShot.fields, "9:16"));
-      expect.soft(prompt).toContain("最后一项costume完整要求");
+      expect.soft(prompt).toContain("最后一项lighting完整要求");
       expect.soft(prompt).toContain("最后一项consistency完整要求");
       expect.soft(prompt.length).toBeGreaterThan(500);
       const compiled = compilePromptShot(assembledShot, {
@@ -355,7 +355,7 @@ describe("complete authored frozen fields at the installed native production sea
           durationSec: { min: 1, max: 10 }, aspectRatios: ["9:16"], resolutions: ["1080p"], maxReferenceImages: 0, maxPromptChars: 500 },
         delivery: { aspectRatio: "9:16", resolution: "1080p", fps: 30, format: "mp4", generateAudio: true },
       });
-      expect.soft(compiled.fieldValues.costume).toContain("最后一项costume完整要求");
+      expect.soft(compiled.fieldValues.lighting).toContain("最后一项lighting完整要求");
       expect(compiled.prompt.length).toBeGreaterThan(500);
       expect(compiled.hardErrors.some(error => error.code === "HARD_PROMPT_TOO_LONG")).toBe(true);
     });
@@ -363,20 +363,20 @@ describe("complete authored frozen fields at the installed native production sea
 
   it.each(["unfrozen", "voice", "wrong-shot", "wrong-duration"] as const)("retains native legacy caps and closure outside matching scope (%s)", async mode => {
     const { harness, run, shot } = frozenRun(mode);
-    const authored = completeValue("costume"), rule = new RuleRepairer();
+    const authored = completeValue("audio"), rule = new RuleRepairer();
     await harness.accepted(run, async () => {
-      const result = requirementRecord(invoke(rule, "repair", { ...shot, costume: authored, fields: { costume: authored } },
-        { issues: [{ fieldEn: "costume", issueType: "over_length", description: "字段超长" }] }, null), "legacy rule");
-      expect(String(requirementRecord(result.repaired, "legacy").costume).length).toBeLessThan(authored.length);
+      const result = requirementRecord(invoke(rule, "repair", { ...shot, audio: authored, fields: { audio: authored } },
+        { issues: [{ fieldEn: "audio", issueType: "over_length", description: "字段超长" }] }, null), "legacy rule");
+      expect(String(requirementRecord(result.repaired, "legacy").audio).length).toBeLessThan(authored.length);
       const refiner = new FieldContentRefiner();
       const body = "完整服装与护具均保留，外层拉链在颈部闭合，全部覆盖；后续尚未闭合";
-      const refined = requirementRecord(invoke(refiner, "refineFields", { costume: body }, { ...shot, fields: { costume: body } }), "legacy refinement");
-      expect(String(refined.costume)).not.toContain("后续尚未闭合");
+      const refined = requirementRecord(invoke(refiner, "refineFields", { audio: body }, { ...shot, fields: { audio: body } }), "legacy refinement");
+      expect(String(refined.audio)).not.toContain("后续尚未闭合");
       const native = new PromptFusionAgent({ maxPromptLength: 500 });
       const fields = Object.fromEntries(authoredFields.map(field => [field, completeValue(field)]));
       fields.dialogue = "无台词。";
       const display = String(invoke(native, "_assembleStandardPrompt", { ...shot, fields }, fields, "9:16"));
-      expect(display).not.toContain("最后一项costume完整要求");
+      expect(display).not.toContain("最后一项audio完整要求");
       expect(Object.hasOwn(native, "_truncateStandardPrompt")).toBe(false);
       expect(Object.hasOwn(refiner, "_ensureClosure")).toBe(false);
       const constraint = completeValue("character_constraint");
@@ -393,20 +393,20 @@ describe("complete authored frozen fields at the installed native production sea
     const refiner = new FieldContentRefiner(), native = new PromptFusionAgent({ maxPromptLength: 500 });
     const body = "完整服装与护具均保留，外层拉链在颈部闭合，全部覆盖；尾文完整保留";
     await harness.accepted(run, async () => {
-      expect(String(requirementRecord(invoke(refiner, "refineFields", { costume: body }, shot), "known").costume)).toBe(body);
+      expect(String(requirementRecord(invoke(refiner, "refineFields", { lighting: body }, shot), "known").lighting)).toBe(body);
       const unknown = { ...shot, shotId: "unbound-shot" };
-      expect(String(requirementRecord(invoke(refiner, "refineFields", { costume: body }, unknown), "unknown").costume))
+      expect(String(requirementRecord(invoke(refiner, "refineFields", { lighting: body }, unknown), "unknown").lighting))
         .not.toContain("尾文完整保留");
       const fields = Object.fromEntries(authoredFields.map(field => [field, completeValue(field)]));
       fields.dialogue = "无台词。";
       expect(String(invoke(native, "_assembleStandardPrompt", { ...shot, fields }, fields, "9:16")))
-        .toContain("最后一项costume完整要求");
+        .toContain("最后一项lighting完整要求");
       expect(String(invoke(native, "_assembleStandardPrompt", { ...unknown, fields }, fields, "9:16")))
-        .not.toContain("最后一项costume完整要求");
+        .not.toContain("最后一项lighting完整要求");
       expect(Object.hasOwn(native, "_truncateStandardPrompt")).toBe(false);
       expect(Object.hasOwn(refiner, "_ensureClosure")).toBe(false);
     });
-    expect(() => invoke(refiner, "refineFields", { costume: body }, shot)).toThrow("PRD_SCOPE_CONFLICT");
+    expect(() => invoke(refiner, "refineFields", { lighting: body }, shot)).toThrow("PRD_SCOPE_CONFLICT");
     expect(() => invoke(native, "_assembleStandardPrompt", { ...shot, fields: {} }, {}, "9:16")).toThrow("PRD_SCOPE_CONFLICT");
   });
 
@@ -415,12 +415,12 @@ describe("complete authored frozen fields at the installed native production sea
     run.system.g4Approved = false;
     await withPrdAuthorityScope(run.value.authority, async () => {
       await harness.generate(run);
-      const rule = new RuleRepairer(), authored = completeValue("makeup");
-      const result = requirementRecord(invoke(rule, "repair", { ...shot, makeup: authored }, { issues: [{ fieldEn: "makeup", issueType: "over_length" }] }, null), "unapproved");
-      expect(String(requirementRecord(result.repaired, "unapproved shot").makeup).length).toBeLessThan(authored.length);
+      const rule = new RuleRepairer(), authored = completeValue("audio");
+      const result = requirementRecord(invoke(rule, "repair", { ...shot, audio: authored }, { issues: [{ fieldEn: "audio", issueType: "over_length" }] }, null), "unapproved");
+      expect(String(requirementRecord(result.repaired, "unapproved shot").audio).length).toBeLessThan(authored.length);
     });
     const refiner = new FieldContentRefiner();
     const body = "完整前句包含实际摄影与服装约束，动作保持自然具体且可核验；最后半句";
-    expect(String(invoke(refiner, "refinePrompt", `【服装】${body}`, {}))).not.toContain("最后半句");
+    expect(String(invoke(refiner, "refinePrompt", `【音频】${body}`, {}))).not.toContain("最后半句");
   });
 });

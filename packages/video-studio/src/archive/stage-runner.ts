@@ -65,7 +65,7 @@ export interface StageContext {
   log(level: "info" | "warn" | "error", msg: string, data?: Record<string, unknown>): Promise<void>;
   heartbeat(data?: Record<string, unknown>): Promise<void>;
   /**
-   * 落一份**附属产物**到档案（例如预生产结束后的 25/30 字段提示词包）。
+   * 落一份**附属产物**到档案（例如预生产结束后的 20/20 字段提示词包）。
    * 返回 `{ sha256, bytes, truncated }`；`truncated=true` 表示超出体积预算、已按策略裁剪
    * （默认丢弃 `fields` 明细只留 prompt 与字段名，绝不静默丢整包）。
    */

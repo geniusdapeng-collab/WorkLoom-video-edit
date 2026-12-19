@@ -79,23 +79,22 @@ describe("observable subjects, authority and physical continuity", () => {
 });
 
 describe("native field checker and instance lifetime", () => {
-  it("reports under/over separately, bypasses empty wardrobe only for a verified empty cast", () => {
+  it("reports under/over separately, bypasses the no-cast portrait declaration only for a verified empty cast", () => {
     const marker = "无角色出场，不适用";
-    const base={ character:"无人物出场，主体是黄铜表盘",costume:marker,makeup:marker,portraits:marker,
-      camera_movement:"T00:00-00:03 固定机位",constraint:"16:9画幅，480p分辨率，24fps，MP4格式",scene:"短",props:"真".repeat(101) };
+    const base={ character:"无人物出场，主体是黄铜表盘",portraits:marker,
+      camera_movement:"T00:00-00:03 固定机位",constraint:"16:9画幅，480p分辨率，24fps，MP4格式",scene:"短",audio:"真".repeat(160) };
     const metadata = { builtinCharacterSelection:{mode:"none"},characters:[],pipelineRoute:{kind:"narrative"},
       brief:{videoModelId:"happywan",character:"none"} };
     const dispose=installVendorFieldQualityBridge({currentMetadata:()=>metadata});
-    const check=(costume:string)=>new RuleChecker().check(flattenShot({fields:{...base,costume},characterRef:"NONE",prompt:"长".repeat(4000)}));
+    const check=()=>new RuleChecker().check(flattenShot({fields:{...base},characterRef:"NONE",prompt:"长".repeat(4000)}));
     try {
-      const result=check(marker);
+      const result=check();
       expect(result).toContainEqual(expect.objectContaining({fieldEn:"scene",issueType:"under_length"}));
-      expect(result).toContainEqual(expect.objectContaining({fieldEn:"props",issueType:"over_length"}));
+      expect(result).toContainEqual(expect.objectContaining({fieldEn:"audio",issueType:"over_length"}));
       type Issue={fieldEn:string,issueType:string};
-      expect(result.some((x:Issue)=>["costume","makeup","_total","portraits"].includes(x.fieldEn))).toBe(false);
-      expect(check("旧外衣").some((x:Issue)=>x.fieldEn==="costume")).toBe(true);
+      expect(result.some((x:Issue)=>["_total","portraits"].includes(x.fieldEn))).toBe(false);
       metadata.builtinCharacterSelection.mode="custom";
-      expect(check(marker).some((x:Issue)=>x.fieldEn==="costume")).toBe(true);
+      expect(check().some((x:Issue)=>x.fieldEn==="portraits")).toBe(true);
     } finally { dispose(); }
   });
   it("stops both timers without announcing an unsupported restart", async()=>{

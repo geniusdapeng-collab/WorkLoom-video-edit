@@ -4,7 +4,7 @@
  * 职责：
  * - 串行执行 PromptFusion Agent（每镜头独立 LLM 调用）
  * - 动态预算计算（根据镜头数）
- * - 合并 25 字段到 shots
+ * - 合并 20 字段到 shots
  * - 保存 checkpoint
  */
 
@@ -142,7 +142,7 @@ class Phase3PromptFusion extends PhaseExecutor {
         }
       );
 
-      // 合并 25 个字段（完整回滚）
+      // 合并 20 个字段（完整回滚）
       const newShots = this.mergeShots(shots, pfResult.shots, [
         'prompt', 'enhanced_prompt', 'negative_prompt', 'fields', 'fusionText', 'promptCharCount',
         'director_instruction', 'constraint', 'baseline', 'scene', 'lighting', 'composition',

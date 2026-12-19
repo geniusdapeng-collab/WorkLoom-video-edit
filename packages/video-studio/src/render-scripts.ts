@@ -4,7 +4,7 @@
  * 预生产产物（镜头提示词包）→ 逐镜渲染脚本（Markdown），交给 asset-cms 落库做
  * 版本管理/工作台展示/本地编辑，再由 render-operator 按 G8 围栏提交 Seedance。
  *
- * 规范字面值（25/30 字段、2470-3000 字符口径）一律从 vendor config 读取，
+ * 规范字面值（20/20 字段、2470-3000 字符口径）一律从 vendor config 读取，
  * 本文件不复制任何规范常量。
  */
 
@@ -18,7 +18,7 @@ export interface RenderScriptShot {
   durationSec: number;
   /** 逐镜完整提示词（组装后） */
   promptText: string;
-  /** 结构化字段（25/30 字段原样保留） */
+  /** 结构化字段（20/20 字段原样保留） */
   fields: Record<string, string>;
   /** 定妆照/商品锚点绑定（heroImageId 等） */
   bindings?: Record<string, string>;

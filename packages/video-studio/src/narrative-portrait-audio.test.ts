@@ -55,7 +55,7 @@ describe("HappyWan portrait fusion with per-shot speech", () => {
       calls++;
       const fields = Object.fromEntries(Object.keys(schema.shots[0].fields).map(key => [key, "窗下水滴落入杯中。".repeat(25)]));
       Object.assign(fields, { audio, dialogue: "无台词", portraits: "NONE", character: "无人物出场，水滴落下",
-        costume: "无角色出场，不适用", constraint: "16:9画幅，480p分辨率，24fps，MP4格式" });
+        constraint: "16:9画幅，480p分辨率，24fps，MP4格式" });
       return { result: { shots: [{ shotId: silentShot.shotId, fields }] }, degraded: false };
     };
     const fused = await view._fuseSingleShot({ ...silentShot }, "16:9", [], {});

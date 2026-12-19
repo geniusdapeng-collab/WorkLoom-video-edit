@@ -515,7 +515,7 @@ function normalizeAbstractPromptMarkdown(value: string, changes: string[], optio
     normalized = normalized.replace(
       /## ⚠️ 审核须知[\s\S]*?(?=\n\*\*请回复)/u,
       "## ⚠️ 审核须知\n\n"
-      + "1. 内容镜头逐镜至少 25 个独立字段，片头至少 30 个独立字段。\n"
+      + "1. 内容镜头逐镜至少 20 个独立字段，片头至少 25 个独立字段。\n"
       + "2. 每个镜头的时间轴覆盖完整时长并给出停稳落幅。\n"
       + "3. 屏上文字只使用本镜列明的 G1 已审原文、许可证字段与仓库地址。\n"
       + "4. 无人片的定妆照、服装、化妆和人物一致性字段统一记为不适用，不引用人物素材。\n"

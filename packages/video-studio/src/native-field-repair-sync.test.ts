@@ -96,9 +96,9 @@ function harness(frozen = true) {
 function shot(): RequirementRecord {
   return { shotId: "opening", sceneType: "opening", duration: 10,
     character_constraint: "同一命名主角，禁止分身", characterConstraint: "同一命名主角，禁止分身",
-    costume: "同一套完整防护服", mood: "专注", fields: {
+    mood: "专注", fields: {
       character_constraint: "同一命名主角，禁止分身", characterConstraint: "同一命名主角，禁止分身",
-      costume: "同一套完整防护服", mood: "专注",
+      mood: "专注",
     } };
 }
 const repairedText = "保持同一命名主角身份，必要匿名全盔骑手独立驾驶，禁止分身";
@@ -145,8 +145,8 @@ describe("native successful field repair synchronization", () => {
   });
 
   it("synchronizes a field without an underscore rather than retaining a top-level prior value", async () => {
-    const h = harness(), native = repairer([{ costume: "完整防护服保持相同，左右护具与靴子完整" }]);
-    await h.accepted(async () => { expectCurrentAliases(await batch(native.repairer, shot(), ["costume"]), "costume", "完整防护服保持相同，左右护具与靴子完整"); });
+    const h = harness(), native = repairer([{ mood: "专注而稳定，呼吸自然" }]);
+    await h.accepted(async () => { expectCurrentAliases(await batch(native.repairer, shot(), ["mood"]), "mood", "专注而稳定，呼吸自然"); });
   });
 
   it("updates a current flat native shot without manufacturing a nested field collection", async () => {
@@ -173,7 +173,7 @@ describe("native successful field repair synchronization", () => {
   });
 
   it("rejects a native response that applied an unrequested known field", async () => {
-    const h = harness(), native = repairer([{ character_constraint: repairedText, costume: "未获本批诊断许可的服装改动" }]);
+    const h = harness(), native = repairer([{ character_constraint: repairedText, mood: "未获本批诊断许可的情绪改动" }]);
     await expect(h.accepted(async () => { await batch(native.repairer, shot(), ["character_constraint"]); })).rejects.toThrow(/PRD_FIELD_REPAIR_SCOPE/);
   });
 

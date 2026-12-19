@@ -19,7 +19,7 @@ const windmillCheck = { field: "scene", evidence: "青色风车转动", expectat
 function reviewChecks(fields: Row) {
   return ["SQ1_SUBJECT_ACTION", "SQ2_SCENE_PROPS", "SQ3_CAMERA_FEASIBLE", "SQ4_LIGHT_COLOR", "SQ5_PURPOSE"]
     .map((id, i) => {
-      const field = ["action", "props", "camera_movement", "lighting", "scene"][i]!;
+      const field = ["action", "scene", "camera_movement", "lighting", "scene"][i]!;
       return { id, pass: true, field, evidence: fields[field] };
     });
 }
@@ -56,7 +56,7 @@ function fixture(photography?: Row, current?: { report: Row; omitMarker?: boolea
   const fieldNames = promptFieldPolicy(SHOT_FIELD_SCHEMA_V2, false).fields;
   const fields: Row = { ...Object.fromEntries(fieldNames.map(f => [f.key, "青色风车转动"])),
     character: "无人物出场，只有一架风车", portraits: "NONE", dialogue: "无台词。",
-    constraint: "16:9画幅，480p分辨率，24fps，MP4格式", costume: "无角色出场，本字段不适用", makeup: "无角色出场，不适用" };
+    constraint: "16:9画幅，480p分辨率，24fps，MP4格式" };
   if (photography) Object.assign(fields, photography.fields);
   const basic = { shotId: "S1-opening", duration: 4, sceneType: "opening" };
   const compiled = compilePromptShot({ ...basic, fields }, {

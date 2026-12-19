@@ -174,7 +174,7 @@ describe("verified approved-source planning", () => {
   it("can explicitly plan new authoring for a truly absent action binding using the exact original compiler finding", async () => {
     fixture = await approvedSourceFixture({ workDir, scope: fixture.scope, createdAt, omitField: "action" }); rows = [fixture.row];
     const plan = await prepareApprovedSourcePlan(scope, projectId);
-    expect(plan.contracts[0]!.sourceContract.bindings).toHaveLength(24);
+    expect(plan.contracts[0]!.sourceContract.bindings).toHaveLength(19);
     expect(plan.contracts[0]!.fields).not.toHaveProperty("action");
     expect(plan.contracts[0]!.fieldProofs.some(proof => proof.field === "action")).toBe(false);
     expect(plan.contracts[0]!.unboundFields).toEqual([expect.objectContaining({ field: "action", sourceState: "canonical-unbound", valueSha256: null })]);

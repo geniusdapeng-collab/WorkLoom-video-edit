@@ -206,16 +206,14 @@ export function bindNoCastFusion(scoped: Row, metadata: unknown): void {
       return value.slice(0, i) + adapt(value.slice(i), args);
     };
   };
-  bind("_getSystemPrompt", "【25个字段】", text => {
+  bind("_getSystemPrompt", "【20个字段】", text => {
     let out = replaceOnce(text, "9. character: 角色身份/姿态/表情", "9. character: " + objectRole);
     if (fixed) out = replaceOnce(out, "2. baseline: 画质基础(8K/cinematic/photorealistic)",
       "2. baseline: 写实电影摄影质感、纹理和细节。不要复述或另设分辨率");
-    out = replaceOnce(out, "10. costume: 服装(颜色/款式/质地/配饰)", "10. costume: " + noPortrait);
-    out = replaceOnce(out, "11. makeup: 妆容发型", "11. makeup: " + noPortrait);
-    out = replaceOnce(out, "12. action: 具体动作(手势/步伐/视线)", "12. action: " + objectAction);
-    out = replaceOnce(out, "14. portraits: 定妆照路径(image://characters/...)", "14. portraits: " + noPortrait);
-    return replaceOnce(out, "24. character_constraint: 角色约束(只出现指定角色,禁止分身)",
-      "24. character_constraint: 仅出现原场景中的物件，禁止分身、克隆、人物或肢体入画，保持外观与位置一致");
+    out = replaceOnce(out, "10. action: 具体动作(手势/步伐/视线)", "10. action: " + objectAction);
+    out = replaceOnce(out, "11. portraits: 定妆照路径(image://characters/...)", "11. portraits: " + noPortrait);
+    return replaceOnce(out, "19. character_constraint: 角色约束(只出现指定角色,禁止分身)",
+      "19. character_constraint: 仅出现原场景中的物件，禁止分身、克隆、人物或肢体入画，保持外观与位置一致");
   });
   bind("_buildBatchPrompt", "\n【字段最低字符数 - 硬性要求", text => {
     const start = text.indexOf("【角色服装锁定 - 强制不可修改】");

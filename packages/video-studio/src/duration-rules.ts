@@ -12,7 +12,7 @@
  * 判定规则：`blockers = live && !bridge && value < modelMax` —— blockers 为空即说明
  * 「能力上限 30s 不会被任何在用口径夹回去」；未接线/文档级口径进 `nonLive` 备查。
  *
- * 真机依据（2026-09-23，A 级）：Seedance 2.5 单镜 4–30s（20/25/30 → 200；31/45/60 → 400；
+ * 真机依据（2026-09-23，A 级）：Seedance 2.5 单镜 4–30s（20/20/25 → 200；31/45/60 → 400；
  * 3 → 400；i2v 30s → 200）。
  */
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";

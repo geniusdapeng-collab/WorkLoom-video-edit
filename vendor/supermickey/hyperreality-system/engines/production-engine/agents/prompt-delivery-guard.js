@@ -10,7 +10,7 @@
  * 调用方必须回退到语义精炼之前的机器精炼结果——LLM 犯错的代价归零。
  *
  * 校验项（全部确定性，规则驱动，永不交给 LLM）：
- *   1. 字段完整性：内容镜头必备 25 字段，片头镜头另备 5 专属字段（共 30）
+ *   1. 字段完整性：内容镜头必备 20 字段，片头镜头另备 5 专属字段（共 30）
  *   2. 长度口径：REFINED_MIN ≤ 字符数 ≤ HARD_MAX（两阶段口径②，唯一真源 prompt-length.js）
  *   3. 台词纪律：有台词镜头【台词】字段在场且格式规范（时间戳+角色+情绪副词+说:"…"）；
  *      无台词镜头禁止出现【台词】（空镜禁虚构）
@@ -30,8 +30,8 @@ const { MarketingComplianceGuard } = require('./marketing-compliance-guard.js');
 
 const REQUIRED_CONTENT = [
   '语言约束', '导演意图', '基础', '约束', '场景', '灯光设计', '明亮约束', '构图',
-  '色彩/色调', '景深', '运镜', '角色', '服装', '化妆', '动作', '道具', '定妆照',
-  '时间轴', '情绪', '节奏', '转场', '音频', '负面约束', '角色约束', '角色一致性'
+  '色彩/色调', '景深', '运镜', '角色', '动作', '定妆照',
+  '时间轴', '情绪', '音频', '负面约束', '角色约束', '角色一致性'
 ];
 const REQUIRED_OPENING_EXTRA = ['主标题内容', '副标题内容', '标题动画设计', '标题字体设计', '开场音频设计'];
 // 情绪字段可见部位判定（含"仅手部入画"类镜头的合法形态）
@@ -67,7 +67,7 @@ class PromptDeliveryGuard {
         if (!names.includes(f)) issues.push(`缺片头专属字段:${f}`);
       }
     }
-    const expectedMin = isOpening ? 30 : 25;
+    const expectedMin = isOpening ? 25 : 20;
 
     // 2. 长度口径
     const charCount = this._countChars(text);

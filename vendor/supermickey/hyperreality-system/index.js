@@ -1641,7 +1641,7 @@ class HyperrealitySystem {
         const normalized = this.fieldGuard.normalizeAndValidate(productionResult.shots, 'Layer2-Production');
         productionResult.shots = normalized.shots;
 
-        // 【v2.1.4-fix10-P25-fix3】关键修复:标准化后用完整的 25 字段重算 prompt,消除"假完整"
+        // 【v2.1.4-fix10-P25-fix3】关键修复:标准化后用完整的 20 字段重算 prompt,消除"假完整"
         for (const shot of productionResult.shots) {
           if (shot.fields && this.productionEngine.assemblePromptFromFields) {
             const rebuilt = this.productionEngine.assemblePromptFromFields(shot, shot.fields, shot.ratio || '16:9');
@@ -1654,7 +1654,7 @@ class HyperrealitySystem {
 
         // v1.2.6-fix5: 不再用 normalized.shots 覆盖 prompts(prompts 已是标准输出对象,标准化会破坏结构)
         // productionResult.prompts = normalized.shots; // ❌ 删除此行
-        console.log(`   ✅ 字段标准化通过 (${normalized.report.warnings.length} 警告),prompt 已按 25 字段重算`);
+        console.log(`   ✅ 字段标准化通过 (${normalized.report.warnings.length} 警告),prompt 已按 20 字段重算`);
         this.fieldGuard.printShotSummary(normalized.shots, 'Layer2-Production');
       } catch (err) {
         console.error(`   ❌ 字段校验失败: ${err.message}`);
@@ -3660,7 +3660,7 @@ ${line('动作', actions, '（动作以镜头卡 action 字段为准）')}
         ? ['title_content','subtitle_content','title_animation','title_font_design','opening_audio_design']
           .filter(k => p[k] && String(p[k]).trim()).length : 0;
       const fieldCount = baseFieldCount + openingExtra;
-      // 【v2.2.0】片头30字段(25标准+5片头专属), 内容镜头25字段
+      // 【v2.2.0】片头30字段(25标准+5片头专属), 内容镜头20字段
       const expectedFields = isOpening ? 30 : 25;
       const fieldStatus = fieldCount >= expectedFields ? '✅' : (fieldCount >= expectedFields - 3 ? '⚠️' : '❌');
       const evidence = inspectSkillEvidence(p);
@@ -3676,7 +3676,7 @@ ${line('动作', actions, '（动作以镜头卡 action 字段为准）')}
 
     for (const p of prompts) {
       const isOpening = p.shotId === 'SC00' || p.sceneType === 'opening';
-      lines.push(`### ${p.shotId}${isOpening ? '(片头·30字段)' : '(内容·25字段)'}`);
+      lines.push(`### ${p.shotId}${isOpening ? '(片头·30字段)' : '(内容·20字段)'}`);
       const charCount = p.promptCharCount || (typeof p.prompt === 'string' ? p.prompt.length : 0);
       const _promptText = typeof p.prompt === 'string' ? p.prompt : '';
       const _hasImg = (p.characterRef && p.characterRef !== 'NONE') || _promptText.includes('【定妆照】');

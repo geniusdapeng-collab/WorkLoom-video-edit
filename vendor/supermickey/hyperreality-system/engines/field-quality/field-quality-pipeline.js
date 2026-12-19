@@ -100,7 +100,7 @@ class FieldQualityPipeline {
 
   /**
    * 运行单镜头完整管线
-   * @param {object} shot - 镜头提示词（25字段）
+   * @param {object} shot - 镜头提示词（20字段）
    * @param {string} shotId - 镜头ID
    * @returns {object} { finalShot, reports, logs }
    */

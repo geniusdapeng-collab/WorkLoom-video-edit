@@ -178,7 +178,7 @@ export function bindNarrativeOpening(system: object, metadata?: unknown) {
   // moods into facial expressions. Show the exact model text to G6 instead.
   owner._generatePromptsReport = (prompts: unknown) => {
     assertNarrativeTitleFree(prompts);
-    const lines = ["# 提示词审核报告", "本次不制作片头卡。保留开场动作及每镜 25 个内容字段，以下是逐镜提示词原文。"];
+    const lines = ["# 提示词审核报告", "本次不制作片头卡。保留开场动作及每镜 20 个内容字段，以下是逐镜提示词原文。"];
     for (const row of prompts) {
       if (typeof row.prompt !== "string" || !row.prompt.trim()) throw new Error("NARRATIVE_OPENING_EMPTY_PROMPT");
       const fence = "~".repeat(Math.max(3, ...(row.prompt.match(/~+/g) ?? []).map(x => x.length + 1)));

@@ -706,7 +706,6 @@ function productionShot(shotId = "SC-01"): RequirementRecord {
     action: "人物沿着商品边缘向前走近半步，双手保持自然放松并轻轻点头",
     timeline: "T00:00-00:05 人物走近商品，镜头缓慢推近，随后人物停步并看向镜头",
     negative: "no text, no watermark, no extra limbs；禁止头盔与墨镜，保留明确负面原文",
-    costume: "黑色夹克搭配白色上衣、深灰全长裤与黑色短靴",
     dialogue: "只聊外观设计，也欢迎评论封闭场地的使用问题。",
     portraits: "image://characters/synthetic/front.png",
     audio: "只保留环境风声、脚步声与人物现场说话，不添加背景音乐",
@@ -2491,7 +2490,7 @@ describe("approved production authority at native technical and title seams", ()
   });
 
   it.each(["frozen-silent", "frozen-fence", "unfrozen-silent", "frozen-voice", "wrong-shot", "wrong-duration"])(
-    "keeps complete transitions and limits timeline preservation to the approved shot (%s)", async mode => {
+    "keeps the complete timeline and limits its preservation to the approved shot (%s)", async mode => {
       const value = fixture(`FIELD-TEXT-${mode}`, [10, 10, 10]), h = productionHarness();
       if (mode !== "unfrozen-silent") requirementRecord(value.metadata.brief, "brief").segmentContract = {
         count: 3, totalSeconds: 30, secondsPerSegment: 10, hardCuts: true,
@@ -2503,15 +2502,13 @@ describe("approved production authority at native technical and title seams", ()
       const authored = {
         timeline: "totalDuration: 10, beats: time: 0, label: 动作开始, description: ".repeat(10)
           + "最后时间节点：已完全超过对手车头再率先过线，随后才收油减速。",
-        transition: "与上一镜同一前进方向，保持硬切，".repeat(5) + "最后两秒保留呼吸和姿态微动，画面不冻结。",
       };
       const shot = { ...authored, fields: { ...authored }, duration: mode === "wrong-duration" ? 9 : 10,
         shotId: mode === "wrong-shot" ? "foreign-shot" : "scene-1" };
       const checker = new RuleChecker(), rule = new RuleRepairer();
       const legacyIssues = (invoke(checker, "check", shot) as RequirementRecord[]).filter(issue =>
-        issue.fieldEn === "timeline" || issue.fieldEn === "transition");
-      const repaired = { timeline: `${authored.timeline}保留最后完整动作。`, transition: `${authored.transition}落幅全身完整。`,
-        mood: "逐渐释然，最后呼吸自然。".repeat(8) };
+        issue.fieldEn === "timeline");
+      const repaired = { timeline: `${authored.timeline}保留最后完整动作。`, mood: "逐渐释然，最后呼吸自然。".repeat(8) };
       const body = JSON.stringify({ repaired_fields: repaired });
       const response = vi.fn(async () => ({ success: true, content: mode === "frozen-fence" ? "```json\n" + body + "\n```" : body }));
       const llm = Reflect.construct(LLMRepairer, [{ reason: response }, 500]) as RequirementRecord, prd = new PRD({});
@@ -2520,29 +2517,24 @@ describe("approved production authority at native technical and title seams", ()
         && String(issue.description).includes("字段超长");
       await h.accepted(run, async () => {
         const checks = invoke(checker, "check", shot) as RequirementRecord[];
-        expect.soft(checks.filter(issue => overflow(issue) && Object.hasOwn(authored, String(issue.fieldEn))).length).toBe(preserved ? 0 : 2);
+        expect.soft(checks.filter(issue => overflow(issue) && Object.hasOwn(authored, String(issue.fieldEn))).length).toBe(preserved ? 0 : 1);
         expect(checks.some(issue => issue.fieldEn === "timeline" && issue.issueType === IssueType.INCOMPLETE)).toBe(true);
         const result = requirementRecord(invoke(rule, "repair", shot, { issues: legacyIssues }, prd), "native rule repair");
         const afterRule = requirementRecord(result.repaired, "after native rule");
-        for (const key of ["timeline", "transition"] as const) {
-          if (key === "transition" || preserved) expect.soft(afterRule[key], `native rule ${key}`).toBe(authored[key]);
-          else expect(String(afterRule[key]).length).toBeLessThan(authored[key].length);
-        }
-        const semanticIssues = ["timeline", "transition", "mood"].map(fieldEn => ({
+        if (preserved) expect.soft(afterRule.timeline, "native rule timeline").toBe(authored.timeline);
+        else expect(String(afterRule.timeline).length).toBeLessThan(authored.timeline.length);
+        const semanticIssues = ["timeline", "mood"].map(fieldEn => ({
           fieldEn, severity: "major", issueType: IssueType.CONFLICT, description: "检查发现动作或落幅相互矛盾", suggestion: "按完整来源修复",
         }));
         const modeled = requirementRecord(await invoke(llm, "repair", shot, { issues: semanticIssues }, prd), "native LLM repair");
         const afterModel = requirementRecord(modeled.repaired, "after native LLM");
-        for (const key of ["timeline", "transition"] as const) {
-          if (key === "transition" || preserved) expect.soft(afterModel[key], `native model ${key}`).toBe(repaired[key]);
-          else expect(String(afterModel[key]).length).toBeLessThan(repaired[key].length);
-        }
+        if (preserved) expect.soft(afterModel.timeline, "native model timeline").toBe(repaired.timeline);
+        else expect(String(afterModel.timeline).length).toBeLessThan(repaired.timeline.length);
         if (preserved) expect(afterModel.mood).toBe(repaired.mood);
         else expect(String(afterModel.mood).length).toBeLessThan(repaired.mood.length);
         expect(response).toHaveBeenCalledTimes(1);
         const [[prompt]] = response.mock.calls as unknown as [[string]];
         expect(prompt).toContain("timeline：≤ 300 字符");
-        expect(prompt).toContain("transition：≤ 50 字符");
       });
       expect(shot.fields).toEqual(authored);
     },
@@ -2703,9 +2695,9 @@ describe("approved production authority at native technical and title seams", ()
           "non-string-id": "PRD_SCENE_UNVERIFIED",
           "stale-original": "PRD_PORTRAIT_SOURCE_UNVERIFIED",
           "unknown-cast": "PRD_CAST_UNVERIFIED",
-          "actor-absent": "Production 25 fields missing: portraits",
-          "non-frozen": "Production 25 fields missing: portraits",
-          "frozen-with-speech": "Production 25 fields missing: portraits",
+          "actor-absent": "Production 20 fields missing: portraits",
+          "non-frozen": "Production 20 fields missing: portraits",
+          "frozen-with-speech": "Production 20 fields missing: portraits",
         }[mode];
         await expect(execute()).rejects.toThrow(error);
         expect(shots).toEqual(input);
@@ -2756,12 +2748,12 @@ describe("approved production authority at native technical and title seams", ()
       expect(invoke(run.system, "_shouldUseTitleCard")).toBe(false);
       expect(await invoke(run.system, "_optimizeOpeningTitle", { shots: [shot] }, {}, {})).toBeUndefined();
       const result = requirementRecord(invoke(run.fieldGuard, "normalizeAndValidate", [shot], "Final-Export"), "validated");
-      expect(requirementRecord(result.report, "report")).toMatchObject({ passed: true, errors: [], summary: { fixedShots: 0, applicableFieldsPerShot: 25 } });
+      expect(requirementRecord(result.report, "report")).toMatchObject({ passed: true, errors: [], summary: { fixedShots: 0, applicableFieldsPerShot: 20 } });
       const normalized = (result.shots as RequirementRecord[])[0]!;
       expect(normalized).toMatchObject({ shotId: shot.shotId, sceneType: "opening", duration: 5, prompt: shot.prompt,
         extraSource: shot.extraSource, _workloomFusion: shot._workloomFusion, fields: shot.fields });
       const detail = (requirementRecord(result.report, "report").details as RequirementRecord[])[0]!;
-      expect(detail).toMatchObject({ presentFields: 25, applicableFields: 25, missingSpecFields: [], applicability: { title: "not_applicable", opening_audio_design: "not_applicable" } });
+      expect(detail).toMatchObject({ presentFields: 20, applicableFields: 20, missingSpecFields: [], applicability: { title: "not_applicable", opening_audio_design: "not_applicable" } });
       expect(invoke(run.fieldGuard, "assertOpeningFields", [shot])).toBe(true);
       expect(shot).toEqual(before);
     });
@@ -2894,7 +2886,7 @@ describe("approved production authority at native technical and title seams", ()
   });
 
   it.each([...nativeStandardizer.CRITICAL_FIELDS.p0, ...nativeStandardizer.CRITICAL_FIELDS.p1,
-    ...nativeStandardizer.CRITICAL_FIELDS.p2, ...nativeStandardizer.CRITICAL_FIELDS.p3])("requires real %s content across all 25 fields without local defaults", async key => {
+    ...nativeStandardizer.CRITICAL_FIELDS.p2, ...nativeStandardizer.CRITICAL_FIELDS.p3])("requires real %s content across all 20 fields without local defaults", async key => {
     const value = fixture(`MISSING-${key}`), h = productionHarness(), run = h.make(value), shot = productionShot();
     delete shot[key]; delete requirementRecord(shot.fields, "fields")[key];
     const before = structuredClone(shot);
@@ -2902,9 +2894,9 @@ describe("approved production authority at native technical and title seams", ()
       const result = requirementRecord(invoke(run.fieldGuard, "check", [shot], "Final-Export"), "check");
       expect(result.passed).toBe(false);
       const detail = (requirementRecord(result.report, "report").details as RequirementRecord[])[0]!;
-      expect(detail.missingSpecFields).toContain(key); expect(detail.presentFields).toBe(24);
+      expect(detail.missingSpecFields).toContain(key); expect(detail.presentFields).toBe(19);
       try { invoke(run.fieldGuard, "normalizeAndValidate", [shot], "Final-Export"); } catch { /* must remain sticky */ }
-    })).rejects.toThrow(`Production 25 fields missing: ${key}`);
+    })).rejects.toThrow(`Production 20 fields missing: ${key}`);
     expect(shot).toEqual(before); expect(shot).not.toHaveProperty("degraded");
   });
 
@@ -2939,12 +2931,12 @@ describe("approved production authority at native technical and title seams", ()
   it("renders every G6 prompt byte and long fence safely, counts actual fields and retains defects for the real reviewer", async () => {
     const value = fixture("G6-COMPLETE"), h = productionHarness(), run = h.make(value), shot = productionShot();
     shot.prompt = `${shot.prompt}\n${"【情绪】只有重复标签不会增加字段覆盖率。".repeat(700)}\n\`\`\`\`\`\`用户原始围栏\n真正尾部SENTINEL`;
-    delete shot.makeup; delete requirementRecord(shot.fields, "fields").makeup;
+    delete shot.audio; delete requirementRecord(shot.fields, "fields").audio;
     const before = structuredClone(shot);
     await h.accepted(run, () => {
       const report = invoke(run.system, "_generatePromptsReport", [shot]) as string;
       expect(report).toContain(`\`\`\`\`\`\`\`text\n${String(shot.prompt)}\n\`\`\`\`\`\`\``);
-      expect(report).toContain("24/25 | fail"); expect(report).toContain("Production 25 fields missing: makeup");
+      expect(report).toContain("19/20 | fail"); expect(report).toContain("Production 20 fields missing: audio");
       expect(report).toContain("exceeds 12000 char limit"); expect(report).toContain("G6 仍须审核事实用途");
       expect(report).toContain("subtitle 指片头副标题，正式后期字幕仍按 Brief 执行");
       expect(report).not.toContain("待生成"); expect(report).not.toContain("请补充"); expect(shot).toEqual(before);
@@ -2992,7 +2984,7 @@ describe("approved production authority at native technical and title seams", ()
     expect(native.issues).toHaveLength(5);
     await h.accepted(run, () => {
       const result = requirementRecord(invoke(run.deliveryGuard, "verify", prompt, shot), "delivery");
-      expect(result).toMatchObject({ pass: true, issues: [], expectedMin: 25, fieldCount: native.fieldCount, charCount: native.charCount });
+      expect(result).toMatchObject({ pass: true, issues: [], expectedMin: 20, fieldCount: native.fieldCount, charCount: native.charCount });
       expect(Object.keys(requirementRecord(result.applicability, "applicability"))).toHaveLength(7); expect(shot).toEqual(before);
     });
   });
@@ -3221,7 +3213,7 @@ describe("approved production authority at native technical and title seams", ()
     const h = productionHarness(); h.disposeProduction();
     const before = Object.fromEntries(Object.entries(h.deps).filter(([key]) => key.endsWith("Prototype"))
       .map(([key, value]) => [key, Object.getOwnPropertyDescriptors(value)]));
-    const broken = { ...h.deps, fields: { ...h.deps.fields, p3: [] } };
+    const broken = { ...h.deps, fields: { ...h.deps.fields, p0: h.deps.fields.p0.slice(1) } };
     expect(() => installPrdProductionBridge(broken)).toThrow("PRD_VENDOR_UNAVAILABLE");
     for (const [key, descriptors] of Object.entries(before)) expect(Object.getOwnPropertyDescriptors(h.deps[key as keyof typeof h.deps])).toEqual(descriptors);
     const missing = { ...h.deps, deliveryGuardPrototype: {} };

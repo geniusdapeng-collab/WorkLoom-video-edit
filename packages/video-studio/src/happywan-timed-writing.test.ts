@@ -21,12 +21,12 @@ const definitions = promptFieldPolicy(SHOT_FIELD_SCHEMA_V2, false).fields;
 function draft(shotId = "开场-a", duration = 4) {
   const fields: Row = Object.fromEntries(definitions.map(d => [d.key, d.label + "原文"]));
   Object.assign(fields, { constraint: "16:9画幅，480p分辨率，24fps，MP4格式", portraits: "无角色出场，不适用",
-    character: "无人物出场，灯罩为黄铜。", costume: "无角色出场，不适用", makeup: "无角色出场，不适用",
+    character: "无人物出场，灯罩为黄铜。",
     dialogue: "无台词", negative: "no people, no text, no music" });
   return { shotId, duration, sceneType: "opening", fields, prompt: "镜头初稿", action: "初稿", characterRef: "灯罩: PENDING_GENERATION" };
 }
 function answer(shotId = "开场-a", duration = 4) {
-  const direct = definitions.filter(d => !["constraint", "portraits", "costume", "makeup", "dialogue", "negative",
+  const direct = definitions.filter(d => !["constraint", "portraits", "dialogue", "negative",
     "action", "camera_movement", "timeline"].includes(d.key));
   return { shotId, ...Object.fromEntries(direct.map(d => [d.key, d.label + "内容"])), character: "无人物出场，灯罩为黄铜。",
     beats: [{ endSec: 1.5, action: "铜罩抬起", camera: "低位缓推" }, { endSec: duration, action: "暖光照亮石壁", camera: "减速落幅" }] };
@@ -63,24 +63,8 @@ afterEach(() => {
 });
 
 describe("HappyWan timed pre-G6 writing", () => {
-  it.each([[6, "六秒三段递进，先松后紧。"], [6, "6秒3段递进"], [10, "十秒三段舒展"], [25, "二十五秒三段舒展"],
-    [45, "四十五秒三段递进"]] as const)("retains a matching %s second pacing summary %s", async (seconds, pacing) => {
-    const source = [draft("A", seconds)], a = answer("A", seconds);
-    a.beats.splice(1, 0, { endSec: 3, action: "浪花翻起", camera: "平视" });
-    const { engine } = engineFor({ ...a, pacing });
-    await writeTimedPrompts(source, metadata(seconds), id, root, engine);
-    expect(source[0]!.fields.pacing).toEqual(pacing);
-    expect(source[0]!.duration).toBe(seconds);
-    expect(source[0]!.fields.timeline).toContain("T00:03-00:" + String(seconds).padStart(2, "0"));
-  });
-  it.each(["六秒三段递进", "四秒一段略快", "四秒二段再等三秒", "前四秒二段舒展", "04秒两段平静",
-    "四秒两段", "四秒两段【紧迫】", "四秒两段转到00:04", "四秒二段" + "紧".repeat(260)])(
-    "rejects conflicting or ambiguous pacing summaries %s", async pacing => {
-      const { engine } = engineFor({ ...answer(), pacing });
-      await expect(writeTimedPrompts([draft()], metadata(), id, root, engine)).rejects.toThrow("TEXT_pacing");
-    });
   it("a matching verbal total never excuses a conflicting beat boundary", async () => {
-    const { engine } = engineFor({ ...answer("开场-a", 3), pacing: "四秒两段紧迫" });
+    const { engine } = engineFor(answer("开场-a", 3));
     await expect(writeTimedPrompts([draft()], metadata(), id, root, engine)).rejects.toThrow("DURATION");
   });
   it.each(["无人物面部入画", "面部无阴影明亮清晰", "人脸带有高光"])(
@@ -108,7 +92,7 @@ describe("HappyWan timed pre-G6 writing", () => {
       await expect(writeTimedPrompts(prompts, metadata(), id, root, engine)).rejects.toThrow("TEXT_bright_constraint");
       expect(prompts).toEqual(old);
     });
-  it("keeps the draft, all six locked fields and each cut, including non-ASCII IDs and a pending object", async () => {
+  it("keeps the draft, all four locked fields and each cut, including non-ASCII IDs and a pending object", async () => {
     const prompts = [draft(), draft("第二镜", 6)], before = structuredClone(prompts);
     const { engine, fetchImpl } = engineFor(answer(), answer("第二镜", 6));
     await writeTimedPrompts(prompts, metadata(10), id, root, engine);
@@ -127,8 +111,8 @@ describe("HappyWan timed pre-G6 writing", () => {
       expect(shot.action).toEqual(shot.fields.action);
       expect(shot.fields.camera_movement).toBe("T00:00-00:01.5 低位缓推；T00:01.5-00:0" + shot.duration + " 减速落幅");
       expect(shot.fields.timeline).toBe("T00:00-00:01.5 铜罩抬起；T00:01.5-00:0" + shot.duration + " 暖光照亮石壁");
-      expect(shot.prompt.split("\n")).toHaveLength(25);
-      for (const key of ["constraint", "portraits", "costume", "makeup", "dialogue", "negative"]) {
+      expect(shot.prompt.split("\n")).toHaveLength(20);
+      for (const key of ["constraint", "portraits", "dialogue", "negative"]) {
         expect(shot.fields[key]).toBe(before[i]!.fields[key]);
       }
       expect(compilePromptShot(shot, { model, titleCard: false, assets: [],
@@ -428,7 +412,7 @@ describe("historical draft inside the native Studio gate loop", () => {
       { shotId: "S2", note: "从半开处继续，暖光落在左侧石壁。" },
     ] };
     ctx.source.shots[1]!.fields.character = "无人物出场，旧稿三角形红色灯罩";
-    ctx.source.shots[0]!.fields.props = "三角形红色灯罩";
+    ctx.source.shots[0]!.fields.lighting = "三角形红色灯罩";
     vi.stubEnv("WORKLOOM_HAPPYWAN_REVISION", pin);
     vi.stubEnv("WORKLOOM_HAPPYWAN_CUT_NOTES", JSON.stringify(notes));
     return { ...ctx, notes };

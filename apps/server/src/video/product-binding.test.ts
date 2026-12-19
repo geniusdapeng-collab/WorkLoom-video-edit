@@ -9,7 +9,7 @@ import { productFixture } from "./product-binding.test-support.js";
 const scope = { tenantId: "t-test", workspaceId: "w-test", projectId: "test-project" };
 function shot(shotId: string, props: unknown) {
   const fields = Object.fromEntries(promptFieldPolicy("workloom.video-shot-card/v2", false).fields.map(f => [f.key, f.label + "完整内容"]));
-  Object.assign(fields, { props, character: "无人物出镜", portraits: "NONE", negative: "不出现雪耳兔摆件",
+  Object.assign(fields, { composition: props, character: "无人物出镜", portraits: "NONE", negative: "不出现雪耳兔摆件",
     constraint: "16:9画幅，480p，24fps", timeline: "0秒到5秒", dialogue: "无台词" });
   const compile: PromptCompileOptions = {
     model: { modelId: "happywan", provider: "happywan", providerModel: "happywan", version: "test",
@@ -38,7 +38,7 @@ describe("workshop product placement", () => {
     const again = shots.map(s => {
       const result = compilePromptShot(s.source, s.compile);
       expect(result.hardErrors).toEqual([]);
-      expect(result.contract.fieldCount).toBe(25);
+      expect(result.contract.fieldCount).toBe(20);
       expect(result.contract.request.inputMode).toBe(s.compile.productReference ? "reference-image" : "text");
       return { source: { ...s.source, fields: result.fieldValues }, compile: shot(s.source.shotId, "").compile };
     });
@@ -88,7 +88,7 @@ describe("workshop product placement", () => {
     expect(() => verifiedProduct({ env, scope, round: 1, bindingId: id, shotId: "S4", shots: replay,
       product: old.compile.productReference, field: compilePromptShot(old.source, old.compile).fieldValues.productReferences }))
       .toThrow("PRODUCT_BINDING_CHANGED");
-    const changed = shots.map(s => shot(s.source.shotId, s.source.shotId === "S0" ? name : s.source.fields.props));
+    const changed = shots.map(s => shot(s.source.shotId, s.source.shotId === "S0" ? name : s.source.fields.composition));
     expect(() => attachProductBindings(pin, scope, 1, changed, id)).toThrow("PRODUCT_BINDING_CHANGED");
     expect(() => attachProductBindings(pin, scope, 1, changed)).toThrow("WORKSHOP_LOCKED");
     expect(shop.binding({ projectId: scope.projectId, bindingId: id })).toEqual(original);

@@ -148,7 +148,6 @@ function profile(input: Input, envelope: Row, scope: Scope & { projectId: string
   return list.aspect;
 }
 
-const noClothing = /^无角色出场[，,](?:本字段)?不适用[。.]?$/u;
 const noActor = (value: unknown) => text(value) && /^无人物出场[，,]/u.test(value)
   && !/人|演员|男子|女子|男孩|女孩|身穿|身着|角色出场|\b(?:actor|actress|person|human)\b/iu.test(value.slice(6));
 const media = /(?:https?|image|file|portrait-set|asset):\/\/|data:(?:video|image|audio)\/|\.(?:jpg|jpeg|webp|png|heic|gif|mp[34]|mov|wav)(?:\b|$)/iu;
@@ -252,7 +251,7 @@ function creativeShots(list: Row, pack: Row, output: Row, metadata: Row) {
     check(id(shotId) && !seen.has(shotId) && text(sceneType) && text(prompt) && prompt.length === q.promptCharCount
       && q.degraded === false && q.sceneId === null && typeof duration === "number" && Number.isSafeInteger(duration)
       && duration >= 2 && duration <= 45 && equal(q.fieldKeys, Object.keys(fields)) && q.fieldKeys instanceof Array
-      && q.fieldKeys.length === 25 && Object.values(fields).every(text) && equal(q.promptFieldNames,
+      && q.fieldKeys.length === 20 && Object.values(fields).every(text) && equal(q.promptFieldNames,
         Array.from(prompt.matchAll(/\d{1,2}\.【([^】]{1,10})】/gu), m => m[1])), "SHOT");
     const subject = p._workloomSkillPlan ? row(p._workloomSkillPlan).subject : undefined;
     checkShotAliases([card, p, summaries[index], q, scene], p, card, subject);
@@ -261,7 +260,6 @@ function creativeShots(list: Row, pack: Row, output: Row, metadata: Row) {
       && x.sceneType === sceneType) && [card, scene, p].every(x => equal(x.timing, timing))
       && card.degraded === false && p.degraded === false && card.prompt === prompt && equal(card.fields, fields), "SHOT_IDENTITY");
     check(fields.portraits === "NONE" && isNoSpeechDeclaration(fields.dialogue)
-      && noClothing.test(String(fields.makeup)) && noClothing.test(String(fields.costume))
       && [card, p, fields, summaries[index]!, row(p.fields)].every(x => noActor(x.character))
       && empty(p.dialogueBlocks) && !p.dialogueText && scene.keyDialogue === null
       && equal(card.dialogue, [{ speaker: "", text: fields.dialogue }])
@@ -319,7 +317,7 @@ async function quality(root: string, runId: string, projectId: string, pack: Row
     && [row(pack.promptQuality), e].every(a => a.mode === q.mode && a.status === q.status && a.schemaVersion === q.schemaVersion)
     && row(pack.promptQuality).decisionId === q.decisionId && row(pack.promptQuality).g6Eligible === true
     && row(pack.promptQuality).renderEligible === false && summary.fieldSchema === SHOT_FIELD_SCHEMA_V2
-    && summary.fieldCount === 25 && summary.schemaVersion === q.schemaVersion, "QUALITY");
+    && summary.fieldCount === 20 && summary.schemaVersion === q.schemaVersion, "QUALITY");
   const dir = path.join(root, "prompt-quality"), refs = rows(g6.evidence), expected: Row[] = [];
   async function artifact(file: string, ref: unknown, sha256: unknown) {
     const target = path.join(dir, file);

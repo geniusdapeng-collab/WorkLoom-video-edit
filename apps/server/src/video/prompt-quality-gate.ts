@@ -62,7 +62,7 @@ export const SEMANTIC_QUALITY_QUESTION: Readonly<Record<SemanticQualityCheckId, 
   },
   SQ2_SCENE_PROPS: {
     question: "场景、道具与部位是否有依据，材质、比例、结构和运动是否可信且服务内容？",
-    fields: ["scene", "props", "action", "timeline", "consistency", "character"],
+    fields: ["scene", "action", "timeline", "consistency", "character"],
   },
   SQ3_CAMERA_FEASIBLE: {
     question: "镜头和运动是否能在目标时长内完成？",
@@ -596,11 +596,7 @@ function missingProtectedOutline(
 
 function semanticQuestions(upstream: Record<string, unknown> | undefined, shotId: string) {
   if (!hasCurrentG4Shot(upstream, shotId)) return SEMANTIC_QUALITY_QUESTION;
-  return {
-    ...SEMANTIC_QUALITY_QUESTION,
-    SQ5_PURPOSE: { question: "这一镜是否有明确叙事作用，且转场不违背本镜已审切点和末态动作？",
-      fields: [...SEMANTIC_QUALITY_QUESTION.SQ5_PURPOSE.fields, "transition"] },
-  };
+  return SEMANTIC_QUALITY_QUESTION;
 }
 
 /** Current frozen interval is issued only by the G4 readback for hard-cut segmented production. */
@@ -684,7 +680,7 @@ function approvedExecutionChecks(
 // This is a distinct judgement within the existing model turn. It cannot
 // override a contract, a physical check, an approval or a budget decision.
 const COMMON_SENSE_FIELDS = new Set([
-  "character", "action", "scene", "props", "timeline", "consistency", "lighting",
+  "character", "action", "scene", "timeline", "consistency", "lighting",
   "composition", "depth_of_field", "camera_movement", "director_instruction", "color_palette",
 ]);
 function commonSenseReport(raw: unknown, contract: PromptContract, source: Record<string, unknown> | undefined,
@@ -735,7 +731,8 @@ export function parseSemanticQualityReview(
   const checks = Array.isArray(record.checks) ? record.checks : null;
   if (!checks) return { valid: false, errors: ["SEMANTIC_REVIEW_CHECKS_MISSING"] };
   const definitions = new Map(contract.bindings.map((binding) => [binding.field, binding]));
-  const labels = new Map(promptFieldPolicy(contract.fieldSchema, contract.fieldCount === 30)
+  const openingPolicy = promptFieldPolicy(contract.fieldSchema, true);
+  const labels = new Map(promptFieldPolicy(contract.fieldSchema, contract.fieldCount === openingPolicy.fieldCount)
     .fields.map((field) => [field.key, field]));
   const questions = semanticQuestions(upstreamContext, contract.shotId);
   const errors: string[] = [];
@@ -1079,9 +1076,9 @@ function hardFinding(error: { code: string; field: string | null; detail: string
 
 const FINAL_PROMPT_LENGTH_CODE = "HARD_FINAL_PROMPT_TOO_LONG";
 const FINAL_LENGTH_EDITABLE_FIELDS = new Set(["lighting", "composition", "color_palette", "depth_of_field", "mood"]);
-const FINAL_LENGTH_G4_DESCRIPTION_FIELDS = new Set(["director_instruction", "scene", "pacing", "makeup"]);
+const FINAL_LENGTH_G4_DESCRIPTION_FIELDS = new Set(["director_instruction", "scene"]);
 const FINAL_COMBINED_SEMANTIC_FIELDS = new Set([
-  ...FINAL_LENGTH_EDITABLE_FIELDS, "director_instruction", "scene", "character", "action", "props", "timeline", "camera_movement", "character_constraint", "consistency",
+  ...FINAL_LENGTH_EDITABLE_FIELDS, "director_instruction", "scene", "character", "action", "timeline", "camera_movement", "character_constraint", "consistency",
 ]);
 
 function promptFieldBudget(contract: PromptContract, source: Record<string, unknown>, fields: string[],
@@ -2195,7 +2192,7 @@ export function promptQualityAutoChecks(result: PromptQualityResult): AutoApprov
         category: "deterministic" as const,
         status: result.shotContracts.every(item => item.hardErrors.length === 0) ? "passed" as const : "failed" as const,
         detail: result.shotContracts.flatMap(item => item.hardErrors.map(error => `${item.shotId}:${error.code}`)).join(";")
-          || "25/30 字段及消费矩阵完整",
+          || "20/20 字段及消费矩阵完整",
         evidenceRef: "prompt-quality/decision",
       },
     ];
@@ -2221,7 +2218,7 @@ export function promptQualityAutoChecks(result: PromptQualityResult): AutoApprov
       category: "deterministic",
       status: result.shotContracts.every((item) => item.hardErrors.length === 0) ? "passed" : "failed",
       detail: result.shotContracts.flatMap((item) => item.hardErrors.map((error) => `${item.shotId}:${error.code}`)).join(";")
-        || "25/30 字段及消费矩阵完整",
+        || "20/20 字段及消费矩阵完整",
       evidenceRef: "prompt-quality/decision",
       ...(result.shotContracts.some((item) => item.hardErrors.length > 0) ? { repairClass: "local_patch" as const } : {}),
     },
