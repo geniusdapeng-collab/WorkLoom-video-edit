@@ -377,7 +377,7 @@ if (existsSync(webcDist)) {
 // 桌面自包含默认仅本机回环（D-SEC1 交付审计实证：@hono/node-server 缺省绑 0.0.0.0，
 // 客户机上等于对局域网开放 API）；官方服务端部署用 SERVER_HOST=0.0.0.0 显式放开
 const host = process.env.SERVER_HOST ?? "127.0.0.1";
-serve({ fetch: app.fetch, port, hostname: host }, (info) => {
+const httpServer = serve({ fetch: app.fetch, port, hostname: host }, (info) => {
   console.log(`WorkLoom IM 底座 server 已启动：http://${host}:${info.port}（tRPC: /trpc/*，C 端网关: /c/*）`);
   /**
    * GR-16：本机调度器——没有它，`queued` 线程（agent 模式、任务页派活、非"立即执行"的 quest）
@@ -421,6 +421,13 @@ serve({ fetch: app.fetch, port, hostname: host }, (info) => {
     }));
   });
 });
+// A local post pass can keep a long-lived verified connection idle for
+// minutes while ffmpeg renders. Keep that exact socket (and its product
+// binding) alive; otherwise the next read would use a new socket and the
+// fail-closed client correctly rejects it as STUDIO_CONNECTION_CHANGED.
+const nodeHttpServer = httpServer as unknown as import("node:http").Server;
+nodeHttpServer.keepAliveTimeout = Math.max(nodeHttpServer.keepAliveTimeout, 15 * 60 * 1000);
+nodeHttpServer.headersTimeout = Math.max(nodeHttpServer.headersTimeout, 16 * 60 * 1000);
 
 // 技能保鲜环 · 夜班窗口自动同步（机制即自动，客户零操作）：
 // 每 60s 评估——夜班窗口（22:00→08:30 Asia/Shanghai）内且距上次自动同步 ≥20h 才执行；
