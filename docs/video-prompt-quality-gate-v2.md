@@ -91,6 +91,10 @@ gates/<projectId>/attempt-<n>/
 
 [叙事档案回读](../apps/server/src/video/narrative-draft-source.ts)允许旧五问记录在原有核验通过后作为修订素材。只要 G6 回执或任何一镜有常识记录，整批都须核对最终原文字段和通过结论。修前记录不能替代复验，历史批准不授予新稿资格。新稿仍须通过本轮审核。
 
+## G6 完整提示词的单门长度容差
+
+`G6_PROMPT` 的完整编译提示词在 vendor 的通用硬上限（`fieldSpec().lengths.hardMax`，当前 3000 字）上允许最多 1000 字的有限容差，定义在 `apps/server/src/video/g6-prompt-length.ts`。该容差只用于 G6 的完整提示词长度判定，以及 G7 对同一份已审合同的当前性复核和 G6 复用路径的 `RenderPipelineGuard`。vendor `prompt-length.js` 的 `HARD_MAX`、G1–G4、单字段上限和其他管线仍使用原规范。超过容差仍按 `HARD_FINAL_PROMPT_TOO_LONG` 阻断；容差只解决长度一项，字段与语义评审仍须全部通过。
+
 ## 6. G7/G8 边界
 
 G7 不重新评审审美，只验证 G6 决策、字段/提示词/请求哈希和当前镜头包一致。任何漂移都拒绝，并使资格不可用。

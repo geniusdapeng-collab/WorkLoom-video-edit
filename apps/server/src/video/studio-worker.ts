@@ -30,7 +30,6 @@ import {
   attachStructuredLog,
   bindExplicitAudienceMetadata,
   classifyError,
-  fieldSpec,
   type DeterministicCheck,
   installVendorEngineBridge,
   installVendorPortraitBindingBridge,
@@ -66,6 +65,7 @@ import { reviewRecoveredPackage } from "./g6-resume-review.js";
 import { awaitSceneManifest, sceneInbox } from "@hyperreality/video-studio";
 import { attachProductBindings, checkProductSelection, productPin, productSelectionMetadata } from "./product-binding.js";
 import { g6ProductUse, productAuthorInput } from "./marketing-product-review.js";
+import { g6FinalPromptMaxChars } from "./g6-prompt-length.js";
 import { attachSceneBindings, sceneManifest } from "./scene-binding.js";
 import { readApprovedProductionPlan } from "./approved-production-plan.js";
 import { startApprovedSourceRepairWorker } from "./approved-source-worker.js";
@@ -1326,7 +1326,7 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
             stageRunId: `${entry.runId}:g6`,
             revision: Math.max(1, stageRef.attempt),
             shots: packageShots,
-            ...(promptContractMode === "enforce" ? { maxFinalPromptChars: fieldSpec().lengths.hardMax } : {}),
+            ...(promptContractMode === "enforce" ? { maxFinalPromptChars: g6FinalPromptMaxChars() } : {}),
             reviewer: semanticQualityReviewer,
             upstreamContext: {
               pipelineKind,
@@ -1433,7 +1433,7 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
             stageRef.attempt, currentShots, typeof productId === "string" ? productId : undefined);
           const currentness = verifyCurrentPromptContracts({
             shots: currentShots,
-            ...(promptContractMode === "enforce" ? { maxFinalPromptChars: fieldSpec().lengths.hardMax } : {}),
+            ...(promptContractMode === "enforce" ? { maxFinalPromptChars: g6FinalPromptMaxChars() } : {}),
           }, prior);
           // Vendor PipelineGuard consumes the assigned prompt, not a fresh compile.
           // Require both representations to match before recording an eligible G7.
