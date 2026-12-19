@@ -21,6 +21,7 @@ import {
 } from "./marketing-authority.js";
 import { loadPortraitReuseManifest, readCurrentPortraitArchiveCopies } from "./portrait-reuse-acceptance.js";
 import { readApprovedProductionPlan } from "./approved-production-plan.js";
+import { productMediaReader } from "./product-binding.js";
 import {
   planFieldAuthoring, recoverContractFields,
   type AllowedFieldPlan, type RecoveredPromptShot, type VerifiedFieldArtifact,
@@ -438,6 +439,30 @@ async function loadApprovedSourcePlan(
   const qualityRoot = path.dirname(reportPath);
   const reportBytes = await read(qualityRoot, reportPath, checkedHash(reportHash));
   const reportArtifact: VerifiedFieldArtifact = { bytes: reportBytes, expectedSha256: sha256(reportBytes) };
+  // A marketing prompt contract may bind a catalog product image. Re-resolve
+  // that binding from the same locked product store used by G6, then require
+  // the recovered contract to carry the exact returned ProductReference.
+  let productMedia: ReturnType<typeof productMediaReader> | undefined;
+  if (g6.productBindingId !== undefined) {
+    if (typeof g6.productBindingId !== "string" || !/^[a-f0-9]{64}$/u.test(g6.productBindingId)) {
+      return fail("SOURCE_PRODUCT_UNVERIFIED", "原 G6 商品绑定摘要无效。");
+    }
+    const productShots = [];
+    for (const scene of scenes) {
+      const item = quality.contracts.map(value => record(value)).find(value => value.shotId === scene.id);
+      if (!item || typeof item.path !== "string" || typeof item.sha256 !== "string") {
+        return fail("SOURCE_PROMPT_ORDER_INVALID", "G4 场景与完整 G6 合同无法逐一对应。");
+      }
+      const contract = record(parsed(await read(qualityRoot, item.path, checkedHash(item.sha256))));
+      const productReference = contract.productReference;
+      const reference = productReference && typeof productReference === "object" && !Array.isArray(productReference)
+        ? record(productReference) : {};
+      productShots.push({ shotId: scene.id,
+        fields: typeof reference.name === "string" ? { scene: reference.name } : {} });
+    }
+    productMedia = productMediaReader(process.env,
+      { tenantId: scope.tenantId, workspaceId: scope.workspaceId, projectId }, productShots, attempt, g6.productBindingId);
+  }
   const contracts: RecoveredPromptShot[] = [];
   for (const scene of scenes) {
     const matches = quality.contracts.map(value => record(value)).filter(item => item.shotId === scene.id);
@@ -450,8 +475,13 @@ async function loadApprovedSourcePlan(
     const bytes = await read(qualityRoot, entry.path, entryHash);
     const shot = recoverContractFields({ contractBytes: bytes, expectedSha256: entryHash,
       missingEvidence: [reportArtifact],
+      verifiedProduct: productMedia?.(String(scene.id))?.ref,
       sceneMetadata: { sceneId: String(scene.id), ...(typeof scene.sceneType === "string" ? { sceneType: scene.sceneType } : {}) } });
-    if (shot.shotId !== scene.id || shot.duration !== scene.duration || !isDeepStrictEqual(parsed(bytes), entry.contract)) {
+    // G4 requirements may carry fractional scene seconds. Phase-3's duration
+    // projection turns each scene into the nearest whole second before
+    // compiling the prompt contract; require that exact projected value.
+    const projectedDuration = typeof scene.duration === "number" ? Math.round(scene.duration) : NaN;
+    if (shot.shotId !== scene.id || shot.duration !== projectedDuration || !isDeepStrictEqual(parsed(bytes), entry.contract)) {
       return fail("SOURCE_PROMPT_SCENE_MISMATCH", "完整字段合同与原 G4 场景或已归档合同对象不一致。");
     }
     for (const [profileKey, parameterKey] of [["aspectRatio", "aspect_ratio"], ["resolution", "resolution"],

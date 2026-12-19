@@ -166,6 +166,10 @@ function continuationStatus({ root, archive, stage, output, info, acknowledged }
 function uncertainReview(gate, gateDir) {
   if (gate.dispatchEvidence?.receiptUnverified === true || gate.autoApproval?.checks?.some(
     check => check?.status === "failed" && check.repairClass === "reconcile")) return true;
+  // A blocked G6 decision is already final on deterministic facts; a semantic
+  // reviewer without a measured receipt does not make that negative decision
+  // uncertain or turn it into an approval.
+  if (gate.gate === "G6_PROMPT" && gate.approved === false && gate.status === "blocked") return false;
   const evidence = gate.promptQuality?.evidence;
   if (gate.gate !== "G6_PROMPT" || !evidence) return false;
   const file = evidence.semanticReportPath;
@@ -272,6 +276,8 @@ export function checkpointDiagnosis({ service, archive, result, acknowledged = f
         !labels.has(row?.gate) || typeof row.approved !== "boolean") ||
         new Set(proof.gates.map(g => g.gate)).size !== proof.gates.length) return blocked;
     const rejected = proof.gates.filter(g => !g.approved);
+    const blockedG6Review = rejected.length === 1 && rejected[0].gate === "G6_PROMPT"
+      && rejected[0].approved === false && rejected[0].status === "blocked";
     const gateDir = join(root, "workspaces", workspace, "gates", projectId, "attempt-" + attempt);
     const interruption = output.insightInterruption;
     const sequence = pipeline === "marketing" ? ordered : ordered.slice(1);
@@ -321,10 +327,14 @@ export function checkpointDiagnosis({ service, archive, result, acknowledged = f
       cause: !interruption && !rejected.length ? "report" : signedFusion ? "fusion-recovered" : fusion ? "fusion-invalid" : refused ? "provider-refused" : interruption ? "local-preparation" : "rejected",
       ...(interruption ? { dispatchOutcome: interruption.dispatchOutcome } : {}),
       passed: proof.gates.filter(g => g.approved).map(g => g.gate) };
+    const uncertainCall = output.modelCallOutcomes !== undefined
+      && (!Array.isArray(output.modelCallOutcomes) || output.modelCallOutcomes.some(call =>
+        call?.dispatchOutcome !== "verified-complete"
+        && !(blockedG6Review && call?.dispatchOutcome === "unverified")));
     if (output.receiptUnverified === true || output.degraded === true || output.promptsRef || output.cliShotlistRef
-      || (output.modelCallOutcomes !== undefined && (!Array.isArray(output.modelCallOutcomes)
-        || output.modelCallOutcomes.some(call => call?.dispatchOutcome !== "verified-complete")))
-      || proof.gates.some(g => uncertainReview(g, gateDir))) return { ...info, action: "inspect", requiresReconciliation: true };
+      || uncertainCall || proof.gates.some(g => uncertainReview(g, gateDir))) {
+      return { ...info, action: "inspect", requiresReconciliation: true };
+    }
     if (pipeline === "marketing") {
       const continuation = continuationStatus({ root, archive, stage, output, info, acknowledged });
       if (continuation) return { evidence: "archive", action: "inspect", outputSha256: info.outputSha256,
