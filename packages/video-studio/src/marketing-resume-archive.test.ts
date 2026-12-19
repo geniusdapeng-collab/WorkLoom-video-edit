@@ -74,6 +74,19 @@ describe("实名营销归档的选角摘要与凭据过滤", () => {
     expect(JSON.parse(readFileSync(f.file, "utf8")).characters[0]).not.toHaveProperty("authorization");
   });
 
+  it("任务授权标识 task-bound-real-person-consent 不被 sk- 规则误脱敏，真实凭据仍过滤", async () => {
+    const f = fixture();
+    installMarketingResumeArchive(f.system, f.dir);
+    await f.system._confirmPRD({ approved: true, consistencyRequirements: "task-bound-real-person-consent",
+      leakedKey: "sk-" + "a".repeat(24), leakedBearer: "Bearer " + "b".repeat(20) });
+    const text = readFileSync(f.file, "utf8"), archived = JSON.parse(text);
+    expect(archived.consistencyRequirements).toBe("task-bound-real-person-consent");
+    expect(archived.leakedKey).toBe("[redacted]");
+    expect(archived.leakedBearer).toBe("[redacted]");
+    expect(text).not.toContain("sk-aaaa");
+    expect(text).not.toContain("Bearer bbb");
+  });
+
   it.each(["changed", "duplicate", "foreign"] as const)("档案异常时在写入原件前停止（%s）", mode => {
     const f = fixture();
     if (mode === "changed") writeFileSync(f.profilePath, "{}");

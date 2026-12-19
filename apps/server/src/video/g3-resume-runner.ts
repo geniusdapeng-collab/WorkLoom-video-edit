@@ -462,6 +462,8 @@ async function verifyStep(output: Row, outputSha256: string, binding: Binding, e
     && reviews.every((g,i) => g.gate === ordered[i] && (g.approved === true || i === reviews.length - 1)), "GATES");
   const dir = prior ? directory(binding, prior) : binding.gateDir;
   const snapshots = await nativeArtifacts(dir);
+  const signoff = output.g4SignoffRecovery === undefined ? undefined : row(output.g4SignoffRecovery);
+  check(signoff === undefined || output.insightInterruption !== undefined, "G4_SIGNOFF");
   // Old initial theme/insight rejections have no native recording. Never
   // promote adjacent files into trusted artifacts on a legacy read.
   check(equal(output.insightArtifacts, snapshots)
@@ -539,7 +541,25 @@ async function verifyStep(output: Row, outputSha256: string, binding: Binding, e
     check(last.approved === true && errorClass === "LOCAL_PREPARATION_FAILED"
       && typeof output.failureMessage === "string" && output.failureMessage.trim()
       && equal(output.insightInterruption, { gate: resumeGate, dispatchOutcome: "not-dispatched" }), "INTERRUPTION");
-    await absent(join(dir, resumeGate + ".md"));
+    if (signoff === undefined) await absent(join(dir, resumeGate + ".md"));
+    else {
+      // The G4 review approved the revised PRD but the host could not write
+      // its signoff receipt. The review is evidence of what happened, not a
+      // reusable approval: reopen G4 and keep only the verified G1–G3 prefix.
+      check(resumeGate === "G4_PRD" && prior?.resumeGate === "G4_PRD"
+        && ["claimSha256", "exceptionSha256", "nativeSha256", "reportSha256", "reviewSha256"].every(key => hash(signoff[key]))
+        && signoff.claimSha256 === digest(await read(join(dir, "claim.json")))
+        && signoff.exceptionSha256 === digest(await read(join(dir, "exception.json")))
+        && signoff.nativeSha256 === sha256Json(snapshots)
+        && signoff.reportSha256 === digest(await read(join(dir, "G4_PRD.md"))), "G4_SIGNOFF");
+      const reviewed = snapshots.filter(file => basename(file.path) === "G4-1.json");
+      check(reviewed.length === 1 && reviewed[0]!.sha256 === signoff.reviewSha256, "G4_SIGNOFF");
+      const decision = parse(await read(reviewed[0]!.path, 32 * 1024 * 1024));
+      check(decision.approved === true && typeof decision.reviewedAt === "string"
+        && Number.isFinite(Date.parse(decision.reviewedAt)) && decision.prd
+        && Object.keys(row(decision.prd)).length, "G4_SIGNOFF");
+      await absent(join(dir, g4Receipt));
+    }
     if (output.discoveryRecovery !== undefined) {
       const recovery = row(output.discoveryRecovery);
       const dossier = join(dir, "native-dossier");
@@ -576,7 +596,7 @@ async function verifyStep(output: Row, outputSha256: string, binding: Binding, e
   }
   await verifyNativeInputs(resumeGate, snapshots, output, reviews[4]);
   if (binding.portrait && (resumeGate === "G2_THEME" || resumeGate === "G3_INSIGHT" || resumeGate === "G4_PRD")) {
-    await verifyEarlyPortraitFiles(resumeGate, dir, snapshots, output.insightInterruption !== undefined);
+    await verifyEarlyPortraitFiles(resumeGate, dir, snapshots, output.insightInterruption !== undefined, signoff !== undefined);
   }
   return { gates, passedGates, resumeGate, decisionId, outputSha256,
     ...(hash(g4ApprovalSha256) ? { g4ApprovalSha256 } : {}) };
@@ -620,16 +640,16 @@ async function approvedPortraitScenes(portrait: MarketingPortraitBinding, gateDi
 
 /** An early rejection or local validator cannot coexist with a later review,
  * a production draft or a native approval for the very gate being reopened. */
-async function verifyEarlyPortraitFiles(gate: "G2_THEME" | "G3_INSIGHT" | "G4_PRD", dir: string, files: NativeFiles, local: boolean) {
+async function verifyEarlyPortraitFiles(gate: "G2_THEME" | "G3_INSIGHT" | "G4_PRD", dir: string, files: NativeFiles, local: boolean, reviewedAccepted = false) {
   const allowed = gate === "G2_THEME" ? [] : ["theme", "discovery", "requirements", "G3", ...(gate === "G4_PRD" ? ["prd", "G4"] : [])];
   check(files.every(file => allowed.some(step => basename(file.path) === step + "-1.json")), "PORTRAITS");
   if (gate !== "G2_THEME") {
     const review = files.find(file => basename(file.path) === (gate === "G3_INSIGHT" ? "G3-1.json" : "G4-1.json"));
-    if (local) check(!review, "PORTRAITS");
+    if (local && !reviewedAccepted) check(!review, "PORTRAITS");
     else {
       check(review, "PORTRAITS");
       const original = await read(review.path, 32 * 1024 * 1024);
-      check(digest(original) === review.sha256 && parse(original).approved === false, "PORTRAITS");
+      check(digest(original) === review.sha256 && parse(original).approved === reviewedAccepted, "PORTRAITS");
     }
   }
   for (const name of [...ordered.slice(ordered.indexOf(gate) + 1).map(g => g + ".md"), g4Receipt, "G5_PORTRAIT.md", "prompt-quality",
@@ -1228,6 +1248,89 @@ export async function recordMarketingDiscoveryFailure(scope: Scope, input: G3Res
   } finally { await lease.release(); }
 }
 
+
+/** Close a proven local failure after a G4 review approved the revised PRD but
+ * the host could not save its signoff receipt. Keeps G1–G3 only, reopens G4
+ * and dispatches no model call or new review. */
+export async function recordMarketingG4SignoffFailure(scope: Scope, input: G3ResumeInput & {
+  expectedOutputSha256: string; expectedStageRunId: string;
+  claimSha256: string; exceptionSha256: string; nativeSha256: string; commit: boolean;
+}) {
+  const { projectId, expectedRunId: runId, expectedAttempt: attempt, operatorId, expectedOutputSha256: source } = input;
+  check(archiveEnabled() && [scope.tenantId, scope.workspaceId, projectId, runId, operatorId, input.expectedStageRunId].every(component)
+    && operatorId !== "GUEST" && Number.isSafeInteger(attempt) && attempt > 0 && typeof input.commit === "boolean"
+    && [source, input.claimSha256, input.exceptionSha256, input.nativeSha256].every(hash), "INPUT");
+  const tenant = { tenantId: scope.tenantId, workspaceId: scope.workspaceId };
+  const lease = await acquireProjectLease(tenant, projectId);
+  check(lease, "BUSY");
+  try {
+    const identity = { scope: tenant, projectId, runId, attempt, operatorId, lease };
+    const old = await readG3ContinuationCandidate(identity, true);
+    check(old.output_sha256 === source && old.id === input.expectedStageRunId, "G4_SIGNOFF_STALE");
+    const root = await realpath(archiveWorkDir());
+    const dir = join(root, "workspaces", tenant.workspaceId, "gates", projectId, "attempt-" + attempt,
+      "g3-continuation", source);
+    const claimBytes = await read(join(dir, "claim.json")), claim = parse(claimBytes);
+    const exception = await read(join(dir, "exception.json")), error = parse(exception);
+    const saved = await recover(identity, claimBytes);
+    const { point, previousOutput, binding } = saved;
+    const original = { stageId: "preproduction", projectId, attempt, runId, operatorId, stageRunId: old.id, continued: true };
+    check(equal(saved.prior, old) && saved.continuationDir === dir && point.resumeGate === "G4_PRD"
+      && point.passedGates.length === 3
+      && digest(claimBytes) === input.claimSha256 && digest(exception) === input.exceptionSha256
+      && equal(claim, { ...original, ...tenant, inputSha256: saved.inputSha256, resumeGate: point.resumeGate,
+        previousFailure: saved.failure, claimedAt: claim.claimedAt })
+      && equal(error, { ...original, failedAt: error.failedAt, errorClass: "BUG", message: error.message, artifacts: {} })
+      && typeof error.message === "string" && error.message.startsWith("PRD_FALLBACK_FORBIDDEN:"), "G4_SIGNOFF_SCOPE");
+    const snapshots = await nativeArtifacts(dir);
+    check(sha256Json(snapshots) === input.nativeSha256, "G4_SIGNOFF_NATIVE");
+    const review = snapshots.find(file => basename(file.path) === "G4-1.json");
+    check(review !== undefined, "G4_SIGNOFF_REVIEW");
+    const reviewBytes = await read(review.path, 32 * 1024 * 1024), decision = parse(reviewBytes);
+    const report = await read(join(dir, "G4_PRD.md")), reportSha256 = digest(report);
+    check(digest(reviewBytes) === review.sha256 && decision.approved === true && decision.fatal !== true
+      && decision.adjustments == null && Array.isArray(decision.suggestions) && decision.suggestions.length === 0
+      && typeof decision.reason === "string" && Boolean(decision.reason.trim())
+      && typeof decision.reviewedAt === "string" && Number.isFinite(Date.parse(decision.reviewedAt))
+      && decision.prd && Object.keys(row(decision.prd)).length
+      && snapshots.some(file => basename(file.path) === "prd-1.json"), "G4_SIGNOFF_REVIEW");
+    const accepted = row(row(previousOutput.vendorConfirmations).creativeTheme);
+    const errorMsg = "G4 制作规格已通过本轮审核，但签收前本机归档把任务授权标识 task-bound-real-person-consent 误脱敏，"
+      + "缺少可自动签收的原件。保留已审 G1–G3，关闭本轮本地异常，重新送审 G4。";
+    const output = {
+      success: false, degraded: false, resumed: true, failureMessage: errorMsg,
+      productionEvidence: { ...row(previousOutput.productionEvidence), gates: point.passedGates },
+      vendorConfirmations: { creativeTheme: accepted },
+      insightContinuation: lineage(binding, point), insightArtifacts: snapshots,
+      insightInterruption: { gate: point.resumeGate, dispatchOutcome: "not-dispatched" },
+      g4SignoffRecovery: { claimSha256: input.claimSha256, exceptionSha256: input.exceptionSha256,
+        nativeSha256: input.nativeSha256, reportSha256, reviewSha256: review.sha256 },
+    };
+    const outcome = { status: "failed", errorClass: "LOCAL_PREPARATION_FAILED", errorMsg };
+    const bytes = json({ output, outcome, written: {} });
+    const next = await verifyStep(output, digest(json(output)), binding, outcome.errorClass, point);
+    check(next?.resumeGate === "G4_PRD" && equal(next.passedGates, point.passedGates), "G4_SIGNOFF_BREAKPOINT");
+    if (binding.portrait) verifyMarketingPortraitResume({ ...next, projectId, previousOutput: output,
+      failure: { ...outcome, decisionId: next.decisionId, outputSha256: next.outputSha256 } },
+    binding.portrait.archive, { ...tenant, projectId, workDir: binding.workDir });
+    const result = { projectId, runId, attempt, sourceOutputSha256: source, next: next.resumeGate,
+      outputSha256: next.outputSha256, previousGates: next.passedGates.map(g => g.gate) };
+    const fresh = await recover(identity, claimBytes);
+    check(equal(fresh.prior, old) && equal(fresh.point, point) && fresh.inputSha256 === saved.inputSha256
+      && (await read(join(dir, "exception.json"))).equals(exception)
+      && equal(snapshots, await nativeArtifacts(dir))
+      && equal((await readdir(dir)).sort(), ["G4_PRD.md", "claim.json", "exception.json", "native", "native-dossier"]),
+    "G4_SIGNOFF_CHANGED");
+    if (!input.commit) return { ...result, committed: false };
+    await bindG3Result(identity, { stageRunId: old.id, sourceOutputSha256: source, inputSha256: saved.inputSha256,
+      claimSha256: digest(claimBytes), resultSha256: digest(bytes) }, "record");
+    await publish(join(dir, "result.json"), bytes);
+    await publish(join(dir, "failure.json"), bytes);
+    const { receipt } = await finishResult(fresh, bytes, claimBytes, new Map(), false);
+    check(receipt.outputSha256 === next.outputSha256, "G4_SIGNOFF_CHANGED");
+    return { ...result, committed: true };
+  } finally { await lease.release(); }
+}
 
 /** Commit-only recovery. No stage callback, model, generation, retry or new attempt. */
 export async function reconcileG3Result(scope: Scope, input: G3ResumeInput & { expectedOutputSha256: string }) {

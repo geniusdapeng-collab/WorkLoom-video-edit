@@ -92,6 +92,8 @@ pnpm exec trpc video.studio.resume '{ "projectId": "VID-1004" }'
 
 **G4 通过后先签收，再开始制作。** 首次制作或同轮修订通过 G4 时，宿主将原生批准件写入 `native/G4-1.json`，用项目租约登记 `g4-approval.json` 的摘要和独立事件 `video.preproduction.marketing_g4_approved`。服务复核租户、工作区、项目、运行、轮次、来源、G1 至 G4 裁决与原件。G6 和 G7 接续读取原签收，禁止重复签发。已签收的材料缺件、被替换、与台账不符或存在重复事件时停止。
 
+**G4 审核通过但签收未落盘。** 若宿主在 G4 已通过审核后，因本地归档脱敏边界错误而无法保存 `g4-approval.json`，原私有宿主可调用 [recordMarketingG4SignoffFailure](../apps/server/src/video/g3-resume-runner.ts)。该入口只核对同一续办登记、异常、原生 G4 批准件与 G4 原文，确认 G1–G3 仍连续通过后，登记一个 `LOCAL_PREPARATION_FAILED` 的本地失败输出并回到 G4 重新审核；不把已核对但未签收的 G4 当作批准，也不派发模型或复用旧批准。
+
 **G6 送审前的中断。** 已核实调用正常完成，但本机在时长投影、选技法或提示词合同检查中失败时，服务保存失败输出索引和可用的原生分镜，保留 G4。G6 尚未派发仅说明该门未启动，前面的文字调用仍按原账本计算。服务必须先排除在途和未知结果。若存在正式退修决定，按退修决定处理。
 
 **G3 分场前的资料结构异常。** 仅限同轮营销片从 G3 接续，已通过 G1、G2，且参考资料整理的两次响应都在本地因未定义的顶层键被拒绝。原私有宿主可调用 [recordMarketingDiscoveryFailure](../apps/server/src/video/g3-resume-runner.ts)。只凭异常名称、日志片段或缺少审核文件不能恢复。

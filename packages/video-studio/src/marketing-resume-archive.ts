@@ -43,7 +43,7 @@ function createArchiveWriter(directory: string, archive?: ArchivedPortraitCharac
     const body = JSON.stringify(value, function(this: Obj, key, v: unknown) {
       if (key === "authorization" && matchesConsent?.(this, v)) return v;
       if (/^(api_?key|authorization|auth_?token|access_?token|refresh_?token|secret|password|cookie|agentConfig|llmConfig|engineConfig|credentials)$/i.test(key)) return undefined;
-      if (typeof v === "string" && /(?:Bearer\s+[A-Za-z0-9._-]{8,}|(?:gh[pousr]_|sk-)[a-zA-Z0-9_-]{18,})/i.test(v)) return "[redacted]";
+      if (typeof v === "string" && /(?:\bBearer\s+[A-Za-z0-9._-]{8,}|(?:^|[^A-Za-z0-9])(?:gh[pousr]_|sk-)[a-zA-Z0-9_-]{18,})/i.test(v)) return "[redacted]";
       return typeof v === "bigint" ? String(v) : v;
     });
     if (!body || Buffer.byteLength(body) > 32 * 1024 * 1024 || realpathSync(root) !== root) throw new Error("MARKETING_ARCHIVE_DATA");
