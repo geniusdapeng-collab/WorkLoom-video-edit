@@ -2020,8 +2020,19 @@ export function installPrdProductionBridge(deps: ProductionDependencies): () => 
         checkEngine();
         return { result, degraded: false, degradeReason: null, attempts: 0 };
       }
-      const first = await invoke(fullPrompt);
-      const completed = nativeReasonCompleted(first);
+      let first = await invoke(fullPrompt);
+      let completed = nativeReasonCompleted(first);
+      // A G6 local interruption can recur before the first successful fusion
+      // result was archived (for example when the host rejects its duration
+      // projection). The identical paid request is then refused by the budget
+      // gateway's duplicate guard. Retry only that measured duplicate case with
+      // the same instructions plus a local continuation note, so the new
+      // dispatch is a distinct, metered request. Never treat the refusal as a
+      // completed model response.
+      if (!completed && /(?:BUDGET_DUPLICATE_REQUEST|HTTP\s*409)/u.test(String(first.error ?? ""))) {
+        first = await invoke(`${fullPrompt}\n\n（同一镜头本地续办重试；请按以上全部原要求返回完整 JSON。）`);
+        completed = nativeReasonCompleted(first);
+      }
       const blank = (primary?.allowBlank || sceneDesign) && options.critical === true && !first.success && !completed && nativeReasonBlankJson(first);
       const sceneBlank = blank ? sceneDesign : undefined;
       if (!completed && !blank) {
