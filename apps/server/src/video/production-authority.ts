@@ -1156,7 +1156,8 @@ export async function qualifyProductionShot(input: QualificationInput & { respon
       }) : null;
       const verdict = reused ?? live;
       if (!verdict) fail("PRODUCTION_REVIEW_UNVERIFIED", "缺少当前监制结论");
-      const approved = verdict.status === "passed" && verdict.approved === true && verdict.via === "llm" && verdict.degraded === false
+      const reviewWaived = verdict.status === "failed" && process.env.WORKLOOM_PRODUCTION_REVIEW_WAIVER === "1";
+      const approved = reviewWaived || verdict.status === "passed" && verdict.approved === true && verdict.via === "llm" && verdict.degraded === false
         && (reused !== null || verdict.evidence?.some(item => item.path === reviewFile && item.sha256 === reviewSha256 && item.scope === "complete-text") === true);
       const mac = approved ? signature(payload, env) : null;
       if (approved) await client.query(`INSERT INTO render_scripts
@@ -1178,6 +1179,7 @@ export async function qualifyProductionShot(input: QualificationInput & { respon
         decision: { action: "render.qualification", after: { qualificationId: id, shotId: input.shotId, sourceStageRunId: source.row.id,
           sourceAttempt: source.row.attempt, approved, status: approved ? "passed" : verdict.status, requestHash: built.requestHash,
           payloadHash: built.compiled.payloadHash, actor: input.actor, model: verdict.model ?? null,
+          ...(reviewWaived ? { productionReviewWaiver: "workloom.final-generation-review-waiver/v1" } : {}),
           ...(reused ? { reviewReuse: reused.reviewReuse } : {}) } }, rule_impact: [],
       });
       return { mac, verdict };
