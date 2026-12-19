@@ -42,6 +42,18 @@ describe("local workshop", () => {
   const publish = (input = draft) => shop.publish({ draftId: shop.draft(input).draftId, ...review });
   const lock = (plan = request, round = 1) => shop.bind({ ...plan, round, planHash: shop.plan(plan).planHash });
   const file = () => join(root, readdirSync(root)[0]!, "workshop.db");
+  function teamBinding(data: Buffer) {
+    const remote = { ...product, source: "assets" as const, revisionId: "private-team-rev", views: ["front"] };
+    const plan = { ...scope, shots: [{ shotId: "s1", items: [remote] }] };
+    let active = true;
+    const live = new AssetWorkshop({ root, ...identity, resolveRemote() {
+      if (!active) throw new Error("withdrawn");
+      return { data, decisionId: "private-decision", useId: "private-use", sha256: sceneHash(data) };
+    } });
+    const binding = live.bind({ ...plan, round: 7, planHash: live.plan(plan).planHash });
+    const key = { ...row, bindingId: binding.bindingId };
+    return { live, key, withdraw: () => { active = false; } };
+  }
   beforeEach(() => {
     root = realpathSync(mkdtempSync(join(tmpdir(), "video-workshop-")));
     shop = new AssetWorkshop({ root, ...identity });
@@ -318,6 +330,75 @@ describe("local workshop", () => {
     try {
       expect(db.prepare("SELECT sha FROM blob").all().map(r => r.sha)).toEqual([sceneHash(image.data)]);
     } finally { db.close(); }
+  });
+
+  it("denies local copies and claimed derivatives of bound team inputs, including after withdrawal or disconnection", () => {
+    const { live, key, withdraw } = teamBinding(image.data);
+    const data = live.read(key);
+    const sha256 = sceneHash(data);
+    live.recordDelivery({ ...key, decisionId: "private-decision", useId: "private-use", sha256 });
+    withdraw();
+    expect(() => live.read(key)).toThrow("WORKSHOP_REMOTE_UNVERIFIED");
+    const offline = new AssetWorkshop({ root, ...identity });
+    const input = { ...draft, projectId: "another-project", purpose: "another-purpose", assetId: "another-name" };
+    for (const view of [
+      { ...image, data },
+      { ...image, origin: "generated" as const },
+      { ...image, origin: "derived" as const, parentSha256: "a".repeat(64), recipe: "misleading parent" },
+      { ...picture("front", 2), origin: "derived" as const, parentSha256: sha256, recipe: "crop" },
+      { ...picture("front", 2), origin: "catalog" as const, parentSha256: sha256, recipe: "jpeg",
+        evidence: "https://manufacturer.example/catalog" },
+    ]) {
+      // The denial discloses no project, platform, hash, or grant data.
+      expect(() => offline.draft({ ...input, views: [view] })).toThrow(/^WORKSHOP_USE_DENIED$/);
+    }
+    expect(() => offline.draft({ ...draft, views: [picture("front", 3), { ...image, view: "back" }] }))
+      .toThrow("WORKSHOP_USE_DENIED");
+    expect(offline.candidates(scope)).toEqual([]);
+    const db = new DatabaseSync(file(), { readOnly: true });
+    try {
+      for (const name of ["draft", "blob", "revision"]) expect(db.prepare("SELECT count(*) AS n FROM " + name).get()?.n).toBe(0);
+    } finally { db.close(); }
+    // The policy sees only records in this exact tenant/workspace. A different workspace
+    // receives neither information about the binding nor a veto over its own source.
+    for (const change of [{ tenantId: "other" }, { workspaceId: "other" }]) {
+      const other = new AssetWorkshop({ root, ...identity, ...change });
+      expect(other.draft(draft).views[0]?.sha256).toBe(sha256);
+    }
+  });
+
+  it("checks drafts at publication after a competing binding and prevents partial additions or swaps", () => {
+    const front = shop.draft(draft);
+    const missing = shop.draft({ ...draft, views: [] });
+    const other = shop.draft({ ...draft, views: [picture("front", 3)] });
+    teamBinding(image.data);
+    expect(() => shop.publish({ draftId: front.draftId, ...review })).toThrow("WORKSHOP_USE_DENIED");
+    expect(() => shop.supplement({ draftId: missing.draftId, views: [image] })).toThrow("WORKSHOP_USE_DENIED");
+    expect(() => shop.replaceView({ draftId: other.draftId, view: image })).toThrow("WORKSHOP_USE_DENIED");
+    expect(shop.search({ ...scope, ...product })).toEqual([]);
+    expect(shop.candidate({ draftId: missing.draftId }).gaps).toEqual(["front"]);
+    const repaired = shop.replaceView({ draftId: front.draftId, view: picture("front", 4) });
+    expect(shop.publish({ draftId: repaired.draftId, ...review }).views[0]?.sha256).toBe(sceneHash(sample(4)));
+  });
+
+  it("preserves a prior independent local release with matching bytes without expanding its rights", () => {
+    const local = { ...draft, projectId: scope.projectId, expiresAt: new Date(Date.now() + 600_000).toISOString() };
+    const original = publish(local);
+    const { bindingId } = lock();
+    teamBinding(image.data).withdraw();
+    expect(publish(local)).toEqual(original);
+    expect(shop.read({ ...row, bindingId })).toEqual(image.data);
+    expect(shop.read({ ...row, bindingId: lock(request, 2).bindingId })).toEqual(image.data);
+    const revise = { ...local, previousRevisionId: original.revisionId, views: [image, picture("back", 5)] };
+    for (const changed of [
+      { projectId: "elsewhere" }, { purpose: "other" }, { assetId: "other" }, { expiresAt: undefined },
+      { fields: { ...product.fields, packId: "other" } }, { views: [{ ...image, evidence: "other" }] },
+    ]) expect(() => shop.draft({ ...revise, ...changed })).toThrow("WORKSHOP_USE_DENIED");
+    const next = publish(revise);
+    expect(shop.read({ ...row, bindingId })).toEqual(image.data);
+    expect(shop.preview({ ...scope, revisionId: next.revisionId, view: "front" })).toEqual(image.data);
+    shop.suspend({ revisionId: next.revisionId, view: "front", reviewer: review.reviewer, reason: "withdrawn" });
+    expect(() => shop.draft({ ...local, previousRevisionId: next.revisionId })).toThrow("WORKSHOP_USE_DENIED");
   });
 
   it("rolls back the entire receipt batch when a later shot fails, including a repeat import conflict", () => {

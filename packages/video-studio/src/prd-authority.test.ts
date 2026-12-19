@@ -1,11 +1,11 @@
 import { symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { afterEach, describe, expect, it } from "vitest";
-import { requirementRecord, validateRequirementSchema, type RequirementRecord } from "./requirement-contract.js";
+import { bindRequirementContract, requirementCast, requirementRecord, validateRequirementSchema, type RequirementContract, type RequirementRecord } from "./requirement-contract.js";
 import {
   authoritativeDelivery, authoritativeProduct, bindPrdProvenance, effectivePrdDeliverySchema, effectivePrdModelSchema, normalizeExplicitBriefDuration, normalizePrdProductionProfile,
   preparePrdAuthority, PrdAuthorityError, prdAuthorityPrompt, validatePrdDelivery, validatePrdModelPayload, validatePrdProduction
 } from "./prd-authority.js";
-import { PRDGenerator, PRDSchema, prdFixture } from "./prd-authority.test-support.js";
+import { digest, PRDGenerator, PRDSchema, prdFixture } from "./prd-authority.test-support.js";
 import { installPrdAuthorityBridge, withPrdAuthorityScope } from "./prd-authority-bridge.js";
 
 const fixtures: ReturnType<typeof prdFixture>[] = [];
@@ -304,6 +304,84 @@ describe("PRD rule-owned delivery projection and legacy byte compatibility", () 
       else await expect(run).resolves.toMatchObject({ approved: false });
     } finally { dispose(); }
   });
+  it.each(["spoken", "customer", "silent", "initial", "wrong scope", "tampered", "rejected", "changed"])(
+    "distinguishes the approved cut from the early G2 proposal in the actual G4 model inputs (%s)", async mode => {
+      const value = fixture("CUT", [6, 12, 12]);
+      const intent = "制作合成产品广告。保留原生声音，不得使用未经授权的实拍图。";
+      const old = "旧案快速推镜后朗读“从前的版本。”";
+      const current = "场内 0.5–3.5 秒，合成人物画内说“看我这一步。”。近景固定机位。";
+      const source = mode === "customer" ? intent + old : intent;
+      value.authority.metadata.customerOriginalIntent = source;
+      const upstream = requirementRecord(value.discovery.upstreamFields, "upstream");
+      Object.assign(upstream, { description: old, visual_style: old, dialogue_requirement: old, special_notes: old, tone: "沉静" });
+      const structure = requirementRecord(value.discovery.sceneStructure, "structure");
+      requirementRecord(structure.opening, "opening").purpose = current;
+      value.list = bindRequirementContract({ keyPoints: [] }, value.discovery, upstream, structuredClone(value.metadata),
+        requirementCast(value.metadata).hash, "原始年轻消费者");
+      Object.assign(value.production.scenePlan.scenes[0]!, { purpose: current,
+        dialogue: "看我这一步。", audioRequirements: ["场内 0.5–3.5 秒，合成人物画内说话。"] });
+      const contentMd = "G2 特殊限制：禁止冒称实拍。" + old;
+      const theme = { scope: { ...value.scope }, contentMd, contentSha256: digest(contentMd),
+        verdict: { approved: true, reason: "按冻结授权使用" } };
+      if (mode === "wrong scope") theme.scope.attempt++;
+      if (mode === "tampered") theme.contentMd += "变化";
+      if (mode === "rejected") theme.verdict.approved = false;
+      if (mode === "silent") value.authority.profile.speechPolicy = "none";
+      if (mode !== "initial") value.authority.marketingReviewSupplement = "原始退修的诊断，仅用于追溯。\n";
+      const before = structuredClone(value.discovery);
+      const calls: string[] = [];
+      class System {
+        prdGenerator = new PRDGenerator();
+        async _confirmRequirementList(_text: string, requirementList: unknown) { return { approved: true, requirementList }; }
+        _generateMinimalPRD() { throw new Error("unexpected fallback"); }
+        async _confirmPRD(_text: string, prd: unknown) { return { approved: false, prd }; }
+      }
+      const dispose = installPrdAuthorityBridge(System.prototype as unknown as RequirementRecord, PRDGenerator.prototype, PRDSchema);
+      try {
+        const system = new System(), generator = system.prdGenerator;
+        for (const [key, data] of [["agent2", value.creative], ["agent3", value.production]] as const) {
+          const agent = requirementRecord(generator[key], key);
+          agent._llmEngineLoaded = true;
+          agent._llmEngine = { async reasonStructured(prompt: string) {
+            calls.push(prompt);
+            if (mode === "changed") theme.verdict.reason += "改写";
+            return { success: true, data: structuredClone(data) };
+          } };
+        }
+        const run = withPrdAuthorityScope(value.authority, async () => {
+          await system._confirmRequirementList("G3", value.list);
+          const prd = await Reflect.apply(generator.generate as (value: unknown) => Promise<RequirementRecord>, generator, [value.discovery]);
+          const report = Reflect.apply(generator.generateMarkdown as (value: unknown) => string, generator, [prd]);
+          expect(prd._workloomRequirementContract).toEqual(value.list._workloomRequirementContract);
+          expect(report).toContain(current);
+          expect(requirementRecord(prd.scenePlan, "scenes").scenes).toEqual(value.production.scenePlan.scenes.map((scene, index) =>
+            expect.objectContaining({ ...scene, _workloomRequirementScene: (value.list._workloomRequirementContract as RequirementContract).scenes[index] })));
+          return system._confirmPRD(report, prd);
+        }, undefined, () => structuredClone(theme));
+        if (["wrong scope", "tampered", "rejected", "changed"].includes(mode)) {
+          await expect(run).rejects.toThrow(/PRD_G3_/);
+          expect(calls).toHaveLength(mode === "changed" ? 1 : 0);
+          return;
+        }
+        await expect(run).resolves.toMatchObject({ approved: false });
+        expect(calls).toHaveLength(2);
+        for (const prompt of calls) {
+          expect(prompt).toContain(current);
+          if (mode === "initial" || mode === "silent") {
+            expect(prompt).toContain("视觉风格: " + old);
+            expect(prompt).not.toContain("本次已审 G3 分场执行顺序");
+            continue;
+          }
+          for (const fact of [value.content, source, JSON.stringify(theme), "发声起止与停顿", "逐字保留已审台词",
+            JSON.stringify(value.authority.metadata.brief), JSON.stringify(value.list._workloomRequirementContract)]) expect(prompt).toContain(fact);
+          expect(prompt).not.toContain("视觉风格: " + old);
+          expect(prompt).not.toContain("主题描述: " + old);
+          expect(prompt).not.toContain("P0 必须能用一句钉子台词");
+        }
+      } finally { dispose(); expect(value.discovery).toEqual(before); }
+    });
+
+
   function deliveryParts(schema: RequirementRecord) {
     const properties = requirementRecord(schema.properties, "projection properties"), deliverables = requirementRecord(properties.deliverables, "deliverables schema");
     const item = requirementRecord(requirementRecord(requirementRecord(deliverables.items, "deliverable item").properties, "item fields").item, "item enum");

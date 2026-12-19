@@ -11,8 +11,12 @@ const request = {tenantId:"tenant",workspaceId:"space",kind:"product" as const,t
   fields:{skuId:"K35",packId:"B"},assetId:"asset",revisionId:"rev",projectId:"P",purpose:"edit.reference",view:"front"};
 function serve(fault="") {
   const bytes = Buffer.from("fixture");
-  const media = {sha256:sha(bytes),role:"front",ordinal:0,renditionId:"media",origin:"photo",bytes:bytes.length,mime:"image/jpeg"};
-  const row = {assetId:"asset",revisionId:"rev",kind:"product",truth:"verified",name:"壶",gaps:[],candidates:[media],grantIds:["grant"]};
+  const media = {sha256:sha(bytes),role:"front",ordinal:0,renditionId:"media",
+    origin:fault==="missing-origin" ? undefined : fault==="illustration" ? "illustration" : "photo",
+    bytes:bytes.length,mime:"image/jpeg"};
+  const row = {assetId:"asset",revisionId:"rev",kind:"product",
+    truth:fault==="missing-truth" ? undefined : fault==="fiction" ? "fiction" : "verified",
+    name:"壶",gaps:[],candidates:fault==="multiple" ? [media,media] : [media],grantIds:["grant"]};
   const context = {contextRef:"P",purpose:"edit.reference",consumer:"edit",actor:"actor",provider:"internal",region:"internal",
     channel:"local-layered",packageId:"pkg"};
   const manifest = {...context,schema:"asset.package/v1",items:[row]};
@@ -26,7 +30,8 @@ function serve(fault="") {
     switch (path) {
       case "me": return Response.json({tenant:"tenant",workspace:"space",consumer:"edit",actor:"actor",
         role:fault==="admin"?"admin":"consumer",publicKey:fingerprint});
-      case "search": return Response.json({eligible:[{...row,...media,renditionId:fault==="another"?"another":media.renditionId}],bounded:true});
+      case "search": return Response.json({eligible:[{...row,...media,renditionId:fault==="another"?"another":media.renditionId,
+        truth:fault==="reported-fiction"?"fiction":row.truth,origin:fault==="reported-illustration"?"illustration":media.origin}],bounded:true});
       case "resolve": {
         if (fault==="restricted" && body.items[0].fields) return new Response("",{status:403});
         const ok = body.items[0].packId==="B";
@@ -86,6 +91,31 @@ describe("optional Assets application",()=>{
     const app = new EditAssetSupply(options);
     expect(await app.search(request)).toMatchObject({bounded:true,eligible:[{revisionId:"rev"}]});
     expect((await app.search({...request, fields:{...request.fields,packId:"A"}})).eligible).toEqual([]);
+  });
+  it.each(["fiction","illustration","missing-truth","missing-origin","multiple"])(
+    "excludes %s from factual search just as preview and verified acquisition do", async fault=>{
+      const calls=serve(fault);
+      const app=new EditAssetSupply(options);
+      expect(await app.search(request)).toEqual({eligible:[],bounded:true});
+      expect(calls.mock.calls.every(([url])=>/me$|search$|resolve$/.test(url))).toBe(true);
+      await expect(app.preview(request)).rejects.toThrow("ASSET_SUPPLY_UNRESOLVED");
+      await expect(app.fetch(request,"read")).rejects.toThrow("ASSET_SUPPLY_");
+      expect(calls.mock.calls.some(([url])=>url.includes("/authorize") || url.includes("/files/"))).toBe(false);
+    });
+  it.each(["reported-fiction","reported-illustration"])("omits a search row contradicting the resolution: %s", async fault=>{
+    serve(fault);
+    const app=new EditAssetSupply(options);
+    expect((await app.search(request)).eligible).toEqual([]);
+    expect(await app.preview(request)).toEqual({sha256:sha("fixture")});
+  });
+  it("requires a creative match when requested without confusing source and truth", async()=>{
+    serve();
+    const app=new EditAssetSupply(options);
+    const creative={...request,truth:"creative" as const};
+    expect((await app.search(creative)).eligible).toEqual([]);
+    serve("fiction");
+    expect((await app.search(creative)).eligible).toHaveLength(1);
+    expect((await app.search({...request,truth:undefined})).eligible).toHaveLength(1);
   });
   it("verifies each use, refreshes the decision and only reports requested fields",async()=>{
     const requests = serve();

@@ -26,6 +26,22 @@ describe("marketing checkpoint editorial input", () => {
     expect(text).toContain("独立案例的来源标记");
     expect(composeG3Repair(input, "")).not.toContain("独立案例的来源标记");
   });
+  it("distinguishes a rejected creative timing proposal from the customer's fixed words and clock", () => {
+    const t = target("口播抢在动作之前");
+    const draft = composeG3Repair(t, "录音建议");
+    expect(draft).toContain("客户明确指定的原句和时间窗逐字保留");
+    expect(draft).toContain("只对退修涉及的编导自拟台词和时点");
+    expect(draft).toContain("同一份分场时钟");
+    expect(draft).not.toContain("保留原语种、说话人、原句和时间窗");
+    expect(t.gates[0]?.reason).toBe("口播抢在动作之前");
+  });
+  it.each(["G2_THEME", "G4_PRD", "G6_PROMPT", "G7_FINAL"] as const)("does not reopen dialogue at %s", gate => {
+    const input = target("旧稿节奏不符");
+    const prompt = composeG3Repair({ ...input, resumeGate: gate, gates: [{ ...input.gates[0], gate }] }, "");
+    expect(prompt).toContain("保留原语种、说话人、原句和时间窗");
+    expect(prompt).not.toContain("只对退修涉及的编导自拟台词和时点");
+    if (gate !== "G2_THEME") expect(prompt).toContain("逐字保留已审分场");
+  });
   it("does not inherit a different gate or guess which decision was final", () => {
     const input = target("资料不符");
     expect(() => composeG3Repair({ ...input, resumeGate: "G4_PRD" }, "")).toThrow("DIAGNOSTIC_INVALID");

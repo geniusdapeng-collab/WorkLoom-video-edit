@@ -25,12 +25,20 @@ function value(v: unknown) {
   check(typeof v === "string" && v.trim() && v.length <= 250 && !/[\p{C}]/u.test(v), "VALUE");
   return v;
 }
+const platformTruth = (truth: NonNullable<Remote["truth"]>) => truth === "factual" ? "verified" : "fiction";
+
+// Search, preview and signed delivery must apply the same source constraints.
+// Catalog references are an Edit-local option. Team factual inputs require a photo.
+function matchesSource(q: Pick<Remote,"truth">, truth: unknown, origin: unknown) {
+  return (!q.truth || truth === platformTruth(q.truth)) && (q.truth !== "factual" || origin === "photo");
+}
+
 function target(q: Remote) {
   const fields = Object.entries(q.fields ?? {}).sort(([a],[b]) => a.localeCompare(b));
   for (const [key, v] of fields) check(variants.has(key) && value(v), "UNSUPPORTED_CONSTRAINT");
   check(["product","character","scene"].includes(q.kind) && (!q.truth || ["factual","creative"].includes(q.truth)), "KIND");
   return { key: "edit", kind: q.kind, assetId: id(q.assetId), revisionId: id(q.revisionId),
-    ...Object.fromEntries(fields), ...(q.truth ? { truth: q.truth === "factual" ? "verified" : "fiction" } : {}),
+    ...Object.fromEntries(fields), ...(q.truth ? { truth: platformTruth(q.truth) } : {}),
     media: [{ role: value(q.view), ...(q.truth === "factual" ? { origin: "photo" } : {}) }] };
 }
 async function bounded(response: Response, max: number) {
@@ -118,8 +126,7 @@ export class EditAssetSupply {
     const item=result.items?.[0], media=item?.candidates?.[0];
     check(result.status==="ready" && result.items.length===1 && !item.gaps.length && item.assetId===q.assetId
       && item.revisionId===q.revisionId && item.kind===q.kind && item.candidates.length===1 && media.role===q.view
-      && /^[0-9a-f]{64}$/.test(media.sha256) && (!q.truth || item.truth===target(q).truth)
-      && (q.truth!=="factual" || media.origin==="photo"),"UNRESOLVED");
+      && /^[0-9a-f]{64}$/.test(media.sha256) && matchesSource(q,item.truth,media.origin),"UNRESOLVED");
     return {sha256:media.sha256 as string};
   }
 
@@ -143,12 +150,16 @@ export class EditAssetSupply {
         throw error;
       });
       if (!resolution) continue;
-      const item = resolution.items[0];
-      if (resolution.status === "ready" && item?.revisionId === row.revisionId && item.assetId === row.assetId
-        && item.kind === q.kind && item.candidates[0]?.role === q.view && !item.gaps.length
-        && row.renditionId===item.candidates[0].renditionId && row.sha256===item.candidates[0].sha256) {
+      const item = resolution.items?.[0], media = item?.candidates?.[0];
+      // Restricted search rows can omit metadata. If present, it must agree with
+      // the exact resolved version. Never treat a row alone as factual evidence.
+      if (resolution.status === "ready" && resolution.items?.length === 1 && item?.revisionId === row.revisionId
+        && item.assetId === row.assetId && item.kind === q.kind && item.gaps?.length === 0
+        && item.candidates?.length === 1 && media?.role === q.view && matchesSource(q,item.truth,media.origin)
+        && (row.truth === undefined || row.truth === item.truth) && (row.origin === undefined || row.origin === media.origin)
+        && row.renditionId === media.renditionId && /^[0-9a-f]{64}$/.test(media.sha256) && row.sha256 === media.sha256) {
         seen.add(row.revisionId);
-        eligible.push({assetId:item.assetId,revisionId:item.revisionId,name:item.name,sha256:item.candidates[0].sha256});
+        eligible.push({assetId:item.assetId,revisionId:item.revisionId,name:item.name,sha256:media.sha256});
       }
     }
     return {eligible, bounded: !!result.bounded || result.eligible.length === 20};
@@ -170,8 +181,7 @@ export class EditAssetSupply {
       && isDeepStrictEqual(m.items,resolution.items) && Object.entries(expected).every(([k,v])=>m[k]===v), "MANIFEST");
     const item = m.items[0], media = item.candidates[0];
     check(item.kind===q.kind && item.assetId===q.assetId && item.revisionId===q.revisionId &&
-      (!q.truth || item.truth===target(q).truth) && item.candidates.length===1 && media.role===q.view &&
-      (q.truth !== "factual" || media.origin==="photo") && media.ordinal===0, "SUBJECT");
+      matchesSource(q,item.truth,media.origin) && item.candidates.length===1 && media.role===q.view && media.ordinal===0, "SUBJECT");
     const actionHash = hash([value(action),expected,target(q),media.sha256]);
     const useId = "edit_" + actionHash;
     const decisionBody = {manifestHash:bundle.manifestHash,actionHash,useId};

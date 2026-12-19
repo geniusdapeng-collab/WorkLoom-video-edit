@@ -288,6 +288,8 @@ export class AssetWorkshop {
     const candidate = { ...entry, ...(parent ? { parentDraftId: parent } : {}), truth: status, requiredViews, views: pictures, gaps };
     const draftId = this.store.key("draft", candidate);
     return this.store.run(true, db => {
+      // Repeating an already published draft changes neither its bytes nor its authority.
+      if (!db.prepare("SELECT 1 FROM revision WHERE draft=?").get(draftId)) this.checkLocalSources(db, candidate);
       const blob = db.prepare("INSERT OR IGNORE INTO blob VALUES (?, ?, ?)");
       for (const [index, picture] of pictures.entries()) {
         blob.run(picture.sha256, views[index]!.data, thumbnails.get(picture.sha256)!);
@@ -303,6 +305,42 @@ export class AssetWorkshop {
       }
       return { ...candidate, draftId };
     });
+  }
+
+  /** An Assets binding is evidence of restricted inputs even when the service is offline.
+   * Check the actual image AND any declared parent under the same write lock as the
+   * local change. No decision, digest or other project's details leave this boundary. */
+  private checkLocalSources(db: DatabaseSync, draft: Omit<WorkshopDraft, "draftId">) {
+    if (!draft.views.length) return;
+    const inputs = new Set(draft.views.flatMap(v => v.parentSha256 ? [v.sha256, v.parentSha256] : [v.sha256]));
+    const restricted = new Set<string>();
+    // The immutable binding body is authoritative. A stale secondary selection index
+    // must not turn team inputs into local property.
+    for (const row of db.prepare("SELECT id FROM binding").iterate()) {
+      const binding = this.store.read<Omit<WorkshopBinding, "bindingId">>(db, "binding", String(row.id));
+      for (const shot of binding.shots) for (const item of shot.items)
+        if (item.source === "assets" && inputs.has(item.sha256)) restricted.add(item.sha256);
+    }
+    if (!restricted.size) return;
+
+    // A separately reviewed local release may predate an identical team image.
+    // Carry its unmodified view forward only in that release's own live lineage.
+    const previous = draft.previousRevisionId;
+    const denied = "WORKSHOP_USE_DENIED";
+    check(previous && db.prepare("SELECT 1 FROM revision WHERE id=? AND NOT EXISTS (SELECT 1 FROM revision WHERE parent=?)")
+      .get(previous, previous), denied, 403);
+    const prior = this.revision(db, previous);
+    check(prior.assetId === draft.assetId && prior.kind === draft.kind && variant(prior) === variant(draft)
+      && prior.projectId === draft.projectId && prior.purpose === draft.purpose && prior.truth === draft.truth
+      && (!prior.expiresAt || (draft.expiresAt && Date.parse(draft.expiresAt) <= Date.parse(prior.expiresAt))), denied, 403);
+    const suspended = db.prepare("SELECT 1 FROM suspension WHERE revision=? AND (view='' OR view=?)");
+    for (const picture of draft.views) {
+      if (!restricted.has(picture.sha256) && !(picture.parentSha256 && restricted.has(picture.parentSha256))) continue;
+      const before = prior.views.find(v => v.view === picture.view);
+      check(before && before.sha256 === picture.sha256 && before.parentSha256 === picture.parentSha256
+        && before.origin === picture.origin && before.evidence === picture.evidence && before.recipe === picture.recipe
+        && !suspended.get(previous, picture.view), denied, 403);
+    }
   }
 
   candidate(input: { draftId: string }): WorkshopDraft {
@@ -406,6 +444,8 @@ export class AssetWorkshop {
         return revision;
       }
       check(this.canPublish(db, draft), "WORKSHOP_VERSION_CONFLICT", 412);
+      // A different process can bind the same team image after local intake.
+      this.checkLocalSources(db, draft);
       const body = { ...draft, draftId, reviewer, note, publishedAt: new Date().toISOString() };
       const revisionId = this.store.key("revision", body);
       db.prepare("INSERT INTO revision VALUES (?, ?, ?, ?, ?, ?, ?, ?)").run(
