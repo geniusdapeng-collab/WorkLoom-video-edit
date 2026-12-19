@@ -33,7 +33,7 @@ beforeEach(async () => {
 });
 afterEach(async () => { vi.unstubAllEnvs(); await rm(root, { recursive: true, force: true }); });
 
-async function fixture(resumeGate: "G2_THEME" | "G3_INSIGHT" | "G4_PRD" = "G3_INSIGHT", g6Shape = false) {
+async function fixture(resumeGate: "G2_THEME" | "G3_INSIGHT" | "G4_PRD" | "G6_PROMPT" = "G3_INSIGHT", g6Shape = false) {
   const store = new ArchiveStore(root, scope.workspaceId, projectId);
   await store.ensure({ kind: "narrative", title: "Test", createdAt: projectCreatedAt });
   const workDir = join(root, "workspaces", scope.workspaceId);
@@ -71,8 +71,12 @@ async function fixture(resumeGate: "G2_THEME" | "G3_INSIGHT" | "G4_PRD" = "G3_IN
       reason: approved ? "通过" : "场景重复，逐项修订", ...extra };
   };
   const order = ["G2_THEME", "G3_INSIGHT", "G4_PRD"] as const;
-  for (const key of order.slice(0, order.indexOf(resumeGate))) gates.push(await gate(key, true));
-  gates.push(await gate(resumeGate, false));
+  if (resumeGate === "G6_PROMPT") {
+    for (const key of order) gates.push(await gate(key, true));
+  } else {
+    for (const key of order.slice(0, order.indexOf(resumeGate))) gates.push(await gate(key, true));
+    gates.push(await gate(resumeGate, false));
+  }
   if (g6Shape) gates.push({ gate: "G6_PROMPT", approved: false, status: "failed" });
   const artifacts: { path: string; sha256: string; bytes: number }[] = [];
   const snapshot = async (step: string, value: unknown) => {
@@ -83,20 +87,32 @@ async function fixture(resumeGate: "G2_THEME" | "G3_INSIGHT" | "G4_PRD" = "G3_IN
     artifacts.push({ path: file, sha256: hash(text), bytes: Buffer.byteLength(text) });
   };
   if (resumeGate !== "G2_THEME") await snapshot("theme", { approved: true, theme: { theme: "灯塔", description: "海边灯塔", type: "story", duration_sec: 10 } });
-  if (resumeGate === "G4_PRD") {
+  if (resumeGate === "G4_PRD" || resumeGate === "G6_PROMPT") {
     await snapshot("discovery", { sceneStructure: { opening: {}, scenes: [] }, audienceProfile: {} });
     await snapshot("requirements", { characters: [], _workloomRequirementContract: { hash: "b".repeat(64) } });
     await snapshot("G3", { approved: true });
   }
+  if (resumeGate === "G6_PROMPT") {
+    await snapshot("prd", { productPositioning: {} });
+    await snapshot("G4", { approved: true, prd: { productPositioning: {} } });
+  }
   artifacts.sort((a, b) => a.path < b.path ? -1 : 1);
-  const output = { success: false, degraded: false,
+  const output: Record<string, unknown> = { success: false, degraded: false,
     productionEvidence: { schemaVersion: "workloom.preproduction-authority/v1", issuer: "workloom.studio-worker",
       pipelineKind: "narrative", ...scopeForGate, gates },
     vendorConfirmations: {}, narrativeArtifacts: artifacts };
+  if (resumeGate === "G6_PROMPT") {
+    output.failureMessage = "PHASE3_FUSION_UNVERIFIED: phase3 local";
+    output.narrativeInterruption = { schemaVersion: "workloom.narrative-interruption/v1", gate: "G6_PROMPT",
+      dispatchOutcome: "not-dispatched", errorName: "CinematicSkillError", errorCode: "PHASE3_FUSION_UNVERIFIED",
+      errorMessage: "PHASE3_FUSION_UNVERIFIED: phase3 local", dispatchState: { pending: 0, unverified: 0, verified: 3,
+        receiptsSha256: "c".repeat(64) } };
+  }
   const outputSha = (await store.writeJsonAtomic(outputRef, output)).sha256;
   await store.updateLedger("preproduction", { attempt, status: "failed", finishedAt: projectCreatedAt });
   const candidate = { id: "SR-1", created_at: projectCreatedAt, input_ref: inputRef, output_ref: outputRef,
-    output_sha256: outputSha, error_class: "GATE_REJECTED", error_msg: "G3 rejected" };
+    output_sha256: outputSha, error_class: resumeGate === "G6_PROMPT" ? "LOCAL_PREPARATION_FAILED" : "GATE_REJECTED",
+    error_msg: resumeGate === "G6_PROMPT" ? "PHASE3_FUSION_UNVERIFIED: phase3 local" : "G3 rejected" };
   const lease: ProjectLease = { projectId, release, withScopedTransaction: fn => fn({ query } as unknown as import("pg").PoolClient) };
   acquire.mockResolvedValue(lease);
   query.mockImplementation(async (sql: string) => {
@@ -133,6 +149,33 @@ describe("narrative early gate resume verifier", () => {
     await saved.lease.release();
   });
 
+  it("accepts a verified G4-passed phase3 interruption without treating it as a rejected gate", async () => {
+    const f = await fixture("G6_PROMPT"); const saved = await prepareNarrativeEarlyResume(scope, f.args());
+    expect(saved.resumeGate).toBe("G6_PROMPT");
+    expect(saved.passedGates.map(g => g.gate)).toEqual(["G2_THEME", "G3_INSIGHT", "G4_PRD"]);
+    expect(saved.failure.decisionId).toBe("local-" + f.outputSha);
+    expect(saved.note).toContain("PHASE3_FUSION_UNVERIFIED");
+    expect(f.gates.every(g => g.approved === true)).toBe(true);
+    await saved.lease.release();
+  });
+
+  it("rejects an invalid narrative interruption marker by falling back instead of resuming", async () => {
+    const f = await fixture("G6_PROMPT");
+    const bad = structuredClone(f.output);
+    (bad.narrativeInterruption as Record<string, unknown>).dispatchState = { pending: 1, unverified: 0, verified: 3,
+      receiptsSha256: "c".repeat(64) };
+    const candidate = { id: "SR-1", created_at: projectCreatedAt, input_ref: inputRef, output_ref: outputRef,
+      output_sha256: (await f.store.writeJsonAtomic(outputRef, bad)).sha256, error_class: "LOCAL_PREPARATION_FAILED",
+      error_msg: "PHASE3_FUSION_UNVERIFIED: phase3 local" };
+    query.mockImplementation(async (sql: string) => {
+      if (sql.includes("FROM members")) return one({ role: "owner", permissions: {}, plan: "community" });
+      if (sql.includes("pg_locks") || sql.includes("pg_advisory_xact_lock")) return one({});
+      if (sql.includes("SELECT r.id,r.input_ref")) return one({ ...candidate });
+      throw new Error("unregistered SQL");
+    });
+    await expect(prepareNarrativeEarlyResume(scope, f.args(candidate.output_sha256))).rejects.toBeInstanceOf(NarrativeEarlyResumeFallback);
+  });
+
   it("binds the expected output digest and refuses a stale source before claiming", async () => {
     const f = await fixture();
     await expect(prepareNarrativeEarlyResume(scope, f.args("f".repeat(64)))).rejects.toThrow("NARRATIVE_RESUME_STALE");
@@ -153,7 +196,7 @@ describe("narrative early gate resume verifier", () => {
       const a = await ctx.writeArtifact("stages/preproduction/attempt-1.prompts.json", { shots: [] });
       const b = await ctx.writeArtifact("stages/preproduction/attempt-1.shotlist.json", { shots: [] });
       return { output: { success: true, degraded: false,
-        productionEvidence: { ...f.output.productionEvidence, gates: [saved.passedGates[0]!, g3, g4, g6, g7, g5] },
+        productionEvidence: { ...(f.output.productionEvidence as Record<string, unknown>), gates: [saved.passedGates[0]!, g3, g4, g6, g7, g5] },
         promptContinuation: { runId, stageRunId: saved.stageRunId, attempt, sourceOutputSha256: saved.failure.outputSha256,
           sourceDecisionId: saved.failure.decisionId },
         promptsRef: "stages/preproduction/attempt-1.prompts.json", promptsSha256: a!.sha256,
@@ -161,6 +204,27 @@ describe("narrative early gate resume verifier", () => {
     });
     expect(result).toMatchObject({ success: true, promptContinuation: { sourceDecisionId: saved.failure.decisionId } });
     expect(((await f.store.readJson(outputRef)) as Record<string, unknown> | null)?.success).toBe(true);
+  });
+
+  it("commits a post-G4 phase3 continuation and leaves the approved G2–G4 proofs unchanged", async () => {
+    const f = await fixture("G6_PROMPT"), saved = await prepareNarrativeEarlyResume(scope, f.args());
+    const dir = saved.continuationDir;
+    const stageInput = (JSON.parse(await readFile(join(f.store.root, inputRef), "utf8")) as { input: unknown }).input;
+    const result = await saved.runner.run("preproduction", stageInput as Record<string, unknown>, async ctx => {
+      const g6 = await f.gate("G6_PROMPT", true, dir, { promptQuality: { status: "passed", g6Eligible: true } });
+      const g7 = await f.gate("G7_FINAL", true, dir, { renderEligibility: { eligible: true } });
+      const g5 = { gate: "G5_PORTRAIT", approved: true, status: "passed", degraded: false, via: "deterministic" };
+      const a = await ctx.writeArtifact("stages/preproduction/attempt-1.prompts.json", { shots: [] });
+      const b = await ctx.writeArtifact("stages/preproduction/attempt-1.shotlist.json", { shots: [] });
+      return { output: { success: true, degraded: false,
+        productionEvidence: { ...(f.output.productionEvidence as Record<string, unknown>), gates: [...saved.gates, g6, g7, g5] },
+        promptContinuation: { runId, stageRunId: saved.stageRunId, attempt, sourceOutputSha256: saved.failure.outputSha256,
+          sourceDecisionId: saved.failure.decisionId },
+        promptsRef: "stages/preproduction/attempt-1.prompts.json", promptsSha256: a!.sha256,
+        cliShotlistRef: "stages/preproduction/attempt-1.shotlist.json", cliShotlistSha256: b!.sha256 }, outcome: { status: "done" } };
+    });
+    expect(result).toMatchObject({ success: true, promptContinuation: { sourceDecisionId: saved.failure.decisionId } });
+    expect((await f.store.readJson(outputRef) as Record<string, unknown>).success).toBe(true);
   });
 
   it("fails closed on a tampered gate artifact and on a G6-shaped output (the caller may use the G6 path)", async () => {

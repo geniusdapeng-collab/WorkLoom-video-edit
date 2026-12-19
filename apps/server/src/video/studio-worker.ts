@@ -58,6 +58,7 @@ import { buildServerGateRecord, withGateLedger } from "./gate-ledger-bridge.js";
 import { saveG6Checkpoint, type G6CheckpointReceipt } from "./g6-checkpoint.js";
 import { prepareG6Resume, type G6ResumeContext } from "./g6-resume-runner.js";
 import { prepareNarrativeEarlyResume, NarrativeEarlyResumeFallback, type NarrativeEarlyResumeContext } from "./narrative-early-resume-runner.js";
+import { narrativePhase3Interruption, type NarrativeInterruption } from "./narrative-interruption.js";
 import { nativeArtifacts, prepareG3Resume, saveMarketingG4Approval, type G3ResumeContext } from "./g3-resume-runner.js";
 import { verifyMarketingPortraitResume } from "./marketing-portrait-resume.js";
 import { regionalSourceContext, regionalSourceNote } from "./g3-regional-source.js";
@@ -1743,12 +1744,12 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
         evidence: [...(producerVerdict?.evidence ?? []), ...promptQualityEvidenceFiles.filter((item) =>
           !(producerVerdict?.evidence ?? []).some((existing) => existing.path === item.path))],
         autoApproval: auto.receipt,
-        ...(narrativeEarly && narrativeEarly.resumeGate === gate ? { supersedesDecisionId: narrativeEarly.failure.decisionId } : {}),
+        ...(narrativeEarly && narrativeEarly.resumeGate !== "G6_PROMPT" && narrativeEarly.resumeGate === gate ? { supersedesDecisionId: narrativeEarly.failure.decisionId } : {}),
         ...(productBindingId && (gate === "G6_PROMPT" || gate === "G7_FINAL") ? { productBindingId } : {}),
         ...(scenePin && (gate === "G6_PROMPT" || gate === "G7_FINAL") ? { sceneArchiveSha256: scenePin.sha256 } : {}),
         ...(gate === "G6_PROMPT" && promptQualityForGate ? {
           ...(promptCheckpoint ? { promptCheckpoint } : {}),
-          ...(checkpoint && (!insight || insight.resumeGate === gate) ? { supersedesDecisionId: checkpoint.failure.decisionId } : {}),
+          ...(checkpoint && !narrativeEarly && (!insight || insight.resumeGate === gate) ? { supersedesDecisionId: checkpoint.failure.decisionId } : {}),
           decisionId: promptQualityForGate.decision.id,
           promptContract: promptContractSummary(promptQualityForGate.shotContracts.map((item) => item.contract)),
           promptQuality: {
@@ -1939,7 +1940,9 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
               if (index !== expected.length) throw new Error("G3_RESUME_PREDECESSORS");
             } else if (narrativeEarly) {
               const ordered = ["G2_THEME", "G3_INSIGHT", "G4_PRD"];
-              if (ctx.attempt !== narrativeEarly.attempt || narrativeEarly.passedGates.length >= ordered.length) {
+              const expectedPassed = narrativeEarly.resumeGate === "G6_PROMPT"
+                ? ordered.length : ordered.indexOf(narrativeEarly.resumeGate);
+              if (ctx.attempt !== narrativeEarly.attempt || narrativeEarly.passedGates.length !== expectedPassed) {
                 throw new Error("NARRATIVE_RESUME_PREDECESSORS");
               }
               for (const [index, proof] of narrativeEarly.passedGates.entries()) {
@@ -2057,10 +2060,16 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
              * vendor 的提示词/分镜必须按本次选中的知识条目生成；G1 营销事实仍取自原始 input。
              */
             let localGate: ReturnType<typeof interruptedMarketingGate>;
+            let narrativeInterruption: NarrativeInterruption | undefined;
             const r: Awaited<ReturnType<VideoStudio["runPreproduction"]>> = checkpoint && !("kind" in checkpoint) && !("resumeGate" in checkpoint)
               ? await reviewRecoveredPackage(checkpoint, onApproval)
               : studio ? await studio.runPreproduction(runInput).catch((error: unknown) => {
-                if (!insight && !marketingArchiveDirectory) throw error;
+                if (!insight && !marketingArchiveDirectory) {
+                  const interruption = narrativeArchiveDirectory ? narrativePhase3Interruption(error, gateProofs, () => llm.marketingDispatchState()) : null;
+                  if (!interruption) throw error;
+                  narrativeInterruption = interruption;
+                  return { success: false, stages: {}, confirmations: {}, errors: [{ message: error instanceof Error ? error.message : String(error) }] };
+                }
                 localGate = interruptedMarketingGate(error, gateProofs, startedReviews, projectionFailure);
                 const code = error instanceof Error ? (error as Error & { code?: string }).code : undefined;
                 // A paid call can have finished normally while its returned shot
@@ -2164,7 +2173,7 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
               ? undefined
               : {
                   status: "failed" as const,
-                  errorClass: localGate ? "LOCAL_PREPARATION_FAILED" : rejected ? "GATE_REJECTED" : classifyError(new Error(failureMessage)),
+                  errorClass: localGate || narrativeInterruption ? "LOCAL_PREPARATION_FAILED" : rejected ? "GATE_REJECTED" : classifyError(new Error(failureMessage)),
                   errorMsg: failureMessage,
                 };
             /**
@@ -2403,6 +2412,7 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
                 ...(g4ApprovalSha256 ? { g4ApprovalSha256 } : {}),
                 ...(marketingDispatches ? { marketingDispatches } : {}),
                 ...(localGate ? { insightInterruption: { gate: localGate, dispatchOutcome: "not-dispatched" } } : {}),
+                ...(narrativeInterruption ? { narrativeInterruption } : {}),
                 ...(failureMessage && !r.success ? { failureMessage } : {}),
                 ...(vendorErrors.length ? { failures: vendorErrors } : {}),
                 ...(!r.success ? { vendorConfirmations: structuredClone(r.confirmations ?? {}) } : {}),

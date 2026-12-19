@@ -10,12 +10,14 @@ import { verifiedResumeRequest, type PreproductionResumeRequest } from "./archiv
 import { commitContinuedStage, commitNarrativeGateRejectedStage, readContinuationCandidate } from "./continue-stage-commit.js";
 import { nativeArtifacts } from "./g3-resume-runner.js";
 import { verifyGate } from "./g6-resume-runner.js";
+import { narrativeInterruptionRecord } from "./narrative-interruption.js";
 
 type Row = Record<string, unknown>;
 type Scope = { tenantId: string; workspaceId: string };
 type Identity = Parameters<typeof readContinuationCandidate>[0];
 type Runner = Pick<StageRunner, "run" | "currentContext">;
 type EarlyGate = "G2_THEME" | "G3_INSIGHT" | "G4_PRD";
+type ResumeGate = EarlyGate | "G6_PROMPT";
 const gateOrder: EarlyGate[] = ["G2_THEME", "G3_INSIGHT", "G4_PRD"];
 
 export interface NarrativeEarlyResumeContext {
@@ -27,7 +29,7 @@ export interface NarrativeEarlyResumeContext {
   request: PreproductionResumeRequest;
   gates: Row[];
   passedGates: Row[];
-  resumeGate: EarlyGate;
+  resumeGate: ResumeGate;
   previousOutput: Row;
   failure: { errorClass: string | null; errorMsg: string | null; decisionId: string; outputSha256: string };
   note: string;
@@ -116,18 +118,36 @@ function gateDirectory(gate: Row, gateDir: string, gateKey: string): string {
   throw new Error("NARRATIVE_RESUME_GATE_DIRECTORY");
 }
 
-function earlyGates(output: Row): { gates: Row[]; resumeGate: EarlyGate } | null {
+function narrativeResumePoint(output: Row): { gates: Row[]; resumeGate: ResumeGate; interrupted: boolean } | null {
   const evidence = row(output.productionEvidence);
   if (!Array.isArray(evidence.gates)) return null;
   const gates = evidence.gates.map(row);
   if (!gates.length || gates.length > gateOrder.length) return null;
   for (const [index, gate] of gates.entries()) {
     if (gate.gate !== gateOrder[index]) return null;
+  }
+  if (gates.length === gateOrder.length && gates.every(gate =>
+    gate.approved === true && gate.status === "passed" && gate.degraded === false)) {
+    if (!narrativeInterruptionRecord(output.narrativeInterruption)) return null;
+    return { gates, resumeGate: "G6_PROMPT", interrupted: true };
+  }
+  for (const [index, gate] of gates.entries()) {
     if (index < gates.length - 1 && gate.approved !== true) return null;
   }
   const last = gates.at(-1)!;
   if (last.approved !== false) return null;
-  return { gates, resumeGate: last.gate as EarlyGate };
+  return { gates, resumeGate: last.gate as EarlyGate, interrupted: false };
+}
+
+export function composeNarrativeInterruptionNote(previous: Row): string {
+  const marker = narrativeInterruptionRecord(previous.narrativeInterruption);
+  check(marker, "INTERRUPTION");
+  return [
+    "上一轮在 G4 通过后、G6 送审前的 phase3 本地校验失败。",
+    JSON.stringify({ gate: "G6_PROMPT", code: marker.errorCode, message: marker.errorMessage.slice(0, 4000) }),
+    "G2–G4 已通过的原件和快照保持有效；本轮从已审 G4 之后继续，仍须由 G6、G7 独立审核，不能把本轮当成批准。",
+    "没有待核对的模型回执；不得跳过 G6/G7，也不得改写已通过的 G2–G4 原件。",
+  ].join("\n");
 }
 
 export function composeNarrativeGateRepair(context: Pick<NarrativeEarlyResumeContext, "gates" | "resumeGate" | "failure" | "previousOutput">): string {
@@ -177,9 +197,9 @@ async function recover(identity: Identity, expectedOutputSha256: string, allowCl
   verifyEarlyOutputShape(output, {
     tenantId: scope.tenantId, workspaceId: scope.workspaceId, projectId, runId, attempt,
   });
-  const detected = earlyGates(output);
+  const detected = narrativeResumePoint(output);
   if (!detected) throw new NarrativeEarlyResumeFallback();
-  const { gates, resumeGate } = detected;
+  const { gates, resumeGate, interrupted } = detected;
   for (const gate of gates) {
     await verifyGate(gate, gateDirectory(gate, gateDir, String(gate.gate)), workDir, gate.approved !== true);
   }
@@ -188,19 +208,33 @@ async function recover(identity: Identity, expectedOutputSha256: string, allowCl
   const snapshots = await nativeArtifacts(lastDir);
   check(equal(output.narrativeArtifacts ?? [], snapshots), "NATIVE_ARCHIVE");
   const needed = resumeGate === "G2_THEME" ? []
-    : resumeGate === "G3_INSIGHT" ? ["theme"] : ["theme", "discovery", "requirements", "G3"];
+    : resumeGate === "G3_INSIGHT" ? ["theme"]
+      : resumeGate === "G4_PRD" ? ["theme", "discovery", "requirements", "G3"]
+        : ["theme", "discovery", "requirements", "G3", "prd", "G4"];
   for (const step of needed) {
     check(snapshots.filter(item => basename(item.path).startsWith(step + "-")).length === 1
       && snapshots.some(item => basename(item.path) === step + "-1.json"), "NATIVE_ARCHIVE");
   }
-  const decisionId = narrativeGateDecisionId(last);
+  let decisionId: string;
+  if (interrupted) {
+    const marker = narrativeInterruptionRecord(output.narrativeInterruption)!;
+    check(prior.error_class === "LOCAL_PREPARATION_FAILED"
+      && typeof prior.error_msg === "string" && prior.error_msg.startsWith(marker.errorCode + ":")
+      && marker.errorMessage.startsWith(marker.errorCode + ":")
+      && typeof output.failureMessage === "string" && output.failureMessage.startsWith(marker.errorCode + ":"), "INTERRUPTION");
+    decisionId = "local-" + prior.output_sha256;
+  } else {
+    decisionId = narrativeGateDecisionId(last);
+  }
   check(component(decisionId), "DECISION");
   const continuationDir = join(gateDir, "narrative-continuation", prior.output_sha256);
   if (!allowClaim) await absent(continuationDir);
   const failure = { errorClass: prior.error_class, errorMsg: prior.error_msg, decisionId, outputSha256: prior.output_sha256 };
-  const partial = { gates, resumeGate, failure, previousOutput: output } as const;
-  const note = composeNarrativeGateRepair(partial);
-  return { store, prior, request, output, previousOutput: output, gates, passedGates: gates.slice(0, -1), resumeGate, failure, continuationDir,
+  const note = interrupted
+    ? composeNarrativeInterruptionNote(output)
+    : composeNarrativeGateRepair({ gates, resumeGate, failure, previousOutput: output });
+  return { store, prior, request, output, previousOutput: output, gates,
+    passedGates: interrupted ? gates : gates.slice(0, -1), resumeGate, failure, continuationDir,
     workDir, gateDir, inputSha256: digest(inputBytes), stageInput: row(envelope.input), note };
 }
 
@@ -216,6 +250,23 @@ function verifyEarlyOutputShape(output: Row, scope: { tenantId: string; workspac
   check(Array.isArray(evidence.gates) && evidence.gates.length > 0, "GATES");
 }
 
+async function verifyReplayedGates(current: Row[], saved: Awaited<ReturnType<typeof recover>>): Promise<void> {
+  const early = current.filter(gate => gateOrder.includes(gate.gate as EarlyGate));
+  check(early.length === gateOrder.length && early.every((gate, index) =>
+    gate.gate === gateOrder[index] && gate.approved === true && gate.status === "passed" && gate.degraded === false), "GATES");
+  if (saved.resumeGate === "G6_PROMPT") {
+    check(equal(early, saved.gates), "PREDECESSOR_CHANGED");
+  } else {
+    const before = saved.gates.slice(0, -1);
+    check(equal(early.slice(0, before.length), before), "PREDECESSOR_CHANGED");
+    const replaced = early[before.length];
+    check(replaced?.gate === saved.resumeGate && replaced.supersedesDecisionId === saved.failure.decisionId, "PREDECESSOR");
+  }
+  for (const gate of early) {
+    await verifyGate(gate, gateDirectory(gate, saved.gateDir, String(gate.gate)), saved.workDir, false);
+  }
+}
+
 async function verifySuccess(output: Row, saved: Awaited<ReturnType<typeof recover>>, identity: Identity) {
   const { gates, failure, resumeGate } = saved;
   const { projectId, runId, attempt } = identity;
@@ -223,16 +274,10 @@ async function verifySuccess(output: Row, saved: Awaited<ReturnType<typeof recov
   const list = row(output.productionEvidence).gates;
   check(Array.isArray(list) && list.length === 6, "GATES");
   const current = list.map(row);
-  check(equal(current.slice(0, gates.length - 1), gates.slice(0, -1)), "PREDECESSOR_CHANGED");
   for (const key of [...gateOrder, "G5_PORTRAIT", "G6_PROMPT", "G7_FINAL"] as const) {
     check(current.filter(item => item.gate === key).length === 1, "GATES");
   }
-  for (const gate of current.filter(item => gateOrder.includes(item.gate as EarlyGate))) {
-    check(gate.approved === true && gate.status === "passed" && gate.degraded === false, "GATE");
-    await verifyGate(gate, gateDirectory(gate, saved.gateDir, String(gate.gate)), saved.workDir, false);
-  }
-  const replaced = current.find(item => item.gate === resumeGate)!;
-  check(replaced.supersedesDecisionId === failure.decisionId, "PREDECESSOR");
+  await verifyReplayedGates(current, saved);
   for (const key of ["G6_PROMPT", "G7_FINAL"] as const) {
     const gate = current.find(item => item.gate === key)!;
     await verifyGate(gate, gateDirectory(gate, saved.gateDir, key), saved.workDir, false);
@@ -348,6 +393,13 @@ function stageAdapter(identity: Identity, saved: Awaited<ReturnType<typeof recov
  * never silently alter the previously passed gates. */
 async function verifyGateFailure(output: Row, saved: Awaited<ReturnType<typeof recover>>) {
   const list = row(output.productionEvidence).gates;
+  if (output.narrativeInterruption !== undefined) {
+    check(narrativeInterruptionRecord(output.narrativeInterruption) !== null, "INTERRUPTION");
+    check(Array.isArray(list) && list.length === gateOrder.length, "GATES");
+    const gates = list.map(row);
+    await verifyReplayedGates(gates, saved);
+    return;
+  }
   check(Array.isArray(list) && list.length >= saved.gates.length && list.length <= gateOrder.length, "GATES");
   const gates = list.map(row);
   check(equal(gates.slice(0, saved.gates.length - 1), saved.gates.slice(0, -1)), "PREDECESSOR_CHANGED");

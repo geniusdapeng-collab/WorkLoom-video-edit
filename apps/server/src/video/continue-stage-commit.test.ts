@@ -161,6 +161,58 @@ describe("same-attempt narrative G2–G4 continuation", () => {
   });
 });
 
+
+async function interruptionFixture(lease: ProjectLease) {
+  const evidence = { ...scope, projectId, runId, attempt, pipelineKind: "narrative",
+    issuer: "workloom.studio-worker", schemaVersion: "workloom.preproduction-authority/v1" };
+  const gates = ["G2_THEME", "G3_INSIGHT", "G4_PRD"].map(gate => (
+    { gate, approved: true, status: "passed", degraded: false, via: "llm" }));
+  const interruption = { schemaVersion: "workloom.narrative-interruption/v1", gate: "G6_PROMPT",
+    dispatchOutcome: "not-dispatched", errorName: "CinematicSkillError", errorCode: "PHASE3_FUSION_UNVERIFIED",
+    errorMessage: "PHASE3_FUSION_UNVERIFIED: phase3 local", dispatchState: { pending: 0, unverified: 0, verified: 3,
+      receiptsSha256: "c".repeat(64) } };
+  const source = { success: false, productionEvidence: { ...evidence, gates }, narrativeInterruption: interruption };
+  const inputSha256 = (await store.writeJsonAtomic(stem + ".input.json", { attempt, stageId: "preproduction" })).sha256;
+  const expectedOutputSha256 = (await store.writeJsonAtomic(outputRef, source)).sha256;
+  const output = { success: false, failureMessage: "PHASE3_FUSION_UNVERIFIED: phase3 local",
+    productionEvidence: { ...evidence, gates: structuredClone(gates) }, narrativeInterruption: structuredClone(interruption),
+    promptContinuation: { runId, stageRunId, attempt, sourceOutputSha256: expectedOutputSha256,
+      sourceDecisionId: "local-" + expectedOutputSha256 } };
+  return { source, request: { lease, scope, projectId, stageRunId, runId, attempt, expectedOutputSha256,
+    operatorId: "test-worker", output }, transition: { inputSha256, sourceDecisionId: "local-" + expectedOutputSha256,
+    failure: { errorClass: "LOCAL_PREPARATION_FAILED", errorMsg: output.failureMessage } } };
+}
+
+describe("same-attempt narrative phase3 interruption", () => {
+  it("accepts an interruption after a resumed gate rejection with the superseding G4 approval", async () => {
+    const lease: ProjectLease = { projectId, withScopedTransaction: fn => fn({ query } as unknown as import("pg").PoolClient), release: vi.fn() };
+    const f = await earlyRejectionFixture(lease);
+    const gates = (f.request.output.productionEvidence.gates as Array<Record<string, unknown>>).map(gate =>
+      gate.gate === "G4_PRD" ? { ...gate, approved: true, status: "passed" } : gate);
+    const output = { ...f.request.output, failureMessage: "PHASE3_FUSION_UNVERIFIED: after resume", productionEvidence: {
+      ...f.request.output.productionEvidence, gates }, narrativeInterruption: {
+      schemaVersion: "workloom.narrative-interruption/v1", gate: "G6_PROMPT", dispatchOutcome: "not-dispatched",
+      errorName: "CinematicSkillError", errorCode: "PHASE3_FUSION_UNVERIFIED",
+      errorMessage: "PHASE3_FUSION_UNVERIFIED: after resume", dispatchState: { pending: 0, unverified: 0, verified: 3,
+        receiptsSha256: "c".repeat(64) } } };
+    const transition = { ...f.transition, failure: { errorClass: "LOCAL_PREPARATION_FAILED",
+      errorMsg: "PHASE3_FUSION_UNVERIFIED: after resume" } };
+    const receipt = await commitNarrativeGateRejectedStage({ ...f.request, output }, transition);
+    expect(await store.readJson(outputRef)).toEqual(output);
+    expect(receipt.backupRef).toMatch(/\.failed-/u);
+  });
+
+  it("records a repeated local interruption without altering the passed G2–G4 proofs", async () => {
+    const lease: ProjectLease = { projectId, withScopedTransaction: fn => fn({ query } as unknown as import("pg").PoolClient), release: vi.fn() };
+    const { request, transition } = await interruptionFixture(lease);
+    const original = await store.readBytes(outputRef);
+    await expect(commitContinuedStage(request)).rejects.toThrow("OUTPUT_UNVERIFIED");
+    const receipt = await commitNarrativeGateRejectedStage(request, transition);
+    expect(await store.readJson(outputRef)).toEqual(request.output);
+    expect(await store.readBytes(receipt.backupRef)).toEqual(original);
+  });
+});
+
 describe("worker-only same attempt continuation", () => {
   it("preserves failure bytes and audit history and updates the original receipt exactly once", async () => {
     const input = await fixture(), original = await store.readBytes(outputRef);

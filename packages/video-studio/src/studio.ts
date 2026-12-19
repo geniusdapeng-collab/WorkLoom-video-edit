@@ -460,7 +460,7 @@ export class VideoStudio {
       }
       const contentMd = themeAuthority ? requirementThemeApprovalPayload(themeAuthority, req.content)
         : (normalizedPrompt?.value ?? req.content) + (resume && (gate === "G3_INSIGHT" || gate === "G4_PRD") ? resume.supplement : "")
-          + (narrativeResume && gate === narrativeResume.resumeGate ? narrativeResume.supplement : "");
+          + (narrativeResume && narrativeResume.resumeGate !== "G6_PROMPT" && gate === narrativeResume.resumeGate ? narrativeResume.supplement : "");
       await emit({
         kind: "pipeline.gate.requested",
         projectId: input.projectId,

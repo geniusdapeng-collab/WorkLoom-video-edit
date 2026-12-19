@@ -16,11 +16,12 @@ import { normalizeDiscoveryTiming, verifiedRequirementContract, type Requirement
 
 type Row = Record<string, unknown>;
 export type NarrativeGateKey = "G2_THEME" | "G3_INSIGHT" | "G4_PRD";
+export type NarrativeResumeGate = NarrativeGateKey | "G6_PROMPT";
 
 export interface NarrativeGateResume {
   /** The exact failed output already authenticated by the server runner. */
   previousOutput: Row;
-  resumeGate: NarrativeGateKey;
+  resumeGate: NarrativeResumeGate;
   /** Server-composed diagnostic from the rejected gate; never accepted from a client. */
   note: string;
   /** Exclusive continuation directory; Studio only writes new gate material below it. */
@@ -29,7 +30,7 @@ export interface NarrativeGateResume {
 
 export interface NarrativeGateResumePreparation {
   supplement: string;
-  resumeGate: NarrativeGateKey;
+  resumeGate: NarrativeResumeGate;
   passedGates: NarrativeGateKey[];
   verify(): void;
   applyMetadata(metadata: RequirementRecord): void;
@@ -66,7 +67,7 @@ function readPinned(file: string, digest: unknown, limit = 32 * 1024 * 1024): Bu
   } finally { closeSync(fd); }
 }
 
-function initialGateProofs(previous: Row, resumeGate: NarrativeGateKey): { gates: Row[]; passed: NarrativeGateKey[] } {
+function initialGateProofs(previous: Row, resumeGate: NarrativeResumeGate): { gates: Row[]; passed: NarrativeGateKey[] } {
   const evidence = row(previous.productionEvidence, "原生产证据");
   if (evidence.schemaVersion !== "workloom.preproduction-authority/v1"
     || evidence.issuer !== "workloom.studio-worker" || evidence.pipelineKind !== "narrative") {
@@ -78,6 +79,13 @@ function initialGateProofs(previous: Row, resumeGate: NarrativeGateKey): { gates
   const ordered = ["G2_THEME", "G3_INSIGHT", "G4_PRD"] as const;
   for (const [i, gate] of gates.entries()) {
     if (gate.gate !== ordered[i]) fail("门记录顺序不是 G2→G4 前缀");
+  }
+  if (resumeGate === "G6_PROMPT") {
+    if (gates.length !== ordered.length
+      || gates.some(gate => gate.approved !== true || gate.status !== "passed" || gate.degraded !== false)) {
+      fail("G4 后中断续办需要 G2–G4 全部通过的记录");
+    }
+    return { gates, passed: gates.map(gate => str(gate.gate, "通过门名") as NarrativeGateKey) };
   }
   const last = gates.at(-1)!;
   if (last.gate !== resumeGate) fail("退修门与门记录末项不一致");
@@ -118,7 +126,7 @@ function snapshot(previous: Row, step: string): { data: unknown; verify: () => v
  * gate itself always calls the real generator and the real onApproval handler. */
 export function prepareNarrativeGateResume(input: NarrativeGateResume): NarrativeGateResumePreparation {
   if (!isRow(input.previousOutput)) fail("缺少上一轮失败输出");
-  if (!["G2_THEME", "G3_INSIGHT", "G4_PRD"].includes(input.resumeGate)) fail("本轮只支持叙事 G2–G4 退修续办");
+  if (!["G2_THEME", "G3_INSIGHT", "G4_PRD", "G6_PROMPT"].includes(input.resumeGate)) fail("本轮只支持叙事 G2–G4 退修或 G4 后中断续办");
   if (typeof input.note !== "string" || !input.note.trim() || input.note.length > 16_000 || input.note.includes("\0")) {
     fail("退修依据为空或超过上限");
   }
@@ -132,6 +140,8 @@ export function prepareNarrativeGateResume(input: NarrativeGateResume): Narrativ
   let discoverySnapshot: ReturnType<typeof snapshot> | undefined;
   let requirementsSnapshot: ReturnType<typeof snapshot> | undefined;
   let g3Snapshot: ReturnType<typeof snapshot> | undefined;
+  let prdSnapshot: ReturnType<typeof snapshot> | undefined;
+  let g4Snapshot: ReturnType<typeof snapshot> | undefined;
   if (resumeGate !== "G2_THEME") {
     themeSnapshot = snapshot(previous, "theme");
     const theme = row(themeSnapshot.data, "G2 主题快照");
@@ -140,7 +150,7 @@ export function prepareNarrativeGateResume(input: NarrativeGateResume): Narrativ
       fail("G2 快照不是完整批准");
     }
   }
-  if (resumeGate === "G4_PRD") {
+  if (resumeGate === "G4_PRD" || resumeGate === "G6_PROMPT") {
     discoverySnapshot = snapshot(previous, "discovery");
     if (!isRow(discoverySnapshot.data) || !isRow((discoverySnapshot.data as Row).sceneStructure)) fail("discovery 快照不完整");
     requirementsSnapshot = snapshot(previous, "requirements");
@@ -148,6 +158,14 @@ export function prepareNarrativeGateResume(input: NarrativeGateResume): Narrativ
     if (!isRow(requirements._workloomRequirementContract)) fail("requirements 快照缺少需求合同");
     g3Snapshot = snapshot(previous, "G3");
     if (row(g3Snapshot.data, "G3 快照").approved !== true) fail("G3 快照不是批准记录");
+  }
+  if (resumeGate === "G6_PROMPT") {
+    if (!isRow(previous.narrativeInterruption)) fail("G4 后续办缺少叙事中断记录");
+    prdSnapshot = snapshot(previous, "prd");
+    if (!isRow(prdSnapshot.data)) fail("prd 快照不完整");
+    g4Snapshot = snapshot(previous, "G4");
+    const g4 = row(g4Snapshot.data, "G4 快照");
+    if (g4.approved !== true || !isRow(g4.prd)) fail("G4 快照不是批准记录");
   }
   const directory = str(input.directory, "续办目录");
   if (realpathSync(directory) !== directory || !statSync(directory).isDirectory()) fail("续办目录非法");
@@ -157,6 +175,7 @@ export function prepareNarrativeGateResume(input: NarrativeGateResume): Narrativ
     if (input.resumeGate !== resumeGate || input.note.length > 16_000 || !input.note.trim()) fail("续办输入已变化");
     if (realpathSync(directory) !== directory) fail("续办目录已变化");
     themeSnapshot?.verify(); discoverySnapshot?.verify(); requirementsSnapshot?.verify(); g3Snapshot?.verify();
+    prdSnapshot?.verify(); g4Snapshot?.verify();
   };
   verify();
 
@@ -165,6 +184,8 @@ export function prepareNarrativeGateResume(input: NarrativeGateResume): Narrativ
   const discoveryData = discoverySnapshot ? structuredClone(discoverySnapshot.data) : undefined;
   const requirementsData = requirementsSnapshot ? structuredClone(requirementsSnapshot.data) : undefined;
   const g3Approval = g3Snapshot ? structuredClone(row(g3Snapshot.data)) : undefined;
+  const prdData = prdSnapshot ? structuredClone(prdSnapshot.data) : undefined;
+  const g4Approval = g4Snapshot ? structuredClone(row(g4Snapshot.data)) : undefined;
   const supplement = "\n\n【同轮退修依据（上一轮审核诊断，仅供修订，不是新授权或新事实）】\n" + input.note + "\n";
 
   return {
@@ -210,7 +231,8 @@ export function prepareNarrativeGateResume(input: NarrativeGateResume): Narrativ
         };
       }
 
-      if (resumeGate === "G4_PRD") {
+      const restoresG3 = resumeGate === "G4_PRD" || resumeGate === "G6_PROMPT";
+      if (restoresG3) {
         if (!discoveryData || !requirementsData || !g3Approval) fail("缺少 G3 原件");
         const engine = row(instance.requirementDiscoveryEngine, "requirementDiscoveryEngine");
         engine.discover = async function () { verify(); return structuredClone(discoveryData); };
@@ -241,14 +263,27 @@ export function prepareNarrativeGateResume(input: NarrativeGateResume): Narrativ
         const prdGenerator = row(instance.prdGenerator, "prdGenerator");
         const generatePrd = prdGenerator.generate;
         if (typeof generatePrd !== "function") fail("PRD 生成器缺少 generate");
-        prdGenerator.generate = function (this: unknown, ...args: unknown[]) {
-          verify();
-          const discovery = row(args[0], "PRD discovery 输入");
-          const copy = structuredClone(discovery);
-          const existing = Array.isArray(copy.userModifications) ? copy.userModifications : [];
-          copy.userModifications = [...existing, "上一轮审核退修依据（仅作修订，不是新授权）：\n" + input.note];
-          return Reflect.apply(generatePrd as Function, this, [copy, ...args.slice(1)]);
-        };
+        if (resumeGate === "G4_PRD") {
+          prdGenerator.generate = function (this: unknown, ...args: unknown[]) {
+            verify();
+            const discovery = row(args[0], "PRD discovery 输入");
+            const copy = structuredClone(discovery);
+            const existing = Array.isArray(copy.userModifications) ? copy.userModifications : [];
+            copy.userModifications = [...existing, "上一轮审核退修依据（仅作修订，不是新授权）：\n" + input.note];
+            return Reflect.apply(generatePrd as Function, this, [copy, ...args.slice(1)]);
+          };
+        } else {
+          if (!prdData || !g4Approval) fail("缺少 G4 原件");
+          const restoredPrd = structuredClone(prdData);
+          prdGenerator.generate = async function () { verify(); return restoredPrd; };
+          const confirmPrd = instance._confirmPRD;
+          if (typeof confirmPrd !== "function") fail("缺少原 G4 确认入口");
+          instance._confirmPRD = async function (markdown: unknown, prd: unknown) {
+            verify();
+            if (prd !== restoredPrd) fail("G4 PRD 原生对象不一致");
+            return { ...structuredClone(g4Approval), approved: true, waitTimeMs: 0, prd: restoredPrd };
+          };
+        }
       } else if (resumeGate === "G3_INSIGHT") {
         const engine = row(instance.requirementDiscoveryEngine, "requirementDiscoveryEngine");
         const discover = engine.discover;

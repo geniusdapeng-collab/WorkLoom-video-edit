@@ -13,6 +13,7 @@ import { gatewayAppendOnClient } from "@workloom/base/workdata";
 import { ArchiveStore, isMarketingReportInterruption } from "@hyperreality/video-studio";
 import { memberAccessGrants } from "../service/access-authority.js";
 import { archiveWorkDir, projectRunLockKey, type ProjectLease } from "./archive-host.js";
+import { narrativeInterruptionRecord } from "./narrative-interruption.js";
 
 export interface ContinuedStageCommit {
   scope: { tenantId: string; workspaceId: string };
@@ -336,9 +337,43 @@ function checkNarrativeEarlyRejection(previous: Buffer, bytes: Buffer, decisionI
   check(gates.filter((gate: { approved?: unknown }) => gate.approved === false).length === 1, "EARLY_REJECTION");
 }
 
+/** A phase-3 local interruption after G4 is a failed successor, not an approval.
+ * All three passed gate proofs stay identical; a previously rejected gate must
+ * carry its superseding decision before G4 can be marked passed. */
+function checkNarrativeInterruption(previous: Buffer, bytes: Buffer, decisionId: string) {
+  const source = JSON.parse(previous.toString("utf8")), result = JSON.parse(bytes.toString("utf8"));
+  check(narrativeInterruptionRecord(result.narrativeInterruption) !== null, "INTERRUPTION");
+  const { gates, ...scope } = result.productionEvidence;
+  const { gates: old, ...origin } = source.productionEvidence ?? {};
+  const order = ["G2_THEME", "G3_INSIGHT", "G4_PRD"];
+  check(Array.isArray(gates) && Array.isArray(old) && gates.length === order.length
+    && gates.every((gate: { gate: string; approved: boolean; status: string; degraded: boolean; via: string }, i: number) =>
+      gate.gate === order[i] && gate.approved === true && gate.status === "passed" && gate.degraded === false && gate.via === "llm")
+    && isDeepStrictEqual(scope, origin) && !source.receiptUnverified
+    && result.success === false && !result.insightContinuation && !result.insightInterruption, "INTERRUPTION_PREDECESSOR");
+  const priorGates = old as Array<Record<string, unknown>>;
+  if (priorGates.length === order.length && priorGates.every(gate => gate.approved === true)) {
+    check(isDeepStrictEqual(gates, old), "INTERRUPTION_PREDECESSOR");
+    check(decisionId === "local-" + sha(previous), "INTERRUPTION_SOURCE");
+    return;
+  }
+  check(priorGates.length >= 1 && priorGates.length <= order.length
+    && priorGates.every((gate, i) => gate.gate === order[i])
+    && priorGates.slice(0, -1).every(gate => gate.approved === true && gate.status === "passed"
+      && gate.degraded === false && gate.via === "llm"), "INTERRUPTION_PREDECESSOR");
+  const k = priorGates.length - 1;
+  check(priorGates[k]!.approved === false && gateDecisionId(priorGates[k]!) === decisionId, "INTERRUPTION_SOURCE");
+  check(isDeepStrictEqual(gates.slice(0, k), priorGates.slice(0, k))
+    && (gates[k] as Record<string, unknown>).supersedesDecisionId === decisionId, "INTERRUPTION_SUPERSEDES");
+  for (const gate of gates.slice(k) as Array<Record<string, unknown>>) {
+    check(gate.approved === true && gate.status === "passed" && gate.degraded === false && gate.via === "llm", "INTERRUPTION_APPROVAL");
+  }
+}
+
 /** Compatibility entry: G6 keeps its historical strict shape, G2-G4 use the early lineage rule. */
 function checkNarrativeRejection(previous: Buffer, bytes: Buffer, decisionId: string) {
   const result = JSON.parse(bytes.toString("utf8"));
+  if (result?.narrativeInterruption !== undefined) return checkNarrativeInterruption(previous, bytes, decisionId);
   const gates = result?.productionEvidence?.gates;
   const lastGate = Array.isArray(gates) ? gates.at(-1)?.gate : undefined;
   if (["G2_THEME", "G3_INSIGHT", "G4_PRD"].includes(lastGate)) return checkNarrativeEarlyRejection(previous, bytes, decisionId);
@@ -364,6 +399,7 @@ async function validateOutput(store: ArchiveStore, input: ContinuedStageCommit, 
       && sha(await read(join(store.root, stem + ".input.json"))) === transition.inputSha256, "SOURCE_CHANGED");
     if (transition.failure) {
       const rejected = evidence.gates.filter((gate: { approved: boolean }) => gate.approved === false);
+      const narrativeInterruption = marketing ? null : narrativeInterruptionRecord(result.narrativeInterruption);
       const local = marketing && result.insightInterruption?.dispatchOutcome === "not-dispatched";
       const refused = marketing && result.insightInterruption?.dispatchOutcome === "provider-refused";
       const fusion = marketing && (result.insightInterruption?.dispatchOutcome === "fusion-invalid"
@@ -437,6 +473,8 @@ async function validateOutput(store: ArchiveStore, input: ContinuedStageCommit, 
           : local ? rejected.length === 0 && transition.failure.errorClass === "LOCAL_PREPARATION_FAILED"
             && (!signed || result.marketingDispatches?.pending === 0 && result.marketingDispatches.unverified === 0)
           : pipelineGuardAfterG7 ? true
+          : narrativeInterruption ? rejected.length === 0 && transition.failure.errorClass === "LOCAL_PREPARATION_FAILED"
+            && transition.failure.errorMsg === result.failureMessage
           : rejected.length === 1 && ["failed", "blocked"].includes(rejected[0].status)), "FAILURE_UNVERIFIED");
       if (!marketing) checkNarrativeRejection(previous, bytes, transition.sourceDecisionId);
       return;
