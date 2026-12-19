@@ -62,7 +62,7 @@
     {
       "id": "n1pro-1",
       "file": "photos/01-keyvisual.png",
-      "role": "hero",
+      "role": "detail",
       "angle": "three-quarter",
       "scene": "发布会主视觉产品图",
       "subjectEvidence": "腾讯新闻转载千问新品文章正文图：图中标注“N1 Pro / 全能感知旗舰”，展示 N1 Pro 的鎏金棕方框与镜腿。",
@@ -106,6 +106,21 @@
       "height": 1514,
       "note": "公开报道配图，仅作真实外观参考；图片与商标授权未经客户确认，正式投放前请核对。",
       "visualHash": "69cc4470c671746c"
+    },
+    {
+      "id": "n1pro-reference-clean",
+      "file": "photos/04-product-reference.jpg",
+      "role": "hero",
+      "angle": "front",
+      "scene": "发布会参数表：N1 Pro 产品主体（去文字裁切）",
+      "subjectEvidence": "IT之家发布会参数表左侧的千问 AI 眼镜 N1 Pro 产品图，经裁切只保留眼镜主体。",
+      "sourceUrl": "https://www.163.com/dy/article/L94NN4FJ0511B8LM.html",
+      "sha256": "471f7b74bfca9e4103dcd83a6c3f93e73962ff9b253154a5fb1d64a9d36c939f",
+      "bytes": 50897,
+      "width": 1920,
+      "height": 840,
+      "visualHash": "1209e4a4b1e07000",
+      "note": "从官方参数表同源裁切，去除海报文字，未改变产品外观；图片授权未经确认，仅作本片外观参考。"
     }
   ],
   "photoSearch": {
@@ -136,7 +151,7 @@
         "reason": "这是传感器宣传图，不是完整商品外观照，未计入商品配图。"
       }
     ],
-    "shortfallReason": "公开报道中明确标注为 N1 Pro 的完整实拍不足：仅取得主视觉产品图、N1 Pro/N1 鼻托对比图与官方参数表三类，共3张；缺10张照片、3个独立角度和3个真实场景的覆盖，也无明确标注 N1 Pro 的背面/侧面佩戴与多场景实拍。为避免把 N1 混入，不凑图；图片与投放授权待确认。"
+    "shortfallReason": "公开报道中明确标注为 N1 Pro 的完整实拍不足：仅取得主视觉产品图、N1 Pro/N1 鼻托对比图与官方参数表四类，共4张（含一张参数表去文字裁切）；缺10张照片、3个独立角度和3个真实场景的覆盖，也无明确标注 N1 Pro 的背面/侧面佩戴与多场景实拍。为避免把 N1 混入，不凑图；图片与投放授权待确认。"
   },
   "specs": {
     "appearance": "方框、鎏金棕镜框、透明镜片、深色镜腿（镜腿外侧有 Qwen 小标）；镜框正中有摄像头，左右鼻托处可见传感器开孔。整体是日常眼镜外形。",
@@ -203,5 +218,5 @@
     ]
   },
   "createdAt": "2026-12-19T05:05:00Z",
-  "updatedAt": "2026-12-19T05:05:00Z"
+  "updatedAt": "2026-12-19T05:35:00Z"
 }
