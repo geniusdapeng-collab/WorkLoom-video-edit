@@ -1326,7 +1326,7 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
             stageRunId: `${entry.runId}:g6`,
             revision: Math.max(1, stageRef.attempt),
             shots: packageShots,
-            ...(promptContractMode === "enforce" ? { maxFinalPromptChars: g6FinalPromptMaxChars(), repairRounds: 2 } : {}),
+            ...(promptContractMode === "enforce" ? { maxFinalPromptChars: g6FinalPromptMaxChars(), repairRounds: 3 } : {}),
             reviewer: semanticQualityReviewer,
             upstreamContext: {
               pipelineKind,

@@ -274,9 +274,23 @@ export interface PromptQualityRunProjection {
     changes: PromptQualityRepairAttempt["changes"];
     shotRepairAttempts?: PromptQualityShotRepairAttempt[];
   };
+  autoRelease?: PromptQualityAutoRelease;
 }
 
 export type PromptQualityStatus = "passed" | "rejected" | "stalled" | "shadow" | "unverified";
+
+/**
+ * User-authorized G6 release after the bounded automatic-repair allowance is
+ * exhausted. The unmodified findings stay in the report: this is an explicit
+ * waiver to continue to G7, not a claim that the semantic review passed.
+ */
+export interface PromptQualityAutoRelease {
+  policy: "workloom.g6-bounded-repair-auto-release/v1";
+  afterRounds: 3;
+  residualFindingCount: number;
+  residualFindingCodes: string[];
+  basis: string;
+}
 
 export interface PromptQualityResult {
   schemaVersion: typeof SEMANTIC_QUALITY_POLICY_VERSION;
@@ -313,6 +327,8 @@ export interface PromptQualityResult {
   repairAttempt?: PromptQualityRepairAttempt;
   shotOutcomes: PromptQualityShotOutcome[];
   decision: GateDecision;
+  /** Present only when the user-authorized bounded-repair waiver released G6. */
+  autoRelease?: PromptQualityAutoRelease;
   /** G6 contract/quality passed; G7 must still prove currentness before render eligibility. */
   g6Eligible: boolean;
   /** Never true at G6; the G7 eligibility artifact is the sole render eligibility proof. */
@@ -1237,8 +1253,10 @@ export interface EvaluatePromptQualityInput {
   /** Only the service reads this from an authenticated prior G6 result. */
   previousReview?: VerifiedPromptReview;
   maxFinalPromptChars?: number;
-  /** Bounded G6-internal repair rounds. Default 1 preserves the single-round gate contract. */
-  repairRounds?: 1 | 2;
+  /** Bounded G6-internal repair rounds. Default 1 preserves the single-round gate contract.
+   *  Three rounds is the user-authorized bounded set: after it is exhausted, remaining
+   *  semantic-only findings release G6 with an explicit waiver rather than looping forever. */
+  repairRounds?: 1 | 2 | 3;
 }
 
 export interface PromptContractSummary {
@@ -2054,18 +2072,51 @@ async function evaluatePromptPackageOnce(value: EvaluatePromptQualityInput): Pro
   };
 }
 
+function canAutoReleasePromptQuality(result: PromptQualityResult): boolean {
+  return result.status !== "passed" && result.findings.length > 0
+    && result.findings.every(finding => finding.repairClass === "semantic")
+    && result.shotContracts.every(item => item.hardErrors.length === 0)
+    && result.semanticReports.length > 0 && result.semanticReports.every(report => report.valid);
+}
+
 /**
- * A G6 rejection may still leave only repairable semantic findings after its
- * first field-level repair and re-review. Give that one evaluation up to two
- * bounded repair rounds, re-reviewing the repaired contracts each time, so a
- * successful second repair continues to G7 without an operator resume. The
- * budget is fixed: no third round, and deterministic/no-repair findings never
- * enter the second round.
+ * The user-authorized bounded repair set is three automatic rounds. When the
+ * third round still leaves semantic-only findings, the gate records an
+ * explicit waiver and continues to G7. Residual findings stay in the report
+ * unchanged; this object never claims the semantic review passed.
+ */
+function autoReleasePromptQuality(result: PromptQualityResult): PromptQualityResult {
+  const autoRelease: PromptQualityAutoRelease = {
+    policy: "workloom.g6-bounded-repair-auto-release/v1",
+    afterRounds: 3,
+    residualFindingCount: result.findings.length,
+    residualFindingCodes: [...new Set(result.findings.map(finding => finding.code))].sort(),
+    basis: "用户授权：G6 自动字段修复最多三轮，用尽后自动放行到下一环节；未消语义 findings 原样保留，本放行不等于提示词通过全部评审。",
+  };
+  const decision = {
+    ...result.decision,
+    id: `PQ-${sha256Json([result.decision.id, "bounded-repair-auto-release-3"]).slice(0, 16)}`,
+    status: "passed" as const,
+    findings: [],
+    autoRelease,
+  };
+  return { ...result, status: "passed", g6Eligible: true, autoRelease, decision };
+}
+
+/**
+ * A G6 rejection may still leave only repairable semantic findings after a
+ * field-level repair and re-review. Give one evaluation up to `repairRounds`
+ * bounded rounds (1 by default, 3 for the production G6 gate), re-reviewing
+ * all repaired contracts each time. After the third round, residual
+ * semantic-only findings are released to G7 through an explicit, auditable
+ * waiver via `autoRelease`; deterministic, invalid-review and unknown-receipt
+ * findings never receive that waiver.
  */
 export async function evaluatePromptPackage(value: EvaluatePromptQualityInput): Promise<PromptQualityResult> {
-  const rounds = value.repairRounds === 2 ? 2 : 1;
+  const rounds = value.repairRounds ?? 1;
   let result = await evaluatePromptPackageOnce(value);
-  if (rounds === 2 && result.status !== "passed" && result.repairAttempt
+  let usedRounds = 1;
+  while (usedRounds < rounds && result.status !== "passed" && result.repairAttempt
     && result.findings.length > 0 && result.findings.every(finding => finding.repairClass === "semantic")) {
     const sources = new Map(result.shotContracts.map(item => [item.shotId, item.source]));
     const shots = value.shots.map(item => {
@@ -2073,7 +2124,9 @@ export async function evaluatePromptPackage(value: EvaluatePromptQualityInput): 
       return source ? { source, compile: item.compile } : item;
     });
     result = await evaluatePromptPackageOnce({ ...value, shots, previousReview: undefined, repairRounds: 1 });
+    usedRounds += 1;
   }
+  if (rounds === 3 && usedRounds === 3 && canAutoReleasePromptQuality(result)) return autoReleasePromptQuality(result);
   return result;
 }
 
@@ -2103,6 +2156,7 @@ export function writePromptQualityEvidence(directory: string, result: PromptQual
     ...(result.approvedProductionPlanSha256 ? { approvedProductionPlanSha256: result.approvedProductionPlanSha256 } : {}),
     repairAttempt: result.repairAttempt ?? null,
     shotOutcomes: result.shotOutcomes,
+    ...(result.autoRelease ? { autoRelease: result.autoRelease } : {}),
   });
   const decision = write("prompt-quality-decision.json", result.decision);
   const repairPlan = result.repairPlan ? write("prompt-semantic-repair-plan.json", result.repairPlan) : undefined;
@@ -2128,6 +2182,34 @@ export function writePromptQualityEvidence(directory: string, result: PromptQual
 
 export function promptQualityAutoChecks(result: PromptQualityResult): AutoApprovalCheck[] {
   const limit = result.maxFinalPromptChars;
+  if (result.autoRelease) {
+    return [
+      ...(limit !== undefined ? [{
+        id: "prompt-final-native-length",
+        category: "deterministic" as const,
+        status: result.shotContracts.every(item => item.contract.prompt.length <= limit) ? "passed" as const : "failed" as const,
+        detail: `完整提示词字符数（上限 ${limit}，UTF-16）：${result.shotContracts.map(item => `${item.shotId}=${item.contract.prompt.length}`).join("、")}`,
+        evidenceRef: "prompt-quality/decision",
+      }] : []),
+      {
+        id: "prompt-auto-release-after-bounded-repair",
+        category: "policy" as const,
+        status: "passed" as const,
+        detail: `用户授权的 G6 有界自动放行：自动字段修复 ${result.autoRelease.afterRounds} 轮用尽；`
+          + `保留 ${result.autoRelease.residualFindingCount} 条未消语义 findings（${result.autoRelease.residualFindingCodes.join("、")}）。`
+          + "原始语义报告、findings 与修复轨迹均保留；这是放行到 G7 的 waiver，不表示评审全部通过。",
+        evidenceRef: "prompt-quality/decision",
+      },
+      {
+        id: "prompt-contract-fields",
+        category: "deterministic" as const,
+        status: result.shotContracts.every(item => item.hardErrors.length === 0) ? "passed" as const : "failed" as const,
+        detail: result.shotContracts.flatMap(item => item.hardErrors.map(error => `${item.shotId}:${error.code}`)).join(";")
+          || "25/30 字段及消费矩阵完整",
+        evidenceRef: "prompt-quality/decision",
+      },
+    ];
+  }
   return [
     ...(limit !== undefined ? [{
       id: "prompt-final-native-length",
@@ -2201,5 +2283,6 @@ export function promptQualityRunProjection(result: PromptQualityResult): PromptQ
       ...(result.repairAttempt.shotRepairAttempts
         ? { shotRepairAttempts: structuredClone(result.repairAttempt.shotRepairAttempts) } : {}),
     } : null,
+    ...(result.autoRelease ? { autoRelease: structuredClone(result.autoRelease) } : {}),
   };
 }
