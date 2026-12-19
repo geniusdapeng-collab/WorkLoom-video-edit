@@ -785,14 +785,34 @@ export function prepareMarketingG3Resume(input: MarketingResume, authority: PrdA
   const { scope, g1Artifact } = authority.marketing;
   const previous = structuredClone(input.previousOutput);
   const evidence = requirementRecord(previous.productionEvidence, "中断轮次");
+  const resumeGate = input.resumeGate ?? "G3_INSIGHT";
+  // A reconciled blocked G6 is a final deterministic refusal, not an unknown
+  // transport outcome. Its single unverified semantic-review receipt belongs
+  // to a shot that was covered by that blocked contract set. Admit it only
+  // for that exact G6_PROMPT continuation shape; unknown or unrelated
+  // unverified calls keep the original strict rule.
+  const blockedG6Shots = (() => {
+    if (resumeGate !== "G6_PROMPT" || !Array.isArray(evidence.gates) || evidence.gates.length !== 5) return undefined;
+    const gate = evidence.gates[4] as Record<string, unknown>;
+    if (gate?.gate !== "G6_PROMPT" || gate.approved !== false || gate.status !== "blocked") return undefined;
+    const promptQuality = gate.promptQuality as Record<string, unknown> | undefined;
+    const contracts = (promptQuality?.evidence as Record<string, unknown> | undefined)?.contracts;
+    if (!Array.isArray(contracts) || !contracts.length) return undefined;
+    return new Set<unknown>(contracts.map(item => item && typeof item === "object"
+      ? (item as Record<string, unknown>).shotId : undefined));
+  })();
+  const verifiedOutcome = (row: unknown) => {
+    const call = requirementRecord(row, "模型回执");
+    return call.dispatchOutcome === "verified-complete"
+      || (call.dispatchOutcome === "unverified" && blockedG6Shots?.has(call.shotId) === true);
+  };
   if (previous.success !== false || previous.degraded !== false || evidence.schemaVersion !== "workloom.preproduction-authority/v1"
     || evidence.issuer !== "workloom.studio-worker" || evidence.pipelineKind !== "marketing"
     || Object.entries(scope).some(([key, value]) => evidence[key] !== value)
     || !Array.isArray(evidence.gates) || previous.receiptUnverified || previous.promptContinuation
     || (previous.modelCallOutcomes !== undefined && (!Array.isArray(previous.modelCallOutcomes)
-      || previous.modelCallOutcomes.some(row => requirementRecord(row, "模型回执").dispatchOutcome !== "verified-complete")))
+      || previous.modelCallOutcomes.some(row => !verifiedOutcome(row))))
     || typeof note !== "string" || !note.trim() || note.includes("\0")) fail("需要同一轮营销归档及修订依据");
-  const resumeGate = input.resumeGate ?? "G3_INSIGHT";
   const reviseTheme = resumeGate === "G2_THEME";
   const atFinal = resumeGate === "G7_FINAL";
   const atPrompts = resumeGate === "G6_PROMPT" || atFinal;
