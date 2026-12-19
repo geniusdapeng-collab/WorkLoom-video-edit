@@ -443,9 +443,21 @@ async function verifyStep(output: Row, outputSha256: string, binding: Binding, e
   check(evidence.schemaVersion === "workloom.preproduction-authority/v1" && evidence.issuer === "workloom.studio-worker"
     && evidence.pipelineKind === "marketing" && Array.isArray(evidence.gates)
     && Object.entries(boundScope(binding.identity)).every(([k,v]) => evidence[k] === v), "SCOPE");
+  const blockedG6 = Array.isArray(evidence.gates) && evidence.gates.length > 0
+    && (() => { const last = row(evidence.gates[evidence.gates.length - 1]);
+      return last.gate === "G6_PROMPT" && last.approved === false && last.status === "blocked"
+        && row(last.autoApproval).outcome === "blocked"; })();
+  const callsComplete = output.modelCallOutcomes === undefined || Array.isArray(output.modelCallOutcomes)
+    && output.modelCallOutcomes.every(call => row(call).dispatchOutcome === "verified-complete");
+  // A blocked G6 decision is already negative on deterministic evidence; it
+  // cannot become an approval. A semantic review dispatch that was not
+  // measured is recorded as unverified, but does not change that outcome, so
+  // such a blocked result can still be reconciled into a rejection point.
+  const blockedWithUnverifiedReview = blockedG6 && output.success === false
+    && Array.isArray(output.modelCallOutcomes) && output.modelCallOutcomes.length > 0
+    && output.modelCallOutcomes.every(call => ["verified-complete", "unverified"].includes(String(row(call).dispatchOutcome)));
   check(output.degraded === false && !output.promptContinuation && !output.receiptUnverified
-    && (output.modelCallOutcomes === undefined || Array.isArray(output.modelCallOutcomes)
-      && output.modelCallOutcomes.every(call => row(call).dispatchOutcome === "verified-complete")), "RECONCILE_REQUIRED");
+    && (callsComplete || blockedWithUnverifiedReview), "RECONCILE_REQUIRED");
   check(prior ? equal(output.insightContinuation, lineage(binding, prior)) : output.insightContinuation === undefined, "LINEAGE");
   const gates = evidence.gates.map(row);
   const reviews = gates.filter(g => g.gate !== "G5_PORTRAIT");

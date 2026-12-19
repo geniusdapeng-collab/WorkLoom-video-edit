@@ -365,10 +365,17 @@ async function loadApprovedSourcePlan(
     if (matches.length !== 1 || !proof || proof.approved !== true || proof.status !== "passed"
       || proof.via !== "llm" || proof.degraded !== false || typeof proof.model !== "string" || !proof.model.trim()
       || !Array.isArray(proof.evidence)) return fail("SOURCE_GATES_UNVERIFIED", "原 G1–G4 缺少真实完整模型通过证明。");
-    const file = path.join(approvalGateRoot, `${key}.md`);
     const entries = proof.evidence.map(value => record(value));
-    const own = entries.filter(item => item.path === file);
-    if (own.length !== 1 || own[0]?.scope !== "complete-text") return fail("SOURCE_GATE_UNBOUND", "原评审没有绑定本门完整原件。");
+    // An approved gate may have been re-reviewed in a G3 continuation attempt.
+    // Its proof then points at the immutable artifact inside that continuation
+    // directory instead of the original attempt-<n>/<gate>.md path. Bind the one
+    // complete-text artifact named for this gate and under this attempt root;
+    // readBound still pins its exact bytes and hash.
+    const own = entries.filter(item => item.scope === "complete-text" && typeof item.path === "string"
+      && path.basename(item.path) === `${key}.md`
+      && inside(approvalGateRoot, path.resolve(item.path)));
+    if (own.length !== 1) return fail("SOURCE_GATE_UNBOUND", "原评审没有绑定本门完整原件。");
+    const file = own[0]!.path as string;
     const bytes = await read(approvalGateRoot, file, checkedHash(own[0]!.sha256), 2 * 1024 * 1024);
     const auto = assertSystemAutoApprovalReceipt(proof.autoApproval, { policyId: VIDEO_SYSTEM_AUTO_APPROVAL_POLICY.id,
       policyVersion: VIDEO_SYSTEM_AUTO_APPROVAL_POLICY.version, gateKey: key, outcome: "passed" });
@@ -420,11 +427,15 @@ async function loadApprovedSourcePlan(
   if (quality.schemaVersion !== "workloom.video-prompt-quality/v2" || quality.mode !== "enforce"
     || !Array.isArray(quality.contracts) || quality.contracts.length !== scenes.length) return fail("SOURCE_PROMPTS_INVALID", "失败尝试没有受控的完整字段合同集合。");
   const g6Evidence = g6.evidence.map(value => record(value));
-  const qualityRoot = path.join(runWorkDir, "gates", projectId, `attempt-${currentDraftSource.scope.attempt}`, "prompt-quality");
   const reportPath = quality.semanticReportPath, reportHash = record(quality.sha256).semanticReport;
   if (typeof reportPath !== "string" || g6Evidence.filter(item => item.path === reportPath && item.sha256 === reportHash && item.scope === "complete-text").length !== 1) {
     return fail("SOURCE_DIAGNOSIS_UNBOUND", "原 G6 诊断没有完整原件摘要证明。");
   }
+  // Prompt quality for a G3 continuation lives under the continuation
+  // directory, not attempt-<n>/prompt-quality. The report path in the bound
+  // G6 evidence is the complete, hashed original; its directory is the root
+  // for that complete-text contract set.
+  const qualityRoot = path.dirname(reportPath);
   const reportBytes = await read(qualityRoot, reportPath, checkedHash(reportHash));
   const reportArtifact: VerifiedFieldArtifact = { bytes: reportBytes, expectedSha256: sha256(reportBytes) };
   const contracts: RecoveredPromptShot[] = [];
