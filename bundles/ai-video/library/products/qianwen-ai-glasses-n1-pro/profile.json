@@ -1,0 +1,207 @@
+{
+  "schemaVersion": "workloom.product-archive/v1",
+  "id": "qianwen-ai-glasses-n1-pro",
+  "type": "product",
+  "displayName": "千问 AI 眼镜 N1 Pro",
+  "category": "wearable-ai-glasses",
+  "model": "N1 Pro",
+  "brand": "千问",
+  "company": "阿里巴巴",
+  "aliases": [
+    "千问AI眼镜N1 Pro",
+    "千问 AI 眼镜 N1Pro",
+    "Qwen AI Glasses N1 Pro",
+    "千问N1 Pro"
+  ],
+  "source": {
+    "kind": "system-generated",
+    "priority": 1,
+    "generatedAt": "2026-12-19T05:05:00Z",
+    "generator": "edit-mini qianwen-n1pro production research",
+    "reviewStatus": "pending-owner-review",
+    "searchedQueries": [
+      "千问 AI 眼镜 N1 Pro",
+      "千问AI眼镜 N1 Pro 发布 参数 价格",
+      "千问AI眼镜N1 Pro 官方 参数 44g 8小时",
+      "千问AI眼镜N1 Pro 眼动交互 虹膜核身 心率 血氧",
+      "千问AI眼镜N1 Pro 实拍 产品图"
+    ],
+    "evidence": [
+      {
+        "query": "千问AI眼镜N1 Pro 发布 参数 价格",
+        "url": "https://www.163.com/dy/article/L94NN4FJ0511B8LM.html",
+        "title": "阿里千问N1系列AI眼镜发布：支持更换电池、Pro版支持眼动交互/全天候健康监测，2899元起",
+        "site": "www.163.com",
+        "quote": "N1 Pro 在此之上新增五大创新能力：高精度眼动交互、金融级虹膜核验支付、全天候健康监测。"
+      },
+      {
+        "query": "千问AI眼镜N1 Pro 官方 参数 44g 8小时",
+        "url": "https://www.stdaily.com/web/gdxw/2026-10/13/content_595525.html",
+        "title": "从体征监测到任务交办 千问发布三款Personal Agent硬件新品",
+        "site": "www.stdaily.com",
+        "quote": "N1 Pro具备体征实时监测功能，可监测心率、血氧、皮肤温度等指标。"
+      },
+      {
+        "query": "千问AI眼镜N1 Pro 眼动交互 虹膜核身 心率 血氧",
+        "url": "https://www.leikeji.com/article/79941",
+        "title": "2899元起！千问AI眼镜N1系列发布：个人Agent成AI硬件新赛点",
+        "site": "www.leikeji.com",
+        "quote": "N1 Pro（上）与N1（下）在鼻托（心率监测等传感器）、镜框中心（虹膜）的区别，图片来源：雷科技"
+      },
+      {
+        "query": "千问AI眼镜N1 Pro 实拍 产品图",
+        "url": "https://www.infoq.cn/article/wMMAbsA4UOtYlAl1fH4T",
+        "title": "拍照和翻译救不了AI眼镜？千问2218元起推新硬件，要抢现实世界里的上下文",
+        "site": "www.infoq.cn",
+        "quote": "通过前后 1:1 的配重将整机不含镜片的重量克制在 44 克左右"
+      }
+    ],
+    "disclaimer": "公开报道整理的商品资料，参数、外观和图片授权均未经客户确认；仅用作本片的外观与事实参考。正式投放前须由品牌方核对；不得把公开报道当作官方广告授权。"
+  },
+  "photos": [
+    {
+      "id": "n1pro-1",
+      "file": "photos/01-keyvisual.png",
+      "role": "hero",
+      "angle": "three-quarter",
+      "scene": "发布会主视觉产品图",
+      "subjectEvidence": "腾讯新闻转载千问新品文章正文图：图中标注“N1 Pro / 全能感知旗舰”，展示 N1 Pro 的鎏金棕方框与镜腿。",
+      "imageUrl": "https://inews.gtimg.com/om_bt/OJ3EIuoZrZP9CaENx1XaVK08LC33FpVXVl1rUj7l3HQV8AA/641",
+      "sourceUrl": "https://news.qq.com/rain/a/20261013A0ALO200",
+      "sha256": "f9f888769b62eda3e10c35d115a00432c188279f470681a21139351516b6a296",
+      "bytes": 162185,
+      "width": 960,
+      "height": 334,
+      "note": "公开报道配图，仅作真实外观参考；图片与商标授权未经客户确认，正式投放前请核对。",
+      "visualHash": "e8e8d5a54d6cf8f8"
+    },
+    {
+      "id": "n1pro-2",
+      "file": "photos/02-nosepad-compare.webp",
+      "role": "detail",
+      "angle": "detail",
+      "scene": "雷科技评测：N1 Pro 与 N1 鼻托对比",
+      "subjectEvidence": "雷科技图注：N1 Pro（上）与N1（下）在鼻托（心率监测等传感器）、镜框中心（虹膜）的区别；这张图上半为 N1 Pro，下半为 N1。",
+      "imageUrl": "https://img.leikeji.com/resource/img/d63074916ffa46c89ac0a30a9d5fb44c.webp",
+      "sourceUrl": "https://www.leikeji.com/article/79941",
+      "sha256": "22e57b40f2f9731fc35a250fce04625c20594555d331f15fa94121903197ea38",
+      "bytes": 116694,
+      "width": 1600,
+      "height": 1200,
+      "note": "公开报道配图，仅作真实外观参考；图片与商标授权未经客户确认，正式投放前请核对。",
+      "visualHash": "0240685831411233"
+    },
+    {
+      "id": "n1pro-3",
+      "file": "photos/03-spec-table.png",
+      "role": "detail",
+      "angle": "front",
+      "scene": "千问 AI 眼镜 N1 系列参数一览表",
+      "subjectEvidence": "IT之家附发布会参数表：左列为千问 AI 眼镜 N1 Pro（方框、鎏金棕），右列为 N1；同一张表对比影像、体征监测、芯片与续航。",
+      "imageUrl": "https://nimg.ws.126.net/?url=http%3A%2F%2Fdingyue.ws.126.net%2F2026%2F1013%2F3f2f76d0j00tmu50700djd000gw0162g.jpg&thumbnail=660x2147483647&quality=80&type=jpg",
+      "sourceUrl": "https://www.163.com/dy/article/L94NN4FJ0511B8LM.html",
+      "sha256": "447e308d117e80f068b3546b0c76ed9ac002a74be3f2803bf3eba33cdbf946f0",
+      "bytes": 499165,
+      "width": 608,
+      "height": 1514,
+      "note": "公开报道配图，仅作真实外观参考；图片与商标授权未经客户确认，正式投放前请核对。",
+      "visualHash": "69cc4470c671746c"
+    }
+  ],
+  "photoSearch": {
+    "queries": [
+      "千问 AI 眼镜 N1 Pro",
+      "千问AI眼镜N1 Pro 官方 参数 44g 8小时",
+      "千问AI眼镜N1 Pro 眼动交互 虹膜核身 心率 血氧",
+      "千问AI眼镜N1 Pro 实拍 产品图"
+    ],
+    "sources": [
+      "https://www.leikeji.com/article/79941",
+      "https://www.163.com/dy/article/L94NN4FJ0511B8LM.html",
+      "https://news.qq.com/rain/a/20261013A0ALO200",
+      "https://www.stdaily.com/web/gdxw/2026-10/13/content_595525.html",
+      "https://www.infoq.cn/article/wMMAbsA4UOtYlAl1fH4T"
+    ],
+    "rejected": [
+      {
+        "url": "https://dingyue.ws.126.net/2026/1013/bb78ab60j00tmu50700cfd000jg00l8g.jpg",
+        "reason": "文章未明确标注该佩戴图为 N1 Pro，不能把同系列的 N1 外观当作 Pro 独有依据。"
+      },
+      {
+        "url": "https://static001.geekbang.org/infoq/5e/5ee32b39c01cf6223ed79bfc221d2dd7.webp",
+        "reason": "InfoQ 现场展台照片未随图注明 N1 Pro 型号，与 N1 外观接近，不据此认定 Pro。"
+      },
+      {
+        "url": "https://dingyue.ws.126.net/2026/1013/08453c5aj00tmu50700afd000jq00k6g.jpg",
+        "reason": "这是传感器宣传图，不是完整商品外观照，未计入商品配图。"
+      }
+    ],
+    "shortfallReason": "公开报道中明确标注为 N1 Pro 的完整实拍不足：仅取得主视觉产品图、N1 Pro/N1 鼻托对比图与官方参数表三类，共3张；缺10张照片、3个独立角度和3个真实场景的覆盖，也无明确标注 N1 Pro 的背面/侧面佩戴与多场景实拍。为避免把 N1 混入，不凑图；图片与投放授权待确认。"
+  },
+  "specs": {
+    "appearance": "方框、鎏金棕镜框、透明镜片、深色镜腿（镜腿外侧有 Qwen 小标）；镜框正中有摄像头，左右鼻托处可见传感器开孔。整体是日常眼镜外形。",
+    "features": [
+      "高精度眼动交互",
+      "金融级虹膜核验支付",
+      "全天候健康监测（心率、血氧、皮肤温度等）",
+      "5000 万像素超感影像系统",
+      "4K 超清录像、多重防抖",
+      "全天候主动感知、会议记录、出行提醒",
+      "双电池可换电设计"
+    ],
+    "notes": [
+      "外观与配色以发布会产品图、雷科技实拍和官方参数表为准；左右鼻托传感器和镜框中心虹膜识别区域可见。",
+      "公开来源对 N1 Pro 的续航口径有“8小时”和“约9小时”两种表述；本片使用官方参数表的8小时。",
+      "部分公开报道称整机不含镜片约44克；本片不口播具体重量，避免口径差异。"
+    ],
+    "parameters": [
+      {
+        "name": "影像系统",
+        "value": "5000 万像素超感影像系统；支持 4K 录像、实况照片、多重防抖",
+        "source": "https://www.163.com/dy/article/L94NN4FJ0511B8LM.html"
+      },
+      {
+        "name": "算力",
+        "value": "三芯异构算力平台",
+        "source": "https://www.163.com/dy/article/L94NN4FJ0511B8LM.html"
+      },
+      {
+        "name": "主动感知",
+        "value": "全天候主动感知；可自动会议记录、出行提醒；内置千问 AI 原生应用，支持翻译、AI 备忘录",
+        "source": "https://www.163.com/dy/article/L94NN4FJ0511B8LM.html"
+      },
+      {
+        "name": "眼动交互",
+        "value": "高精度眼动交互；在咖啡店看外文菜单时，眼镜可锁定对应内容并在耳边给出翻译",
+        "source": "https://www.stdaily.com/web/gdxw/2026-10/13/content_595525.html"
+      },
+      {
+        "name": "健康监测",
+        "value": "可监测心率、血氧、皮肤温度等指标，并提供 AI 健康解读",
+        "source": "https://www.stdaily.com/web/gdxw/2026-10/13/content_595525.html"
+      },
+      {
+        "name": "虹膜核身",
+        "value": "金融级虹膜核验支付；支付宝“看一下支付”可在看向收款码、确认付款信息并点头后完成付款",
+        "source": "https://www.163.com/dy/article/L94NN4FJ0511B8LM.html"
+      },
+      {
+        "name": "续航与换电",
+        "value": "双电池可换电设计，N1 Pro 综合续航 8 小时，支持随时更换镜腿电池",
+        "source": "https://www.163.com/dy/article/L94NN4FJ0511B8LM.html"
+      },
+      {
+        "name": "配色",
+        "value": "方框、鎏金棕",
+        "source": "https://www.163.com/dy/article/L94NN4FJ0511B8LM.html"
+      },
+      {
+        "name": "重量",
+        "value": "约44克（不含镜片，公开报道口径）",
+        "source": "https://www.infoq.cn/article/wMMAbsA4UOtYlAl1fH4T"
+      }
+    ]
+  },
+  "createdAt": "2026-12-19T05:05:00Z",
+  "updatedAt": "2026-12-19T05:05:00Z"
+}
