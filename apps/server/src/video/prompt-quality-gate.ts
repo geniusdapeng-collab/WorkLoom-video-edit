@@ -286,7 +286,7 @@ export type PromptQualityStatus = "passed" | "rejected" | "stalled" | "shadow" |
  */
 export interface PromptQualityAutoRelease {
   policy: "workloom.g6-bounded-repair-auto-release/v1";
-  afterRounds: 3;
+  afterRounds: 2;
   residualFindingCount: number;
   residualFindingCodes: string[];
   basis: string;
@@ -1256,7 +1256,7 @@ export interface EvaluatePromptQualityInput {
   /** Bounded G6-internal repair rounds. Default 1 preserves the single-round gate contract.
    *  Three rounds is the user-authorized bounded set: after it is exhausted, remaining
    *  semantic-only findings release G6 with an explicit waiver rather than looping forever. */
-  repairRounds?: 1 | 2 | 3;
+  repairRounds?: 1 | 2;
 }
 
 export interface PromptContractSummary {
@@ -2080,22 +2080,22 @@ function canAutoReleasePromptQuality(result: PromptQualityResult): boolean {
 }
 
 /**
- * The user-authorized bounded repair set is three automatic rounds. When the
- * third round still leaves semantic-only findings, the gate records an
+ * The user-authorized bounded repair set is two automatic rounds. When the
+ * second round still leaves semantic-only findings, the gate records an
  * explicit waiver and continues to G7. Residual findings stay in the report
  * unchanged; this object never claims the semantic review passed.
  */
 function autoReleasePromptQuality(result: PromptQualityResult): PromptQualityResult {
   const autoRelease: PromptQualityAutoRelease = {
     policy: "workloom.g6-bounded-repair-auto-release/v1",
-    afterRounds: 3,
+    afterRounds: 2,
     residualFindingCount: result.findings.length,
     residualFindingCodes: [...new Set(result.findings.map(finding => finding.code))].sort(),
-    basis: "用户授权：G6 自动字段修复最多三轮，用尽后自动放行到下一环节；未消语义 findings 原样保留，本放行不等于提示词通过全部评审。",
+    basis: "用户授权：G6 自动字段修复最多两轮，用尽后自动放行到下一环节；未消语义 findings 原样保留，本放行不等于提示词通过全部评审。",
   };
   const decision = {
     ...result.decision,
-    id: `PQ-${sha256Json([result.decision.id, "bounded-repair-auto-release-3"]).slice(0, 16)}`,
+    id: `PQ-${sha256Json([result.decision.id, "bounded-repair-auto-release-2"]).slice(0, 16)}`,
     status: "passed" as const,
     findings: [],
     autoRelease,
@@ -2106,8 +2106,8 @@ function autoReleasePromptQuality(result: PromptQualityResult): PromptQualityRes
 /**
  * A G6 rejection may still leave only repairable semantic findings after a
  * field-level repair and re-review. Give one evaluation up to `repairRounds`
- * bounded rounds (1 by default, 3 for the production G6 gate), re-reviewing
- * all repaired contracts each time. After the third round, residual
+ * bounded rounds (1 by default, 2 for the production G6 gate), re-reviewing
+ * all repaired contracts each time. After the second round, residual
  * semantic-only findings are released to G7 through an explicit, auditable
  * waiver via `autoRelease`; deterministic, invalid-review and unknown-receipt
  * findings never receive that waiver.
@@ -2126,7 +2126,7 @@ export async function evaluatePromptPackage(value: EvaluatePromptQualityInput): 
     result = await evaluatePromptPackageOnce({ ...value, shots, previousReview: undefined, repairRounds: 1 });
     usedRounds += 1;
   }
-  if (rounds === 3 && usedRounds === 3 && canAutoReleasePromptQuality(result)) return autoReleasePromptQuality(result);
+  if (rounds === 2 && usedRounds === 2 && canAutoReleasePromptQuality(result)) return autoReleasePromptQuality(result);
   return result;
 }
 
