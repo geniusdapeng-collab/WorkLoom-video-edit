@@ -29,6 +29,7 @@ interface GatewayOptions {
   /** Explicit operator decision, accepted only while reopening the original journal. */
   retainUnknownCostPath?: string;
   increase?: IncreaseOptions;
+  topup?: IncreaseOptions;
   allocation?: IncreaseOptions;
   rebalance?: IncreaseOptions;
   finalWindow?: IncreaseOptions;
@@ -518,7 +519,7 @@ export async function startProviderBudgetGateway(options: GatewayOptions) {
   try {
     journal = BudgetJournal.open(options.journalPath, port, options.task, scope, now, profile, approvedMicroCny, textOnly,
       options.retainUnknownCostPath, options.flashWeekendCst, options.increase, options.allocation, options.rebalance,
-      options.finalWindow, options.renewal, options.correction);
+      options.finalWindow, options.renewal, options.correction, options.topup);
   } catch (error) {
     server.close();
     throw error;

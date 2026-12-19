@@ -54,6 +54,19 @@ type IncreaseDecision = { schema: typeof INCREASE_SCHEMA; task: string; hash: st
   operatorUid: number; fromMicroCny: number; addMicroCny: number; toMicroCny: number; approvalSha256: string; at: number };
 type Increase = IncreaseDecision & { type: "increase-text-budget" };
 export type IncreaseOptions = { decisionPath?: string; approvalPath?: string; sha256?: string };
+// A wallet opened directly at a larger cap (rather than the legacy 11M
+// workflow-v2 wallet) has no retained unknown reservation. This separately
+// instructed top-up binds the current approved amount and adds one allowance.
+const TOPUP_SCHEMA = "workloom.topup-text-budget/v1";
+type TopupDecision = Omit<IncreaseDecision, "schema"> & { schema: typeof TOPUP_SCHEMA };
+type Topup = TopupDecision & { type: "topup-text-budget" };
+function validTopup(value: unknown): value is TopupDecision {
+  return record(value) && Object.keys(value).length === 10 && value.schema === TOPUP_SCHEMA
+    && safeTaskId(value.task) && safeHash(value.hash) && safeHash(value.journalSha256) && safeHash(value.approvalSha256)
+    && safeInteger(value.operatorUid) && value.operatorUid === process.getuid?.() && safeInteger(value.at, 1)
+    && safeInteger(value.fromMicroCny, 1) && safeInteger(value.addMicroCny, 1) && safeInteger(value.toMicroCny, 1)
+    && value.toMicroCny === value.fromMicroCny + value.addMicroCny;
+}
 const ALLOCATION_SCHEMA = "workloom.allocate-task-budget/v1";
 type AllocationDecision = Omit<IncreaseDecision, "schema" | "addMicroCny" | "toMicroCny"> & {
   schema: typeof ALLOCATION_SCHEMA; totalMicroCny: number; textMicroCny: number; videoMicroCny: number;
@@ -194,7 +207,7 @@ function validReviewBody(body: unknown, phase: ReviewDecision, target: ReviewTar
   } catch { return false; }
 }
 
-type Event = Correction | ReviewRenewal | FinalWindow | Reserve | Ack | Settle | Freeze | Retain | Increase | Allocation | Rebalance;
+type Event = Correction | ReviewRenewal | FinalWindow | Reserve | Ack | Settle | Freeze | Retain | Increase | Topup | Allocation | Rebalance;
 
 function validRebalance(value: unknown): value is RebalanceDecision {
   return record(value) && Object.keys(value).length === 14 && value.schema === REBALANCE_SCHEMA
@@ -238,7 +251,7 @@ function readChangeFile(path: string, maxBytes: number, code: string): Buffer {
   } finally { closeSync(fd); }
 }
 
-function readChange<T extends IncreaseDecision | AllocationDecision | RebalanceDecision | FinalDecision | ReviewDecision | CorrectionDecision>(
+function readChange<T extends IncreaseDecision | TopupDecision | AllocationDecision | RebalanceDecision | FinalDecision | ReviewDecision | CorrectionDecision>(
   options: IncreaseOptions, validate: (value: unknown) => value is T, code: string,
 ): T | undefined {
   try {
@@ -390,6 +403,11 @@ function parseEvent(raw: string, capped: boolean): Event {
     check(validIncrease(decision) && JSON.stringify({ type, ...decision }) === raw, "BUDGET_INCREASE_INVALID", 503);
     return { type, ...decision };
   }
+  if (row.type === "topup-text-budget") {
+    const { type, ...decision } = row;
+    check(validTopup(decision) && JSON.stringify({ type, ...decision }) === raw, "BUDGET_TOPUP_INVALID", 503);
+    return { type, ...decision };
+  }
   if (row.type === "retain") {
     const { type, at, ...decision } = row;
     check(validDecision(decision) && Object.keys(decision).length === 6 && JSON.stringify(row) === raw,
@@ -412,6 +430,7 @@ export class BudgetJournal {
   private freezeEvent: Freeze | undefined;
   private retained: Retain | undefined;
   private increase: Increase | undefined;
+  private topup: Topup | undefined;
   private allocation: Allocation | undefined;
   private rebalance: Rebalance | undefined;
   private finalWindow?: FinalWindow;
@@ -429,9 +448,11 @@ export class BudgetJournal {
   static open(path: string, port: number, task: string, scope: BudgetScope, now: () => number, profile: BudgetProfile = "case",
     approvedMicroCny: number | null = null, textOnly = false, retainUnknownCostPath?: string, flashWeekendCst?: string,
     increase?: IncreaseOptions, allocation?: IncreaseOptions, rebalance?: IncreaseOptions,
-    finalWindow?: IncreaseOptions, renewal?: RenewalOptions, correction?: CorrectionOptions): BudgetJournal {
+    finalWindow?: IncreaseOptions, renewal?: RenewalOptions, correction?: CorrectionOptions,
+    topup?: IncreaseOptions): BudgetJournal {
     if (increase !== undefined) check(increase && retainUnknownCostPath === undefined && textOnly && profile === "workflow-v2"
       && approvedMicroCny === ORIGINAL_LIMIT, "BUDGET_INCREASE_INVALID", 503);
+    if (topup !== undefined) check(topup && textOnly && profile === "workflow-v2", "BUDGET_TOPUP_INVALID", 503);
     if (allocation !== undefined) check(allocation && increase && increase.decisionPath === undefined
       && increase.approvalPath === undefined && allocation.sha256 !== increase.sha256,
     "BUDGET_ALLOCATION_INVALID", 503);
@@ -451,6 +472,7 @@ export class BudgetJournal {
     const pendingFinal = finalWindow === undefined ? undefined : readChange(finalWindow, validFinal, "BUDGET_FINAL_WINDOW_INVALID");
     const pendingRebalance = rebalance === undefined ? undefined : readChange(rebalance, validRebalance, "BUDGET_REBALANCE_INVALID");
     const pendingIncrease = increase === undefined ? undefined : readChange(increase, validIncrease, "BUDGET_INCREASE_INVALID");
+    const pendingTopup = topup === undefined ? undefined : readChange(topup, validTopup, "BUDGET_TOPUP_INVALID");
     const pendingAllocation = allocation === undefined ? undefined : readChange(allocation, validAllocation, "BUDGET_ALLOCATION_INVALID");
     const weekend = flashWeekendCst !== undefined;
     if (weekend) check(flashWeekendCst === WEEKEND_RATE.day && DEEPSEEK_MODEL === WEEKEND_RATE.model
@@ -528,6 +550,9 @@ export class BudgetJournal {
         if (event.type === "increase-text-budget") {
           journal.verifyIncrease(event, digest(bytes.subarray(0, prefixLength)), increase?.sha256, latestAt);
         }
+        if (event.type === "topup-text-budget") {
+          journal.verifyTopup(event, digest(bytes.subarray(0, prefixLength)), topup?.sha256, latestAt);
+        }
         if (event.type === "allocate-task-budget") {
           journal.verifyAllocation(event, digest(bytes.subarray(0, prefixLength)), allocation?.sha256, latestAt);
         }
@@ -555,6 +580,13 @@ export class BudgetJournal {
         journal.write(event);
       }
       if (increase) check(journal.increase, "BUDGET_INCREASE_MISMATCH", 503);
+      if (pendingTopup) {
+        const event: Topup = { type: "topup-text-budget", ...pendingTopup };
+        journal.verifyTopup(event, digest(bytes), topup?.sha256, latestAt);
+        check(!journal.expired, "BUDGET_TOPUP_MISMATCH", 503);
+        journal.write(event);
+      }
+      if (topup) check(journal.topup, "BUDGET_TOPUP_MISMATCH", 503);
       if (pendingAllocation) {
         const event: Allocation = { type: "allocate-task-budget", ...pendingAllocation };
         journal.verifyAllocation(event, digest(bytes), allocation?.sha256, latestAt);
@@ -607,7 +639,23 @@ export class BudgetJournal {
 
   private get currentLimit(): number | null {
     return this.review?.textMicroCny ?? this.finalWindow?.textMicroCny ?? this.rebalance?.textMicroCny ?? this.allocation?.textMicroCny ?? this.increase?.toMicroCny
+      ?? this.topup?.toMicroCny
       ?? this.header.approval?.approvedMicroCny ?? null;
+  }
+
+  private verifyTopup(event: Topup, prefixSha256: string, pin: string | undefined, latestAt: number): void {
+    const { type, ...decision } = event;
+    const { usage } = this.counters();
+    check(!this.topup && !this.increase && !this.allocation && !this.rebalance && !this.finalWindow
+      && !this.review && !this.retained && !this.frozen && validTopup(decision) && safeHash(pin)
+      && digest(JSON.stringify(decision)) === pin
+      && this.header.schema === BOUND_SCHEMA && this.header.profile === "workflow-v2"
+      && this.header.approval?.textOnly && this.header.approval.approvedMicroCny === event.fromMicroCny
+      && event.task === this.header.task && event.journalSha256 === prefixSha256
+      && event.at >= latestAt && safeInteger(this.now(), event.at)
+      && usage.reservedMicroCny === 0 && usage.microCny <= event.fromMicroCny
+      && this.currentLimit === event.fromMicroCny,
+    "BUDGET_TOPUP_MISMATCH", 503);
   }
 
   // This is a separately instructed, ordered review of expired tickets.
@@ -788,6 +836,11 @@ export class BudgetJournal {
       } else if (this.finalWindow) this.finalUsed = true;
       this.byHash.set(event.hash, { hash: event.hash, wireSha256: event.wireSha256, claim: event.claim,
         ...(event.type === "reserve-weekend" ? { weekendAt: event.at } : {}) });
+      return;
+    }
+    if (event.type === "topup-text-budget") {
+      valid(!this.topup);
+      this.topup = event;
       return;
     }
     check(previous, "BUDGET_JOURNAL_INVALID", 503);
@@ -999,6 +1052,8 @@ export class BudgetJournal {
         textMicroCny: this.allocation.textMicroCny, videoMicroCny: this.allocation.videoMicroCny, at: this.allocation.at } } : {}),
       ...(this.increase ? { increase: { fromMicroCny: this.increase.fromMicroCny, addMicroCny: this.increase.addMicroCny,
         toMicroCny: this.increase.toMicroCny, at: this.increase.at } } : {}),
+      ...(this.topup ? { topup: { fromMicroCny: this.topup.fromMicroCny, addMicroCny: this.topup.addMicroCny,
+        toMicroCny: this.topup.toMicroCny, at: this.topup.at } } : {}),
       ...(this.retained ? { retained: { hash: this.retained.hash, maxMicroCny: this.retained.maxMicroCny,
         usageVerified: false, at: this.retained.at } } : {}),
       receipts: requests.map((entry) => ({ wireSha256: entry.wireSha256, kind: entry.claim.kind,
