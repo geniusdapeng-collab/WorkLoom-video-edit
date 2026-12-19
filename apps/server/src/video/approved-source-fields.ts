@@ -572,14 +572,19 @@ export async function authorRepairFields(input: AuthorRepairFieldsInput): Promis
       const compiled = compilePromptShot(shot, { ...shot.compileOptions, createdAt: authoredAt });
       if (compiled.hardErrors.length || !isDeepStrictEqual(compiled.fieldValues, shot.fields)) return fail("AUTHORING_COMPILE_INVALID");
       const g8MutableTextPaths = input.plan.g8ReviewRepair
-        ? allowed.filter(field => Object.hasOwn(shot.sourceContract.request.technical, field)).map(field => `technical.${field}`) : [];
+        ? [...allowed.filter(field => Object.hasOwn(shot.sourceContract.request.technical, field)).map(field => `technical.${field}`),
+          ...(allowed.includes("negative") ? ["parameters.negative_prompt"] : [])] : [];
       const mutableRequestTextPaths = [...new Set([...(timelineDiagnosed ? ["technical.timeline"] : []),
         ...(rivalWitness ? ["technical.character_constraint"] : []), ...g8MutableTextPaths])];
       const immutableRequest = (contract: PromptContract) => {
         const request = structuredClone(contract.request);
         for (const path of mutableRequestTextPaths) {
-          const field = path.slice("technical.".length);
-          delete request.technical[field];
+          if (path === "parameters.negative_prompt") {
+            delete (request.parameters as unknown as Record<string, unknown>).negative_prompt;
+          } else {
+            const field = path.slice("technical.".length);
+            delete request.technical[field];
+          }
         }
         return request;
       };

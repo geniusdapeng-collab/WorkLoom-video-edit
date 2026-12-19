@@ -223,7 +223,8 @@ interface G8ReviewRejection {
 const G8_REVIEW_REPAIR_FIELDS = ["scene", "lighting", "depth_of_field", "camera_movement", "action", "timeline",
   "pacing", "transition", "audio", "director_instruction", "negative", "color_palette", "composition",
   "costume", "baseline", "props", "character"] as const;
-async function latestG8ReviewRejections(scope: ApprovedSourceScope, projectId: string, row: SourceRow):
+type G8ReviewSource = { id: string; attempt: number; output_sha256: string | null };
+async function latestG8ReviewRejections(scope: ApprovedSourceScope, projectId: string, row: G8ReviewSource):
   Promise<G8ReviewRejection[]> {
   const rows = await scopedRows<{ id: string; shot_id: string; status: string; source_stage_run_id: string;
     source_attempt: number; source_output_sha256: string; prompts_sha256: string; producer_verdict: Json | null }>(
@@ -315,7 +316,7 @@ async function loadApprovedSourcePlan(
     if (!Number.isSafeInteger(sourceAttempt) || sourceAttempt < 1 || sourceAttempt >= beforeAttempt) return fail("SOURCE_DRAFT_LINEAGE_INVALID", "保留草稿必须来自更早的实际尝试。");
     const [actualRow] = await scopedRows<SourceRow>(scope, `${sourceSelect} AND attempt=$3`, [scope.workspaceId, projectId, sourceAttempt]);
     const inputRef = `stages/preproduction/attempt-${sourceAttempt}.input.json`, outputRef = `stages/preproduction/attempt-${sourceAttempt}.output.json`;
-    if (!actualRow || actualRow.status !== "failed" || actualRow.error_class === "RECEIPT_UNVERIFIED"
+    if (!actualRow || !["failed", "done"].includes(actualRow.status) || actualRow.error_class === "RECEIPT_UNVERIFIED"
       || actualRow.input_ref !== inputRef || actualRow.output_ref !== outputRef) return fail("SOURCE_DRAFT_LINEAGE_CHANGED", "保留草稿没有完整真实失败回执。");
     const retainedInput = await read(archive.root, path.join(archive.root, inputRef), checkedHash(declared.inputSha256));
     const retainedOutput = await read(archive.root, path.join(archive.root, outputRef), checkedHash(actualRow.output_sha256));
@@ -366,7 +367,7 @@ async function loadApprovedSourcePlan(
     sourceScope(rootScope, { ...scope, projectId, runId: rootRunId, attempt: rootAttempt });
     if (!Number.isSafeInteger(rootAttempt) || rootAttempt < 1 || rootAttempt >= attempt) return fail("SOURCE_ADOPTION_ORDER_INVALID", "历史批准根必须早于最新失败草稿。");
     const [rootRow] = await scopedRows<SourceRow>(scope, `${sourceSelect} AND attempt=$3`, [scope.workspaceId, projectId, rootAttempt]);
-    if (!rootRow || rootRow.status !== "failed" || rootRow.error_class === "RECEIPT_UNVERIFIED"
+    if (!rootRow || !["failed", "done"].includes(rootRow.status) || rootRow.error_class === "RECEIPT_UNVERIFIED"
       || rootRow.input_ref !== `stages/preproduction/attempt-${rootAttempt}.input.json`
       || rootRow.output_ref !== `stages/preproduction/attempt-${rootAttempt}.output.json`) return fail("SOURCE_APPROVAL_ROOT_UNVERIFIED", "历史批准根缺少真实失败执行回执。");
     const rootInputBytes = await read(archive.root, path.join(archive.root, rootRow.input_ref), checkedHash(rootIdentity.inputSha256));
@@ -378,7 +379,7 @@ async function loadApprovedSourcePlan(
       attempt: rootAttempt, createdAt: project.createdAt, isMarketing: true });
     rootEvidence = record(rootOutput.productionEvidence);
     sourceScope(Object.fromEntries(["tenantId", "workspaceId", "projectId", "runId", "attempt"].map(key => [key, rootEvidence[key]])), rootApprovalSource.scope);
-    if (!verifiedRootRequest || rootOutput.success !== false || rootOutput.degraded === true
+    if (!verifiedRootRequest || rootOutput.success !== (rootRow.status === "done") || rootOutput.degraded === true
       || rootEvidence.schemaVersion !== "workloom.preproduction-authority/v1" || rootEvidence.issuer !== "workloom.studio-worker"
       || rootEvidence.pipelineKind !== "marketing" || record(rootEnvelope.input).pipelineKind !== "marketing"
       || rootEvidence.approvedSourceRepair !== undefined
@@ -458,10 +459,17 @@ async function loadApprovedSourcePlan(
     currentDraftSource = lastDraft.identity;
     const retainedEvidence = record(lastDraft.output.productionEvidence);
     sourceScope(Object.fromEntries(["tenantId", "workspaceId", "projectId", "runId", "attempt"].map(key => [key, retainedEvidence[key]])), currentDraftSource.scope);
-    if (lastDraft.output.success !== false || retainedEvidence.schemaVersion !== "workloom.preproduction-authority/v1"
+    if (retainedEvidence.schemaVersion !== "workloom.preproduction-authority/v1"
       || retainedEvidence.issuer !== "workloom.studio-worker" || retainedEvidence.pipelineKind !== "marketing"
       || !Array.isArray(retainedEvidence.gates)) return fail("SOURCE_RETAINED_DRAFT_INVALID", "上一有效草稿缺少真实完整 G6 来源。");
     draftGates = retainedEvidence.gates.map(value => record(value));
+  }
+  let effectiveG8Rejections = g8Rejections;
+  if (effectiveG8Rejections.length === 0) {
+    effectiveG8Rejections = await latestG8ReviewRejections(scope, projectId, {
+      id: currentDraftSource.stageRunId, attempt: currentDraftSource.scope.attempt,
+      output_sha256: currentDraftSource.outputSha256,
+    });
   }
   if (currentDraftSource.scope.attempt < rootApprovalSource.scope.attempt) return fail("SOURCE_DRAFT_LINEAGE_INVALID", "有效草稿不能早于历史批准根。");
   const g6Matches = draftGates.filter(gate => gate.gate === "G6_PROMPT"), g6 = g6Matches[0];
@@ -503,7 +511,7 @@ async function loadApprovedSourcePlan(
         fields: typeof reference.name === "string" ? { scene: reference.name } : {} });
     }
     productMedia = productMediaReader(process.env,
-      { tenantId: scope.tenantId, workspaceId: scope.workspaceId, projectId }, productShots, attempt, g6.productBindingId);
+      { tenantId: scope.tenantId, workspaceId: scope.workspaceId, projectId }, productShots, currentDraftSource.scope.attempt, g6.productBindingId);
   }
   const contracts: RecoveredPromptShot[] = [];
   for (const scene of scenes) {
@@ -553,8 +561,8 @@ async function loadApprovedSourcePlan(
     G2: approvedGates.G2_THEME.artifact.content, G3: approvedGates.G3_INSIGHT.artifact.content, G4: g4Content },
     ...(approvedProductionPlan !== undefined ? { approvedProductionPlan } : {}) };
   const diagnosedFindings: VerifiedFieldArtifact[] = [reportArtifact];
-  if (g8Rejections.length > 0) {
-    const diagnoses = g8Rejections.flatMap(rejection => {
+  if (effectiveG8Rejections.length > 0) {
+    const diagnoses = effectiveG8Rejections.flatMap(rejection => {
       const shot = contracts.find(item => item.shotId === rejection.shotId);
       if (!shot) return fail("SOURCE_G8_REVIEW_UNBOUND", "G8 拒稿镜头不在原字段合同中。");
       return rejection.fields.filter(field => Object.hasOwn(shot.fields, field)).map(field => ({
@@ -571,7 +579,7 @@ async function loadApprovedSourcePlan(
     diagnosedFindings.push({ bytes, expectedSha256: sha256(bytes) });
   }
   const fieldPlan = planFieldAuthoring({ shots: contracts, sourceContextSha256: sha256Json(sourceContext),
-    diagnosedFindings, truncationEvidence: [], ...(g8Rejections.length > 0 ? { g8ReviewRepair: true } : {}) });
+    diagnosedFindings, truncationEvidence: [], ...(effectiveG8Rejections.length > 0 ? { g8ReviewRepair: true } : {}) });
   const manifestSetting = process.env.HR_PORTRAIT_REUSE_MANIFEST?.trim();
   if (!manifestSetting) return fail("SOURCE_PORTRAITS_UNAVAILABLE", "当前宿主没有受控的既有角色图片选择，不能重新生成或猜测图片来源。");
   const portraits = loadPortraitReuseManifest(path.resolve(repoRoot, manifestSetting));
