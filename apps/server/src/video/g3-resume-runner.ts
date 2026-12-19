@@ -541,6 +541,24 @@ async function verifyStep(output: Row, outputSha256: string, binding: Binding, e
       decisionId: "report-" + outputSha256, outputSha256,
       ...(hash(g4ApprovalSha256) ? { g4ApprovalSha256 } : {}) };
   }
+  // After all gates (including G7) approved, the vendor PipelineGuard can
+  // still reject the same G6 package (for example an inherited 3000-char
+  // prompt ceiling). That is not a gate rejection and must not claim a
+  // breakpoint beyond G7. Retain G1–G6 and rerun deterministic G7 review on
+  // the same G6 contract after the pipeline rule is aligned.
+  const pipelineGuardFailure = output.success === false && errorClass === "GATE_REJECTED" && prior
+    && Array.isArray(output.failures) && output.failures.length === 1
+    && (() => { const failed = row(output.failures[0]);
+      return failed.stage === "PipelineGuard" && typeof failed.message === "string"
+        && /渲染管线检查未通过/u.test(failed.message); })()
+    && reviews.length === ordered.length
+    && reviews.every((g, i) => g.gate === ordered[i] && g.approved === true && g.status === "passed");
+  if (pipelineGuardFailure) {
+    await verifyNativeInputs("G7_FINAL", snapshots, output, reviews[4]);
+    return { gates, passedGates: gates.slice(0, -1), resumeGate: "G7_FINAL",
+      decisionId: "report-" + outputSha256, outputSha256,
+      ...(hash(g4ApprovalSha256) ? { g4ApprovalSha256 } : {}) };
+  }
   const passedGates = gates.filter(g => g.approved === true);
   const resumeGate = nextGates[reviews.filter(g => g.approved === true).length - 1];
   check(resumeGate && (!portraits.length || resumeGate === "G6_PROMPT" || resumeGate === "G7_FINAL"), "BREAKPOINT");
