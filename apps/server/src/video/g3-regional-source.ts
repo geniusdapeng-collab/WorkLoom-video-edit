@@ -153,7 +153,7 @@ export async function regionalSourceContext(prepared: PreparedMarketingFacts) {
   if (!parsed.success) fail("背景附件清单结构不符");
   const manifest = parsed.data;
   const { bundle, g1Content, prefix } = prepared, original = JSON.parse(g1Content);
-  const { g1ContentSha256, ...facts } = bundle;
+  const { g1ContentSha256, g7AutoRelease: _waiver, ...facts } = bundle;
   if (renderSha256(g1Content) !== g1ContentSha256 || g1ContentSha256 !== manifest.g1ContentSha256
     || canonicalRenderJson(original.facts) !== canonicalRenderJson(facts)
     || canonicalRenderJson(facts.scope) !== canonicalRenderJson(manifest.scope)
