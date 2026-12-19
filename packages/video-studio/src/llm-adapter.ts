@@ -63,8 +63,6 @@ export interface LLMReasonOptions {
   temperature?: number;
   topP?: number;
   maxTokens?: number;
-  /** Explicit product output ceiling; reservation and wire token caps follow it. */
-  productOutputCap?: number;
   forceJson?: boolean;
   responseFormat?: { type: string };
   /** Opt in to the canonical non-streaming Responses JSON Schema transport. */
@@ -506,7 +504,6 @@ export class WorkloomLLMEngine {
       generation: {
         temperature: opts.temperature,
         topP: opts.topP,
-        ...(opts.productOutputCap === undefined ? {} : { productOutputCap: opts.productOutputCap }),
         ...(opts.responsesJsonSchema === undefined ? {} : { responsesJsonSchema: opts.responsesJsonSchema }),
       },
       messages: [
