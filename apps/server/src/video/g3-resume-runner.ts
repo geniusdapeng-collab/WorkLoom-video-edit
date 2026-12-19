@@ -971,7 +971,9 @@ async function handoff(output: Row, saved: Recovery, written: Map<string, string
   });
   const facts = await verifyMarketingFacts({ root: store.root, ref: output.marketingFactsRef,
     sha256: output.marketingFactsSha256, scope, shots });
-  const { outputReviews, ...source } = facts;
+  // The user-authorized G7 waiver is new evidence, not part of the immutable
+  // G1 facts. Strip it together with the final-shot reviews before comparing.
+  const { outputReviews, g7AutoRelease: _waiver, ...source } = facts;
   const { outputReviews: _reviews, ...original } = marketing.bundle;
   check(equal(source, original), "FACTS_CHANGED");
   for (const review of outputReviews) verifyDispatch(row(review.verdict));
