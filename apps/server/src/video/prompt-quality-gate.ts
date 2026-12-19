@@ -2091,7 +2091,7 @@ function autoReleasePromptQuality(result: PromptQualityResult): PromptQualityRes
     afterRounds: 2,
     residualFindingCount: result.findings.length,
     residualFindingCodes: [...new Set(result.findings.map(finding => finding.code))].sort(),
-    basis: "用户授权：G6 自动字段修复最多三轮，用尽后自动放行到下一环节；未消语义 findings 原样保留，本放行不等于提示词通过全部评审。",
+    basis: "用户授权：G6 自动字段修复最多两轮，用尽后自动放行到下一环节；未消语义 findings 原样保留，本放行不等于提示词通过全部评审。",
   };
   const decision = {
     ...result.decision,
