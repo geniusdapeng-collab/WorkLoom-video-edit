@@ -7,7 +7,7 @@ import { GatewayEventSink, poolFromEnv } from "@workloom/base/model-router";
 import { gatewayAppend } from "@workloom/base/workdata";
 import { newId } from "@workloom/shared";
 import {
-  ArchiveStore, StageRunner, WorkloomLLMEngine, auditScenePolicy, fieldSpec, resolveVideoModel, sha256Json,
+  ArchiveStore, StageRunner, WorkloomLLMEngine, auditScenePolicy, resolveVideoModel, sha256Json,
   type GateKey, type ScenePolicyException, type ScenePolicyShot,
 } from "@hyperreality/video-studio";
 import { evaluateVideoSystemAutoApproval, VIDEO_SYSTEM_AUTO_APPROVAL_POLICY } from "@hyperreality/video-pipeline";
@@ -31,6 +31,7 @@ import {
   createLlmSemanticQualityReviewer, evaluatePromptPackage, promptContractSummary, promptQualityAutoChecks,
   promptQualityRunProjection, verifyCurrentPromptContracts, writePromptQualityEvidence,
 } from "./prompt-quality-gate.js";
+import { g6FinalPromptMaxChars } from "./g6-prompt-length.js";
 import type { RunEntry } from "./studio-worker.js";
 
 type Json = Record<string, unknown>;
@@ -203,7 +204,7 @@ export async function startApprovedSourceRepairWorker(
           receiptUnverified ||= outcome.dispatchOutcome === "unverified";
           await ctx.log("info", "approved-source-semantic-dispatch", { ...outcome });
         }),
-        maxFinalPromptChars: fieldSpec().lengths.hardMax,
+        maxFinalPromptChars: g6FinalPromptMaxChars(),
         upstreamContext: { pipelineKind: "marketing", intent: plan.request.intent, brief: plan.request.metadata.brief ?? null,
           approvedProductionPlan: plan.g4.approvedProductionPlan } });
       entry.promptQuality = promptQualityRunProjection(quality);
@@ -236,7 +237,7 @@ export async function startApprovedSourceRepairWorker(
         entry.currentGate = "G7_FINAL";
         await verifyCurrent();
         const current = verifyCurrentPromptContracts({ shots: quality.shotContracts.map((item, index) => ({ source: finalShots[index]!,
-          compile: shots[index]!.compile })), maxFinalPromptChars: fieldSpec().lengths.hardMax }, summary);
+          compile: shots[index]!.compile })), maxFinalPromptChars: g6FinalPromptMaxChars() }, summary);
         const assignedDrift = current.contracts.filter((contract, index) => finalShots[index]?.prompt !== contract.prompt)
           .map(contract => `FINAL_ASSIGNED_PROMPT_DRIFT:${contract.shotId}`);
         eligible = current.valid && assignedDrift.length === 0 && quality.approvedProductionPlanSha256 === sha256Json(plan.g4.approvedProductionPlan);

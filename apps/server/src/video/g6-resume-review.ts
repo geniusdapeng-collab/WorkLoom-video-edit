@@ -1,9 +1,10 @@
 /** Re-enter the real host gates with the original structured cards. No authoring or submission here. */
 import { createRequire } from "node:module";
 import { join } from "node:path";
-import { fieldSpec, type ApprovalCallback, type VideoStudio } from "@hyperreality/video-studio";
+import type { ApprovalCallback, VideoStudio } from "@hyperreality/video-studio";
 import { renderSha256, canonicalRenderJson } from "./gen/compiled-request.js";
 import type { G6ResumeContext } from "./g6-resume-runner.js";
+import { g6FinalPromptMaxChars } from "./g6-prompt-length.js";
 
 type Row = Record<string, unknown>;
 type Result = Awaited<ReturnType<VideoStudio["runPreproduction"]>>;
@@ -42,7 +43,7 @@ export async function reviewRecoveredPackage(input: G6ResumeContext, review: App
   requireCurrent(canonicalRenderJson(reviewed) === canonicalRenderJson(packageShots), "G7_DRIFT");
   const { RenderPipelineGuard } = createRequire(import.meta.url)("../../../../vendor/supermickey/hyperreality-system/engines/render-pipeline-guard.js");
   const guard = new RenderPipelineGuard({ strictMode: true, logPath: join(continuationDir, "pipeline-guard.json") });
-  const result = guard.check(structuredClone(packageShots).map(shot => ({ ...shot, maxLength: fieldSpec().lengths.hardMax })));
+  const result = guard.check(structuredClone(packageShots).map(shot => ({ ...shot, maxLength: g6FinalPromptMaxChars() })));
   requireCurrent(result.pass === true && Array.isArray(result.errors) && !result.errors.length, "GUARD");
   const { sources, outputs } = cards.copies;
   requireCurrent(outputs.length && outputs.length === sources.length && outputs.every((f,i) =>

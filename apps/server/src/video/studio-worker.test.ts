@@ -16,6 +16,7 @@ import { realPortraitReuseFixture } from "./real-portrait-reuse.test-support.js"
 import { builtinCatalogFixture } from "./builtin-character-selection.test-support.js";
 import { canonicalRenderJson, renderSha256 } from "./gen/compiled-request.js";
 import { sha256Json } from "@workloom/pipeline-control";
+import { g6FinalPromptMaxChars } from "./g6-prompt-length.js";
 
 const doubles = vi.hoisted(() => ({
   workDir: "",
@@ -549,7 +550,7 @@ describe("预生产原始结果与诚实终态", () => {
     const { entry } = await runToTerminal(false);
     expect(entry.error).toContain("stop-after-contract-model-capture");
     expect(captured).toHaveLength(1);
-    if (mode === "enforce") expect(captured[0].maxFinalPromptChars).toBe(fieldSpec().lengths.hardMax);
+    if (mode === "enforce") expect(captured[0].maxFinalPromptChars).toBe(g6FinalPromptMaxChars());
     else expect(captured[0]).not.toHaveProperty("maxFinalPromptChars");
     expect(captured[0].shots[0].compile.model).toMatchObject({ modelId: "doubao-seedance-2-5",
       providerModel, version: `workloom.media-catalog/v1:${providerModel}` });

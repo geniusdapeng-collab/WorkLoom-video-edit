@@ -9,6 +9,7 @@ import { rejectedG6Fixture } from "./g6-resume.test-support.js";
 import { recoverCurrentCards } from "./recover-current-cards.js";
 import type { G6ResumeContext } from "./g6-resume-runner.js";
 import { reviewRecoveredPackage } from "./g6-resume-review.js";
+import { g6FinalPromptMaxChars } from "./g6-prompt-length.js";
 import { renderSha256 } from "./gen/compiled-request.js";
 
 const mock = vi.hoisted(() => ({
@@ -187,7 +188,13 @@ describe("G6 review from verified cards", () => {
     const { checkpoint } = await setup(fault !== "GUARD");
     if (fault === "SOURCE_CHANGED") checkpoint.shots[0]!.prompt = "changed";
     if (fault === "COPIES") checkpoint.cards.copies.outputs[0]!.bytes += 1;
-    if (fault === "GUARD") expect(checkpoint.shots.some(s => s.prompt!.length > fieldSpec().lengths.hardMax)).toBe(true);
+    if (fault === "GUARD") {
+      const pad = "长".repeat(g6FinalPromptMaxChars());
+      checkpoint.shots[0]!.prompt = String(checkpoint.shots[0]!.prompt) + pad;
+      const contracts = checkpoint.cards.sourceContracts;
+      contracts[0]!.prompt = String(checkpoint.shots[0]!.prompt);
+      expect(checkpoint.shots.some(s => String(s.prompt).length > g6FinalPromptMaxChars())).toBe(true);
+    }
     const review = vi.fn<ApprovalCallback>(async request => {
       if (fault === "G7_DRIFT" && request.gate === "G7_FINAL") (request.structuredArtifact as Row[])[1]!.prompt = "changed";
       return { approved: true };
