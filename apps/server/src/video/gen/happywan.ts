@@ -109,8 +109,11 @@ function mediaWirePrompt(source: string, count: number, portrait: RegExpExecArra
     if (values.length !== actors || !validScenePortraits(values)) sceneError();
     const ordinals = values.map((_, index) => "@图" + (index + 1)).join("、");
     const extra = values.length > 4 ? "，其余为本人的其他角度和表情" : "";
+    const referenceScope = product
+      ? "。定妆照只参考人物身份、发型和服装；不采用定妆照中的眼镜等随身物件，商品外观以商品参考图为准，不带入定妆照背景。"
+      : "。只参考人物身份和造型，不带入定妆照背景。";
     source = source.replace(portrait[0], "09.【定妆照】" + ordinals
-      + "（同一人，前四张依次为正面全身、斜侧面、正脸近照、侧面全身" + extra + "。只参考人物身份和造型，不带入定妆照背景。）");
+      + "（同一人，前四张依次为正面全身、斜侧面、正脸近照、侧面全身" + extra + referenceScope + "）");
   }
   if (product) source += "\n" + productLabel + "@图" + (actors + 1)
     + " " + goods + "。仅锁定实物的外形、色彩、比例及细节，不引入参考图背景和人物。";
