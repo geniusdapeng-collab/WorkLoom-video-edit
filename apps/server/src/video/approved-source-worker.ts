@@ -204,7 +204,7 @@ export async function startApprovedSourceRepairWorker(
           receiptUnverified ||= outcome.dispatchOutcome === "unverified";
           await ctx.log("info", "approved-source-semantic-dispatch", { ...outcome });
         }),
-        maxFinalPromptChars: g6FinalPromptMaxChars(), repairRounds: 2,
+        maxFinalPromptChars: g6FinalPromptMaxChars(), repairRounds: 3,
         upstreamContext: { pipelineKind: "marketing", intent: plan.request.intent, brief: plan.request.metadata.brief ?? null,
           approvedProductionPlan: plan.g4.approvedProductionPlan } });
       entry.promptQuality = promptQualityRunProjection(quality);

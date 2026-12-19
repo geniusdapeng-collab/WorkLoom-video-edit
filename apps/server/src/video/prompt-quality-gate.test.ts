@@ -1312,6 +1312,35 @@ describe("prompt semantic quality gate", () => {
     });
   });
 
+  it("auto-releases after the third bounded repair round and preserves residual semantic findings", async () => {
+    let repairs = 0;
+    const reviewer: SemanticQualityReviewer = {
+      model: "test-reviewer",
+      review: async context => {
+        const review = failCameraReview();
+        const camera = String((context.shot.fields as Record<string, unknown>).camera_movement);
+        review.checks[2] = { ...review.checks[2]!, evidence: `camera_movement：${camera}` };
+        return review;
+      },
+      repair: async () => {
+        repairs += 1;
+        return { changes: [{ field: "camera_movement", value: `固定机位，缓慢推近第${repairs}个动作`, reason: "在时长内可完成" }] };
+      },
+    };
+    const result = await evaluatePromptPackage({ ...input(reviewer), repairRounds: 3 });
+    expect(repairs).toBe(3);
+    expect(result.status).toBe("passed");
+    expect(result.g6Eligible).toBe(true);
+    expect(result.autoRelease).toMatchObject({ afterRounds: 3, residualFindingCount: result.findings.length });
+    expect(result.findings.length).toBeGreaterThan(0);
+    expect(result.decision.status).toBe("passed");
+    expect(result.semanticReports.every(report => report.valid)).toBe(true);
+    expect(promptQualityAutoChecks(result)).toContainEqual(expect.objectContaining({
+      id: "prompt-auto-release-after-bounded-repair", status: "passed",
+    }));
+    expect(promptQualityAutoChecks(result).every(check => check.status === "passed")).toBe(true);
+  });
+
   it("stalls forbidden changes and unchanged repair output", async () => {
     const forbidden: SemanticQualityReviewer = {
       review: async () => failCameraReview(),
