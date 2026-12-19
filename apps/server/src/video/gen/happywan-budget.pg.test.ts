@@ -104,9 +104,8 @@ describe.runIf(process.env.RUN_DB_TESTS === "1" && !!adminUrl && !!process.env.D
     return { ledger, row };
   }
 
-  it("无日月限额时 34 秒也在派发前拒绝，原项目重连后跨镜累计，已接受重放不扣两次", async () => {
-    await expect(submitGenJob(await request(34))).rejects.toThrow("HAPPYWAN_PROJECT_CAP_EXCEEDED");
-    expect(submit).not.toHaveBeenCalled();
+  it("20 元项目上限允许 34 秒，较低部署额度仍能收紧，原项目重连后跨镜累计", async () => {
+    await submitGenJob(await request(34, "C"));
     const a = await request(30, "A", { HAPPYWAN_PROJECT_CAP_CNY: "9" });
     const created = await submitGenJob(a);
     expect(await submitGenJob(a)).toMatchObject({ deduped: true, jobId: created.jobId });
@@ -114,12 +113,12 @@ describe.runIf(process.env.RUN_DB_TESTS === "1" && !!adminUrl && !!process.env.D
     app = new pg.Pool({ connectionString: inDb(process.env.DATABASE_APP_URL!, db) });
     await expect(submitGenJob(await request(2))).rejects.toThrow("HAPPYWAN_PROJECT_CAP_EXCEEDED");
     await submitGenJob(await request(2, "C"));
-    expect(submit).toHaveBeenCalledTimes(2);
+    expect(submit).toHaveBeenCalledTimes(3);
   });
 
-  it("已付旧账仍进入项目累计，恰好 10 元通过，多 1 分禁止，工作区日月更严仍有效", async () => {
-    await paid("A", "0.10", 30);
-    await paid("B", "0.11", 30);
+  it("已付旧账仍进入项目累计，恰好 20 元通过，多 1 分禁止，工作区日月更严仍有效", async () => {
+    await paid("A", "10.10", 30);
+    await paid("B", "10.11", 30);
     await submitGenJob(await request(33));
     await expect(submitGenJob(await request(33, "B"))).rejects.toThrow("HAPPYWAN_PROJECT_CAP_EXCEEDED");
     for (const key of ["VIDEO_DAILY_CAP_CNY", "VIDEO_MONTHLY_CAP_CNY"]) {
@@ -154,12 +153,12 @@ describe.runIf(process.env.RUN_DB_TESTS === "1" && !!adminUrl && !!process.env.D
     expect(submit).toHaveBeenCalledTimes(2);
   });
 
-  it("同一项目多镜并发只有三次 3 元通过，镜头不同或换幂等请求也不能超限", async () => {
+  it("同一项目多镜并发只有六次 3 元通过，镜头不同或换幂等请求也不能超限", async () => {
     const inputs = await Promise.all(Array.from({ length: 12 }, () => request(10)));
     const results = await Promise.allSettled(inputs.map(input => submitGenJob(input)));
-    expect(results.filter(result => result.status === "fulfilled")).toHaveLength(3);
+    expect(results.filter(result => result.status === "fulfilled")).toHaveLength(6);
     for (const result of results) if (result.status === "rejected") expect(result.reason.code).toBe("HAPPYWAN_PROJECT_CAP_EXCEEDED");
-    expect(submit).toHaveBeenCalledTimes(3);
+    expect(submit).toHaveBeenCalledTimes(6);
   });
 
   it.each([422, 503])("HTTP %i 仅确定拒收保存受限诊断，未知回执保留预占，原键均不重派", async status => {
@@ -181,7 +180,7 @@ describe.runIf(process.env.RUN_DB_TESTS === "1" && !!adminUrl && !!process.env.D
       expect(send).toHaveBeenCalledTimes(1);
       expect(submit).toHaveBeenCalledTimes(1);
       expect((await owner.query("SELECT * FROM render_jobs")).rowCount).toBe(0);
-      const next = submitGenJob(await request(2));
+      const next = submitGenJob(await request(34));
       if (status === 422) await expect(next).resolves.toMatchObject({ deduped: false });
       else await expect(next).rejects.toThrow("HAPPYWAN_PROJECT_CAP_EXCEEDED");
     } finally { vi.unstubAllGlobals(); }
@@ -192,7 +191,7 @@ describe.runIf(process.env.RUN_DB_TESTS === "1" && !!adminUrl && !!process.env.D
     submit.mockRejectedValueOnce(new Error("timeout"));
     await expect(submitGenJob(a)).rejects.toThrow("SUBMISSION_UNKNOWN");
     await expect(submitGenJob(a)).rejects.toThrow("SUBMISSION_UNVERIFIED");
-    await expect(submitGenJob(await request(2))).rejects.toThrow("HAPPYWAN_PROJECT_CAP_EXCEEDED");
+    await expect(submitGenJob(await request(34))).rejects.toThrow("HAPPYWAN_PROJECT_CAP_EXCEEDED");
     submit.mockRejectedValueOnce(new ProviderError("BAD_REQUEST", "rejected"));
     await expect(submitGenJob(await request(33, "B"))).rejects.toThrow("rejected");
     await submitGenJob(await request(33, "B"));
@@ -213,33 +212,33 @@ describe.runIf(process.env.RUN_DB_TESTS === "1" && !!adminUrl && !!process.env.D
   });
 
   it("未结算按较大值保留，单价漂移、实付与任务不符时挂起，核实后按入账时间释放", async () => {
-    const prior = await submitGenJob(await request(5));
-    await owner.query("UPDATE render_jobs SET status='done',actual_seconds=6,actual_cny=1.80 WHERE id=$1", [prior.jobId]);
-    await expect(submitGenJob(await request(28))).rejects.toThrow("HAPPYWAN_PROJECT_CAP_EXCEEDED");
+    const prior = await submitGenJob(await request(30));
+    await owner.query("UPDATE render_jobs SET status='done',actual_seconds=36,actual_cny=10.80 WHERE id=$1", [prior.jobId]);
+    await expect(submitGenJob(await request(34))).rejects.toThrow("HAPPYWAN_PROJECT_CAP_EXCEEDED");
     await owner.query(`INSERT INTO budget_ledger(workspace_id,project_id,cost_kind,amount,idempotency_key,occurred_at)
-      VALUES ('WA','A','render',1.50,$1,now()-interval '25 hours')`, ["render:" + prior.jobId]);
+      VALUES ('WA','A','render',9.00,$1,now()-interval '25 hours')`, ["render:" + prior.jobId]);
     await expect(submitGenJob(await request(2,"B"))).rejects.toThrow("HAPPYWAN_BUDGET_UNVERIFIED");
-    await owner.query("UPDATE render_jobs SET actual_cny=1.50 WHERE id=$1", [prior.jobId]);
+    await owner.query("UPDATE render_jobs SET actual_cny=9.00 WHERE id=$1", [prior.jobId]);
     await expect(submitGenJob(await request(2,"B"))).rejects.toThrow("HAPPYWAN_BUDGET_UNVERIFIED");
-    await owner.query("UPDATE render_jobs SET actual_seconds=5 WHERE id=$1", [prior.jobId]);
+    await owner.query("UPDATE render_jobs SET actual_seconds=30 WHERE id=$1", [prior.jobId]);
     await paid("A","199.40");
     await submitGenJob(await request(2,"B"));
     expect(submit).toHaveBeenCalledTimes(2);
   });
 
   it("受理后记账失败保留预占，同一请求仅补账，已结算从提交到作业到台账只算一次", async () => {
-    const a = await request(15);
+    const a = await request(30);
     await owner.query("ALTER TABLE render_jobs ADD CONSTRAINT test_fault CHECK (false)");
     await expect(submitGenJob(a)).rejects.toThrow("SUBMISSION_FINALIZATION_PENDING");
-    await expect(submitGenJob(await request(20))).rejects.toThrow("HAPPYWAN_PROJECT_CAP_EXCEEDED");
+    await expect(submitGenJob(await request(40))).rejects.toThrow("HAPPYWAN_PROJECT_CAP_EXCEEDED");
     await owner.query("ALTER TABLE render_jobs DROP CONSTRAINT test_fault");
     const accepted = await submitGenJob(a);
     expect(accepted.deduped).toBe(true);
-    await owner.query("UPDATE render_jobs SET status='done',actual_cny=4.50 WHERE id=$1", [accepted.jobId]);
+    await owner.query("UPDATE render_jobs SET status='done',actual_cny=9.00 WHERE id=$1", [accepted.jobId]);
     await owner.query(`INSERT INTO budget_ledger (workspace_id,project_id,cost_kind,amount,idempotency_key)
-      VALUES ('WA','A','render',4.50,$1)`, ["render:" + accepted.jobId]);
+      VALUES ('WA','A','render',9.00,$1)`, ["render:" + accepted.jobId]);
     await submitGenJob(await request(18));
-    await expect(submitGenJob(await request(2))).rejects.toThrow("HAPPYWAN_PROJECT_CAP_EXCEEDED");
+    await expect(submitGenJob(await request(20))).rejects.toThrow("HAPPYWAN_PROJECT_CAP_EXCEEDED");
     expect(submit).toHaveBeenCalledTimes(2);
   });
 
@@ -273,7 +272,7 @@ describe.runIf(process.env.RUN_DB_TESTS === "1" && !!adminUrl && !!process.env.D
   });
 
   it("拒绝无法核价、分以下、低报和不受理的额度参数，未结账币种冲突时停止", async () => {
-    for (const cap of ["", "0", "-1", "1e1", " 9", "10.01", "9.999", "NaN"]) {
+    for (const cap of ["", "0", "-1", "1e1", " 9", "20.01", "9.999", "NaN"]) {
       await expect(submitGenJob(await request(3, "A", { HAPPYWAN_PROJECT_CAP_CNY: cap }))).rejects.toThrow("HAPPYWAN_BUDGET_UNVERIFIED");
     }
     for (const value of [null, 0, 0.3, 0.599, 0.61, Number.NaN]) {
