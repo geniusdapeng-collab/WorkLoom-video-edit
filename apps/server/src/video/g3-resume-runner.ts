@@ -195,7 +195,7 @@ async function verifyGate(gate: Row, dir: string, binding: { identity: GateScope
     const outcomes = review.shotOutcomes.map(row);
     const nextActions = new Map([
       ["accepted", "continue"], ["repaired", "continue"], ["quarantined", "repair_shot"],
-      ["blocked", "manual_fix"], ["needs_upstream", "fix_upstream"],
+      ["blocked", "manual_fix"], ["needs_upstream", "fix_upstream"], ["unknown_receipt", "reconcile"],
     ]);
     check(outcomes.every(o => typeof o.status === "string" && nextActions.has(o.status)
       && nextActions.get(o.status) === o.nextAction && (!passed || o.nextAction === "continue")), "RECONCILE_REQUIRED");
