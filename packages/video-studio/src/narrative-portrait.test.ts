@@ -183,7 +183,7 @@ describe("HappyWan portrait fusion delivery", () => {
     const invalid = metadata("16:9");
     invalid.brief.productionRequirements.resolution = "1080p";
     expect(() => timing.bindFusion(view, invalid)).toThrow("画幅、分辨率或帧率");
-    view._getSystemPrompt = () => "【25个字段】已变化";
+    view._getSystemPrompt = () => "【20个字段】已变化";
     timing.bindFusion(view, metadata("16:9"));
     expect(() => view._getSystemPrompt()).toThrow("字段发生变化");
   });

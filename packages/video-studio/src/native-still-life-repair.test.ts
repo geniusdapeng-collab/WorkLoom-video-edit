@@ -3,17 +3,15 @@ import { describe, expect, it } from "vitest";
 
 const native = createRequire(import.meta.url);
 const dir = "../../../vendor/supermickey/hyperreality-system/engines/field-quality/";
-const { RuleChecker, flattenShot, MAX_TOTAL_CHARS } = native(dir + "field-check-agent.js");
+const { RuleChecker, flattenShot } = native(dir + "field-check-agent.js");
 const { RuleRepairer, LLMRepairer, PRD } = native(dir + "field-repair-agent.js");
 const checker = new RuleChecker(), repair = new RuleRepairer();
 type Row = Record<string, unknown>;
 type Issue = { fieldEn: string; description: string; suggestion: string; issueType: string; severity: string };
-const transition = "入镜：承接上镜天光左移与水声尾音，柔化叠化约0.3秒，方向一致；出镜：本镜3.6–5.0秒内亮斑向左移至窗沿，切镜至下一镜的同一处亮斑。";
 const original = {
   character: "无角色出场，本镜为静物空镜；画面不出现人物、手、人体局部或动物。",
   portraits: "NONE", bright_constraint: "窗沿和玻璃明亮清晰，暗部保留层次不死黑。",
   character_constraint: "零人物：仅玻璃和窗沿入画，禁止出现人物、手部或任何物体分身重复。",
-  transition,
 };
 function card(change: Row = {}) {
   return flattenShot({ characterRef: "NONE", characters: [], fields: { ...original, ...change } });
@@ -91,31 +89,5 @@ describe("native field repair for explicitly unoccupied shots", () => {
     expect(prompts[0]).toContain("无人物");
     expect(prompts[1]).toContain("面部明亮");
     expect(prompts[1]).toContain("单角色限制");
-  });
-});
-
-describe("native transition length", () => {
-  it.each([transition, "未描述类型的完整入镜与出镜说明".repeat(5), "叠化" + "光".repeat(47) + "🌙落在窗沿。"])(
-    "retains the entire transition and its diagnostics during unrelated repairs %#", text => {
-      const shot = card({ transition: text, camera_movement: "镜头对准窗台。" });
-      const found = issues(shot, "transition", "camera_movement");
-      expect(found).toContainEqual(expect.objectContaining({ fieldEn: "transition", issueType: "over_length", severity: "minor" }));
-      const { repaired, actions } = repair.repair(shot, { issues: found });
-      expect(actions.some((a: Issue) => a.fieldEn === "camera_movement")).toBe(true);
-      expect([repaired.transition, repaired.fields.transition]).toEqual([text, text]);
-      expect(issues(repaired, "transition")).toEqual(found.filter(i => i.fieldEn === "transition"));
-    });
-
-  it("retains semantic repairs including the suffix and still enforces the aggregate budget", async () => {
-    const text = transition + "与下一镜落点一致。";
-    const llm = new LLMRepairer({ reason: async () => ({ success: true, content: JSON.stringify({ repaired_fields: { transition: text } }) }) });
-    const shot = card(), report = { issues: [{ fieldEn: "transition", severity: "major", description: "落点冲突" }] };
-    const { repaired, actions } = await llm.repair(shot, report, new PRD({}));
-    expect(actions).toMatchObject([{ fieldEn: "transition", before: transition, after: text }]);
-    expect([repaired.transition, repaired.fields.transition, shot.fields.transition]).toEqual([text, text, transition]);
-    expect(issues(repaired, "transition")).toContainEqual(expect.objectContaining({ issueType: "over_length" }));
-    expect(issues({ transition: "硬切" + "光".repeat(48) }, "transition")).toEqual([]);
-    const long = card({ transition: "硬切" + "光".repeat(MAX_TOTAL_CHARS) });
-    expect(issues(long, "_total")).toContainEqual(expect.objectContaining({ severity: "major", issueType: "over_length" }));
   });
 });

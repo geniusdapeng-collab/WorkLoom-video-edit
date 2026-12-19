@@ -14,7 +14,7 @@ import type { CutDirection } from "./narrative-draft-revision.js";
 type Row = Record<string, unknown>;
 const row = (v: unknown): v is Row => !!v && typeof v === "object" && !Array.isArray(v);
 const policy = promptFieldPolicy(SHOT_FIELD_SCHEMA_V2, false).fields;
-const locked = ["constraint", "costume", "makeup", "portraits", "dialogue", "negative"];
+const locked = ["constraint", "portraits", "dialogue", "negative"];
 const timed = ["camera_movement", "action", "timeline"];
 const creative = policy.map(d => d.key).filter(k => !locked.includes(k) && !timed.includes(k));
 const keys = (value: Row, expected: string[]) =>
@@ -28,25 +28,6 @@ function validText(v: unknown): v is string {
     && !/[\r\n【】]|(?:[一二两三四五六七八九十半零〇]\s*秒|\d+\s*(?:秒|fps|s(?:ec(?:onds?)?)?\b|p\b)|\d+\s*[:：]\s*\d+|人脸|面部|肤色|眼神|表情|image:\/\/|PENDING_GENERATION)/iu.test(v);
 }
 
-// A leading pacing summary is descriptive only. Match both numbers to the
-// already planned cut and supplied beat count, then validate the remaining
-// prose normally. Do not parse a second clock or change the original field.
-function matchesPacingSummary(value: unknown, duration: unknown, beats: unknown): boolean {
-  if (typeof value !== "string" || value.length > 260 || typeof duration !== "number"
-    || !Number.isInteger(duration) || duration < 1 || duration > 99
-    || !Array.isArray(beats) || beats.length < 1 || beats.length > 5) return false;
-  const prefix = /^([一二两三四五六七八九十\d]+)秒([一二两三四五\d]+)段/u.exec(value);
-  if (!prefix) return false;
-  const digits = "零一二三四五六七八九";
-  const agrees = (word: string, n: number) => {
-    const tens = Math.floor(n / 10), unit = n % 10;
-    const chinese = (tens ? (tens > 1 ? digits[tens] : "") + "十" : "") + (unit ? digits[unit] : "");
-    return word === String(n) || word === chinese || (n === 2 && word === "两");
-  };
-  return agrees(prefix[1]!, duration) && agrees(prefix[2]!, beats.length)
-    && validText(value.slice(prefix[0].length));
-}
-
 const stamp = (value: number) => "00:" + (value < 10 ? "0" : "") + value;
 
 /** One time axis in the model's original order. No sorting, scaling, gap filling or invented motion. */
@@ -54,7 +35,7 @@ function project(answer: unknown, shot: Row) {
   check(row(answer) && keys(answer, ["shotId", ...creative, "beats"]) && answer.shotId === shot.shotId, "RESPONSE");
   const fields: Row = { ...(shot.fields as Row) };
   for (const key of creative) {
-    check(validText(answer[key]) || key === "pacing" && matchesPacingSummary(answer[key], shot.duration, answer.beats), "TEXT_" + key);
+    check(validText(answer[key]), "TEXT_" + key);
     fields[key] = answer[key];
   }
   check(objectRole(fields.character), "SUBJECT");
@@ -97,7 +78,7 @@ const instructions = [
   "将 cinematography 的技法落实为本镜起幅、运动、焦点变化、明暗层次和落幅。只取适合本场景的动作，不照搬别处人物、物件、片名或时钟。禁止同镜反向运镜或光源突然换边。",
   "本镜 cameraMode 非空时，是已核验摄影动作的方向或支撑方式。每一拍的 camera 必须与它一致，末拍可以收缓。固定机位只拍主体运动，不推拉。移动镜头逐拍延续同一轨迹，不能中途写成定机位。将主体的动作写在 action，不用运镜术语描述物体。",
   "只写画面可以看到的变化。景深之外不描述细微纹理，特写不同时展示远处全貌。前后景遮挡要符合机位，每一段都有看得清的起因和落点。各镜不凭空新增主体、表面附着物、物件或天气。",
-  "每个字符串用简洁具体中文，常规字段各约20至45字，交接复杂时可稍长，不重复参数、不用标签或时间码，不写任何秒数或帧率。负面约束等六个锁定字段由原文直接提供，不返回。",
+  "每个字符串用简洁具体中文，常规字段各约20至45字，交接复杂时可稍长，不重复参数、不用标签或时间码，不写任何秒数或帧率。负面约束等四个锁定字段由原文直接提供，不返回。",
   "只用 beats 数组表达本镜连续摄影中的动作节奏。按动作转折分1至5个节拍，endSec 是本镜局部累计秒数，使用升序数字，精度半秒或整秒，最后恰为 duration。每拍 action 明确主体、可见变化与结果，camera 写同一时段的机位和一种可行运镜。两者各约20至40字。",
   "本镜一镜到底，只能有一种主运镜。机位、景别、焦点与构图互相吻合，保持主体清晰。无动作的相机用固定机位，有移动则不要写固定机位。运动轨迹只放在 beats。转场按原需求描述镜头边界，末镜自然结束。",
   "character 必须以 无人物出场， 开头，只写主体外形。consistency 只锁定材质、颜色、数量、形状等不变量，不能锁死物件位置、角度、运动、光线或水面。character_constraint 禁止出现人物、分身、克隆。bright_constraint 只写物件的可见性和曝光。",
@@ -105,7 +86,7 @@ const instructions = [
   "同一物体的固定特征用“物体名+材质/形状/颜色/数量+为+值”表达。按原始依据交接，未证实的磨损和外形不作为连戏依据。前镜已完成的变化不重复表演。相邻镜只在物理交接处延续，遵守上镜落幅，光线与物体状态若变化须有可见原因。",
   "给出的是故事素材。重写摄影方案，别复述初稿。每镜先选唯一主要拍摄对象，构图、视距和景深对准同一处。以明确的一种机位运动或全程静止跟随主动作。只用可见物体、光线与受力表述。禁止在亮度中提到任何人物，连否定句也不要。",
   "原要求与上镜终态优先。本镜动作若与上镜结尾重叠，从已经达成的状态接下去；别让已绷紧的物件重新松紧，已完成的动作再来一遍。镜头内没有转场。转场只交代切点两侧对应的物态，禁止叠化或附加黑场。",
-  "精简到能直接拍摄的程度，删掉同义句和抽象形容。把所有变化只写在 beats。其他字段各写一句，交代单一职责。pacing 仅用短语说明张弛、停顿和速度，例如由紧到缓，末尾停稳。不要写数字、时长或段数。consistency 不写姿态、角度、位置或变化。始终以原始要求限定的拍摄风格为准。",
+  "精简到能直接拍摄的程度，删掉同义句和抽象形容。把所有变化只写在 beats。其他字段各写一句，交代单一职责。consistency 不写姿态、角度、位置或变化。始终以原始要求限定的拍摄风格为准。",
   "画面中的负面约束也须遵守。避免任何人像术语。禁止在字符串里出现引号、换行、方头括号、画幅、分辨率、帧率或秒数。本次只返回指定键。beats 必须是对象数组，每个元素只有 endSec 数字、action 和 camera 两个字符串。",
 ].join("\n");
 
@@ -213,11 +194,11 @@ export async function writeTimedPrompts(
       description: frozen.description, requirements: frozen.requirements, sequence,
       ...(direction ? { continuity: direction.continuity, thisCut: direction.cuts[index]!.note } : {}),
       ...(previous ? { previousRevisedShot: { subject: prior.at(-1)!.character, action: prior.at(-1)!.action,
-        consistency: prior.at(-1)!.consistency, transition: prior.at(-1)!.transition,
-        lighting: prior.at(-1)!.lighting, composition: prior.at(-1)!.composition } } : {}),
+        consistency: prior.at(-1)!.consistency, lighting: prior.at(-1)!.lighting,
+        composition: prior.at(-1)!.composition } } : {}),
       shotId: shot.shotId, duration: shot.duration, sceneType: shot.sceneType,
       fields: direction ? { mood: f.mood, negative: f.negative }
-        : { scene: f.scene, character: f.character, props: f.props, action: f.action, mood: f.mood, negative: f.negative } };
+        : { scene: f.scene, character: f.character, action: f.action, mood: f.mood, negative: f.negative } };
     const shape = { shotId: shot.shotId, ...Object.fromEntries(creative.map(k => [k, ""])),
       beats: [{ endSec: shot.duration, action: "", camera: "" }] };
     const request = instructions + (direction

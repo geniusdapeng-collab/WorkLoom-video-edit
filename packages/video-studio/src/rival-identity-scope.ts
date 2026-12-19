@@ -7,7 +7,7 @@ export interface RivalIdentityScope {
   leadName: string;
 }
 
-const nativeFusionIdentity = "\n24. character_constraint: 角色约束(只出现指定角色,禁止分身)\n";
+const nativeFusionIdentity = "\n19. character_constraint: 角色约束(只出现指定角色,禁止分身)\n";
 const nativeRepairIdentity = " - character_constraint：必须包含①单角色限制（仅出现/只出现指定角色）②禁止分身声明（禁止分身/克隆/重复出现）";
 const repairFormatStart = "\n\n【字段格式硬约束】（修复后必须逐项满足，机器将按此复检）\n";
 const repairFormatEnd = "\n\n【检查发现的问题】\n";
@@ -95,7 +95,7 @@ export function rivalIdentityRequirement(scope: RivalIdentityScope): string {
 export function bindRivalFusionIdentity(prompt: string, scope: RivalIdentityScope): string {
   const pieces = prompt.split(nativeFusionIdentity);
   if (pieces.length !== 2) prdFail("PRD_VENDOR_UNAVAILABLE", "原生 Fusion 角色约束模板边界已经变化");
-  return pieces.join(`\n24. character_constraint: ${rivalIdentityRequirement(scope)}\n`);
+  return pieces.join(`\n19. character_constraint: ${rivalIdentityRequirement(scope)}\n`);
 }
 
 /** Only the host-owned unquoted template in its freshly built authority addition is eligible. */

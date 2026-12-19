@@ -1519,7 +1519,7 @@ function exactFusionCorrection(value: unknown, schema: unknown, shotId: string):
   if (!shot || Object.keys(shot).length !== 2 || shot.shotId !== shotId || template?.shotId !== shotId
     || !fields || !fieldTemplate) return false;
   const keys = Object.keys(fieldTemplate);
-  return keys.length === 25 && Object.keys(fields).length === keys.length && keys.every(key => {
+  return keys.length === 20 && Object.keys(fields).length === keys.length && keys.every(key => {
     if (!Object.hasOwn(fields, key)) return false;
     const text = fields[key];
     if (typeof text === "string") return text.trim().length > 0;
@@ -1540,7 +1540,7 @@ export function installPrdProductionBridge(deps: ProductionDependencies): () => 
   if (productionInstalls.has(systemPrototype)) prdFail("PRD_BRIDGE_ACTIVE", "制作权威桥只能由共享引用计数安装");
   const fieldGroups = structuredClone(deps.fields);
   const fields = [...fieldGroups.p0, ...fieldGroups.p1, ...fieldGroups.p2, ...fieldGroups.p3];
-  if (fields.length !== 25 || new Set(fields).size !== 25) prdFail("PRD_VENDOR_UNAVAILABLE", "制作字段合同不是原生 25 项");
+  if (fields.length !== 20 || new Set(fields).size !== 20) prdFail("PRD_VENDOR_UNAVAILABLE", "制作字段合同不是原生 20 项");
   const changes: Array<{ owner: RequirementRecord; key: string; original?: PropertyDescriptor; patched: Method }> = [];
   let installed = false;
   const check = (scope: Scope) => guard(scope, () => {
@@ -2140,7 +2140,7 @@ export function installPrdProductionBridge(deps: ProductionDependencies): () => 
           else errors.splice(index, 1);
         }
       }
-      if (missing.length) errors.push(`Production 25 fields missing: ${missing.join(", ")}`);
+      if (missing.length) errors.push(`Production 20 fields missing: ${missing.join(", ")}`);
       if (!hasValue(shot.shotId) || !hasValue(shot.sceneType) || !hasValue(shot.prompt)) errors.push("Production common identity/prompt missing");
       const actualPrompt = shot.prompt;
       if (noTitle && typeof actualPrompt === "string" && RETIRED_TITLE_LABELS.some(label => actualPrompt.includes(label))) {
@@ -2316,7 +2316,7 @@ export function installPrdProductionBridge(deps: ProductionDependencies): () => 
       if (boundary < 0) prdFail("PRD_VENDOR_UNAVAILABLE", "语义精炼提示词边界已经变化");
       let header = value.slice(0, boundary);
       if (titleCard === false) header = header.replace("，片头 5 个专属字段保留", "")
-        + "\n- 本次私有 titleCard=false：生成侧七个标题项 not_applicable，不生成、不补占位；保留实际 opening 场景身份及其他 25 个内容字段。";
+        + "\n- 本次私有 titleCard=false：生成侧七个标题项 not_applicable，不生成、不补占位；保留实际 opening 场景身份及其他 20 个内容字段。";
       if (speechPolicy === "none") {
         header = bindSilentSemanticHeader(header);
       }
@@ -2451,17 +2451,17 @@ export function installPrdProductionBridge(deps: ProductionDependencies): () => 
       check(scope);
       const { shots, report } = inspect(promptsValue, "G6-Prompt-Review", true);
       const prompts = promptsValue as RequirementRecord[];
-      const lines = ["# 提示词审核报告", "", `镜头数：${shots.length}；字段合同：25 = P0 ${fieldGroups.p0.length} + P1 ${fieldGroups.p1.length} + P2 ${fieldGroups.p2.length} + P3 ${fieldGroups.p3.length}。`,
+      const lines = ["# 提示词审核报告", "", `镜头数：${shots.length}；字段合同：${fields.length} = P0 ${fieldGroups.p0.length} + P1 ${fieldGroups.p1.length} + P2 ${fieldGroups.p2.length} + P3 ${fieldGroups.p3.length}。`,
         `本次 titleCard=false；以下生成侧标题项 not_applicable：${RETIRED_TITLES.join("、")}。subtitle 指片头副标题，正式后期字幕仍按 Brief 执行。`,
         "当前提示词全文原样展示，不截断、不扩写情绪、不补标题占位、不把段落标签数量当字段覆盖率。", "", "## 镜头总览", "",
         "| 镜头 | 实际类型 | 时长 | 字符数 | 适用字段 | 校验 |", "|---|---|---:|---:|---:|---|"];
-      shots.forEach((shot, index) => lines.push(`| ${String(shot.shotId)} | ${String(shot.sceneType)} | ${String(shot.duration)} | ${String((prompts[index]!.prompt as string)?.length ?? 0)} | ${report.details[index]!.presentFields}/25 | ${report.details[index]!.passed ? "pass" : "fail"} |`));
+      shots.forEach((shot, index) => lines.push(`| ${String(shot.shotId)} | ${String(shot.sceneType)} | ${String(shot.duration)} | ${String((prompts[index]!.prompt as string)?.length ?? 0)} | ${report.details[index]!.presentFields}/${fields.length} | ${report.details[index]!.passed ? "pass" : "fail"} |`));
       lines.push("", "## 完整提示词", "");
       prompts.forEach((prompt, index) => {
         if (typeof prompt.prompt !== "string") prdFail("PRD_PRODUCTION_INVALID", "G6 不能以空文本代替当前提示词");
         const text = prompt.prompt as string;
         const fence = "`".repeat(Math.max(3, ...(text.match(/`+/g) ?? []).map(value => value.length + 1)));
-        lines.push(`### ${String(shots[index]!.shotId)}（${String(shots[index]!.sceneType)}，25 字段）`, "", `${fence}text`, text, fence, "");
+        lines.push(`### ${String(shots[index]!.shotId)}（${String(shots[index]!.sceneType)}，20 字段）`, "", `${fence}text`, text, fence, "");
       });
       lines.push("## 全部校验明细", "", ...report.errors.map(error => `- 错误：${error}`), ...report.warnings.map(warning => `- 警告：${warning}`));
       if (!report.errors.length && !report.warnings.length) lines.push("- 当前结构校验无错误或警告；不代表 G6/G7 已批准。");

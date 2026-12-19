@@ -91,17 +91,12 @@ const card = () => ({
   color_palette: "中性低饱和电影色彩",
   depth_of_field: "主体清晰，背景轻微柔化",
   character: "原创虚构成年女性，黑色高马尾",
-  costume: "黑色夹克、白T、深炭灰长裤和黑靴",
-  makeup: "自然轻薄日常妆，皮肤纹理真实",
   action: "右脚落地，重心开始前移",
-  props: "本镜没有手持道具",
   portraits: ["portrait:actionPose", "portrait:front", "portrait:threeQuarter", "portrait:side"],
   dialogueFree: true,
   camera_movement: "缓慢环绕",
   timeline: "真实动作进入，时间压慢",
   mood: "安静专注；眼神保持原注视点，肩线稳定",
-  pacing: "主体压慢，摄影机持续",
-  transition: "入口为右脚落地，出口为完成一小步",
   audio: "脚步与布料声",
   negative: "无文字、无水印、无换脸、无换装",
   bright_constraint: "主体不死黑，高光不过曝",
@@ -215,8 +210,6 @@ describe("bullet-time final prompt guard", () => {
       `【运镜】${compiled.camera_movement}`,
       `【动作】${compiled.action}`,
       `【时间轴】${compiled.timeline}`,
-      `【节奏】${compiled.pacing}`,
-      `【转场】${compiled.transition}`,
       `【音频】${compiled.audio}`,
       `【负面】${compiled.negative}`,
       "【写实纪律】保持真人电影质感，真实空间视差。no background music",
@@ -240,7 +233,7 @@ describe("bullet-time final prompt guard", () => {
   });
 });
 
-describe("bullet-time 25-field integration", () => {
+describe("bullet-time 20-field integration", () => {
   it("uses the real prompt preparation and final delivery guard", () => {
     const report = prepareShotPrompt(card(), { ratio: "9:16", resolution: "1080p", fps: 24 });
     expect(report.delivery.pass).toBe(true);

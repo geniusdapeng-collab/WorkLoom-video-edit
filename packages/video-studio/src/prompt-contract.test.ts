@@ -43,12 +43,7 @@ const contentFields: Record<string, unknown> = {
   mood: "安静、克制、清晨未醒的松弛感。",
   bright_constraint: "人物面部与水面反光保持清晰，不出现过曝。",
   character_constraint: "只出现林夏一个主体人物，不增加其他角色。",
-  costume: "浅色亚麻衬衫与深色长裤，面料纹理自然。",
-  props: "木质栏杆、薄雾、水面落叶，均为真实空间道具。",
-  pacing: "前段慢，后段停稳，整体节奏均匀。",
   audio: "环境水声、鸟鸣、脚步声，无背景音乐。",
-  makeup: "自然裸妆，保留真实皮肤纹理。",
-  transition: "硬切入镜，结尾保持稳定供下一镜硬切。",
 };
 
 const openingFields: Record<string, unknown> = {
@@ -107,13 +102,13 @@ function shot(overrides: Partial<PromptCompileShot> = {}): PromptCompileShot {
   };
 }
 
-describe("versioned 25/30 prompt field policy", () => {
+describe("versioned 20/25 prompt field policy", () => {
   it("keeps v1 and v2 semantics distinct instead of rewriting historical runs", () => {
-    expect(promptFieldPolicy(SHOT_FIELD_SCHEMA_V1, false).fieldCount).toBe(25);
-    expect(promptFieldPolicy(SHOT_FIELD_SCHEMA_V1, true).fieldCount).toBe(25);
-    expect(promptFieldPolicy(SHOT_FIELD_SCHEMA_V2, false).fieldCount).toBe(25);
+    expect(promptFieldPolicy(SHOT_FIELD_SCHEMA_V1, false).fieldCount).toBe(20);
+    expect(promptFieldPolicy(SHOT_FIELD_SCHEMA_V1, true).fieldCount).toBe(20);
+    expect(promptFieldPolicy(SHOT_FIELD_SCHEMA_V2, false).fieldCount).toBe(20);
     const opening = promptFieldPolicy(SHOT_FIELD_SCHEMA_V2, true);
-    expect(opening.fieldCount).toBe(30);
+    expect(opening.fieldCount).toBe(25);
     expect(opening.fields.slice(-5).map((field) => field.key)).toEqual([
       "title_content", "subtitle_content", "title_animation", "title_font_design", "opening_audio_design",
     ]);
@@ -123,7 +118,6 @@ describe("versioned 25/30 prompt field policy", () => {
     const fields = new Map(promptFieldPolicy(SHOT_FIELD_SCHEMA_V2, true).fields.map((field) => [field.key, field]));
     expect(fields.get("portraits")?.channels).toEqual(expect.arrayContaining(["prompt", "asset", "eligibility"]));
     expect(fields.get("constraint")?.channels).toEqual(expect.arrayContaining(["prompt", "request", "eligibility"]));
-    expect(fields.get("transition")?.channels).toEqual(expect.arrayContaining(["prompt", "downstream"]));
     expect(fields.get("title_content")?.channels).toEqual(expect.arrayContaining(["prompt", "downstream"]));
   });
 });
@@ -166,13 +160,13 @@ describe("deterministic prompt and request compiler", () => {
     expect(compilePromptShot(shot(), { ...options, model: legacy }).contract).toEqual(baseline.contract);
   });
 
-  it("compiles all 25 content fields into stable prompt, request and binding hashes", () => {
+  it("compiles all 20 content fields into stable prompt, request and binding hashes", () => {
     const first = compilePromptShot(shot(), options);
     const second = compilePromptShot(shot(), options);
     expect(first.hardErrors).toEqual([]);
     expect(second.contract).toEqual(first.contract);
-    expect(first.contract.fieldCount).toBe(25);
-    expect(first.contract.bindings).toHaveLength(25);
+    expect(first.contract.fieldCount).toBe(20);
+    expect(first.contract.bindings).toHaveLength(20);
     expect(first.prompt).toContain("【导演指令】");
     expect(first.prompt).toContain("【角色一致性】");
     expect(first.request.parameters).toMatchObject({
@@ -201,7 +195,7 @@ describe("deterministic prompt and request compiler", () => {
     }), options);
     expect(result.hardErrors).toEqual([]);
     expect(result.contract.fieldSchema).toBe(SHOT_FIELD_SCHEMA_V2);
-    expect(result.contract.fieldCount).toBe(30);
+    expect(result.contract.fieldCount).toBe(25);
     expect(result.prompt).toContain("【主标题内容】水先醒");
     expect(result.contract.bindings.slice(-5).every((binding) =>
       binding.channels.includes("downstream") && binding.downstreamSpec)).toBe(true);
@@ -284,11 +278,11 @@ describe("deterministic prompt and request compiler", () => {
 });
 
 describe("authorized title-card applicability and frozen delivery", () => {
-  it("keeps the actual opening action and uses 25 fields when the title card is disabled", () => {
+  it("keeps the actual opening action and uses 20 fields when the title card is disabled", () => {
     const source = shot({ shotId: "opening", sceneType: "opening" });
     const compiled = compilePromptShot(source, { ...options, titleCard: false });
     expect(compiled.hardErrors).toEqual([]);
-    expect(compiled.contract.fieldCount).toBe(25);
+    expect(compiled.contract.fieldCount).toBe(20);
     expect(compiled.prompt).toContain(String(source.fields.action));
     expect(compiled.prompt).not.toMatch(/主标题|副标题|标题动画|标题字体|开场音频设计/);
     expect(validatePromptContract(compiled.contract).valid).toBe(true);
@@ -362,7 +356,7 @@ describe("scene archive prompt and exact binding", () => {
   const constraint = "9:16画幅，480p分辨率，24fps，MP4格式";
   const empty = shot({ portraits: "NONE", fields: { ...contentFields, constraint, portraits: "NONE",
     character: "全片无人，只有水面和木廊。", action: "波纹轻轻移动。", character_constraint: "无人入镜。",
-    consistency: "保持空间与光线一致。", costume: "不适用", makeup: "不适用", composition: "三分构图，水面居左。" } });
+    consistency: "保持空间与光线一致。", composition: "三分构图，水面居左。" } });
   const withCast = (count: number) => {
     const angles = Array.from({ length: count }, (_, i) => ["front", "threeQuarter", "closeup", "side"][i] ?? "view" + i);
     const portraits = angles.map(angle => "portrait-set://linxia/v3/" + angle);
@@ -387,7 +381,7 @@ describe("scene archive prompt and exact binding", () => {
     const result = compilePromptShot(source, wan);
     expect(result.hardErrors).toEqual([]);
     expect(result.request.inputMode).toBe("reference-image");
-    expect(result.contract.fieldCount).toBe(opening ? 30 : 25);
+    expect(result.contract.fieldCount).toBe(opening ? 25 : 20);
     expect(result.contract.bindings).toHaveLength(result.contract.fieldCount + 1);
     expect(result.contract.bindings.at(-1)).toMatchObject({ field: "sceneReferences", sceneReferenceSha256: sha256Json(scene),
       assets: [{ sha256, bytes: scene.bytes, sourceRef: scene.sourceRef }] });

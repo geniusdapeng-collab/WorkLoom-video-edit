@@ -106,16 +106,10 @@ describe("explicit no-cast production", () => {
     bindSilentNarrativeFusion(view);
     bindNoCastFusion(view, { ...metadata, brief: { ...metadata.brief, aspectRatio: ratio,
       productionRequirements: { resolution: "480p", frameRate: 24 } } });
-    expect(view._getSystemPrompt()).toContain('14. portraits: 固定为"无角色出场，不适用"');
+    expect(view._getSystemPrompt()).toContain('11. portraits: 固定为"无角色出场，不适用"');
     expect(view._getSystemPrompt()).not.toContain("8K");
     expect(view._contentRefiner.constraintTemplate).toBe(ratio + "画幅，480p分辨率，24fps，MP4格式");
     expect(agent._contentRefiner.constraintTemplate).toContain("8K");
-    const compare = { character: "无人物出场，船桅在雨中倾斜。", costume: marker, portraits: marker };
-    expect(view.consistencyChecker._checkCharacterCostume(compare)).toEqual([]);
-    expect(agent.consistencyChecker._checkCharacterCostume(compare).length).toBeGreaterThan(0);
-    for (const change of [{ costume: "白色长袖制服" }, { portraits: "image://characters/anchor" }, { character: "水手挥手。" }]) {
-      expect(view.consistencyChecker._checkCharacterCostume({ ...compare, ...change }).length).toBeGreaterThan(0);
-    }
     expect(view._getSystemPrompt()).not.toContain("image://");
     const batch = view._buildBatchPrompt([shot], ratio, [], {});
     expect(batch).toContain(scene);
@@ -125,7 +119,7 @@ describe("explicit no-cast production", () => {
     expect(batch).not.toContain("无人物面部入画");
     expect(batch).toContain("无台词");
     expect(batch).toContain("A(5s)");
-    const fill = view._buildFillPrompt(shot, ["character", "costume", "makeup", "portraits", "action", "audio", "dialogue"], {}, ratio, []);
+    const fill = view._buildFillPrompt(shot, ["character", "portraits", "action", "audio", "dialogue"], {}, ratio, []);
     expect(fill).toContain(scene);
     expect(fill).toContain('portraits:string,固定为"无角色出场，不适用"');
     expect(fill).not.toContain("定妆照引用 image://");

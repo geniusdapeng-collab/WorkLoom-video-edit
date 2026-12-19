@@ -792,7 +792,7 @@ export function installVendorMicroMotionBridge(options: { log?: (line: string) =
   }
 }
 
-/** 25/30 字段键（与 vendor 字段规范一致；用于从镜头卡复原组装入参） */
+/** 20/20 字段键（与 vendor 字段规范一致；用于从镜头卡复原组装入参） */
 const PROMPT_FIELD_KEYS = [
   "director_instruction", "constraint", "baseline", "scene", "sceneDescription", "lighting",
   "camera_movement", "composition", "color_palette", "depth_of_field", "character", "costume",
@@ -2598,9 +2598,9 @@ function bindSpokenFusion(scoped: FusionAgent, direction: SpeechDirection, portr
   const batch = requireMethod(scoped, "_buildBatchPrompt");
   const fill = requireMethod(scoped, "_buildFillPrompt");
   scoped._getSystemPrompt = (...args: unknown[]) => {
-    let text = replaceSpeechRule(system(...args), /^15\. dialogue: [^\n]*$/gmu, "15. dialogue: " + dialogue + language);
+    let text = replaceSpeechRule(system(...args), /^12\. dialogue: [^\n]*$/gmu, "12. dialogue: " + dialogue + language);
     if (!portrait) {
-      text = replaceSpeechRule(text, /^20\. audio: 音频\(环境音\+音乐风格\+BPM\)$/gmu, "20. audio: " + audio);
+      text = replaceSpeechRule(text, /^15\. audio: 音频\(环境音\+音乐风格\+BPM\)$/gmu, "15. audio: " + audio);
       text = replaceSpeechRule(text, /^- 台词必须是角色直接对话,不要画外音\/旁白$/gmu, "- " + placement);
     }
     return text;

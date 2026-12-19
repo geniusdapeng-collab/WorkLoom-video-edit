@@ -47,7 +47,7 @@ export interface PromptAssetBinding {
 export interface FieldBinding {
   field: string;
   valueSha256: string;
-  /** Frozen archive identity, including the view, independently of the authored 25/30 fields. */
+  /** Frozen archive identity, including the view, independently of the authored 20/25 fields. */
   sceneReferenceSha256?: string;
   channels: ConsumptionChannel[];
   promptSpan?: { label: string; start: number; end: number };
@@ -133,12 +133,7 @@ const BASE_FIELD_DEFINITIONS: ReadonlyArray<Omit<PromptFieldDefinition, "channel
   { key: "mood", label: "情绪", tier: "p1" },
   { key: "bright_constraint", label: "明亮约束", tier: "p1", requestKeys: ["technical.bright_constraint"] },
   { key: "character_constraint", label: "角色约束", tier: "p1", requestKeys: ["technical.character_constraint"], eligibility: true },
-  { key: "costume", label: "服装", tier: "p2" },
-  { key: "props", label: "道具", tier: "p2" },
-  { key: "pacing", label: "节奏", tier: "p2" },
   { key: "audio", label: "音频", tier: "p2", requestKeys: ["parameters.generate_audio", "technical.audio"] },
-  { key: "makeup", label: "化妆", tier: "p3" },
-  { key: "transition", label: "转场", tier: "p3", downstream: true },
 ];
 
 export const OPENING_FIELD_DEFINITIONS: ReadonlyArray<Omit<PromptFieldDefinition, "channels" | "requestKeys"> & {

@@ -2184,7 +2184,7 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
               | { status?: string; product_id?: string; data?: { dossier?: { provenance?: unknown[] } } }
               | null;
             /**
-             * 提示词包落档案（真机审计发现 D3）：预生产最有价值的产物是 6 镜 × 25/30 字段的完整提示词，
+             * 提示词包落档案（真机审计发现 D3）：预生产最有价值的产物是 6 镜 × 20/20 字段的完整提示词，
              * 但 vendor 只把它们留在内存与 console（`checkpointDir` 指向的 Phase checkpoint 在成功后
              * 会被 vendor 主动清理）。档案号称"自包含、可跨会话承接"，就必须把提示词本体落盘，
              * 否则新会话拿到档案也接不上下一步（提交渲染/交付）。
@@ -2230,7 +2230,7 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
                     durationSec: shot.duration ?? null,
                     degraded: shot.degraded === true,
                     promptCharCount: String(shot.prompt ?? "").length,
-                    /** 提示词包内的字段序号与名称（`01.【语言约束】…` 口径），供审计核对"25/30 字段是否齐" */
+                    /** 提示词包内的字段序号与名称（`01.【语言约束】…` 口径），供审计核对"20/20 字段是否齐" */
                     promptFieldNames: Array.from(
                       String(shot.prompt ?? "").matchAll(/\d{1,2}\.【([^】]{1,10})】/g),
                     ).map((m) => m[1]),

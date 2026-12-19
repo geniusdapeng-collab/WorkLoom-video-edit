@@ -35,9 +35,9 @@ export type VendorRequirementEntryPolicy = Readonly<{
 }>;
 
 const PRODUCTION_POLICY: VendorRequirementEntryPolicy = Object.freeze({
-  sourceSha256: "9f3bf2942267f3bd861a5db783eca3f2101abd0e208a74a8a73a3a92cff9ce07",
+  sourceSha256: "fe3367f531ba56074aec2dab21a6a2e76f16528df3e61748a0b20743d397fcb6",
   sourceBytes: 200848,
-  transformedSha256: "ded5037d36a5e2babf076a68e5bf4d679f348e601c45308c58d5e63825f844f4",
+  transformedSha256: "05182ddeafbae895312722ed80e74f7e8a03b8c3ef205b664b22bfeea76f42f2",
   transformedBytes: 201004,
   anchor: "const requirementList = this._convertDiscoveryToRequirementList(discoveryResult, upstreamFields);",
   replacement: "const requirementList = await this._convertDiscoveryToRequirementList(discoveryResult, upstreamFields, metadata);",

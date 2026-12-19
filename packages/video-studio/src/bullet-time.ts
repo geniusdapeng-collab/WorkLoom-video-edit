@@ -408,7 +408,7 @@ function motionLayerClause(layers: BulletTimeMotionLayers): string {
 }
 
 /**
- * Compile the portable contract into existing 25-field content. No parallel
+ * Compile the portable contract into existing 20-field content. No parallel
  * vendor field is added and repeated compilation is byte-stable.
  */
 export function compileBulletTimeShot(
@@ -438,14 +438,12 @@ export function compileBulletTimeShot(
   const duration = Number(contract.generation.durationSeconds);
   const exitEnd = Math.min(duration, end + Number(contract.time.exitSeconds));
   const contributions: Record<string, string> = {
-    director_instruction: `${marker}${contract.narrative.purpose}；观众感受：${contract.narrative.viewerTakeaway}。`,
+    director_instruction: `${marker}${contract.narrative.purpose}；观众感受：${contract.narrative.viewerTakeaway}。主体正常、压慢、${contract.time.subjectTime === "freeze" ? "冻结" : "近冻结"}、恢复；摄影机全程不停。`,
     constraint: `${marker}单镜连续生成，无切点，无镜头重置；主体时间与摄影机时间分层。`,
     composition: `${marker}起幅${contract.camera.startView}，落幅${contract.camera.endView}，保留真实空间视差。`,
     camera_movement: `${marker}一个单镜连续镜头，无切点；摄影机从${contract.camera.startView}向${contract.camera.endView}${contract.camera.direction === "clockwise" ? "顺时针" : "逆时针"}缓慢环绕，${orbitLanguage(contract.camera.approxArcDegrees)}，${contract.camera.height}，${contract.camera.speed === "slow_constant" ? "匀速" : "连续缓变"}；保持${contract.camera.focusBehavior}。`,
     action: `${marker}主体时间${contract.time.subjectTime === "freeze" ? "冻结" : "近冻结"}：${motionLayerClause(contract.time.motionLayers)}。`,
-    timeline: `${marker}0至${entry.toFixed(2)}秒入场；${contract.time.subjectTimeRange.start.toFixed(2)}至${end.toFixed(2)}秒主体${contract.time.subjectTime === "freeze" ? "冻结" : "近冻结"}并持续环绕；${end.toFixed(2)}至${exitEnd.toFixed(2)}秒平滑恢复并完成出口动作。`,
-    pacing: `${marker}主体正常、压慢、${contract.time.subjectTime === "freeze" ? "冻结" : "近冻结"}、恢复；摄影机全程不停。`,
-    transition: `${marker}入口动作：${contract.entryExit.entryAction}；出口动作：${contract.entryExit.exitAction}。`,
+    timeline: `${marker}0至${entry.toFixed(2)}秒入场；${contract.time.subjectTimeRange.start.toFixed(2)}至${end.toFixed(2)}秒主体${contract.time.subjectTime === "freeze" ? "冻结" : "近冻结"}并持续环绕；${end.toFixed(2)}至${exitEnd.toFixed(2)}秒平滑恢复并完成出口动作。入口动作：${contract.entryExit.entryAction}；出口动作：${contract.entryExit.exitAction}。`,
     audio: `${marker}${contract.audioPolicy === "diegetic_only" ? "只保留画内动作声、布料、脚步与空气声；不添加镜头外音乐、BGM或配乐。" : "按独立音频合同执行。"} `,
     negative: `${marker}无切点，无重置，无跳位，无二维假环绕，无人物自转替代环绕，无静帧冒充，无换脸，无换装，无肢体增生，无背景漂移，无镜头外BGM。`,
     character_constraint: `${marker}冻结窗口锁定主体、身份和道具接触关系，禁止分身。`,

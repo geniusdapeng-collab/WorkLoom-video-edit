@@ -109,7 +109,7 @@ class AudioDesignAgent extends BaseAgent {
       const designed = llmResult.result?.shots?.find(s => s.shotId === shot.shotId) || {};
       const bgSound = designed.backgroundSound || shot.backgroundSound;
       const bgSoundStr = designed.backgroundSoundString || shot.backgroundSoundString || '';
-      // 同时输出 audio 字段，兼容25字段标准
+      // 同时输出 audio 字段，兼容20字段标准
       const audioStr = bgSoundStr || (bgSound ? `${bgSound.environment}: ${bgSound.description} (intensity: ${bgSound.intensity})` : '');
 
       // 【优化新增】融入视听融合描述

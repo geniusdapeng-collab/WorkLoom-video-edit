@@ -486,14 +486,14 @@ function pinnedProductionSources(): { original: string; transformed: string } {
     "../../../vendor/supermickey/hyperreality-system/index.js"));
   const before = readFileSync(entry);
   expect(before.byteLength).toBe(200848);
-  expect(digest(before)).toBe("9f3bf2942267f3bd861a5db783eca3f2101abd0e208a74a8a73a3a92cff9ce07");
+  expect(digest(before)).toBe("fe3367f531ba56074aec2dab21a6a2e76f16528df3e61748a0b20743d397fcb6");
   pinnedCompilation.filename = entry;
   const lease = acquireVendorRequirementEntry(entry);
   expect(pinnedCompilation.calls).toBe(1);
   expect(lease.identity).toEqual({
     entryPath: entry,
-    sourceSha256: "9f3bf2942267f3bd861a5db783eca3f2101abd0e208a74a8a73a3a92cff9ce07",
-    transformedSha256: "ded5037d36a5e2babf076a68e5bf4d679f348e601c45308c58d5e63825f844f4",
+    sourceSha256: "fe3367f531ba56074aec2dab21a6a2e76f16528df3e61748a0b20743d397fcb6",
+    transformedSha256: "05182ddeafbae895312722ed80e74f7e8a03b8c3ef205b664b22bfeea76f42f2",
     patchId: "workloom.g3-requirement-await-title-policy/v2",
   });
   expect(readFileSync(entry)).toEqual(before);
@@ -505,7 +505,7 @@ describe("pinned production entry title guards", () => {
   it("changes exactly the original await and three title selections while preserving all other real source bytes", () => {
     const { original, transformed } = pinnedProductionSources();
     expect(Buffer.byteLength(transformed)).toBe(201004);
-    expect(digest(transformed)).toBe("ded5037d36a5e2babf076a68e5bf4d679f348e601c45308c58d5e63825f844f4");
+    expect(digest(transformed)).toBe("05182ddeafbae895312722ed80e74f7e8a03b8c3ef205b664b22bfeea76f42f2");
     const patches = [{ anchor, replacement }, ...titlePatches];
     let restored = transformed;
     for (const patch of patches) {

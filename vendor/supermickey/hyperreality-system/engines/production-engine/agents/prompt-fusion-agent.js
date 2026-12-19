@@ -16,7 +16,7 @@ const { FieldConsistencyChecker } = require('../../field-consistency-checker');
 const { FALLBACK_SCENES, renderFallbackAction } = require('../../../config/neutral-fallbacks');
 
 // 【v2.1.4-fix10-P25-fix3】外部专家建议:填满 schema 解决 LLM 字段缺失问题
-// 25 个标准字段的 schema 模板:键名 + 类型提示
+// 20 个标准字段的 schema 模板:键名 + 类型提示
 // 这是给 LLM 看的"结构契约",绝不能再传 fields: {}
 // ⚠️ value 使用空字符串占位,避免 LLM 把描述当输出值(风险5)
 const STANDARD_FIELDS_SCHEMA = {
@@ -30,16 +30,11 @@ const STANDARD_FIELDS_SCHEMA = {
   depth_of_field: '',
   camera_movement: '',
   character: '',
-  costume: '',
-  makeup: '',
   action: '',
-  props: '',
   portraits: '',
   dialogue: '',
   timeline: '',
   mood: '',
-  pacing: '',
-  transition: '',
   audio: '',
   negative: '',
   bright_constraint: '',
@@ -59,16 +54,11 @@ const FIELD_DESCS = {
   depth_of_field: 'string,≥80字符,焦点/景深/前景背景虚化',
   camera_movement: 'string,≥100字符,分时间段运镜',
   character: 'string,角色外貌与姿态',
-  costume: 'string,服装材质款式',
-  makeup: 'string,妆造',
   action: 'string,≥120字符,肢体动作与走位',
-  props: 'string,道具',
   portraits: 'string,定妆照引用 image://...',
   dialogue: 'string,台词/旁白原文',
   timeline: 'string或object,分镜时间轴。支持两种格式:\n1. 纯文本: T00:00 - 描述;T00:XX - 描述(≥3段)\n2. 结构化: {"totalDuration":10,"beats":[{"time":0,"label":"开场","description":"...","cameraHint":"..."},{"time":3,"label":"推进","description":"...","cameraHint":"..."}],"sync":{"cameraMovement":"...","audio":"..."}}',
   mood: 'string,情绪基调',
-  pacing: 'string,节奏',
-  transition: 'string,转场方式',
   audio: 'string,≥100字符,环境音/配乐/音效',
   negative: 'string,负面约束',
   bright_constraint: 'string,明亮约束',
@@ -105,7 +95,7 @@ function _isEmptyScene(shot) {
   return noCharacters && hasEmptyKeyword;
 }
 
-// 25 字段标准名称列表(用于校验) - 前置定义，避免TDZ风险
+// 20 字段标准名称列表(用于校验) - 前置定义，避免TDZ风险
 const REQUIRED_FIELDS = Object.keys(STANDARD_FIELDS_SCHEMA);
 
 /**
@@ -163,7 +153,7 @@ class PromptFusionAgent extends BaseAgent {
     this.llmMaxRetries = options.llmMaxRetries || 2;
     // v2.1.7: 新增跨字段一致性校验器
     this.consistencyChecker = new FieldConsistencyChecker({ strict: true, logLevel: 'warn' });
-    // 【v2.2-refine】25字段内容精炼器: 拼接完成后做内容级精炼(不改字段结构)
+    // 【v2.2-refine】20字段内容精炼器: 拼接完成后做内容级精炼(不改字段结构)
     // 【v2.4.5-fix】注入模板分辨率对齐【基础】8K 锚点，消除"基础8K vs 约束4K"自相矛盾
     this._contentRefiner = new FieldContentRefiner({
       constraintTemplate: '16:9画幅，8K分辨率，24fps，MP4格式'
@@ -202,7 +192,7 @@ class PromptFusionAgent extends BaseAgent {
 【输出格式】
 输出严格JSON:{"shots":[{"shotId":"SC01","fields":{...}}]}
 
-【25个字段】按此顺序:
+【20个字段】按此顺序:
 1. constraint: 技术参数(画幅/分辨率/格式/帧率)
 2. baseline: 画质基础(8K/cinematic/photorealistic)
 3. scene: 场景环境(地点/时间/空间/材质)
@@ -212,22 +202,17 @@ class PromptFusionAgent extends BaseAgent {
 7. depth_of_field: 景深(焦点+光圈+前景/背景虚化)
 8. camera_movement: 运镜(运动方式+速度+时间分布)
 9. character: 角色身份/姿态/表情
-10. costume: 服装(颜色/款式/质地/配饰)
-11. makeup: 妆容发型
-12. action: 具体动作(手势/步伐/视线)
-13. props: 关键道具
-14. portraits: 定妆照路径(image://characters/...)
-15. dialogue: 角色台词(纯台词,不要旁白)
-16. timeline: 时间轴(T00:XX格式,≥3段,每段画面+动作)
-17. mood: 情绪关键词(1-2个,如tense/epic)
-18. pacing: 节奏(五段式:整体/开头/中段/高潮/结尾)
-19. transition: 转场(类型+持续时间+方向)
-20. audio: 音频(环境音+音乐风格+BPM)
-21. negative: 负面约束(no text/watermark/blurry等)
-22. consistency: 跨镜头一致性
-23. bright_constraint: 明亮约束(well-lit/clear visibility)
-24. character_constraint: 角色约束(只出现指定角色,禁止分身)
-25. director_instruction: 导演指令(风格定位+质感要求)
+10. action: 具体动作(手势/步伐/视线)
+11. portraits: 定妆照路径(image://characters/...)
+12. dialogue: 角色台词(纯台词,不要旁白)
+13. timeline: 时间轴(T00:XX格式,≥3段,每段画面+动作)
+14. mood: 情绪关键词(1-2个,如tense/epic)
+15. audio: 音频(环境音+音乐风格+BPM)
+16. negative: 负面约束(no text/watermark/blurry等)
+17. consistency: 跨镜头一致性
+18. bright_constraint: 明亮约束(well-lit/clear visibility)
+19. character_constraint: 角色约束(只出现指定角色,禁止分身)
+20. director_instruction: 导演指令(风格定位+质感要求)
 
 【最低字符数要求】
 scene≥120, lighting≥150, composition≥100, action≥120, camera_movement≥100, timeline≥200, director_instruction≥80, color_palette≥80, depth_of_field≥80, audio≥100
@@ -561,7 +546,7 @@ scene≥120, lighting≥150, composition≥100, action≥120, camera_movement≥
 
   async _fuseSingleShot(shot, ratio, characters, blueprint, shotBudget = null) {
     const prompt = this._buildBatchPrompt([shot], ratio, characters, blueprint);
-    // 【v2.1.4-fix10-P25-fix3】把空 schema 换成带 25 字段键名的完整模板
+    // 【v2.1.4-fix10-P25-fix3】把空 schema 换成带 20 字段键名的完整模板
     // 【P1-4 修复】schema 加 required/requiredArrays/rejectEmptyArray,让质量门真正生效
     const schema = {
       required: ['shots'],
@@ -1081,7 +1066,7 @@ ${fieldDescs}
     return parts.join('\n');
   }
 
-  // 【v2.1.4-fix11】规则兜底默认值 - 25字段完整默认值,确保绝不返回空字符串
+  // 【v2.1.4-fix11】规则兜底默认值 - 20字段完整默认值,确保绝不返回空字符串
   // 【v2.1.0】注意:此方法仅在最小 LLM 降级失败后才调用,作为最终底线
   /**
    * 【P1-PROMPT-03 修复】动态默认值：基于镜头索引和场景类型选择变体模板
@@ -1349,7 +1334,7 @@ ${missing.map(f => `- ${f}:${FIELD_DESCS[f]}`).join('\n')}
     const result = {};
     if (!shot) return result;
 
-    // === 25 字段完整提取 ===
+    // === 20 字段完整提取 ===
     // 1. director_instruction
     const directorInstruction = this._resolveField(shot, 'director_instruction', 'directorInstruction');
     if (directorInstruction) result.director_instruction = directorInstruction;
@@ -2091,9 +2076,9 @@ ${missing.map(f => `- ${f}:${FIELD_DESCS[f]}`).join('\n')}
       const pureDialogue = s.dialogue?.lines?.map(l => l.content).join('; ') ||
                           (s.dialogue ? this._extractPureDialogue(s.dialogue) : '');
       let info = `${s.shotId}(${s.duration || '?'}s): ${s.scene || ''} | ${s.mood || ''} | ${pureDialogue} | 运镜:${s.cameraString || ''} | 灯光:${s.lightingString || ''}`;
-      // 【架构-L3】技能上下文注入本镜头指令区（LLM 生成 25 字段时原生吸收）【fix-3A2】
+      // 【架构-L3】技能上下文注入本镜头指令区（LLM 生成 20 字段时原生吸收）【fix-3A2】
       if (s._skillContext) {
-        info += `\n## 🎬 好莱坞技能增强（必须融入 25 字段，不是附加说明）\n${s._skillContext}\n要求：【导演意图】【运镜】【灯光设计】【情绪】字段必须体现上述技法的具体手法；技能禁止词并入【负面约束】字段。`;
+        info += `\n## 🎬 好莱坞技能增强（必须融入 20 字段，不是附加说明）\n${s._skillContext}\n要求：【导演意图】【运镜】【灯光设计】【情绪】字段必须体现上述技法的具体手法；技能禁止词并入【负面约束】字段。`;
       }
       return info;
     }).join('\n');
@@ -2107,7 +2092,7 @@ ${missing.map(f => `- ${f}:${FIELD_DESCS[f]}`).join('\n')}
       ' camera_movement ≥ 60 | timeline ≥ 100 | director_instruction ≥ 60',
       ' color_palette ≥ 60 | depth_of_field ≥ 60 | audio ≥ 60',
       ' 其余字段 ≥ 30 字符',
-      ' 全部 25 个字段必须全部输出,禁止省略任何一个。',
+      ' 全部 20 个字段必须全部输出,禁止省略任何一个。',
       '',
       '【精炼要求 - 与字符数同等重要,违反同样打回】',
       ' 1. 每个字段只写中文正文,禁止"英文标签;中文正文"双段式(错误示范: hard directional lighting; 主光为…)',  // 允许摄影师部分但声明不嵌套代码块
@@ -2147,8 +2132,8 @@ ${sufficiency}
 
 任务:为每个镜头生成标准字段格式的导演分镜提示词。
 
-【融合心法——25字段是一支交响乐队，不是25个独奏】
-1. 先定本镜的'一句话戏核'（如：绝境处传承显形），然后 25 个字段全部服务这一句——scene/lighting/composition/action/audio 说的是同一件事的不同侧面，任何字段与戏核无关就是噪音。
+【融合心法——20字段是一支交响乐队，不是25个独奏】
+1. 先定本镜的'一句话戏核'（如：绝境处传承显形），然后 20 个字段全部服务这一句——scene/lighting/composition/action/audio 说的是同一件事的不同侧面，任何字段与戏核无关就是噪音。
 2. action 是皇冠字段：写'可拍摄的物理动作链'（咬绳→穿引→回绕→收紧→手腕一翻），每一步有先后有受力，禁止'表情坚定'这类演不出来的词。手背老年斑与旧茧这类视觉锚点必须进 action 或 composition 的画面中心。
 3. lighting 四要素锁死：真实光源名+色温K值+方向+光比。光是情绪不是照明——高潮镜光比拉大（4:1），喘息镜光比收平（1.5:1）。
 4. timeline 是导演的分镜表：≥3段，每段=时间+画面+动作+目的，切分点跟着情绪转折走，总时长与镜头时长严格一致。
@@ -2172,7 +2157,7 @@ ${sufficiency}
 
 要求:
 1. 【语言约束 - 强制】所有字段内容必须使用中文输出,禁止出现英文(技术参数如8K/MP4/24fps/5600K等除外)。mood字段可用英文单词(如tense/epic)。
-2. 按标准字段输出:【约束】【基础】【场景】【灯光/照明】【构图】【色彩/色调】【景深】【运镜】【角色】【服装】【化妆】【动作】【道具】【定妆照】【台词】【时间轴】【情绪】【节奏】【转场】【音频】【负面约束】【明亮约束】【角色约束】【导演指令】【角色一致性】
+2. 按标准字段输出:【约束】【基础】【场景】【灯光/照明】【构图】【色彩/色调】【景深】【运镜】【角色】【动作】【定妆照】【台词】【时间轴】【情绪】【音频】【负面约束】【明亮约束】【角色约束】【导演指令】【角色一致性】
 3. 【台词】字段必须独立,角色直接对镜头说话,不要写"画外音""旁白"
 3. 场景要具体专业(门诊室、宣教室、检查室),不要写"社区健身区"。场景中不得出现含文字的物品:如"有文字的报告单"、"标牌上的文字"、"商标"、"有字的海报"等。可以描述"空白报告单"、"无文字标识牌"、"图形海报"等不含文字的物品
 4. 负面约束要完整,包含10+条排除项,必须包含全局禁止文字:no text anywhere in frame, no readable characters, no alphabets, no Chinese characters, no text on walls objects documents signs labels screens clothing packaging, no handwritten text, no printed text, no signage text, no text overlays, no UI elements with text

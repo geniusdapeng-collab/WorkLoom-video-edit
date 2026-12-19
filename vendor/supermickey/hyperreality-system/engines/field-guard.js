@@ -163,12 +163,12 @@ class FieldGuard {
 
   /**
    * 打印镜头字段摘要（用于调试和日志）
-   * v2.1.4-fix9-P25: 适配25字段标准输出
+   * v2.1.4-fix9-P25: 适配20字段标准输出
    */
   printShotSummary(shots = [], context = 'unknown') {
     console.log(`\n${this.logPrefix} ${context} shot summary:`);
     for (const shot of shots) {
-      // v2.1.4-fix9-P25: 统计25字段完整性
+      // v2.1.4-fix9-P25: 统计20字段完整性
       const p0Fields = CRITICAL_FIELDS.p0;
       const p1Fields = CRITICAL_FIELDS.p1;
       const p0Present = p0Fields.filter(f => !!shot[f]).length;

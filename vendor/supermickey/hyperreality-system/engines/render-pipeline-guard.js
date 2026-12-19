@@ -74,24 +74,6 @@ class RenderPipelineGuard {
         }
       },
       {
-        id: 'COSTUME_LOCK',
-        name: '服装锁定检查',
-        check: (prompt) => {
-          const text = prompt.prompt || '';
-          const hasCharacter = /protagonist|角色|character|主角|人物/i.test(text);
-          if (!hasCharacter) return { pass: true };
-          // v2.2.1-fix: 修复误报——25字段标准中服装是独立【服装】字段，或在角色描述中以"着/穿...装/服"出现
-          const hasSeparateCostumeField = /【服装】[^【】]{10,}/.test(text);
-          const hasCostumeLock = hasSeparateCostumeField || /身穿|wearing|dressed in|in a|古装|战甲|铠甲|armor|甲胄|战袍|道服|职业装|正装|锁子黄金甲|凤翅紫金冠|藕丝步云履|虎皮裙|飞凤帽|着[^，。；]{1,}(装|服|衫|袍|褂|裙|甲)|戏服|西装|中山装|童装|制服|工装|旗袍|礼裙/i.test(text);
-          return {
-            pass: hasCostumeLock,
-            message: hasCostumeLock ? null : 'Prompt未明确锁定角色服装',
-            // 【修复 P1-1】修复建议去领域化：不指定特定项目服装
-            fix: '在角色描述前添加服装描述（与角色档案一致的完整服装锚定，如"身穿[角色档案服装]"）'
-          };
-        }
-      },
-      {
         id: 'APPEARANCE_ANCHOR',
         name: '外观特征锚定',
         check: (prompt) => {
@@ -191,7 +173,7 @@ class RenderPipelineGuard {
         name: 'Prompt长度检查',
         check: (prompt) => {
           const text = prompt.prompt || '';
-          // 【v2.2.5-审计修复】25字段系统上限从唯一真源 config/prompt-length.js 读取
+          // 【v2.2.5-审计修复】20字段系统上限从唯一真源 config/prompt-length.js 读取
           // （旧值 12000 是真源 HARD_MAX 的 4 倍，溢出防护形同虚设）；
           // 1500 仅保留给历史 8 字段旧格式 prompt 的兼容校验。
           const is25Field = /【角色】|【场景】|【动作】|【情绪】|【运镜】|【光影】/.test(text);

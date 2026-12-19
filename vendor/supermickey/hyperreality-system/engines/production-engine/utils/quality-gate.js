@@ -29,7 +29,7 @@ class QualityGate {
     
     const checks = [];
     for (const p of prompts) {
-      // 【P1-11 修复】改读25字段标准名，兼容camelCase和旧xxxString
+      // 【P1-11 修复】改读20字段标准名，兼容camelCase和旧xxxString
       const camStr = String(
         p.camera_movement || p.cameraMovement || p.cameraString
         || (typeof p.camera === 'string' ? p.camera : '') || ''

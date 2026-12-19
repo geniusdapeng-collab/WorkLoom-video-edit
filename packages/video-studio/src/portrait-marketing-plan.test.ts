@@ -272,7 +272,7 @@ async function refusal(final: boolean, retained = false, partial = false) {
     const character = i === 1 ? "无人物出场，商品单独入镜" : "合成人物观察商品";
     const fields: RequirementRecord = Object.fromEntries(promptFieldPolicy(SHOT_FIELD_SCHEMA_V2, false).fields.map(({ key }) =>
       [key, "可见物体沿边缘轻轻滑动"]));
-    Object.assign(fields, { character, dialogue: "Watch the light change.", props: "合成商品", constraint: "9:16画幅，480p分辨率，24fps，MP4格式" });
+    Object.assign(fields, { character, dialogue: "Watch the light change.", constraint: "9:16画幅，480p分辨率，24fps，MP4格式" });
     return { shotId: scene.id, duration: scene.duration, prompt: character, fields };
   });
   const source = structuredClone(cards);

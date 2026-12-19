@@ -217,7 +217,7 @@ for (let i = 0; i < shots.length; i++) {
 
 **现象**:
 ```javascript
-// Phase 3 mergeShots 白名单（显式列出25个字段）
+// Phase 3 mergeShots 白名单（显式列出20个字段）
 const newShots = this.mergeShots(shots, pfResult.shots, [
   'prompt', 'enhanced_prompt', 'negative_prompt', 'fields', 'fusionText', ...
 ]);
@@ -225,7 +225,7 @@ const newShots = this.mergeShots(shots, pfResult.shots, [
 // 但 PromptFusionAgent 返回的 shot 包含所有字段展开到顶层
 return {
   ...shot,
-  ...expandedFields,  // 所有25个字段
+  ...expandedFields,  // 所有20个字段
   fields,
   prompt: fullPrompt,
   // ...

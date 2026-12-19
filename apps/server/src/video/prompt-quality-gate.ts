@@ -2195,7 +2195,7 @@ export function promptQualityAutoChecks(result: PromptQualityResult): AutoApprov
         category: "deterministic" as const,
         status: result.shotContracts.every(item => item.hardErrors.length === 0) ? "passed" as const : "failed" as const,
         detail: result.shotContracts.flatMap(item => item.hardErrors.map(error => `${item.shotId}:${error.code}`)).join(";")
-          || "25/30 字段及消费矩阵完整",
+          || "20/20 字段及消费矩阵完整",
         evidenceRef: "prompt-quality/decision",
       },
     ];
@@ -2221,7 +2221,7 @@ export function promptQualityAutoChecks(result: PromptQualityResult): AutoApprov
       category: "deterministic",
       status: result.shotContracts.every((item) => item.hardErrors.length === 0) ? "passed" : "failed",
       detail: result.shotContracts.flatMap((item) => item.hardErrors.map((error) => `${item.shotId}:${error.code}`)).join(";")
-        || "25/30 字段及消费矩阵完整",
+        || "20/20 字段及消费矩阵完整",
       evidenceRef: "prompt-quality/decision",
       ...(result.shotContracts.some((item) => item.hardErrors.length > 0) ? { repairClass: "local_patch" as const } : {}),
     },

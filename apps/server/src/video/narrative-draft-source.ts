@@ -252,7 +252,7 @@ function creativeShots(list: Row, pack: Row, output: Row, metadata: Row) {
     check(id(shotId) && !seen.has(shotId) && text(sceneType) && text(prompt) && prompt.length === q.promptCharCount
       && q.degraded === false && q.sceneId === null && typeof duration === "number" && Number.isSafeInteger(duration)
       && duration >= 2 && duration <= 45 && equal(q.fieldKeys, Object.keys(fields)) && q.fieldKeys instanceof Array
-      && q.fieldKeys.length === 25 && Object.values(fields).every(text) && equal(q.promptFieldNames,
+      && q.fieldKeys.length === 20 && Object.values(fields).every(text) && equal(q.promptFieldNames,
         Array.from(prompt.matchAll(/\d{1,2}\.【([^】]{1,10})】/gu), m => m[1])), "SHOT");
     const subject = p._workloomSkillPlan ? row(p._workloomSkillPlan).subject : undefined;
     checkShotAliases([card, p, summaries[index], q, scene], p, card, subject);
@@ -319,7 +319,7 @@ async function quality(root: string, runId: string, projectId: string, pack: Row
     && [row(pack.promptQuality), e].every(a => a.mode === q.mode && a.status === q.status && a.schemaVersion === q.schemaVersion)
     && row(pack.promptQuality).decisionId === q.decisionId && row(pack.promptQuality).g6Eligible === true
     && row(pack.promptQuality).renderEligible === false && summary.fieldSchema === SHOT_FIELD_SCHEMA_V2
-    && summary.fieldCount === 25 && summary.schemaVersion === q.schemaVersion, "QUALITY");
+    && summary.fieldCount === 20 && summary.schemaVersion === q.schemaVersion, "QUALITY");
   const dir = path.join(root, "prompt-quality"), refs = rows(g6.evidence), expected: Row[] = [];
   async function artifact(file: string, ref: unknown, sha256: unknown) {
     const target = path.join(dir, file);

@@ -8,7 +8,7 @@ const schema = promptFieldPolicy(SHOT_FIELD_SCHEMA_V2, false).fields;
 const fields: Record<string,string> = { ...Object.fromEntries(schema.map(f => [f.key, "青色风车转动"])),
   character: "无人物出场，只有一架风车", portraits: "无角色出场，不适用", dialogue: "无台词。",
   constraint: "16:9画幅，480p分辨率，24fps，MP4格式", costume: "无角色出场，本字段不适用", makeup: "无角色出场，不适用" };
-const source = "# 提示词审核报告\n\n本次不制作片头卡。保留开场动作及每镜 25 个内容字段，以下是逐镜提示词原文。"
+const source = "# 提示词审核报告\n\n本次不制作片头卡。保留开场动作及每镜 20 个内容字段，以下是逐镜提示词原文。"
   + "\n\n### S1（opening，4 秒）\n\n~~~text\n\n"
   + schema.map(({key,label},i) => String(i+1).padStart(2,"0") + ".【" + label + "】" + fields[key]).join("\n") + "\n\n~~~";
 const { contract } = compilePromptShot({ shotId: "S1", duration: 4, sceneType: "opening", fields: { ...fields, portraits: "NONE" } }, {

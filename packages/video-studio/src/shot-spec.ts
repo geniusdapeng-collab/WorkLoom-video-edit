@@ -1,9 +1,9 @@
 /**
- * shot-spec.ts —— 镜头卡字段规范（内容镜 25 字段 / 片头 30 字段）与交付闸
+ * shot-spec.ts —— 镜头卡字段规范（内容镜 20 字段 / 片头 30 字段）与交付闸
  *
  * 真机背景（2026-09-22 审计 VID-1019）：
  *  1. 管线产出的**内容镜头 `prompt` 为空**（`productionEngine.prompts[].prompt === ''`）：
- *     `index.js:1519-1533` 的"按 25 字段重算 prompt"依赖 `shot.fields`，而标准镜头卡里没有该字段，
+ *     `index.js:1519-1533` 的"按 20 字段重算 prompt"依赖 `shot.fields`，而标准镜头卡里没有该字段，
  *     重算被跳过 → `DualArraySync` 把空 `prompt` 覆盖到 prompts 数组。只有片头镜头在
  *     `_optimizeOpeningTitle` 后被重新组装，所以 S1 有 prompt、其余为空。
  *  2. 我方出片工具当时用自写短提示词（400–900 字）直接提交，既低于 `prompt-length.js` 的
@@ -12,7 +12,7 @@
  * 本模块把"规范"完全交给 vendor 唯一真源，不在 TS 层复制任何字面值：
  *  · 字段规范      ← `engines/field-standardizer.js`（CRITICAL_FIELDS / standardizeShot / validateShot）
  *  · 组装器        ← `engines/production-engine/agents/prompt-fusion-agent.js`（_assembleStandardPrompt）
- *  · 交付闸        ← `engines/production-engine/agents/prompt-delivery-guard.js`（verify：25/30 字段 + 长度 + 台词 + 锚点）
+ *  · 交付闸        ← `engines/production-engine/agents/prompt-delivery-guard.js`（verify：20/20 字段 + 长度 + 台词 + 锚点）
  *  · 长度口径      ← `config/prompt-length.js`（TARGET_MIN/TARGET_MAX/HARD_MAX/REFINED_MIN）
  */
 import { existsSync, readFileSync } from "node:fs";
@@ -50,13 +50,13 @@ export interface ShotSpecReport {
   durationSec: number;
   /** 交付用提示词（序号+独立行排版） */
   prompt: string;
-  /** pipeline = 直接复用管线定稿；assembled = 由 25/30 字段按 vendor 组装器重建 */
+  /** pipeline = 直接复用管线定稿；assembled = 由 20/20 字段按 vendor 组装器重建 */
   promptSource: "pipeline" | "assembled";
   charCount: number;
-  /** 25 字段里为空的（P0/P1/P2/P3） */
+  /** 20 字段里为空的（P0/P1/P2/P3） */
   missingSpecFields: string[];
   /**
-   * 25 字段里 **P0 致命级**（缺失会导致视频不可用）的字段清单。
+   * 20 字段里 **P0 致命级**（缺失会导致视频不可用）的字段清单。
    * 用途（T-2026-0930-0015）：post-only 组装等"不产出提示词"的场景也要过字段闸——
    * 真机事故：组装卡 `character` 没写主角名/ID（P0 字段有值但不含主角）→ 封面人物卡找不到来源镜。
    */
@@ -347,7 +347,7 @@ interface VendorDeliveryGuard {
 /**
  * **v1 片头 5 个专属字段已下线**（产品所有者 2026-09-26 的历史口径）。
  *
- * 原口径（vendor field-standardizer）：片头镜除 25 个标准字段外，还要 5 个专属字段——
+ * 原口径（vendor field-standardizer）：片头镜除 20 个标准字段外，还要 5 个专属字段——
  * `title_content` / `subtitle_content` / `title_animation` / `title_font_design` / `opening_audio_design`，
  * 让**生成模型直接把主标题烧进画面**。
  *
@@ -356,7 +356,7 @@ interface VendorDeliveryGuard {
  *   ① 生成模型的中文字形不可控（写成错字/糊字，只能整条重渲）；
  *   ② 后期换标题/改口径（如"南昌 46 秒"→"南昌 48 秒"）必须重渲，违背"镜头只生成一次、后续零 token"。
  *
- * 因此 v1 **不再向生成侧要求这 5 个字段**：片头镜与内容镜同为 25 字段口径，
+ * 因此 v1 **不再向生成侧要求这 5 个字段**：片头镜与内容镜同为 20 字段口径，
  * 提示词里也不再注入【主标题内容】【副标题内容】【标题动画设计】【标题字体设计】【开场音频设计】。
  * 2026-11-01 的 v2 策略恢复片头 30 字段；v1 仍按历史行为解释旧 run，禁止混用。
  */
@@ -580,7 +580,7 @@ function loadVendor() {
   return vendorCache;
 }
 
-/** 字段规范快照（25 字段 + 片头 5 专属 + 长度口径），全部来自 vendor 真源 */
+/** 字段规范快照（20 字段 + 片头 5 专属 + 长度口径），全部来自 vendor 真源 */
 export function fieldSpec(): FieldSpec {
   return loadVendor().spec;
 }
@@ -594,7 +594,7 @@ export function fieldSpecForPromptPolicy(version: ShotFieldSchemaVersion = SHOT_
   };
 }
 
-/** 25 字段的完整键列表（含 common 之外的 P0–P3 与片头 two title 字段） */
+/** 20 字段的完整键列表（含 common 之外的 P0–P3 与片头 two title 字段） */
 export function specFieldKeys(includeOpeningExtras = false): string[] {
   const spec = fieldSpec();
   const keys = [...spec.p0, ...spec.p1, ...spec.p2, ...spec.p3, ...spec.opening];
@@ -665,7 +665,7 @@ export function normalizeDialogueBlocks(
  *
  * 规则（不劣化优先）：
  *  1. 管线定稿 `prompt` 若已达标（过 vendor 交付闸）→ 直接复用（promptSource=pipeline）；
- *  2. 否则用 vendor 组装器按 25/30 字段重建（promptSource=assembled）；
+ *  2. 否则用 vendor 组装器按 20/20 字段重建（promptSource=assembled）；
  *  3. 两条路径都要过 vendor 交付闸；不过则如实列出 issues（调用方不得提交）。
  */
 export function prepareShotPrompt(
@@ -1010,17 +1010,17 @@ export function prepareShotPrompt(
 /** 规范报告的 Markdown 表格（出片报告 / 审计报告共用） */
 export function shotSpecMarkdown(reports: ShotSpecReport[]): string {
   const spec = fieldSpec();
-  const openingCount = reports.some((report) => report.fieldSchema === SHOT_FIELD_SCHEMA_V2) ? 30 : 25;
+  const openingCount = reports.some((report) => report.fieldSchema === SHOT_FIELD_SCHEMA_V2) ? 25 : 20;
   const lines = [
-    `> 字段规范来源：vendor field-standardizer（25 字段 = P0 ${spec.p0.length} + P1 ${spec.p1.length} + P2 ${spec.p2.length} + P3 ${spec.p3.length}）；`
+    `> 字段规范来源：vendor field-standardizer（20 字段 = P0 ${spec.p0.length} + P1 ${spec.p1.length} + P2 ${spec.p2.length} + P3 ${spec.p3.length}）；`
     + "**片头不再有 5 个专属字段**（主标题/副标题/标题动画/标题字体/开场音频设计）："
-    + "标题与主视觉由后期封面工位产出（cover 阶段），生成侧只出 25 字段；"
+    + "标题与主视觉由后期封面工位产出（cover 阶段），生成侧只出 20 字段；"
     + `长度口径 ${spec.lengths.refinedMin}–${spec.lengths.hardMax} 字（目标 ${spec.lengths.targetMin}–${spec.lengths.targetMax}）`,
     "",
-    "| 镜头 | 类型 | 字数 | 来源 | 25字段缺 | 交付闸 | 红线 |",
+    "| 镜头 | 类型 | 字数 | 来源 | 20字段缺 | 交付闸 | 红线 |",
     "|---|---|---:|---|---:|---|---|",
     ...reports.map((r) =>
-      `| ${r.shotId} | ${r.isOpening ? `片头(${openingCount})` : "内容(25)"} | ${r.charCount} | ${r.promptSource} | `
+      `| ${r.shotId} | ${r.isOpening ? `片头(${openingCount})` : "内容(20)"} | ${r.charCount} | ${r.promptSource} | `
       + `${r.missingSpecFields.length}${r.missingSpecFields.length ? `（${r.missingSpecFields.slice(0, 3).join("、")}${r.missingSpecFields.length > 3 ? "…" : ""}）` : ""} | `
       + `${r.delivery.pass ? "pass" : `fail(${r.delivery.issues.length})`} | ${r.redlines.length ? r.redlines.join("、") : "—"} |`
     ),

@@ -23,7 +23,7 @@ function isOpeningShot(raw = {}) {
 }
 
 const FIELD_ALIAS_MAP = {
-  // v2.1.4-fix9-P25: 25字段体系
+  // v2.1.4-fix9-P25: 20字段体系
   // 创作意图层 (P0)
   director_instruction: 'director_instruction',
   导演指令: 'director_instruction',
@@ -240,7 +240,7 @@ const FIELD_NAME_CN = {
 };
 
 const CRITICAL_FIELDS = {
-  // v2.1.4-fix9-P25: 25字段体系
+  // v2.1.4-fix9-P25: 20字段体系
   // P0 致命级（12个字段）- 缺失会导致视频不可用
   p0: [
     'director_instruction',  // 创作意图层
@@ -266,18 +266,13 @@ const CRITICAL_FIELDS = {
     'bright_constraint',      // 约束层
     'character_constraint'    // 约束层
   ],
-  // P2 增强级（4个字段）- 缺失不影响主体表达
+  // P2 增强级（1个字段）；原 P2 的 costume/props/pacing 与 P3 的 makeup/transition
+  // 已在 20 字段策略中移除：造型/妆造沿用已授权服装档案，转场由后期执行，
+  // 道具与节奏不再要求为此重复付费生成。
   p2: [
-    'costume',               // 人物层
-    'props',                 // 物件层
-    'pacing',                // 渲染层
     'audio'                  // 音频层
   ],
-  // P3 可选级（2个字段）
-  p3: [
-    'makeup',                // 人物层
-    'transition'             // 过渡层
-  ],
+  p3: [],
   // 基础标识（所有镜头必须）
   common: ['shotId', 'sceneType', 'prompt'],
   // 片头专用
@@ -481,7 +476,7 @@ function standardizeShot(rawInput = {}) {
   const standard = createEmptyShot();
 
   // v2.1.4-fix9-P25: 处理 PromptFusionAgent 输出的 fields 对象
-  // 将 fields 内的25字段展开到 shot 级别
+  // 将 fields 内的20字段展开到 shot 级别
   if (raw.fields && typeof raw.fields === 'object') {
     for (const [fieldName, value] of Object.entries(raw.fields)) {
       // 将 snake_case 转为 camelCase（如 bright_constraint -> brightConstraint）
@@ -644,7 +639,7 @@ function validateShot(shot) {
     errors.push(`Missing critical negative constraint: no text`);
   }
 
-  // 【v2.1.4-fix11-F】最终导出前严格检查：所有25字段必须有非空内容
+  // 【v2.1.4-fix11-F】最终导出前严格检查：所有20字段必须有非空内容
   if (shot._context === 'Final-Export') {
     const allFields = [...CRITICAL_FIELDS.p0, ...CRITICAL_FIELDS.p1, ...CRITICAL_FIELDS.common];
     const emptyFields = allFields.filter(k => !shot[k] || String(shot[k]).trim() === '');
