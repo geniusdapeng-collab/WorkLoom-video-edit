@@ -1332,6 +1332,71 @@ export async function recordMarketingG4SignoffFailure(scope: Scope, input: G3Res
   } finally { await lease.release(); }
 }
 
+/** Close a G6 retry that failed before any new result was produced. Keeps the
+ * verified G1–G4 prefix and G6 interruption; the next resume may retry the
+ * missing fusion call under a new measured request. */
+export async function recordMarketingG6RetryFailure(scope: Scope, input: G3ResumeInput & {
+  expectedOutputSha256: string; expectedStageRunId: string;
+  claimSha256: string; exceptionSha256: string; commit: boolean;
+}) {
+  const { projectId, expectedRunId: runId, expectedAttempt: attempt, operatorId, expectedOutputSha256: source } = input;
+  check(archiveEnabled() && [scope.tenantId, scope.workspaceId, projectId, runId, operatorId, input.expectedStageRunId].every(component)
+    && operatorId !== "GUEST" && Number.isSafeInteger(attempt) && attempt > 0 && typeof input.commit === "boolean"
+    && [source, input.claimSha256, input.exceptionSha256].every(hash), "INPUT");
+  const tenant = { tenantId: scope.tenantId, workspaceId: scope.workspaceId };
+  const lease = await acquireProjectLease(tenant, projectId);
+  check(lease, "BUSY");
+  try {
+    const identity = { scope: tenant, projectId, runId, attempt, operatorId, lease };
+    const old = await readG3ContinuationCandidate(identity, true);
+    check(old.output_sha256 === source && old.id === input.expectedStageRunId, "G6_RETRY_STALE");
+    const root = await realpath(archiveWorkDir());
+    const dir = join(root, "workspaces", tenant.workspaceId, "gates", projectId, "attempt-" + attempt,
+      "g3-continuation", source);
+    const claimBytes = await read(join(dir, "claim.json")), claim = parse(claimBytes);
+    const exception = await read(join(dir, "exception.json")), error = parse(exception);
+    const saved = await recover(identity, claimBytes);
+    const { point, previousOutput, binding } = saved;
+    const original = { stageId: "preproduction", projectId, attempt, runId, operatorId, stageRunId: old.id, continued: true };
+    check(equal(saved.prior, old) && saved.continuationDir === dir && point.resumeGate === "G6_PROMPT"
+      && point.passedGates.length === 4 && point.gates.length === 4
+      && digest(claimBytes) === input.claimSha256 && digest(exception) === input.exceptionSha256
+      && equal(claim, { ...original, ...tenant, inputSha256: saved.inputSha256, resumeGate: point.resumeGate,
+        previousFailure: saved.failure, claimedAt: claim.claimedAt })
+      && equal(error, { ...original, failedAt: error.failedAt, errorClass: "BUG", message: error.message, artifacts: {} })
+      && typeof error.message === "string" && error.message.startsWith("PRD_PRODUCTION_MODEL_UNVERIFIED:"), "G6_RETRY_SCOPE");
+    const snapshots = await nativeArtifacts(dir);
+    const byName = (files: Row[]) => files.map(file => ({ name: basename(String(file.path)),
+      sha256: String(file.sha256), bytes: file.bytes })).sort((a, b) => a.name.localeCompare(b.name));
+    check(sha256Json(byName(snapshots)) === sha256Json(byName(previousOutput.insightArtifacts as Row[])), "G6_RETRY_NATIVE");
+    const errorMsg = "G6 本地准备失败后的续办重试被同输入请求去重拦截，本轮没有产生新的镜头结果。"
+      + "保留已审 G1–G4 与 G6 断点；下一次续办以新的计量请求重试缺失的镜头融合。";
+    const output = { ...previousOutput, insightContinuation: lineage(binding, point), insightArtifacts: snapshots,
+      failureMessage: errorMsg, g6RetryRecovery: { claimSha256: input.claimSha256, exceptionSha256: input.exceptionSha256 } };
+    const outcome = { status: "failed", errorClass: "LOCAL_PREPARATION_FAILED", errorMsg };
+    const bytes = json({ output, outcome, written: {} });
+    const next = await verifyStep(output, digest(json(output)), binding, outcome.errorClass, point);
+    check(next?.resumeGate === "G6_PROMPT" && equal(next.passedGates, point.passedGates), "G6_RETRY_BREAKPOINT");
+    if (binding.portrait) verifyMarketingPortraitResume({ ...next, projectId, previousOutput: output,
+      failure: { ...outcome, decisionId: next.decisionId, outputSha256: next.outputSha256 } },
+    binding.portrait.archive, { ...tenant, projectId, workDir: binding.workDir });
+    const result = { projectId, runId, attempt, sourceOutputSha256: source, next: next.resumeGate,
+      outputSha256: next.outputSha256, previousGates: next.passedGates.map(g => g.gate) };
+    const fresh = await recover(identity, claimBytes);
+    check(equal(fresh.prior, old) && equal(fresh.point, point) && fresh.inputSha256 === saved.inputSha256
+      && (await read(join(dir, "exception.json"))).equals(exception)
+      && equal(snapshots, await nativeArtifacts(dir)), "G6_RETRY_CHANGED");
+    if (!input.commit) return { ...result, committed: false };
+    await bindG3Result(identity, { stageRunId: old.id, sourceOutputSha256: source, inputSha256: saved.inputSha256,
+      claimSha256: digest(claimBytes), resultSha256: digest(bytes) }, "record");
+    await publish(join(dir, "result.json"), bytes);
+    await publish(join(dir, "failure.json"), bytes);
+    const { receipt } = await finishResult(fresh, bytes, claimBytes, new Map(), false);
+    check(receipt.outputSha256 === next.outputSha256, "G6_RETRY_CHANGED");
+    return { ...result, committed: true };
+  } finally { await lease.release(); }
+}
+
 /** Commit-only recovery. No stage callback, model, generation, retry or new attempt. */
 export async function reconcileG3Result(scope: Scope, input: G3ResumeInput & { expectedOutputSha256: string }) {
   const { projectId, expectedRunId: runId, expectedAttempt: attempt, operatorId, expectedOutputSha256: source } = input;
