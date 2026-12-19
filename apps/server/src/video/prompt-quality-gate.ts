@@ -1018,7 +1018,6 @@ export function createLlmSemanticQualityReviewer(llm: WorkloomLLMEngine, verifyC
       const options = { scene: "preproduction", maxTokens: 1200, temperature: 0 };
       let result = await withCurrentSource(verifyCurrent, () => llm.reasonStructured(
         prompt, schema, options,
->>>>>>> bb6c686352a2211ae5e616f928ce98adaf9255e7
       ), value => observeSemanticDispatch(llm, context.contract.shotId, "repair", value, observeDispatch));
       if (isDuplicate(result)) {
         result = await withCurrentSource(verifyCurrent, () => llm.reasonStructured(
