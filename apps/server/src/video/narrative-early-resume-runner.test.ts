@@ -2,8 +2,10 @@ import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import path from "node:path";
 import { dirname, join, relative } from "node:path";
 import { ArchiveStore } from "@hyperreality/video-studio";
+import { realPortraitReuseFixture } from "./real-portrait-reuse.test-support.js";
 import { evaluateVideoSystemAutoApproval } from "@hyperreality/video-pipeline";
 import { createPreproductionResumeSnapshot } from "./archive-resume.js";
 import { NarrativeEarlyResumeFallback, prepareNarrativeEarlyResume } from "./narrative-early-resume-runner.js";
@@ -183,6 +185,66 @@ describe("narrative early gate resume verifier", () => {
     expect(release).toHaveBeenCalledTimes(1);
   });
 
+  it("retries locally before the rejected gate without unlocking an unexplained claim", async () => {
+    const f = await fixture(), first = await prepareNarrativeEarlyResume(scope, f.args());
+    const stageInput = (JSON.parse(await readFile(join(f.store.root, inputRef), "utf8")) as { input: unknown }).input;
+    const message = "REQUIREMENT_DISCOVERY_UNVERIFIED: 本次需求洞察失败，不能用规则兜底冒充完整合同";
+    await expect(first.runner.run("preproduction", stageInput as Record<string, unknown>, async () => ({
+      output: { success: false, degraded: false, failureMessage: message,
+        productionEvidence: { ...(f.output.productionEvidence as Record<string, unknown>), gates: first.passedGates },
+        promptContinuation: { runId, stageRunId: first.stageRunId, attempt,
+          sourceOutputSha256: first.failure.outputSha256, sourceDecisionId: first.failure.decisionId },
+        failures: [{ stage: "HYPERREALITY_SYSTEM", message,
+          stack: "RequirementContractError: " + message }] },
+      outcome: { status: "failed", errorClass: "BUG", errorMsg: message },
+    }))).rejects.toThrow("NARRATIVE_RESUME_GATES");
+    expect(JSON.parse(await readFile(path.join(first.continuationDir, "exception.json"), "utf8")).message)
+      .toBe("NARRATIVE_RESUME_GATES");
+    const second = await prepareNarrativeEarlyResume(scope, f.args());
+    expect(second.continuationDir).toBe(path.join(first.continuationDir, "retry-1"));
+    const dir = second.continuationDir;
+    const stageInput2 = (JSON.parse(await readFile(join(f.store.root, inputRef), "utf8")) as { input: unknown }).input;
+    const result = await second.runner.run("preproduction", stageInput2 as Record<string, unknown>, async ctx => {
+      const g3 = await f.gate("G3_INSIGHT", true, dir, { supersedesDecisionId: second.failure.decisionId });
+      const g4 = await f.gate("G4_PRD", true, dir);
+      const g6 = await f.gate("G6_PROMPT", true, dir, { promptQuality: { status: "passed", g6Eligible: true } });
+      const g7 = await f.gate("G7_FINAL", true, dir, { renderEligibility: { eligible: true } });
+      const g5 = { gate: "G5_PORTRAIT", approved: true, status: "passed", degraded: false, via: "deterministic" };
+      const a = await ctx.writeArtifact("stages/preproduction/attempt-1.prompts.json", { shots: [] });
+      const b = await ctx.writeArtifact("stages/preproduction/attempt-1.shotlist.json", { shots: [] });
+      return { output: { success: true, degraded: false,
+        productionEvidence: { ...(f.output.productionEvidence as Record<string, unknown>), gates: [second.passedGates[0]!, g3, g4, g6, g7, g5] },
+        promptContinuation: { runId, stageRunId: second.stageRunId, attempt, sourceOutputSha256: second.failure.outputSha256,
+          sourceDecisionId: second.failure.decisionId },
+        promptsRef: "stages/preproduction/attempt-1.prompts.json", promptsSha256: a!.sha256,
+        cliShotlistRef: "stages/preproduction/attempt-1.shotlist.json", cliShotlistSha256: b!.sha256 }, outcome: { status: "done" } };
+    });
+    expect(result).toMatchObject({ success: true });
+    expect(((await f.store.readJson(outputRef)) as Record<string, unknown> | null)?.success).toBe(true);
+  });
+
+  it("keeps ALREADY_CLAIMED when the prior continuation has no verified terminal result", async () => {
+    const f = await fixture(), saved = await prepareNarrativeEarlyResume(scope, f.args());
+    const stageInput = (JSON.parse(await readFile(join(f.store.root, inputRef), "utf8")) as { input: unknown }).input;
+    await expect(saved.runner.run("preproduction", stageInput as Record<string, unknown>, async () => {
+      throw new Error("unexpected local crash");
+    })).rejects.toThrow("unexpected local crash");
+    await expect(prepareNarrativeEarlyResume(scope, f.args())).rejects.toThrow("NARRATIVE_RESUME_ALREADY_CLAIMED");
+  });
+
+  it("does not retry a pre-gate result whose dispatch receipt is unverified", async () => {
+    const f = await fixture(), saved = await prepareNarrativeEarlyResume(scope, f.args());
+    const stageInput = (JSON.parse(await readFile(join(f.store.root, inputRef), "utf8")) as { input: unknown }).input;
+    await expect(saved.runner.run("preproduction", stageInput as Record<string, unknown>, async () => ({
+      output: { success: false, degraded: false,
+        productionEvidence: { ...(f.output.productionEvidence as Record<string, unknown>), gates: saved.passedGates },
+        promptContinuation: { runId, stageRunId: saved.stageRunId, attempt,
+          sourceOutputSha256: saved.failure.outputSha256, sourceDecisionId: saved.failure.decisionId } },
+      outcome: { status: "failed", errorClass: "RECEIPT_UNVERIFIED", errorMsg: "RECEIPT_UNVERIFIED: 模型回执未确认" },
+    }))).rejects.toThrow("NARRATIVE_RESUME_");
+    await expect(prepareNarrativeEarlyResume(scope, f.args())).rejects.toThrow("NARRATIVE_RESUME_ALREADY_CLAIMED");
+  });
+
   it("commits a verified successful continuation with a re-reviewed gate while preserving the prior passed proof", async () => {
     const f = await fixture(), saved = await prepareNarrativeEarlyResume(scope, f.args());
     const dir = saved.continuationDir;
@@ -225,6 +287,32 @@ describe("narrative early gate resume verifier", () => {
     });
     expect(result).toMatchObject({ success: true, promptContinuation: { sourceDecisionId: saved.failure.decisionId } });
     expect((await f.store.readJson(outputRef) as Record<string, unknown>).success).toBe(true);
+  });
+
+  it("keeps realArchive portrait reuse evidence required on a resumed success", async () => {
+    const f = await fixture(), saved = await prepareNarrativeEarlyResume(scope, f.args());
+    const real = await realPortraitReuseFixture(join(root, "workspaces", scope.workspaceId), projectId, scope);
+    const dir = saved.continuationDir;
+    const stageInput = (JSON.parse(await readFile(join(f.store.root, inputRef), "utf8")) as { input: unknown }).input;
+    const result = await saved.runner.run("preproduction", stageInput as Record<string, unknown>, async ctx => {
+      const g3 = await f.gate("G3_INSIGHT", true, dir, { supersedesDecisionId: saved.failure.decisionId });
+      const g4 = await f.gate("G4_PRD", true, dir);
+      const g6 = await f.gate("G6_PROMPT", true, dir, { promptQuality: { status: "passed", g6Eligible: true } });
+      const g7 = await f.gate("G7_FINAL", true, dir, { renderEligibility: { eligible: true } });
+      const g5 = { gate: "G5_PORTRAIT", approved: true, status: "passed", degraded: false,
+        via: "archive-reuse-acceptance", archiveReuse: real.proof, evidence: real.evidence };
+      const a = await ctx.writeArtifact("stages/preproduction/attempt-1.prompts.json", { shots: [] });
+      const b = await ctx.writeArtifact("stages/preproduction/attempt-1.shotlist.json", { shots: [] });
+      return { output: { success: true, degraded: false,
+        productionEvidence: { ...(f.output.productionEvidence as Record<string, unknown>), gates: [saved.passedGates[0]!, g3, g4, g6, g7, g5] },
+        promptContinuation: { runId, stageRunId: saved.stageRunId, attempt, sourceOutputSha256: saved.failure.outputSha256,
+          sourceDecisionId: saved.failure.decisionId },
+        promptsRef: "stages/preproduction/attempt-1.prompts.json", promptsSha256: a!.sha256,
+        cliShotlistRef: "stages/preproduction/attempt-1.shotlist.json", cliShotlistSha256: b!.sha256 }, outcome: { status: "done" } };
+    });
+    expect(result).toMatchObject({ success: true,
+      productionEvidence: { gates: expect.arrayContaining([expect.objectContaining({ gate: "G5_PORTRAIT",
+        archiveReuse: real.proof })]) } });
   });
 
   it("fails closed on a tampered gate artifact and on a G6-shaped output (the caller may use the G6 path)", async () => {

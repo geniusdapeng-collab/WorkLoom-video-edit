@@ -1053,7 +1053,7 @@ export class VideoStudio {
         const narrativeArchiveDirectory = narrativeResume ? cfg.narrativeResume?.directory : cfg.narrativeArchiveDirectory;
         if (narrativeArchiveDirectory !== undefined) {
           mkdirSync(narrativeArchiveDirectory, { recursive: true, mode: 0o700 });
-          installMarketingResumeArchive(system, narrativeArchiveDirectory);
+          installMarketingResumeArchive(system, narrativeArchiveDirectory, undefined, archive);
         }
         const archiveDirectory = resume?.directory ?? cfg.marketingArchiveDirectory;
         if (archiveDirectory !== undefined) {

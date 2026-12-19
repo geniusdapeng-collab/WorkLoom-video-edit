@@ -653,6 +653,8 @@ describe("预生产原始结果与诚实终态", () => {
     const entry = worker.getRun(runId, scope.workspaceId)!;
     expect(doubles.studioConfigs[0]).toMatchObject({ deferRender: true, portraits: {
       enabled: true, model: "", apiKey: "", archivedCharactersOnly: true } });
+    expect(doubles.studioConfigs[0]?.narrativeArchiveDirectory)
+      .toBe(path.join(doubles.workDir, "workspaces", scope.workspaceId, "gates", projectId, "attempt-1"));
     expect(doubles.ingest).not.toHaveBeenCalled();
     expect(fetchSpy).toHaveBeenCalledTimes(1);
     if (scenario === "scene-changed-after-g6") {
@@ -666,6 +668,7 @@ describe("预生产原始结果与诚实终态", () => {
     }
     expect(entry.status, String(entry.error)).toBe("finished");
     const output = await archiveOutput(projectId, 1);
+    expect(Array.isArray(output.narrativeArtifacts)).toBe(true);
     const proofs = (output.productionEvidence as { gates: Array<Record<string, any>> }).gates;
     expect(proofs.find(proof => proof.gate === "G5_PORTRAIT")?.archiveReuse).toEqual(f.proof);
     const g6 = proofs.find(proof => proof.gate === "G6_PROMPT")!;
