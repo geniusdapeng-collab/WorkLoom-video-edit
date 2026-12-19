@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import {
   ArchiveStore, canonicalJson, platformIdOf, preparePrdPortraitReferenceSelection, preparePrdPortraitSources,
-  sha256Json, type PrdMarketingAuthority,
+  normalizePrdProductionProfile, sha256Json, type PrdMarketingAuthority,
 } from "@hyperreality/video-studio";
 import { assertSystemAutoApprovalReceipt } from "@workloom/pipeline-control";
 import { VIDEO_SYSTEM_AUTO_APPROVAL_POLICY } from "@hyperreality/video-pipeline";
@@ -110,13 +110,13 @@ export interface VerifiedApprovedSourcePlan {
   readonly sourceFacts: { bundle: MarketingFactsBundle; g1ContentSha256: string };
   readonly g4: {
     content: string; sourceAuthority: Json; approvedRequirementContract: Json; planning: Json;
-    approvedProductionPlan: ReturnType<typeof readApprovedProductionPlan>;
+    approvedProductionPlan?: ReturnType<typeof readApprovedProductionPlan>;
   };
   readonly contracts: RecoveredPromptShot[];
   readonly fieldPlan: AllowedFieldPlan;
   readonly sourceContext: {
     brief: unknown; gates: { G1: string; G2: string; G3: string; G4: string };
-    approvedProductionPlan: ReturnType<typeof readApprovedProductionPlan>;
+    approvedProductionPlan?: ReturnType<typeof readApprovedProductionPlan>;
   };
   readonly portraits: { manifestPath: string; manifestSha256: string };
   readonly selection: {
@@ -535,10 +535,17 @@ async function loadApprovedSourcePlan(
   const marketingAuthority: PrdMarketingAuthority = { schemaVersion: "workloom.prd-marketing-authority/v1", scope: rootApprovalSource.scope,
     g1Artifact: { path: g1.artifact.ref, sha256: g1.artifact.sha256, content: g1.artifact.content },
     g1Proof: g1.proof as unknown as PrdMarketingAuthority["g1Proof"] };
-  const approvedProductionPlan = readApprovedProductionPlan({ workDir: runWorkDir, metadata: rootRequest.metadata,
-    marketing: marketingAuthority, proof: approvedGates.G4_PRD.proof, shots: contracts.map(shot => ({ shotId: shot.shotId, duration: shot.duration })) });
+  // Frozen visual PRD segments exist only for no-dialogue films. Dialogue
+  // marketing films already passed G4 without that optional projection.
+  const usesApprovedProductionPlan = normalizePrdProductionProfile(rootRequest.metadata).speechPolicy === "none";
+  const approvedProductionPlan = usesApprovedProductionPlan
+    ? readApprovedProductionPlan({ workDir: runWorkDir, metadata: rootRequest.metadata,
+      marketing: marketingAuthority, proof: approvedGates.G4_PRD.proof,
+      shots: contracts.map(shot => ({ shotId: shot.shotId, duration: shot.duration })) })
+    : undefined;
   const sourceContext = { brief: request.metadata.brief ?? null, gates: { G1: g1.artifact.content,
-    G2: approvedGates.G2_THEME.artifact.content, G3: approvedGates.G3_INSIGHT.artifact.content, G4: g4Content }, approvedProductionPlan };
+    G2: approvedGates.G2_THEME.artifact.content, G3: approvedGates.G3_INSIGHT.artifact.content, G4: g4Content },
+    ...(approvedProductionPlan !== undefined ? { approvedProductionPlan } : {}) };
   const diagnosedFindings: VerifiedFieldArtifact[] = [reportArtifact];
   if (g8Rejection !== undefined) {
     const shot = contracts.find(item => item.shotId === g8Rejection.shotId);
