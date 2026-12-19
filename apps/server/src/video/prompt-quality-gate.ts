@@ -954,7 +954,7 @@ function repairPrompt(
 }
 
 function semanticReviewRequest(context: SemanticReviewContext) {
-  const options: LLMReasonOptions = { scene: "preproduction", reviewScope: "g6-semantic", maxTokens: 2200, temperature: 0 };
+  const options: LLMReasonOptions = { scene: "preproduction", reviewScope: "g6-semantic", productOutputCap: 2200, temperature: 0 };
   return [semanticPrompt(context.contract, context.shot, context.upstreamContext), semanticSchema(context.contract.shotId), options] as const;
 }
 
@@ -1003,7 +1003,7 @@ export function createLlmSemanticQualityReviewer(llm: WorkloomLLMEngine, verifyC
         repairPrompt(context.contract, context.shot, context.findings, context.allowedFields, context.upstreamContext,
           context.finalPromptLength, context.finalPromptFieldBudget, context.helmetCustodyFields, context.helmetCustodyArm),
         repairSchema(context),
-        { scene: "preproduction", maxTokens: 1200, temperature: 0 },
+        { scene: "preproduction", productOutputCap: 1200, temperature: 0 },
       ), value => observeSemanticDispatch(llm, context.contract.shotId, "repair", value, observeDispatch));
       if (!result.success && WorkloomLLMEngine.supportsStructuredReviewProof(llm) && !nativeReasonCompleted(result)) {
         throw new Error("SEMANTIC_REPAIR_RECEIPT_UNVERIFIED");

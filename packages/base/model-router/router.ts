@@ -549,6 +549,7 @@ export async function routeSmart(
       signal: task.signal,
       timeoutMs,
       responseFormat: { type: scenePolicy.responseFormat },
+      ...(task.generation?.productOutputCap === undefined ? {} : { productOutputCap: task.generation.productOutputCap }),
       ...(responsesJsonSchema === undefined ? {} : { responsesJsonSchema }),
       thinking: { ...scenePolicy.thinking },
       ...(scenePolicy.thinking.type === "enabled"
