@@ -331,7 +331,10 @@ async function validateOutput(store: ArchiveStore, input: ContinuedStageCommit, 
         && transition.failure.errorMsg?.trim() && !result.receiptUnverified && !result.promptsRef && !result.cliShotlistRef
         && !result.marketingFactsRef && !result.shotlistRef && !result.scenePolicyReportRef
         && (result.modelCallOutcomes === undefined || Array.isArray(result.modelCallOutcomes)
-          && result.modelCallOutcomes.every((call: { dispatchOutcome?: string }) => call?.dispatchOutcome === "verified-complete"))
+          && result.modelCallOutcomes.every((call: { dispatchOutcome?: string }) => call?.dispatchOutcome === "verified-complete"
+            || marketing && rejected.length === 1 && rejected[0].gate === "G6_PROMPT"
+              && rejected[0].approved === false && rejected[0].status === "blocked"
+              && call?.dispatchOutcome === "unverified"))
         && evidence.gates.every((gate: { dispatchEvidence?: { receiptUnverified?: boolean } }) =>
           gate.dispatchEvidence === undefined || gate.dispatchEvidence?.receiptUnverified === false)
         && (marketing && isMarketingReportInterruption(result)

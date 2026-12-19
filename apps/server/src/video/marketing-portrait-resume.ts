@@ -79,6 +79,8 @@ export function verifyMarketingPortraitResume(
       && (final ? object(confirmations.preproduction)?.approved === false : confirmations.preproduction == null)
       && Array.isArray(contracts) && contracts.length && Array.isArray(calls) && calls.every(item => {
         const call = object(item), usage = object(call?.usage);
+        if (last.status === "blocked" && call?.dispatchOutcome === "unverified"
+          && contracts.some(ref => object(ref)?.shotId === call.shotId)) return true;
         return call?.dispatchOutcome === "verified-complete" && call.nativeCompleted === true
           && (call.operation === "review" || call.operation === "repair")
           && contracts.some(ref => object(ref)?.shotId === call.shotId)
