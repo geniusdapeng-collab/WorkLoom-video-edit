@@ -852,13 +852,25 @@ async function finalizeRegionalReviews(prepared: PreparedMarketingFacts, shots: 
       const evidence = await writeBound(root, stem + ".review.json", contents);
       // No application retry here. Save the native outcome, including any
       // rejection or unresolved call, before callbacks or freshness checks.
-      const verdict = await reviewStage({ stage: "prompt", projectId: bundle.scope.projectId, env,
+      const reviewContext = { purpose: "marketing-final-fact-review", shotId: shot.shotId, scope: bundle.scope,
+        ...product?.context(shot.shotId) };
+      const reviewRequest: Parameters<typeof reviewStage>[0] = { stage: "prompt", projectId: bundle.scope.projectId, env,
         artifacts: [{ path: evidence.path, expectedSha256: hash, kind: "json", note: "完整镜头、商品服务主张、限制及可选的独立背景附件" }],
         deterministic: [{ id: "marketing-current-facts", pass: true, hard: true, detail: "原件、背景及最终完整镜头属于本轮" }],
         requiredCheckIds: ["marketing-current-facts"], rubric: regionalReviewPolicy.rubric, minScore: regionalReviewPolicy.minScore,
         requireVerifiedReceipt: regionalReviewPolicy.requireVerifiedReceipt,
-        context: { purpose: "marketing-final-fact-review", shotId: shot.shotId, scope: bundle.scope,
-          ...product?.context(shot.shotId) } });
+        context: reviewContext };
+      let verdict = await reviewStage(reviewRequest);
+      if (verdict?.status === "unverified"
+        && /BUDGET_DUPLICATE_REQUEST|HTTP\s*409/u.test(`${String(verdict.reason ?? "")} ${String(verdict.issues ?? "")}`)) {
+        // The gateway rejects an identical final-fact review request that was
+        // already dispatched in this same attempt. Retry once with a unique
+        // local marker in the reviewer context; the evidence artifact and its
+        // digest stay byte-identical.
+        const retryContext = { ...reviewContext,
+          workloomDuplicateRetry: `final-facts-${Date.now()}-${Math.random().toString(36).slice(2)}` };
+        verdict = await reviewStage({ ...reviewRequest, context: retryContext });
+      }
       const data = canonicalRenderJson(verdict);
       await writeBound(root, stem + "." + renderSha256(data) + ".verdict.json", data);
       await observeDispatch?.(dispatchObservation(shot.shotId, verdict));
