@@ -356,8 +356,10 @@ export function checkpointDiagnosis({ service, archive, result, acknowledged = f
       if (continuation) return { evidence: "archive", action: "inspect", outputSha256: info.outputSha256,
         sourceGate: gate, passed: info.passed, cause: "continuation", continuation, requiresReconciliation: true };
     }
+    const narrativeEarly = pipeline === "narrative" && service?.videoStudio?.narrativeEarlyCheckpoint === 1
+      && ["G2_THEME", "G3_INSIGHT", "G4_PRD"].includes(gate);
     const eligible = pipeline === "marketing" ? ["G2_THEME", "G3_INSIGHT", "G4_PRD", "G6_PROMPT", "G7_FINAL"].includes(gate)
-      : gate === "G6_PROMPT";
+      : gate === "G6_PROMPT" || narrativeEarly;
     return { ...info, action: eligible ? "verify-on-service" : "inspect" };
   } catch {
     // Missing, mismatched or unsafe files are never surfaced as a resumable checkpoint.

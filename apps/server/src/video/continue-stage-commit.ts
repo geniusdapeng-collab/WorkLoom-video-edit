@@ -271,7 +271,7 @@ type Transition = (StageTransition & { kind: "marketing" }) | (G6Rejection & { k
 
 /** The gate runner verifies all external artifacts. Inside the transaction bind
  * that verdict to the bytes of the locked source, including its accepted gates. */
-function checkNarrativeRejection(previous: Buffer, bytes: Buffer, decisionId: string) {
+function checkNarrativeG6Rejection(previous: Buffer, bytes: Buffer, decisionId: string) {
   const source = JSON.parse(previous.toString("utf8")), result = JSON.parse(bytes.toString("utf8"));
   const { gates, ...scope } = result.productionEvidence;
   const { gates: old, ...origin } = source.productionEvidence ?? {};
@@ -289,6 +289,60 @@ function checkNarrativeRejection(previous: Buffer, bytes: Buffer, decisionId: st
     && quality?.mode === "enforce" && quality.g6Eligible === false && quality.decisionId === gate.decisionId
     && ["rejected", "stalled"].includes(quality.status)
     && Array.isArray(gate.evidence) && gate.evidence.length > 0, "G6_REJECTION");
+}
+
+
+function gateDecisionId(gate: Record<string, unknown>): string | undefined {
+  const own = gate.decisionId, auto = gate.autoApproval;
+  if (typeof own === "string" && own.trim()) return own;
+  if (auto && typeof auto === "object" && !Array.isArray(auto)) {
+    const digest = (auto as Record<string, unknown>).evidenceDigest;
+    if (typeof digest === "string" && digest.trim()) return digest;
+  }
+  return undefined;
+}
+
+/** A later G2-G4 rejection is the successor of the previously rejected gate.
+ * Passed predecessors stay byte-identical; the re-reviewed gate must point back
+ * to the exact rejected decision, and no later gate may be skipped. */
+function checkNarrativeEarlyRejection(previous: Buffer, bytes: Buffer, decisionId: string) {
+  const source = JSON.parse(previous.toString("utf8")), result = JSON.parse(bytes.toString("utf8"));
+  const { gates, ...scope } = result.productionEvidence;
+  const { gates: old, ...origin } = source.productionEvidence ?? {};
+  const order = ["G2_THEME", "G3_INSIGHT", "G4_PRD"];
+  check(Array.isArray(gates) && Array.isArray(old) && old.length >= 1 && old.length <= order.length
+    && gates.length >= old.length && gates.length <= order.length
+    && gates.every((gate: { gate: string }, i: number) => gate.gate === order[i])
+    && old.every((gate: { gate: string }, i: number) => gate.gate === order[i])
+    && isDeepStrictEqual(scope, origin) && !source.receiptUnverified && source.success === false
+    && result.success === false && !result.insightContinuation && !result.insightInterruption, "EARLY_PREDECESSOR");
+  const prior = old.at(-1) as { gate?: unknown; approved?: unknown; status?: unknown; degraded?: unknown; decisionId?: unknown; autoApproval?: unknown };
+  check(prior.approved === false && ["failed", "blocked"].includes(String(prior.status)) && prior.degraded === false
+    && gateDecisionId(prior as Record<string, unknown>) === decisionId, "EARLY_DECISION");
+  for (const gate of old.slice(0, -1) as Array<Record<string, unknown>>) {
+    check(gate.approved === true && gate.status === "passed" && gate.degraded === false && gate.via === "llm", "EARLY_PREDECESSOR");
+  }
+  check(isDeepStrictEqual(gates.slice(0, old.length - 1), old.slice(0, -1)), "EARLY_PREDECESSOR");
+  for (const gate of gates.slice(0, -1) as Array<Record<string, unknown>>) {
+    check(gate.approved === true && gate.status === "passed" && gate.degraded === false && gate.via === "llm", "EARLY_APPROVAL");
+  }
+  const last = gates.at(-1) as Record<string, unknown>;
+  check(last.approved === false && ["failed", "blocked"].includes(String(last.status)) && last.degraded === false
+    && last.via === "llm", "EARLY_REJECTION");
+  const replaced = gates[old.length - 1] as Record<string, unknown>;
+  check(replaced.gate === prior.gate && replaced.supersedesDecisionId === decisionId, "EARLY_SUPERSEDES");
+  if (gates.length === old.length) check(replaced === last, "EARLY_DECISION");
+  else check(replaced.approved === true && replaced.status === "passed" && replaced.degraded === false, "EARLY_DECISION");
+  check(gates.filter((gate: { approved?: unknown }) => gate.approved === false).length === 1, "EARLY_REJECTION");
+}
+
+/** Compatibility entry: G6 keeps its historical strict shape, G2-G4 use the early lineage rule. */
+function checkNarrativeRejection(previous: Buffer, bytes: Buffer, decisionId: string) {
+  const result = JSON.parse(bytes.toString("utf8"));
+  const gates = result?.productionEvidence?.gates;
+  const lastGate = Array.isArray(gates) ? gates.at(-1)?.gate : undefined;
+  if (["G2_THEME", "G3_INSIGHT", "G4_PRD"].includes(lastGate)) return checkNarrativeEarlyRejection(previous, bytes, decisionId);
+  return checkNarrativeG6Rejection(previous, bytes, decisionId);
 }
 
 async function validateOutput(store: ArchiveStore, input: ContinuedStageCommit, bytes: Buffer, kind: string,
@@ -417,6 +471,15 @@ export async function commitG3ContinuedStage(input: ContinuedStageCommit, transi
 /** Record a verified narrative G6 rejection only. Success still requires
  * commitContinuedStage and the complete G6, G7 and handoff artifacts. */
 export async function commitG6RejectedStage(input: ContinuedStageCommit, transition: G6Rejection) {
+  check(transition?.failure && /^[a-f0-9]{64}$/u.test(transition.inputSha256)
+    && typeof transition.sourceDecisionId === "string" && transition.sourceDecisionId.trim()
+    && typeof transition.failure.errorClass === "string" && transition.failure.errorClass.trim()
+    && typeof transition.failure.errorMsg === "string" && transition.failure.errorMsg.trim(), "INVALID_INPUT");
+  return commit(input, { ...transition, kind: "narrative" });
+}
+
+/** Record a later G2-G4 rejection when its re-reviewed gate pass did not finish the chain. */
+export async function commitNarrativeGateRejectedStage(input: ContinuedStageCommit, transition: G6Rejection) {
   check(transition?.failure && /^[a-f0-9]{64}$/u.test(transition.inputSha256)
     && typeof transition.sourceDecisionId === "string" && transition.sourceDecisionId.trim()
     && typeof transition.failure.errorClass === "string" && transition.failure.errorClass.trim()

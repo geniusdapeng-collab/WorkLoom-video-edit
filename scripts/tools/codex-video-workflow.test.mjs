@@ -815,6 +815,20 @@ test("narrative G6 can recover successive same-attempt rejections but cannot reu
   assert.deepEqual(readFileSync(f.receipt), f.original);
 });
 
+test("narrative G2-G4 rejection is offered as a same-attempt resume only with the early capability", async t => {
+  const f = await boundFixture(t);
+  const { source } = f.point("G4_PRD", { revision: 1 });
+  assert.equal((await f.run(f.status)).checkpoint.action, "inspect");
+  f.product.videoStudio.narrativeEarlyCheckpoint = 1;
+  const status = await f.run(f.status);
+  assert.deepEqual(status.checkpoint, { evidence: "archive", action: "verify-on-service", gate: "G4_PRD",
+    label: "制作规格", outputSha256: source, cause: "rejected", passed: ["G2_THEME", "G3_INSIGHT"] });
+  assert.match(status.next.join(" "), /--resume-preproduction/u);
+  assert.equal((await f.run(f.resume)).state, "preproduction_resumed");
+  assert.equal(f.mutations().at(-1).path, "/trpc/video.studio.continuePrompts");
+  assert.equal(f.mutations().at(-1).input.expectedOutputSha256, source);
+});
+
 test("narrative G6 cannot claim a second source after a mismatched acceptance or a legacy receipt", async t => {
   for (const legacy of [true, false]) {
     const f = await boundFixture(t);

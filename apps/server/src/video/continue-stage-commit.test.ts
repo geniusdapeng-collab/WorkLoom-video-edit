@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { ArchiveStore } from "@hyperreality/video-studio";
 import type { ProjectLease } from "./archive-host.js";
 import { projectRunLockKey } from "./archive-host.js";
-import { bindMarketingG4, commitContinuedStage, commitG6RejectedStage, readContinuationCandidate } from "./continue-stage-commit.js";
+import { bindMarketingG4, commitContinuedStage, commitG6RejectedStage, commitNarrativeGateRejectedStage, readContinuationCandidate } from "./continue-stage-commit.js";
 
 const append = vi.hoisted(() => vi.fn());
 vi.mock("@workloom/base/workdata", () => ({ gatewayAppendOnClient: append }));
@@ -124,6 +124,40 @@ describe("same-attempt narrative G6 rejection", () => {
       "video.preproduction.failure_preserved", "video.preproduction.continuation_failed",
     ]);
     await expect(commitG6RejectedStage(request, transition)).rejects.toThrow("FAILURE_MISMATCH");
+  });
+});
+
+
+async function earlyRejectionFixture(lease: ProjectLease) {
+  const evidence = { ...scope, projectId, runId, attempt, pipelineKind: "narrative",
+    issuer: "workloom.studio-worker", schemaVersion: "workloom.preproduction-authority/v1" };
+  const base = { degraded: false, via: "llm" };
+  const old = [{ ...base, gate: "G2_THEME", status: "passed", approved: true },
+    { ...base, gate: "G3_INSIGHT", status: "failed", approved: false, decisionId: "INS-1", evidence: [{ scope: "complete-text" }] }];
+  const source = { success: false, productionEvidence: { ...evidence, gates: old } };
+  const inputSha256 = (await store.writeJsonAtomic(stem + ".input.json", { attempt, stageId: "preproduction" })).sha256;
+  const expectedOutputSha256 = (await store.writeJsonAtomic(outputRef, source)).sha256;
+  const next = [{ ...old[0] }, { ...base, gate: "G3_INSIGHT", status: "passed", approved: true, supersedesDecisionId: "INS-1" },
+    { ...base, gate: "G4_PRD", status: "failed", approved: false, evidence: [{ scope: "complete-text" }] }];
+  const output = { success: false, productionEvidence: { ...evidence, gates: next },
+    promptContinuation: { runId, stageRunId, attempt, sourceOutputSha256: expectedOutputSha256, sourceDecisionId: "INS-1" } };
+  return { next, source, request: { lease, scope, projectId, stageRunId, runId, attempt, expectedOutputSha256,
+    operatorId: "test-worker", output }, transition: { inputSha256, sourceDecisionId: "INS-1",
+    failure: { errorClass: "GATE_REJECTED", errorMsg: "G4 needs revision" } } };
+}
+
+describe("same-attempt narrative G2–G4 continuation", () => {
+  it("records a later rejection after a re-reviewed gate, preserving the passed predecessor and supersede link", async () => {
+    const lease: ProjectLease = { projectId, withScopedTransaction: fn => fn({ query } as unknown as import("pg").PoolClient), release: vi.fn() };
+    const { request, transition, next } = await earlyRejectionFixture(lease);
+    void next;
+    const original = await store.readBytes(outputRef);
+    await expect(commitNarrativeGateRejectedStage({ ...request, output: { ...request.output, productionEvidence: {
+      ...request.output.productionEvidence, gates: next.map((gate, i) => i === 1 ? { ...gate, supersedesDecisionId: "WRONG" } : gate) } } },
+      transition)).rejects.toThrow("STAGE_CONTINUATION_");
+    const receipt = await commitNarrativeGateRejectedStage(request, transition);
+    expect(await store.readJson(outputRef)).toEqual(request.output);
+    expect(await store.readBytes(receipt.backupRef)).toEqual(original);
   });
 });
 

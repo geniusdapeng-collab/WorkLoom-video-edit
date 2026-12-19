@@ -100,3 +100,5 @@ export * from "./marketing-prompt-contract.js";
 export * from "./audience-authority.js";
 export * from "./speech-direction.js";
 export { isMarketingReportInterruption } from "./marketing-report-interruption.js";
+
+export * from "./narrative-gate-resume.js";

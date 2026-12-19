@@ -13,6 +13,7 @@
 import { createRequire } from "node:module";
 import { createHash, randomUUID } from "node:crypto";
 import { bindCurrentPortraits, verifiedReusedPortraitCount } from "./marketing-portrait-replay.js";
+import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { runWithConfirmationHandler, type ConfirmationHandler } from "./confirmation.js";
@@ -39,6 +40,7 @@ import { castEnhancementOptions } from "./no-cast-projection.js";
 import { assertNarrativeTitleFree, bindNarrativeOpening, narrativePackageCheck } from "./narrative-opening.js";
 import { writeTimedPrompts } from "./happywan-timed-writing.js";
 import { reviseNarrativeDraft, type CutDirection, type NarrativeDraft } from "./narrative-draft-revision.js";
+import { prepareNarrativeGateResume, type NarrativeGateResume } from "./narrative-gate-resume.js";
 import { assertNarrativeRhythm, nativePackageCheck, NarrativeTiming } from "./narrative-timing.js";
 import { NarrativePortraitTiming } from "./narrative-portrait.js";
 import { narrativeProductionView, normalizeNarrativePrdContract } from "./narrative-prd-contract.js";
@@ -144,6 +146,10 @@ export interface StudioConfig {
   onMarketingG4Archived?: () => Promise<void>;
   /** Server-verified historical input. Never populated from HTTP metadata. */
   narrativeDraft?: NarrativeDraft;
+  /** Server-authenticated narrative G2–G4 same-attempt repair. Never populated from HTTP metadata. */
+  narrativeResume?: NarrativeGateResume;
+  /** Private narrative native snapshot directory, bound to this attempt or continuation. */
+  narrativeArchiveDirectory?: string;
   /** Host invocation, never inherited from a customer draft or prior attempt. */
   skillUsageRunId?: string;
   /** 项目工作目录（checkpoints / characters / confirmations 等运行产物根） */
@@ -269,7 +275,15 @@ export class VideoStudio {
     let validateRequirementAuthority: (() => void) | undefined;
     let approvedRequirementTheme: RequirementApprovedTheme | undefined;
     let resume: ReturnType<typeof prepareMarketingG3Resume> | undefined;
+    let narrativeResume: ReturnType<typeof prepareNarrativeGateResume> | undefined;
     let nativeArchive: ReturnType<typeof installMarketingResumeArchive> | undefined;
+    if (cfg.narrativeResume) {
+      if (input.isMarketing || cfg.narrativeDraft || cfg.marketingResume || cfg.marketingArchiveDirectory !== undefined) {
+        throw new Error("NARRATIVE_GATE_RESUME_INVALID: 续办只适用于非营销叙事前期");
+      }
+      narrativeResume = prepareNarrativeGateResume(cfg.narrativeResume);
+      narrativeResume.applyMetadata(metadata);
+    }
     if ((cfg.marketingResume || cfg.marketingArchiveDirectory !== undefined)
       && (!input.isMarketing || cfg.deferRender !== true || cfg.narrativeDraft
         || (cfg.marketingResume && cfg.marketingArchiveDirectory !== undefined))) {
@@ -401,6 +415,12 @@ export class VideoStudio {
     let themeReviewStarted = false;
     const handler: ConfirmationHandler = async (req) => {
       const gate = resolveGate(req.type);
+      if (narrativeResume) {
+        narrativeResume.verify();
+        if ((narrativeResume.passedGates as string[]).includes(gate)) {
+          throw new Error("NARRATIVE_GATE_RESUME_INVALID: 已通过的门不得再次送审");
+        }
+      }
       if (resume) {
         validateRequirementAuthority?.();
         if (resume.final) {
@@ -439,7 +459,8 @@ export class VideoStudio {
         validateRequirementAuthority?.();
       }
       const contentMd = themeAuthority ? requirementThemeApprovalPayload(themeAuthority, req.content)
-        : (normalizedPrompt?.value ?? req.content) + (resume && (gate === "G3_INSIGHT" || gate === "G4_PRD") ? resume.supplement : "");
+        : (normalizedPrompt?.value ?? req.content) + (resume && (gate === "G3_INSIGHT" || gate === "G4_PRD") ? resume.supplement : "")
+          + (narrativeResume && gate === narrativeResume.resumeGate ? narrativeResume.supplement : "");
       await emit({
         kind: "pipeline.gate.requested",
         projectId: input.projectId,
@@ -1024,6 +1045,15 @@ export class VideoStudio {
           createOptions.dataMiningStoreRoot = resume.createDossierStore();
           delete createOptions.dataMiningExecutor;
           resume.bind(system, approved => { approvedRequirementTheme = approved; });
+        }
+        if (narrativeResume) {
+          narrativeResume.verify();
+          narrativeResume.bind(system);
+        }
+        const narrativeArchiveDirectory = narrativeResume ? cfg.narrativeResume?.directory : cfg.narrativeArchiveDirectory;
+        if (narrativeArchiveDirectory !== undefined) {
+          mkdirSync(narrativeArchiveDirectory, { recursive: true, mode: 0o700 });
+          installMarketingResumeArchive(system, narrativeArchiveDirectory);
         }
         const archiveDirectory = resume?.directory ?? cfg.marketingArchiveDirectory;
         if (archiveDirectory !== undefined) {
