@@ -331,6 +331,7 @@ const immutableFields = new Set(["sceneReferences", "productReferences", "portra
 function validateRecoveredShot(shot: RecoveredPromptShot): RecoveredPromptShot {
   const recovered = recoverContractFields({ contractBytes: Buffer.from(shot.sourceContractText),
     expectedSha256: shot.sourceContractSha256, archivedFields: shot.fields,
+    verifiedProduct: shot.sourceContract.productReference, verifiedScene: shot.sourceContract.sceneReference,
     missingEvidence: shot.missingFieldEvidence.map(item => ({ bytes: Buffer.from(item.text), expectedSha256: item.sha256 })),
     sceneMetadata: { ...(shot.sceneId ? { sceneId: shot.sceneId } : {}), ...(shot.sceneType ? { sceneType: shot.sceneType } : {}),
       ...(shot.noPeople === undefined ? {} : { noPeople: shot.noPeople }) } });
