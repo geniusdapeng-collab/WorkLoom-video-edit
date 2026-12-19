@@ -990,21 +990,40 @@ function observeSemanticDispatch(engine: WorkloomLLMEngine, shotId: string, oper
 
 export function createLlmSemanticQualityReviewer(llm: WorkloomLLMEngine, verifyCurrent?: () => void | Promise<void>,
   observeDispatch?: (outcome: SemanticDispatchObservation) => void | Promise<void>): SemanticQualityReviewer {
+  const isDuplicate = (result: LLMReasonResult) =>
+    !result.success && /(?:BUDGET_DUPLICATE_REQUEST|HTTP\s*409)/u.test(String(result.error ?? ""));
+  const retryPrompt = (prompt: string) => `${prompt}\n\n（同一镜头本地续办重试；`
+    + `评审轮次标识 ${Date.now()}-${Math.random().toString(36).slice(2)}。请按以上全部原要求返回完整 JSON。）`;
   const reviewer: SemanticQualityReviewer = {
     model: llm.model,
     async review(context) {
-      const result = await withCurrentSource(verifyCurrent, () => llm.reasonStructured(...semanticReviewRequest(context)),
+      const request = semanticReviewRequest(context);
+      let result = await withCurrentSource(verifyCurrent, () => llm.reasonStructured(...request),
         value => observeSemanticDispatch(llm, context.contract.shotId, "review", value, observeDispatch));
+      if (isDuplicate(result)) {
+        // The budget gateway refuses an identical already-metered request. A
+        // resumed G6 can restart from the same reviewed fields after a local
+        // interruption; retry this one measured duplicate with a distinct
+        // retry note instead of treating the refusal as a review result.
+        result = await withCurrentSource(verifyCurrent, () => llm.reasonStructured(retryPrompt(request[0]), request[1], request[2]),
+          value => observeSemanticDispatch(llm, context.contract.shotId, "review", value, observeDispatch));
+      }
       if (!result.success) throw new Error(result.error ?? "SEMANTIC_REVIEW_TRANSPORT_FAILED");
       return result.data ?? result.content;
     },
     async repair(context) {
-      const result = await withCurrentSource(verifyCurrent, () => llm.reasonStructured(
-        repairPrompt(context.contract, context.shot, context.findings, context.allowedFields, context.upstreamContext,
-          context.finalPromptLength, context.finalPromptFieldBudget, context.helmetCustodyFields, context.helmetCustodyArm),
-        repairSchema(context),
-        { scene: "preproduction", maxTokens: 1200, temperature: 0 },
+      const prompt = repairPrompt(context.contract, context.shot, context.findings, context.allowedFields, context.upstreamContext,
+        context.finalPromptLength, context.finalPromptFieldBudget, context.helmetCustodyFields, context.helmetCustodyArm);
+      const schema = repairSchema(context);
+      const options = { scene: "preproduction", maxTokens: 1200, temperature: 0 };
+      let result = await withCurrentSource(verifyCurrent, () => llm.reasonStructured(
+        prompt, schema, options,
       ), value => observeSemanticDispatch(llm, context.contract.shotId, "repair", value, observeDispatch));
+      if (isDuplicate(result)) {
+        result = await withCurrentSource(verifyCurrent, () => llm.reasonStructured(
+          retryPrompt(prompt), schema, options,
+        ), value => observeSemanticDispatch(llm, context.contract.shotId, "repair", value, observeDispatch));
+      }
       if (!result.success && WorkloomLLMEngine.supportsStructuredReviewProof(llm) && !nativeReasonCompleted(result)) {
         throw new Error("SEMANTIC_REPAIR_RECEIPT_UNVERIFIED");
       }
@@ -1316,6 +1335,13 @@ async function reviewNativeWithCorrection(
       ? engine.reasonStructuredWithProof(...value) : { result: await engine.reasonStructured(...value) },
     value => observeSemanticDispatch(engine, context.contract.shotId, "review", value?.result, observeDispatch));
   };
+  const dispatchDuplicateRetry = async (value: ReturnType<typeof semanticReviewRequest>) => {
+    const initial = await dispatch(value);
+    if (initial.result.success || !/(?:BUDGET_DUPLICATE_REQUEST|HTTP\s*409)/u.test(String(initial.result.error ?? ""))) return initial;
+    return dispatch([value[0] + "\n\n（同一镜头本地续办重试；"
+      + `评审轮次标识 ${Date.now()}-${Math.random().toString(36).slice(2)}。请按以上全部原要求返回完整 JSON。）`,
+      value[1], value[2]] as ReturnType<typeof semanticReviewRequest>);
+  };
   let failure: SemanticReviewCorrection | undefined;
   let errors: string[] = [];
   let retries = 0;
@@ -1332,7 +1358,7 @@ async function reviewNativeWithCorrection(
         };
       }
     }
-    const { result: first, proof } = await dispatch(request);
+    const { result: first, proof } = await dispatchDuplicateRetry(request);
     const parsed = first.success ? parse(first.data ?? first.content) : undefined;
     // A cross-process proof additionally requires the original, exact native
     // JSON object, a measured completion and an explicit matching shot ID.
@@ -1346,7 +1372,7 @@ async function reviewNativeWithCorrection(
       return { errors, retries, technicalFailure: failure };
     }
     retries = 1;
-    const { result: next, proof: correctedProof } = await dispatch(correctedSemanticReviewRequest(request, failure));
+    const { result: next, proof: correctedProof } = await dispatchDuplicateRetry(correctedSemanticReviewRequest(request, failure));
     if (!next.success) {
       const nextError = nativeReasonCompleted(next) && nativeReasonFailure(next) === "json-syntax" ? "SEMANTIC_REVIEW_CORRECTION_INVALID" : "SEMANTIC_REVIEW_CORRECTION_UNAVAILABLE";
       return { errors: [...errors, nextError], retries, technicalFailure: failure };
