@@ -2,7 +2,7 @@
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, mkdir, open, realpath } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
 import { isDeepStrictEqual as equal } from "node:util";
 import { ARCHIVE_SCHEMA_VERSION, ArchiveStore, classifyError, type StageContext, type StageRunner } from "@hyperreality/video-studio";
 import { acquireProjectLease, archiveEnabled, archiveWorkDir, type ProjectLease } from "./archive-host.js";
@@ -106,16 +106,16 @@ export function narrativeGateDecisionId(gate: Row): string {
   throw new Error("NARRATIVE_RESUME_DECISION");
 }
 
-/** Gate decisions may be in the original attempt or in an earlier continuation directory.
- * Those are the only two legal shapes; no stored or request-provided path selects another. */
+/** Gate decisions may be in the original attempt, an earlier continuation directory, or that
+ * directory's retry fork. No stored or request-provided path selects another. */
 function gateDirectory(gate: Row, gateDir: string, gateKey: string): string {
   const refs = Array.isArray(gate.evidence) ? gate.evidence.map(row) : [];
   const files = refs.filter(item => typeof item.path === "string" && basename(item.path) === gateKey + ".md");
   check(files.length === 1, "GATE_EVIDENCE");
   const dir = dirname(files[0]!.path as string);
-  const continuation = join(gateDir, "narrative-continuation");
   if (dir === gateDir) return dir;
-  if (dirname(dir) === continuation && /^[a-f0-9]{64}$/u.test(basename(dir))) return dir;
+  const rel = relative(join(gateDir, "narrative-continuation"), dir);
+  if (/^[a-f0-9]{64}$/u.test(rel) || /^[a-f0-9]{64}\/retry-[1-9]\d*$/u.test(rel)) return dir;
   throw new Error("NARRATIVE_RESUME_GATE_DIRECTORY");
 }
 
@@ -170,7 +170,55 @@ export function composeNarrativeGateRepair(context: Pick<NarrativeEarlyResumeCon
   ].join("\n");
 }
 
-async function recover(identity: Identity, expectedOutputSha256: string, allowClaim = false) {
+/** A continuation may stop locally before the previously rejected gate is re-reviewed.
+ * That attempt returned success:false without a new gate decision. It is only safe to
+ * retry when the closed claim proves the same source lineage and the failure is a
+ * recognized local contract error; unknown/in-progress claims stay ALREADY_CLAIMED. */
+async function isRetryablePreGateFailure(dir: string, expected: {
+  scope: Scope; projectId: string; runId: string; attempt: number; stageRunId: string; inputSha256: string;
+  failure: NarrativeEarlyResumeContext["failure"]; resumeGate: ResumeGate; passedGates: Row[];
+}): Promise<boolean> {
+  try {
+    const claim = parse(await read(join(dir, "claim.json")));
+    const resultBytes = await read(join(dir, "result.json"));
+    const failureBytes = await read(join(dir, "failure.json"));
+    const exception = parse(await read(join(dir, "exception.json")));
+    if (!resultBytes.equals(failureBytes)) return false;
+    if (claim.stageId !== "preproduction" || claim.projectId !== expected.projectId
+      || claim.attempt !== expected.attempt || claim.runId !== expected.runId
+      || claim.stageRunId !== expected.stageRunId || claim.tenantId !== expected.scope.tenantId
+      || claim.workspaceId !== expected.scope.workspaceId || claim.continued !== true
+      || claim.inputSha256 !== expected.inputSha256 || claim.resumeGate !== expected.resumeGate
+      || !equal(claim.previousFailure, expected.failure) || !component(claim.operatorId)) return false;
+    if (exception.stageId !== "preproduction" || exception.projectId !== expected.projectId
+      || exception.attempt !== expected.attempt || exception.runId !== expected.runId
+      || exception.stageRunId !== expected.stageRunId || exception.operatorId !== claim.operatorId
+      || exception.errorClass !== "BUG" || exception.message !== "NARRATIVE_RESUME_GATES") return false;
+    const saved = parse(resultBytes), outcome = row(saved.outcome), output = row(saved.output);
+    const errorClass = outcome.errorClass, errorMsg = outcome.errorMsg;
+    if (outcome.status !== "failed" || !["BUG", "LOCAL_PREPARATION_FAILED"].includes(String(errorClass))
+      || typeof errorMsg !== "string" || !/^(?:REQUIREMENT_|PRD_)[A-Z0-9_]+(?::|$)/u.test(errorMsg)) return false;
+    if (output.success !== false || output.degraded === true || output.receiptUnverified === true
+      || output.narrativeInterruption !== undefined) return false;
+    if (output.modelCallOutcomes !== undefined && (!Array.isArray(output.modelCallOutcomes)
+      || !output.modelCallOutcomes.every(call => row(call).dispatchOutcome === "verified-complete"))) return false;
+    if (typeof output.failureMessage === "string" && output.failureMessage !== errorMsg) return false;
+    const evidence = row(output.productionEvidence);
+    if (evidence.schemaVersion !== "workloom.preproduction-authority/v1" || evidence.issuer !== "workloom.studio-worker"
+      || evidence.pipelineKind !== "narrative" || evidence.tenantId !== expected.scope.tenantId
+      || evidence.workspaceId !== expected.scope.workspaceId || evidence.projectId !== expected.projectId
+      || evidence.runId !== expected.runId || evidence.attempt !== expected.attempt
+      || !Array.isArray(evidence.gates) || !equal(evidence.gates, expected.passedGates)) return false;
+    const link = row(output.promptContinuation);
+    return link.runId === expected.runId && link.attempt === expected.attempt
+      && link.stageRunId === expected.stageRunId && link.sourceOutputSha256 === expected.failure.outputSha256
+      && link.sourceDecisionId === expected.failure.decisionId;
+  } catch {
+    return false;
+  }
+}
+
+async function recover(identity: Identity, expectedOutputSha256: string, claimedDir?: string) {
   const { scope, projectId, runId, attempt } = identity;
   const prior = await readContinuationCandidate(identity);
   const root = await realpath(archiveWorkDir());
@@ -228,15 +276,36 @@ async function recover(identity: Identity, expectedOutputSha256: string, allowCl
     decisionId = narrativeGateDecisionId(last);
   }
   check(component(decisionId), "DECISION");
-  const continuationDir = join(gateDir, "narrative-continuation", prior.output_sha256);
-  if (!allowClaim) await absent(continuationDir);
+  const baseContinuationDir = join(gateDir, "narrative-continuation", prior.output_sha256);
   const failure = { errorClass: prior.error_class, errorMsg: prior.error_msg, decisionId, outputSha256: prior.output_sha256 };
+  const passedGates = interrupted ? gates : gates.slice(0, -1);
+  let continuationDir = claimedDir;
+  if (continuationDir === undefined) {
+    continuationDir = baseContinuationDir;
+    for (let retry = 1; ; retry++) {
+      let present = false;
+      try { present = (await lstat(continuationDir)).isDirectory(); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+      if (!present) {
+        // lstat may also report a non-directory entry. Treat any existing file as claimed.
+        try { await lstat(continuationDir); throw new Error("NARRATIVE_RESUME_ALREADY_CLAIMED"); } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        }
+        break;
+      }
+      const retryable = await isRetryablePreGateFailure(continuationDir, {
+        scope, projectId, runId, attempt, stageRunId: prior.id, inputSha256: digest(inputBytes),
+        failure, resumeGate, passedGates,
+      });
+      if (!retryable) throw new Error("NARRATIVE_RESUME_ALREADY_CLAIMED");
+      continuationDir = join(baseContinuationDir, "retry-" + retry);
+    }
+  }
   const note = interrupted
     ? composeNarrativeInterruptionNote(output)
     : composeNarrativeGateRepair({ gates, resumeGate, failure, previousOutput: output });
-  return { store, prior, request, output, previousOutput: output, gates,
-    passedGates: interrupted ? gates : gates.slice(0, -1), resumeGate, failure, continuationDir,
-    workDir, gateDir, inputSha256: digest(inputBytes), stageInput: row(envelope.input), note };
+  return { store, prior, request, output, previousOutput: output, gates, passedGates, resumeGate, failure,
+    continuationDir, workDir, gateDir, inputSha256: digest(inputBytes), stageInput: row(envelope.input), note };
 }
 
 function verifyEarlyOutputShape(output: Row, scope: { tenantId: string; workspaceId: string; projectId: string; runId: string; attempt: number }) {
@@ -354,7 +423,7 @@ function stageAdapter(identity: Identity, saved: Awaited<ReturnType<typeof recov
         await publish(join(dir, "result.json"), bytes);
         const archived = parse(bytes), output = row(archived.output);
         const failed = output.success !== true || (archived.outcome && row(archived.outcome).status !== "done");
-        const final = await recover(identity, prior.output_sha256, true);
+        const final = await recover(identity, prior.output_sha256, dir);
         check(equal(final.prior, prior) && equal(final.gates, saved.gates) && equal(final.failure, saved.failure)
           && equal(final.request, saved.request) && equal(final.previousOutput, saved.previousOutput), "SOURCE_CHANGED");
         check((await read(join(dir, "claim.json"))).equals(claim), "CLAIM_CHANGED");
