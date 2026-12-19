@@ -107,6 +107,7 @@ interface Scope {
   authorityHash: string;
   validateAuthority?: () => void;
   approvedTheme?: () => unknown;
+  proposedThemeHash?: string;
   reviewedTheme?: unknown;
   reviewedThemeHash?: string;
   active: boolean;
@@ -144,6 +145,9 @@ function guard<T>(scope: Scope, operation: () => T): T {
     if (scope.fatal !== undefined) throw scope.fatal.error;
     if (requirementHash(scope.authoritySource) !== scope.authorityHash) {
       prdFail("PRD_AUTHORITY_CHANGED", "本次宿主私有 PRD 权威输入已经变化");
+    }
+    if (scope.proposedThemeHash && !scope.reviewedHash && requirementHash(scope.approvedTheme?.()) !== scope.proposedThemeHash) {
+      prdFail("PRD_G3_CHANGED", "本轮 G4 审核前的 G2 来源已改变");
     }
     return operation();
   } catch (error) { return fatal(scope, error); }
@@ -597,6 +601,53 @@ function marketingExecutionView(authority: PrdAuthority, discovery: RequirementR
   return true;
 }
 
+/** For a new spoken PRD after a revision, the old G2 proposal must not
+ * compete with the approved G3 cut as an active shot list. Keep the complete
+ * G2 (including its restrictions) in a separate, authenticated source block.
+ * Project only the two model prompts, never the rule inputs or saved reports. */
+function revisedPrdInputs(scope: Scope, contract: RequirementContract) {
+  const { metadata, marketing, marketingReviewSupplement, profile } = scope.authority;
+  if (profile.speechPolicy === "none" || !marketingReviewSupplement?.trim() || !scope.approvedTheme
+    || typeof metadata.customerOriginalIntent !== "string" || !metadata.customerOriginalIntent.trim() || !metadata.brief) return;
+  scope.validateAuthority?.();
+  const theme = requirementRecord(scope.approvedTheme(), "本次 G2 已审主题");
+  if (requirementHash(theme.scope) !== requirementHash(marketing.scope)
+    || requirementRecord(theme.verdict, "G2 原始裁决").approved !== true
+    || typeof theme.contentMd !== "string" || !theme.contentMd.trim()
+    || theme.contentSha256 !== createHash("sha256").update(theme.contentMd).digest("hex")) {
+    prdFail("PRD_G3_UNVERIFIED", "退修后的 G4 缺少本次 G2 原文与裁决");
+  }
+  scope.proposedThemeHash = requirementHash(theme);
+  const source = "\n\n## 本次 G2 创意来源与原始裁决（保留完整原件供核对）\n" + JSON.stringify(theme)
+    + "\n客户原文 " + JSON.stringify(metadata.customerOriginalIntent)
+    + "\n## 本次已审 G3 分场执行顺序\n"
+    + "完整客户要求与禁止项、G1 用途限制、素材和声音授权继续生效。保留 G2 的主题、基调和硬性限制。"
+    + "G2 的摄影稿、拟写台词和时间窗属于创意提案。分场执行以本次已审 G3 的 purpose 与 actions 为准。"
+    + "旧稿、退修意见和受众推测不能替换已审动作、镜位、台词、声源与时间窗。硬性要求有冲突时在相应场景明确写出，交 G4 独立审核。"
+    + "按每个 sceneId 逐字保留已审台词，不新增口号。dialogue 只放可念的原句，无台词填空字符串。"
+    + "把说话人、画内或画外、语言、发声起止与停顿写入同场 audioRequirements。明确全片时码或场内相对秒数，换算时只减一次场景起点，"
+    + "不得挪到相邻场次。镜头和动作写入 visualRequirements，与发声时点对齐。只用当前任务的 schema 字段。\n";
+  return { source, modelView(discovery: unknown) {
+    const input = requirementRecord(discovery, "本轮 G4 场景输入");
+    const upstream = requirementRecord(input.upstreamFields, "本轮 G4 创意输入");
+    return { ...input, upstreamFields: { ...upstream,
+      description: "按已审 G3 场景逐项落实：" + JSON.stringify(contract.scenes.map(scene => [scene.id, scene.purpose])),
+      visual_style: "保留 G2 基调，具体镜位与动作按本次已审 G3 分场执行。",
+    } };
+  } };
+}
+
+function revisedPrdCreativeRule(prompt: string): string {
+  // Match only the pinned tail. A customer may have quoted that rule in full.
+  const old = "\n4. keyMessages 的 P0 必须能用一句钉子台词说出来，且这句台词要'具体到只有这个故事能讲'（'钉子会锈，绳结会记住手心的汗'），禁止放之四海皆准的鸡汤。"
+    + "\n5. 【用户原始输入】是最高事实源：原文的台词、特写、物理细节一字不减地融进你的提炼，禁止用抽象概括覆盖原文细节。";
+  if (!prompt.endsWith(old)) prdFail("PRD_VENDOR_UNAVAILABLE", "原生创意模板结尾已改变");
+  return prompt.slice(0, -old.length)
+    + "\n4. keyMessages 的 P0 说明本次已审场景中可见、可听的核心表达，不能另创台词。"
+    + "\n5. 保留客户原文的明确要求和限制，按本次已审 G3 分场落实。";
+}
+
+
 function prdCharacterShapeFeedback(error: unknown, schema: RequirementRecord): string | undefined {
   const path = prdCharacterShapePath(error);
   if (!path) return undefined;
@@ -810,6 +861,7 @@ export function installPrdAuthorityBridge(
       }
       const visualSegments = frozenVisualDiscoveryView(scope, discovery, contract);
       const projectReferences = visualSegments || marketingExecutionView(scope.authority, discovery);
+      const revised = revisedPrdInputs(scope, contract);
       const scopedIdentityAndUseOnly = visualSegments !== undefined && identityAndUseOnly(scope.authority);
       const tone = visualSegments ? requirementRecord(discovery.upstreamFields, "本次 G3 上游字段").tone : undefined;
       const references = marketingPrdReferenceView(discovery.referenceCases, scope.authority.metadata);
@@ -818,6 +870,7 @@ export function installPrdAuthorityBridge(
       // approved contract and frozen brief supply execution for these shots.
       if (references) discovery.referenceCases = projectReferences ? { ...references, styleReferences: [] } : references;
       const promptContext = prdAuthorityPrompt(scope.authority, contract)
+        + (revised?.source ?? "")
         + (scope.truth ? `\n\n本次规则事实边界（仅作内部限制，不是创意任务；完整原件不变）：\n${JSON.stringify(scope.truth.constraints)}\n` : "")
         + (visualSegments ? `\n\n## 本次无对白制作采用边界\n`
           + `完整 G3 原件中的 modelAudienceHypothesis 仅供审计；禁止采用其固定短句、额外动作或推测数值作为剧情、台词、字幕、时间节点或制作约束。`
@@ -1110,11 +1163,12 @@ export function installPrdAuthorityBridge(
           agentView._buildPrompt = function (this: RequirementRecord, ...args: unknown[]) {
             return guard(scope, () => {
               check(scope);
-              const native = Reflect.apply(build, this, args);
+              const native = Reflect.apply(build, this, revised ? [revised.modelView(args[0]), ...args.slice(1)] : args);
               if (typeof native !== "string") prdFail("PRD_VENDOR_UNAVAILABLE", "原始 PRD prompt 不是文本");
               const hasStory = Boolean(discovery._originalStoryText || discovery.original_story_text);
               const original = kind === "production" ? bindPrdPortraitRule(native)
-                : visualSegments ? frozenVisualCreativeRule(native, hasStory, visualSegments.count) : native;
+                : visualSegments ? frozenVisualCreativeRule(native, hasStory, visualSegments.count)
+                : revised ? revisedPrdCreativeRule(native) : native;
               builtPrompt = { original, complete: original + responseContext };
               return builtPrompt.complete;
             });

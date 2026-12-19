@@ -51,6 +51,10 @@ describe("pinned marketing product across creative, discovery and production", (
     const f = sample(), authority = f.load();
     authority.marketing.productReview = { ...view, origin };
     const approved = captureRequirementTheme(authority, "桌上摆放同款手表。", { approved: true })!;
+    const guidance = "情报图禁用写进商品场 purpose";
+    expect(requirementAuthorityPrompt(authority, approved)).toContain(guidance);
+    expect(requirementAuthorityPrompt(authority)).not.toContain(guidance);
+    expect(requirementAuthorityPrompt(f.load(), approved)).not.toContain(guidance);
     for (const prompt of [requirementAuthorityPrompt(authority), requirementAuthorityPrompt(authority, approved),
       prdAuthorityPrompt(authority, f.contract)]) {
       expect(prompt).toContain(origin === "catalog" ? "选用目录图作本片内部外观参考" : "选用工坊标为 photo 的照片作本片内部外观参考");

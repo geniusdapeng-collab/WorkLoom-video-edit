@@ -245,6 +245,33 @@ describe("current requirement authority and original transport", () => {
     expect(markdown).not.toContain(boundary);
   });
 
+  it.each(["structured", "generate", "chat"] as const)("binds only the current validated marketing scenes to risk and reference prompts via %s", async mode => {
+    install();
+    const f = fixture("revision-" + mode);
+    f.authority.marketingReviewSupplement = "上一轮已退回，重新核对实际时窗。";
+    const theme = f.approve("旧主题示意时间窗");
+    const scenes = structuredClone(f.discovery.sceneStructure);
+    const line = "本场先收好物件再抬眼说话。相对2至7秒。";
+    requirementRecord(requirementRecord(scenes, "scenes").opening, "opening").purpose = line;
+    const model = fakeEngine(mode, payloads(scenes));
+    const engine = new RequirementDiscoveryEngine({ llmEngine: model.engine, timeoutMs: 1000, agentTimeoutMs: 100 });
+    const result = await withRequirementContractScope(f.metadata, () => discover(engine, f.upstream), f.options);
+    expect(result.sceneStructure).toEqual(scenes);
+    expect(model.calls).toHaveLength(4);
+    for (const [index, { prompt }] of model.calls.entries()) {
+      expect(prompt).toContain(theme.contentMd);
+      if (index < 2) expect(prompt).not.toContain(line);
+      else {
+        expect(prompt.split(line)).toHaveLength(2);
+        expect(prompt).toContain(requirementHash(scenes));
+        expect(prompt).toContain(JSON.stringify(scenes));
+        expect(prompt).toContain("场景尚未获批");
+        expect(prompt).not.toContain("拆分为2-3个连续特写");
+        expect(prompt.indexOf(line)).toBeLessThan(prompt.indexOf("本次 JSON 输出"));
+      }
+    }
+  });
+
   it("treats an omitted owner audience as unspecified without adopting an upstream guess", () => {
     const f = fixture("g3-no-audience", null);
     const prompt = requirementAuthorityPrompt(f.authority, f.approve());
@@ -484,18 +511,27 @@ describe("authority lifecycle, mutation and closed failures", () => {
 
   it("keeps overlapping private runs separate on one original model engine", async () => {
     install(); const a = fixture("A"), b = fixture("B"), seen: string[] = [];
+    a.authority.marketingReviewSupplement = "并发退修一";
+    b.authority.marketingReviewSupplement = "并发退修二";
+    for (const [scene, id] of [[a.discovery.sceneStructure, "A"], [b.discovery.sceneStructure, "B"]] as const) {
+      requirementRecord(requirementRecord(scene, "scenes").opening, "opening").purpose = "本次模型的并发独立分场-" + id;
+    }
     const model: RequirementRecord = { _extractJsonObject: (text: string) => text };
     model.reasonStructured = vi.fn(async (prompt: string) => { seen.push(prompt); await Promise.resolve();
       return { success: true, data: response(prompt, payloads(prompt.includes(a.upstream._originalStoryText) ? a.discovery.sceneStructure : b.discovery.sceneStructure)) }; });
-    model.reason = vi.fn(async (prompt: string) => { seen.push(prompt); return { success: true, content: JSON.stringify(a.discovery.sceneStructure) }; });
+    model.reason = vi.fn(async (prompt: string) => { seen.push(prompt); return { success: true,
+      content: JSON.stringify(prompt.includes(a.upstream._originalStoryText) ? a.discovery.sceneStructure : b.discovery.sceneStructure) }; });
     const run = (f: ReturnType<typeof fixture>) => withRequirementContractScope(f.metadata, () => discover(
       new RequirementDiscoveryEngine({ llmEngine: model, timeoutMs: 1000, agentTimeoutMs: 100 }), f.upstream), f.options);
     await Promise.all([run(a), run(b)]);
     expect(seen).toHaveLength(8);
+    expect(seen.filter(prompt => prompt.includes("本轮分场草稿"))).toHaveLength(4);
     for (const prompt of seen) {
       const own = prompt.includes(a.upstream._originalStoryText) ? a : b, other = own === a ? b : a;
       expect(prompt).toContain(own.authority.marketing.g1Artifact.content);
       expect(prompt).not.toContain(other.authority.marketing.g1Artifact.content);
+      expect(prompt).not.toContain(requirementHash(other.discovery.sceneStructure));
+      if (prompt.includes("本轮分场草稿")) expect(prompt).toContain(requirementHash(own.discovery.sceneStructure));
     }
   });
 });
