@@ -314,6 +314,8 @@ export interface AllowedFieldPlan {
   shots: RecoveredPromptShot[];
   diagnoses: AllowedFieldDiagnosis[];
   fieldsByShot: Record<string, string[]>;
+  /** G8 review rejection diagnosed contradictory audio/negative wording. */
+  g8ReviewRepair?: true;
   sha256: string;
 }
 export interface PlanFieldAuthoringInput {
@@ -322,6 +324,8 @@ export interface PlanFieldAuthoringInput {
   /** Complete, hash-verified G6 reports or host field-diagnostic artifacts; never a client field list. */
   diagnosedFindings: readonly VerifiedFieldArtifact[];
   truncationEvidence?: readonly VerifiedFieldArtifact[];
+  /** A G8 final-request review rejection may diagnose fields that are normally immutable. */
+  g8ReviewRepair?: boolean;
 }
 const immutableFields = new Set(["sceneReferences", "productReferences", "portraits", "constraint", "baseline", "dialogue", "negative", "consistency", "bright_constraint", "audio"]);
 function validateRecoveredShot(shot: RecoveredPromptShot): RecoveredPromptShot {
@@ -347,13 +351,14 @@ export function planFieldAuthoring(input: PlanFieldAuthoringInput): AllowedField
   checkedHash(input.sourceContextSha256);
   if (!input.shots.length || new Set(input.shots.map(shot => shot.shotId)).size !== input.shots.length) return fail("SHOTS_INVALID");
   const shots = input.shots.map(validateRecoveredShot);
+  const g8ReviewRepair = input.g8ReviewRepair === true;
   const byId = new Map(shots.map(shot => [shot.shotId, shot]));
   const diagnoses: AllowedFieldDiagnosis[] = [];
   const add = (entry: JsonRecord, kind: AllowedFieldDiagnosis["kind"], evidenceSha256: string, origin: AllowedFieldDiagnosis["origin"]) => {
     const shot = typeof entry.shotId === "string" ? byId.get(entry.shotId) : undefined;
     const field = typeof entry.field === "string" ? entry.field : undefined;
     const unbound = shot?.unboundFields.find(item => item.field === field);
-    if (!shot || !field || (!Object.hasOwn(shot.fields, field) && !unbound) || immutableFields.has(field)) return fail("DIAGNOSIS_SCOPE_INVALID");
+    if (!shot || !field || (!Object.hasOwn(shot.fields, field) && !unbound) || (!g8ReviewRepair && immutableFields.has(field))) return fail("DIAGNOSIS_SCOPE_INVALID");
     if (unbound && (origin !== "g6-missing" || kind !== "missing" || entry.code !== "HARD_FIELD_VALUE_MISSING"
       || !unbound.diagnosisEvidenceSha256.includes(evidenceSha256))) return fail("MISSING_DIAGNOSIS_UNBOUND");
     if (!unbound && origin === "g6-missing") return fail("MISSING_DIAGNOSIS_NOT_ABSENT");
@@ -389,7 +394,8 @@ export function planFieldAuthoring(input: PlanFieldAuthoringInput): AllowedField
     [...new Set(diagnoses.filter(entry => entry.shotId === shot.shotId).map(entry => entry.field))]]));
   if (shots.some(shot => shot.unboundFields.some(field => !fieldsByShot[shot.shotId]!.includes(field.field)))) return fail("MISSING_DIAGNOSIS_REQUIRED");
   const body = { schemaVersion: APPROVED_SOURCE_FIELDS_VERSION, sourceContextSha256: input.sourceContextSha256,
-    sourceShotsSha256: sha256Json(shots), shots, diagnoses, fieldsByShot };
+    sourceShotsSha256: sha256Json(shots), shots, diagnoses, fieldsByShot,
+    ...(g8ReviewRepair ? { g8ReviewRepair: true as const } : {}) };
   return { ...body, sha256: sha256Json(body) };
 }
 
@@ -457,7 +463,7 @@ export async function authorRepairFields(input: AuthorRepairFieldsInput): Promis
   if (!isDeepStrictEqual(expectedFields, input.plan.fieldsByShot) || input.plan.diagnoses.some(entry => {
     const shot = input.plan.shots.find(shot => shot.shotId === entry.shotId);
     const unbound = shot?.unboundFields.find(field => field.field === entry.field);
-    return !shot || (!Object.hasOwn(shot.fields, entry.field) && !unbound) || immutableFields.has(entry.field)
+    return !shot || (!Object.hasOwn(shot.fields, entry.field) && !unbound) || (!input.plan.g8ReviewRepair && immutableFields.has(entry.field))
       || entry.sourceContractSha256 !== shot.sourceContractSha256
       || (unbound ? entry.valueSha256 !== null || entry.sourceBinding !== "unbound" || entry.origin !== "g6-missing"
         || entry.kind !== "missing" || entry.code !== "HARD_FIELD_VALUE_MISSING" || !unbound.diagnosisEvidenceSha256.includes(entry.evidenceSha256)
@@ -485,10 +491,11 @@ export async function authorRepairFields(input: AuthorRepairFieldsInput): Promis
     const allowed = input.plan.fieldsByShot[shot.shotId] ?? [];
     if (!allowed.length) continue;
     if (new Set(allowed).size !== allowed.length || allowed.some(field => (!Object.hasOwn(shot.fields, field)
-      && !shot.unboundFields.some(item => item.field === field)) || immutableFields.has(field))) return fail("AUTHORING_SCOPE_INVALID");
+      && !shot.unboundFields.some(item => item.field === field)) || (!input.plan.g8ReviewRepair && immutableFields.has(field)))) return fail("AUTHORING_SCOPE_INVALID");
     const writable = new Set(allowed);
     const diagnoses = input.plan.diagnoses.filter(entry => entry.shotId === shot.shotId);
-    const timelineDiagnosed = writable.has("timeline") && diagnoses.some(entry => entry.field === "timeline" && entry.origin === "g6-semantic");
+    const timelineDiagnosed = writable.has("timeline") && (input.plan.g8ReviewRepair === true
+      || diagnoses.some(entry => entry.field === "timeline" && entry.origin === "g6-semantic"));
     const witnessInput = (fields: JsonRecord) => ({ approvedProductionPlan: input.sourceContext.approvedProductionPlan,
       shotId: shot.shotId, duration: shot.duration, action: fields.action, timeline: fields.timeline,
       cameraMovement: fields.camera_movement, characterConstraint: fields.character_constraint });
@@ -502,7 +509,9 @@ export async function authorRepairFields(input: AuthorRepairFieldsInput): Promis
     }
     const prompt = [
       "你是当前影片的字段作者。本次是新创作，不得声称恢复未知的历史原文。",
-      "完整冻结Brief、G1–G4原件、所有镜头字段和当前角色图绑定都在下方。只有当前镜头allowedFields可以写入；其余字段、身份、事实、顺序、时长、音频纪律和技术规格保持原样。",
+      input.plan.g8ReviewRepair
+        ? "完整冻结Brief、G1–G4原件、所有镜头字段和当前角色图绑定都在下方。只有当前镜头allowedFields可以写入；其余字段、身份、事实、顺序、时长和技术规格保持原样。"
+        : "完整冻结Brief、G1–G4原件、所有镜头字段和当前角色图绑定都在下方。只有当前镜头allowedFields可以写入；其余字段、身份、事实、顺序、时长、音频纪律和技术规格保持原样。",
       "逐项解决diagnoses。不要截断或摘要只读上下文，不要把缺失内容转移到别的字段，不要增加场景。",
       "只返回一个完整JSON对象：shotId、fields。fields必须恰好包含本镜所有allowedFields；已有字段保持原类型，每个值均有实际改变。sourceUnboundFields没有已保存的历史值与类型，只能按完整已审来源新写非空文本；不得声称恢复旧值或旧摘要。禁止额外键、Markdown和解释。",
       canonicalJson({ sourceContext: input.sourceContext, allShots: input.plan.shots.map(source => ({

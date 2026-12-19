@@ -213,6 +213,36 @@ function sourceRowMatches(row: SourceRow | undefined, source: ApprovedSourceIden
     && row.input_ref === source.inputRef && row.output_ref === source.outputRef && row.output_sha256 === source.outputSha256);
 }
 
+interface G8ReviewRejection {
+  qualificationId: string; shotId: string; promptsSha256: string; verdictSha256: string;
+  summary: string; fields: readonly string[];
+}
+// The G8 reviewer diagnosed these final-request fields for the rejected shot.
+// Its verdict is kept as refusal evidence; the field author repairs only these
+// fields on a new attempt and every gate is re-evaluated on the new text.
+const G8_REVIEW_REPAIR_FIELDS = ["scene", "lighting", "depth_of_field", "camera_movement", "action", "timeline",
+  "pacing", "transition", "audio", "director_instruction", "negative"] as const;
+async function latestG8ReviewRejection(scope: ApprovedSourceScope, projectId: string, row: SourceRow):
+  Promise<G8ReviewRejection | undefined> {
+  const [q] = await scopedRows<{ id: string; shot_id: string; status: string; source_stage_run_id: string;
+    source_attempt: number; source_output_sha256: string; prompts_sha256: string; producer_verdict: Json | null }>(
+    scope,
+    `SELECT id,shot_id,status,source_stage_run_id,source_attempt,source_output_sha256,prompts_sha256,producer_verdict
+       FROM production_qualifications
+      WHERE workspace_id=$1 AND project_id=$2 ORDER BY seq DESC LIMIT 1`,
+    [scope.workspaceId, projectId]);
+  if (!q || q.status !== "failed" || q.source_stage_run_id !== row.id || Number(q.source_attempt) !== Number(row.attempt)
+    || q.source_output_sha256 !== row.output_sha256) return undefined;
+  const verdict = q.producer_verdict;
+  if (!verdict || verdict.status !== "failed" || verdict.approved !== false) return undefined;
+  const issues = Array.isArray(verdict.issues)
+    ? verdict.issues.filter((value): value is string => typeof value === "string" && value.trim() !== "") : [];
+  const reason = typeof verdict.reason === "string" && verdict.reason.trim() ? verdict.reason : "G8 最终生成请求监制拒稿";
+  return { qualificationId: q.id, shotId: q.shot_id, promptsSha256: q.prompts_sha256,
+    verdictSha256: sha256Json(verdict), summary: [reason, ...issues].join("\n").slice(0, 8000),
+    fields: G8_REVIEW_REPAIR_FIELDS };
+}
+
 function annex(markdown: string, title: string): Json {
   const sections = markdown.split(`\n## ${title}\n\n`);
   if (sections.length !== 2) return fail("SOURCE_G4_INVALID", "原 G4 缺少唯一完整的生产要求与执行计划附件。");
@@ -253,7 +283,9 @@ async function loadApprovedSourcePlan(
     const [target] = await rowsFor(scope, projectId);
     if (!target || target.attempt !== adopted.target.attempt || target.run_id !== adopted.target.runId) return fail("ADOPTION_SUPERSEDED", "来源交接目标不再是当前最新预生产尝试。");
   }
-  if (!row || row.status !== "failed" || row.error_class === "RECEIPT_UNVERIFIED"
+  const g8Rejection = !adopted && row && row.status === "done" && row.error_class !== "RECEIPT_UNVERIFIED"
+    ? await latestG8ReviewRejection(scope, projectId, row) : undefined;
+  if (!row || (row.status !== "failed" && !g8Rejection) || row.error_class === "RECEIPT_UNVERIFIED"
     || !row.run_id || !Number.isSafeInteger(Number(row.attempt)) || Number(row.attempt) < 1) {
     return fail("SOURCE_NOT_FAILED", "仅能从有明确失败回执的最新预生产尝试修复；运行中或外部结果待核实不能重跑。");
   }
@@ -293,7 +325,8 @@ async function loadApprovedSourcePlan(
   const request = verifiedResumeRequest(envelope, {
     scope: { ...scope, projectId, runId: row.run_id }, attempt, createdAt: project.createdAt, isMarketing: true,
   });
-  if (!request || request.isMarketing !== true || input.pipelineKind !== "marketing" || output.success !== false || output.degraded === true) {
+  if (!request || request.isMarketing !== true || input.pipelineKind !== "marketing"
+    || (output.success !== false && g8Rejection === undefined) || output.degraded === true) {
     return fail("SOURCE_INPUT_UNVERIFIED", "失败尝试没有完整、同项目身份的原始请求或真实失败产物。");
   }
   const source = identityFor(row, sourceMarketingScope, project.createdAt, inputBytes, outputBytes);
@@ -302,6 +335,9 @@ async function loadApprovedSourcePlan(
     || evidence.pipelineKind !== "marketing") return fail("SOURCE_AUTHORITY_INVALID", "失败尝试没有宿主生产来源证明。");
   sourceScope(Object.fromEntries(["tenantId", "workspaceId", "projectId", "runId", "attempt"].map(key => [key, evidence[key]])), sourceMarketingScope);
   if (!Array.isArray(evidence.gates)) return fail("SOURCE_GATES_INVALID", "失败尝试缺少原门评审证明。");
+  if (g8Rejection !== undefined && (typeof output.promptsSha256 !== "string" || g8Rejection.promptsSha256 !== output.promptsSha256)) {
+    return fail("SOURCE_G8_REVIEW_UNBOUND", "G8 拒稿不绑定当前已审提示词摘要。");
+  }
   const gates = evidence.gates.map(value => record(value));
   const gateRoot = path.join(runWorkDir, "gates", projectId, `attempt-${attempt}`);
   let rootApprovalSource = source, rootRequest = request, rootEvidence = evidence;
@@ -503,8 +539,24 @@ async function loadApprovedSourcePlan(
     marketing: marketingAuthority, proof: approvedGates.G4_PRD.proof, shots: contracts.map(shot => ({ shotId: shot.shotId, duration: shot.duration })) });
   const sourceContext = { brief: request.metadata.brief ?? null, gates: { G1: g1.artifact.content,
     G2: approvedGates.G2_THEME.artifact.content, G3: approvedGates.G3_INSIGHT.artifact.content, G4: g4Content }, approvedProductionPlan };
+  const diagnosedFindings: VerifiedFieldArtifact[] = [reportArtifact];
+  if (g8Rejection !== undefined) {
+    const shot = contracts.find(item => item.shotId === g8Rejection.shotId);
+    if (!shot) return fail("SOURCE_G8_REVIEW_UNBOUND", "G8 拒稿镜头不在原字段合同中。");
+    const diagnostics = { schemaVersion: "workloom.approved-source-field-diagnostics/v1",
+      sourceContextSha256: sha256Json(sourceContext),
+      diagnoses: g8Rejection.fields.filter(field => Object.hasOwn(shot.fields, field)).map(field => ({
+        shotId: shot.shotId, field, kind: "conflict", code: "G8_PRODUCTION_REVIEW_REJECTED",
+        reason: g8Rejection.summary, evidenceRefs: [
+          `production_qualification:${g8Rejection.qualificationId}`, `verdict:${g8Rejection.verdictSha256}`,
+        ],
+        sourceContractSha256: shot.sourceContractSha256, valueSha256: sha256Json(shot.fields[field]),
+      })) };
+    const bytes = Buffer.from(canonicalJson(diagnostics));
+    diagnosedFindings.push({ bytes, expectedSha256: sha256(bytes) });
+  }
   const fieldPlan = planFieldAuthoring({ shots: contracts, sourceContextSha256: sha256Json(sourceContext),
-    diagnosedFindings: [reportArtifact], truncationEvidence: [] });
+    diagnosedFindings, truncationEvidence: [], ...(g8Rejection !== undefined ? { g8ReviewRepair: true } : {}) });
   const manifestSetting = process.env.HR_PORTRAIT_REUSE_MANIFEST?.trim();
   if (!manifestSetting) return fail("SOURCE_PORTRAITS_UNAVAILABLE", "当前宿主没有受控的既有角色图片选择，不能重新生成或猜测图片来源。");
   const portraits = loadPortraitReuseManifest(path.resolve(repoRoot, manifestSetting));
