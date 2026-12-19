@@ -11,6 +11,7 @@ import { commitContinuedStage, commitNarrativeGateRejectedStage, readContinuatio
 import { nativeArtifacts } from "./g3-resume-runner.js";
 import { verifyGate } from "./g6-resume-runner.js";
 import { narrativeInterruptionRecord } from "./narrative-interruption.js";
+import { verifyPortraitArchiveReuseAcceptance } from "./portrait-reuse-acceptance.js";
 
 type Row = Record<string, unknown>;
 type Scope = { tenantId: string; workspaceId: string };
@@ -288,6 +289,10 @@ async function verifySuccess(output: Row, saved: Awaited<ReturnType<typeof recov
   }
   const g5 = current.find(item => item.gate === "G5_PORTRAIT")!;
   check(g5.approved === true && g5.degraded === false && (g5.status === "passed" || g5.status === "not_applicable"), "G5");
+  if (g5.via === "archive-reuse-acceptance") {
+    verifyPortraitArchiveReuseAcceptance({ workDir: saved.workDir, projectId: identity.projectId,
+      proof: g5.archiveReuse, evidence: g5.evidence });
+  }
   const prompt = row(output.promptContinuation);
   check(prompt.runId === runId && prompt.attempt === attempt && prompt.stageRunId === saved.prior.id
     && prompt.sourceOutputSha256 === failure.outputSha256 && prompt.sourceDecisionId === failure.decisionId, "LINEAGE");

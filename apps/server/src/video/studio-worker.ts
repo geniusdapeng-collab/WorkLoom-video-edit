@@ -987,7 +987,7 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
     || PRODUCER_MODE !== "review" || !systemAutoApprovalEnabled() || process.env.HR_PRODUCER_FALLBACK_APPROVE === "1"
     || checkpoint.projectId !== input.projectId || heldLease !== checkpoint.lease
     || contractModelFor(runInput.metadata).id !== "happywan")) throw new Error("G6_RESUME_CONFIGURATION_CHANGED");
-  if (narrativeEarly && (Boolean(realArchive) || input.isMarketing || effectivePolicy.promptContract !== "enforce"
+  if (narrativeEarly && (input.isMarketing || effectivePolicy.promptContract !== "enforce"
     || PRODUCER_MODE !== "review" || !systemAutoApprovalEnabled() || process.env.HR_PRODUCER_FALLBACK_APPROVE === "1"
     || narrativeEarly.projectId !== input.projectId || heldLease !== narrativeEarly.lease)) {
     throw new Error("NARRATIVE_GATE_RESUME_CONFIGURATION_CHANGED");
@@ -2023,7 +2023,7 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
               && resumableMarketing
               ? path.join(runWorkDir, "gates", input.projectId, `attempt-${ctx.attempt}`) : undefined;
             const narrativeArchiveDirectory = narrativeEarly ? narrativeEarly.continuationDir
-              : !checkpoint && !marketing && !realArchive && !narrativeDraft && studioConfig.deferRender === true
+              : !checkpoint && !marketing && !narrativeDraft && studioConfig.deferRender === true
                 && promptContractMode === "enforce"
                 ? path.join(runWorkDir, "gates", input.projectId, `attempt-${ctx.attempt}`) : undefined;
             let g4ApprovalSha256 = typeof insight?.previousOutput.g4ApprovalSha256 === "string"

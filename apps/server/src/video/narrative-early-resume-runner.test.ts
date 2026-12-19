@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promi
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { ArchiveStore } from "@hyperreality/video-studio";
+import { realPortraitReuseFixture } from "./real-portrait-reuse.test-support.js";
 import { evaluateVideoSystemAutoApproval } from "@hyperreality/video-pipeline";
 import { createPreproductionResumeSnapshot } from "./archive-resume.js";
 import { NarrativeEarlyResumeFallback, prepareNarrativeEarlyResume } from "./narrative-early-resume-runner.js";
@@ -225,6 +226,32 @@ describe("narrative early gate resume verifier", () => {
     });
     expect(result).toMatchObject({ success: true, promptContinuation: { sourceDecisionId: saved.failure.decisionId } });
     expect((await f.store.readJson(outputRef) as Record<string, unknown>).success).toBe(true);
+  });
+
+  it("keeps realArchive portrait reuse evidence required on a resumed success", async () => {
+    const f = await fixture(), saved = await prepareNarrativeEarlyResume(scope, f.args());
+    const real = await realPortraitReuseFixture(join(root, "workspaces", scope.workspaceId), projectId, scope);
+    const dir = saved.continuationDir;
+    const stageInput = (JSON.parse(await readFile(join(f.store.root, inputRef), "utf8")) as { input: unknown }).input;
+    const result = await saved.runner.run("preproduction", stageInput as Record<string, unknown>, async ctx => {
+      const g3 = await f.gate("G3_INSIGHT", true, dir, { supersedesDecisionId: saved.failure.decisionId });
+      const g4 = await f.gate("G4_PRD", true, dir);
+      const g6 = await f.gate("G6_PROMPT", true, dir, { promptQuality: { status: "passed", g6Eligible: true } });
+      const g7 = await f.gate("G7_FINAL", true, dir, { renderEligibility: { eligible: true } });
+      const g5 = { gate: "G5_PORTRAIT", approved: true, status: "passed", degraded: false,
+        via: "archive-reuse-acceptance", archiveReuse: real.proof, evidence: real.evidence };
+      const a = await ctx.writeArtifact("stages/preproduction/attempt-1.prompts.json", { shots: [] });
+      const b = await ctx.writeArtifact("stages/preproduction/attempt-1.shotlist.json", { shots: [] });
+      return { output: { success: true, degraded: false,
+        productionEvidence: { ...(f.output.productionEvidence as Record<string, unknown>), gates: [saved.passedGates[0]!, g3, g4, g6, g7, g5] },
+        promptContinuation: { runId, stageRunId: saved.stageRunId, attempt, sourceOutputSha256: saved.failure.outputSha256,
+          sourceDecisionId: saved.failure.decisionId },
+        promptsRef: "stages/preproduction/attempt-1.prompts.json", promptsSha256: a!.sha256,
+        cliShotlistRef: "stages/preproduction/attempt-1.shotlist.json", cliShotlistSha256: b!.sha256 }, outcome: { status: "done" } };
+    });
+    expect(result).toMatchObject({ success: true,
+      productionEvidence: { gates: expect.arrayContaining([expect.objectContaining({ gate: "G5_PORTRAIT",
+        archiveReuse: real.proof })]) } });
   });
 
   it("fails closed on a tampered gate artifact and on a G6-shaped output (the caller may use the G6 path)", async () => {
