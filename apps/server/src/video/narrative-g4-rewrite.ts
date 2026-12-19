@@ -110,7 +110,7 @@ export function reviewCuts(source: string, scenes: Row[], contracts: PromptContr
       && p.resolution === "480p" && p.fps === 24 && p.generate_audio === true && p.negative_prompt === fields.negative
       && fields.constraint === brief.aspectRatio + "画幅，480p分辨率，24fps，MP4格式"
       && /^无人物出场，/u.test(fields.character!) && fields.dialogue === "无台词。"
-      && [fields.portraits, fields.costume, fields.makeup].every(v => /^无角色出场，(?:本字段)?不适用。?$/u.test(v!)), "LOCK");
+      && /^无角色出场，(?:本字段)?不适用。?$/u.test(fields.portraits!), "LOCK");
     total += duration;
     return { shotId: ct.shotId, duration, sceneType: match[2]!, prompt, fields };
   });

@@ -294,10 +294,10 @@ describe("G6合同到供应商请求的绑定", () => {
   });
   it("看似data URI的用户正文和非媒体参数仍原样送审，不被通用字符串规则省略", async () => {
     const userText = "data:image/png;base64,dXNlci10ZXh0LXByZXNlcnZlZA==";
-    const fixture = await installPromptContract(undefined, { props: userText });
+    const fixture = await installPromptContract(undefined, { scene: userText });
     const result = await issue({ params: { extra: { user_note: userText } }, env: fixture.enforced });
     const view = JSON.parse(await readFile(path.join(root, "qualifications", `${result.qualificationId}.review.json`), "utf8"));
-    expect(view.script.fields.props).toBe(userText); expect(view.params.extra.user_note).toBe(userText);
+    expect(view.script.fields.scene).toBe(userText); expect(view.params.extra.user_note).toBe(userText);
     expect(view.compiledRequest.body.user_note).toBe(userText);
     expect(view.compiledRequest.body.content[0].text).toContain(userText);
     expect(JSON.stringify(calls[0]!.body.messages)).toContain(userText);
@@ -753,7 +753,7 @@ describe("HappyWan private G5 → G6 → review → G8", () => {
     await installWanContract(empty ? "无人" : character.name + "走向镜头", pin, empty ? undefined : {
       portraits, assets: outputs.map(file => ({ field: "portraits", role: "reference_image", sha256: file.sha256, bytes: file.bytes,
         mediaType: "image/jpeg", sourceRef: path.relative(workDir, file.path) })),
-    }, product ? { props: "雪耳兔摆件" } : {}, product);
+    }, product ? { scene: "雪耳兔摆件" } : {}, product);
     return { marker, outputs };
   }
 
@@ -902,7 +902,7 @@ describe("HappyWan private G5 → G6 → review → G8", () => {
     expect(again).toEqual(first);
     const view = await reviewFor(first.qualificationId);
     expect(view.shotContinuity).toMatchObject({ scope: "single-shot", seconds: 5, source: first.promptContractSha256,
-      transition: prompts.shots[0].fields.transition, timeline: prompts.shots[0].fields.timeline, character: noCast,
+      timeline: prompts.shots[0].fields.timeline, character: noCast,
       camera_movement: prompts.shots[0].fields.camera_movement, audio: prompts.shots[0].fields.audio });
     expect(view.castScope).toMatchObject({ portraits: "NONE", assetApplicability: "not_applicable",
       restriction: legacy.character_constraint, brightness: legacy.bright_constraint,

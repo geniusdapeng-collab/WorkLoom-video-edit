@@ -402,7 +402,7 @@ describe("预生产原始结果与诚实终态", () => {
     const shots = ["S01", "S02"].map((shotId) => ({ shotId, duration: 5,
       sceneType: frozen && shotId === "S01" ? "opening" : "content", noPeople: true,
       prompt: "原生分镜提示词", fields: { ...fields, ...(frozen ? { constraint: staleTemplate } : {}),
-        ...(commonSenseOnly && shotId === "S01" ? { props: suspended } : {}),
+        ...(commonSenseOnly && shotId === "S01" ? { composition: suspended } : {}),
         camera_movement: shotId === "S01" && !commonSenseOnly ? originalCamera : fixedCamera } }));
     // The real vendor deep-detaches result.shots from result.prompts before G6.
     const cards = structuredClone(shots).map((shot, index) => ({
@@ -427,17 +427,17 @@ describe("预生产原始结果与诚实终态", () => {
       });
       const inspectDrop = commonSenseOnly && context.shotId === "S01";
       if (inspectDrop && repair) {
-        expect(context.allowedFields).toEqual([{ field: "props", value: suspended }]);
-        expect(context.findings).toEqual([expect.objectContaining({ field: "props", failureCode: "COMMON_SENSE_CONFLICT" })]);
+        expect(context.allowedFields).toEqual([{ field: "composition", value: suspended }]);
+        expect(context.findings).toEqual([expect.objectContaining({ field: "composition", failureCode: "COMMON_SENSE_CONFLICT" })]);
       } else if (inspectDrop) {
         expect(checks.map(check => check.pass)).toEqual([true, true, true, true, true]);
       }
       const observation = inspectDrop
-        ? { field: "props", evidence: values.get("props"), expectation: gravity, ...(values.get("props") === suspended
+        ? { field: "composition", evidence: values.get("composition"), expectation: gravity, ...(values.get("composition") === suspended
           ? { verdict: "conflict", repair: "保留叶尖和湖面，改为水滴向下落入湖面。" } : { verdict: "plausible" }) }
         : { field: "scene", evidence: values.get("scene"), expectation: "晨光照在湖面，反射应与水面起伏一致。", verdict: "plausible" };
       const content = repair ? { changes: [inspectDrop
-        ? { field: "props", value: falling, reason: "恢复水滴脱离叶尖后的重力下落" }
+        ? { field: "composition", value: falling, reason: "恢复水滴脱离叶尖后的重力下落" }
         : { field: "camera_movement", value: fixedCamera, reason: "收敛为单动作" }] }
         : { shotId: context.shotId, checks, commonSense: [observation] };
       return Response.json({ model: "deepseek-flash", choices: [{ finish_reason: "stop", message: { content: JSON.stringify(content) } }],
@@ -481,8 +481,8 @@ describe("预生产原始结果与诚实终态", () => {
     expect(semantic.reports[1]).toMatchObject({ shotId: "S02", proofReuse: { sourcePass: 1 } });
     if (commonSenseOnly) {
       expect(semantic.reports[0]).toMatchObject({ shotId: "S01",
-        initialCommonSense: [{ field: "props", evidence: suspended, expectation: gravity, verdict: "conflict" }],
-        commonSense: [{ field: "props", evidence: falling, expectation: gravity, verdict: "plausible" }] });
+        initialCommonSense: [{ field: "composition", evidence: suspended, expectation: gravity, verdict: "conflict" }],
+        commonSense: [{ field: "composition", evidence: falling, expectation: gravity, verdict: "plausible" }] });
       expect(semantic.shotOutcomes).toMatchObject([
         { shotId: "S01", status: "repaired", contentRepairAttempts: 1, nextAction: "continue" },
         { shotId: "S02", status: "accepted", contentRepairAttempts: 0, nextAction: "continue" },

@@ -92,8 +92,7 @@ async function setup(short = true) {
     // Make a second synthetic test case inside the size limit. The original rejected bytes stay intact.
     cards.shots.forEach((shot, index) => {
       const scene = "晨光落在湖面，水波随风轻晃。";
-      const costume = "身穿藏青色亚麻长袖外套，衣着与角色相符。";
-      for (const target of [shot, shot.fields]) Object.assign(target, { scene, costume });
+      for (const target of [shot, shot.fields]) Object.assign(target, { scene });
       const compiled = compilePromptShot(shot, cards.compileOptions[index]!);
       expect(compiled.hardErrors).toEqual([]);
       shot.prompt = compiled.contract.prompt;
@@ -258,7 +257,16 @@ describe("actual studio worker wiring", () => {
   }, 45000);
 
   it("does not retry the original failed attempt or hand off output when the new G6 fails, even with producer retry enabled", async () => {
-    const { run, writes, captured } = await setup(false);
+    const { checkpoint, run, writes, captured } = await setup(false);
+    // 20-field prompts are shorter than the old 25-field fixture. Make this
+    // shot exceed the G6 final prompt limit again so the new G6 is a real
+    // deterministic failure, not an auto-released semantic-review gap.
+    const shot = checkpoint.shots[1]!;
+    shot.fields.scene = `${String(shot.fields.scene)}${"长".repeat(1000)}`;
+    const compiled = compilePromptShot(shot, checkpoint.cards.compileOptions[1]!);
+    expect(compiled.hardErrors).toEqual([]);
+    shot.prompt = compiled.contract.prompt;
+    checkpoint.cards.sourceContracts[1] = compiled.contract;
     const entry = await runWorker();
     expect(entry.status).toBe("failed");
     expect(run).toHaveBeenCalledTimes(1);

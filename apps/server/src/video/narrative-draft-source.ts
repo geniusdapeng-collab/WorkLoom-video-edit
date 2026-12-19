@@ -148,7 +148,6 @@ function profile(input: Input, envelope: Row, scope: Scope & { projectId: string
   return list.aspect;
 }
 
-const noClothing = /^无角色出场[，,](?:本字段)?不适用[。.]?$/u;
 const noActor = (value: unknown) => text(value) && /^无人物出场[，,]/u.test(value)
   && !/人|演员|男子|女子|男孩|女孩|身穿|身着|角色出场|\b(?:actor|actress|person|human)\b/iu.test(value.slice(6));
 const media = /(?:https?|image|file|portrait-set|asset):\/\/|data:(?:video|image|audio)\/|\.(?:jpg|jpeg|webp|png|heic|gif|mp[34]|mov|wav)(?:\b|$)/iu;
@@ -261,7 +260,6 @@ function creativeShots(list: Row, pack: Row, output: Row, metadata: Row) {
       && x.sceneType === sceneType) && [card, scene, p].every(x => equal(x.timing, timing))
       && card.degraded === false && p.degraded === false && card.prompt === prompt && equal(card.fields, fields), "SHOT_IDENTITY");
     check(fields.portraits === "NONE" && isNoSpeechDeclaration(fields.dialogue)
-      && noClothing.test(String(fields.makeup)) && noClothing.test(String(fields.costume))
       && [card, p, fields, summaries[index]!, row(p.fields)].every(x => noActor(x.character))
       && empty(p.dialogueBlocks) && !p.dialogueText && scene.keyDialogue === null
       && equal(card.dialogue, [{ speaker: "", text: fields.dialogue }])

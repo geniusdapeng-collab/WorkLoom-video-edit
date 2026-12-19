@@ -86,7 +86,7 @@ describe("canonical source-contract recovery", () => {
     const { recovered, fields, compiled } = fixture();
     expect(recovered.fields).toEqual(fields);
     expect(recovered.prompt).toBe(compiled.prompt);
-    expect(recovered.fieldProofs).toHaveLength(25);
+    expect(recovered.fieldProofs).toHaveLength(20);
     expect(recovered.fieldProofs.find(proof => proof.field === "portraits")?.carrier).toBe("prompt-array");
     expect(recovered).not.toHaveProperty("sceneType");
     expect(recovered).not.toHaveProperty("sceneId");
@@ -143,15 +143,15 @@ describe("canonical source-contract recovery", () => {
     expect(recovered.sourceContract.fieldSchema).toBe(SHOT_FIELD_SCHEMA_V1);
     expect(recovered.fields).toEqual(fields);
   });
-  it("requires trusted opening metadata when only the source scene declared a 30-field title card", () => {
-    const fields = { ...fixture().fields, ...Object.fromEntries(promptFieldPolicy(SHOT_FIELD_SCHEMA_V2, true).fields.slice(25)
+  it("requires trusted opening metadata when only the source scene declared a 25-field title card", () => {
+    const fields = { ...fixture().fields, ...Object.fromEntries(promptFieldPolicy(SHOT_FIELD_SCHEMA_V2, true).fields.slice(20)
       .map(field => [field.key, `已审${field.label}全文`])) };
     const compiled = compilePromptShot({ shotId: "opening", sceneType: "opening", duration: 10, fields }, { ...options, titleCard: true });
     expect(compiled.hardErrors).toEqual([]);
     const bytes = Buffer.from(JSON.stringify(compiled.contract));
     expect(() => recoverContractFields({ contractBytes: bytes, expectedSha256: digest(bytes) })).toThrow("RECOMPILE_MISMATCH");
     const recovered = recoverContractFields({ contractBytes: bytes, expectedSha256: digest(bytes), sceneMetadata: { sceneType: "opening" } });
-    expect(recovered.fieldProofs).toHaveLength(30);
+    expect(recovered.fieldProofs).toHaveLength(25);
     expect(recovered.fields).toEqual(fields);
   });
   it("keeps a no-person canonical marker and requires any unrecoverable explicit source flag", () => {
@@ -184,7 +184,7 @@ describe("host diagnostic field authoring plan", () => {
     expect(plan.diagnoses.every(entry => entry.kind === "conflict")).toBe(true);
   });
   it("does not infer truncation or writes merely from a field reaching a cap", () => {
-    const recovered = fixture({ costume: "长".repeat(100), makeup: "妆".repeat(60), consistency: "同".repeat(80) }).recovered;
+    const recovered = fixture({ composition: "长".repeat(150), character: "人".repeat(120), consistency: "同".repeat(80) }).recovered;
     const plan = planFieldAuthoring({ shots: [recovered], sourceContextSha256: sha256Json(sourceContext), diagnosedFindings: [] });
     expect(plan.fieldsByShot[recovered.shotId]).toEqual([]);
     expect(plan.diagnoses).toEqual([]);
@@ -231,7 +231,7 @@ describe("normal native dispatcher authoring with complete controlled artifacts"
     expect(sent).toContain("readOnlyFields");
     const user = (requests[0]!.messages as Array<{ role: string; content: string }>).find(message => message.role === "user")!.content;
     const authorData = JSON.parse(user.split("\n").find(line => line.startsWith('{"allowedFields":'))!);
-    expect(authorData.readOnlyFields.costume).toBe(input.plan.shots[0]!.fields.costume);
+    expect(authorData.readOnlyFields.dialogue).toBe(input.plan.shots[0]!.fields.dialogue);
     expect(result.shots[0]!.fields.action).toBe(JSON.parse(content).fields.action);
     for (const [field, value] of Object.entries(input.plan.shots[0]!.fields)) if (field !== "action") expect(result.shots[0]!.fields[field]).toEqual(value);
     expect(result.shots[0]!.sourceContract).toEqual(input.plan.shots[0]!.sourceContract);
@@ -251,7 +251,7 @@ describe("normal native dispatcher authoring with complete controlled artifacts"
     expect(input.plan.shots[0]!.fields.action).not.toBe(result.shots[0]!.fields.action);
   });
   it.each([
-    ["extra-field", JSON.stringify({ shotId: "scene-a", fields: { action: "新的动作", costume: "不准改的服装" } })],
+    ["extra-field", JSON.stringify({ shotId: "scene-a", fields: { action: "新的动作", dialogue: "不准改的台词" } })],
     ["extra-reference", JSON.stringify({ shotId: "scene-a", fields: { action: "新的动作", portraits: ["image://unapproved/replacement.png"] } })],
     ["extra-envelope", JSON.stringify({ shotId: "scene-a", fields: { action: "新的动作" }, approved: true })],
     ["other-shot", JSON.stringify({ shotId: "other", fields: { action: "新的动作" } })],
@@ -330,14 +330,14 @@ describe("normal native dispatcher authoring with complete controlled artifacts"
     await expect(authorRepairFields(input)).resolves.toHaveProperty("receipts.length", 1);
   });
   it("can author an array value without flattening it into prompt prose", async () => {
-    const shot = fixture({ props: ["原有道具一", "原有道具二"] }).recovered;
-    const body = JSON.stringify({ shotId: shot.shotId, fields: { props: ["新写已审道具一的状态", "新写已审道具二的交接"] } });
+    const shot = fixture({ action: ["原有动作一", "原有动作二"] }).recovered;
+    const body = JSON.stringify({ shotId: shot.shotId, fields: { action: ["新写已审动作一的状态", "新写已审动作二的交接"] } });
     const { input } = authorInput(body);
-    input.plan = fieldPlan(shot, ["props"]);
+    input.plan = fieldPlan(shot, ["action"]);
     const result = await authorRepairFields(input);
-    expect(result.shots[0]!.fields.props).toEqual(JSON.parse(body).fields.props);
-    expect(result.shots[0]!.currentContract?.bindings.find(binding => binding.field === "props")?.valueSha256)
-      .toBe(sha256Json(JSON.parse(body).fields.props));
+    expect(result.shots[0]!.fields.action).toEqual(JSON.parse(body).fields.action);
+    expect(result.shots[0]!.currentContract?.bindings.find(binding => binding.field === "action")?.valueSha256)
+      .toBe(sha256Json(JSON.parse(body).fields.action));
   });
   it("does not call a model when no field has a verified diagnosis", async () => {
     const { input, requests, archives, events } = authorInput(content);
@@ -399,7 +399,7 @@ describe("existing host witness for character-constraint request text", () => {
       brief: "两次超车分别针对两辆不同的对手车，每次完整超车。" }, approvedScene: {}, verificationPlan: {} },
   ] };
   function setup(body: string, includeCurrentPlan: boolean) {
-    const setup = authorInput(body), shot = fixture({ character_constraint: driverless, props: "主车和对手摩托车。" }).recovered;
+    const setup = authorInput(body), shot = fixture({ character_constraint: driverless }).recovered;
     setup.input.sourceContext = { ...structuredClone(sourceContext), ...(includeCurrentPlan ? { approvedProductionPlan } : {}) };
     setup.input.plan = planFieldAuthoring({ shots: [shot], sourceContextSha256: sha256Json(setup.input.sourceContext),
       diagnosedFindings: [verified({ schemaVersion: "workloom.video-prompt-quality/v2", findings: [{ shotId: shot.shotId,
@@ -434,8 +434,8 @@ describe("explicitly diagnosed canonical omissions", () => {
   it("retains absence without fabricating an old value or value hash, and recreates the full original contract", () => {
     const source = missingFixture(), shot = source.recover();
     expect(shot.fields).not.toHaveProperty("action");
-    expect(shot.sourceContract.bindings).toHaveLength(24);
-    expect(shot.fieldProofs).toHaveLength(24);
+    expect(shot.sourceContract.bindings).toHaveLength(19);
+    expect(shot.fieldProofs).toHaveLength(19);
     expect(shot.unboundFields).toEqual([{ field: "action", sourceState: "canonical-unbound", valueSha256: null,
       diagnosisEvidenceSha256: [source.evidence.expectedSha256] }]);
     const rebuilt = compilePromptShot(shot, shot.compileOptions);
@@ -491,9 +491,9 @@ describe("explicitly diagnosed canonical omissions", () => {
     const result = await authorRepairFields(input), next = result.shots[0]!;
     expect(requests).toHaveLength(1);
     expect(next.fields.action).toBe(action);
-    expect(next.currentContract!.bindings).toHaveLength(25);
+    expect(next.currentContract!.bindings).toHaveLength(20);
     expect(compilePromptShot(next, { ...next.compileOptions, createdAt: next.currentContract!.createdAt }).hardErrors).toEqual([]);
-    expect(next.sourceContract.bindings).toHaveLength(24);
+    expect(next.sourceContract.bindings).toHaveLength(19);
     expect(next.sourceContractText).toBe(source.bytes.toString());
     expect(next.fieldProofs.some(proof => proof.field === "action")).toBe(false);
     expect(next.unboundFields[0]!.valueSha256).toBeNull();
@@ -508,12 +508,12 @@ describe("explicitly diagnosed canonical omissions", () => {
     await expect(authorRepairFields(input)).rejects.toThrow("AUTHORING_NOOP_OR_TYPE_INVALID");
   });
   it("requires all proven omissions to be authored in the one affected-shot completion", async () => {
-    const source = missingFixture(["action", "lighting", "makeup"]), shot = source.recover();
-    const newValues = { action: "新写完整已审动作。", lighting: "按已审场景新写完整光向与照明。", makeup: "按已审角色新写完整妆容。" };
+    const source = missingFixture(["action", "lighting", "character"]), shot = source.recover();
+    const newValues = { action: "新写完整已审动作。", lighting: "按已审场景新写完整光向与照明。", character: "按已审角色新写完整人物与身份。" };
     const { input } = authorInput(JSON.stringify({ shotId: shot.shotId, fields: newValues }));
     input.plan = planFieldAuthoring({ shots: [shot], sourceContextSha256: sha256Json(input.sourceContext), diagnosedFindings: [source.evidence] });
     const result = await authorRepairFields(input);
-    expect(result.shots[0]!.currentContract!.bindings).toHaveLength(25);
+    expect(result.shots[0]!.currentContract!.bindings).toHaveLength(20);
     expect(new Set(result.receipts[0]!.newFields)).toEqual(new Set(Object.keys(newValues)));
     const incomplete = authorInput(JSON.stringify({ shotId: shot.shotId, fields: { action: newValues.action } }));
     incomplete.input.plan = input.plan;

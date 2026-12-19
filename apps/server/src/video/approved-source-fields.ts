@@ -156,8 +156,9 @@ function reconstructOptions(contract: PromptContract, lastEnd: number): PromptCo
     || !Number.isSafeInteger(parameters.fps) || parameters.format !== "mp4" || typeof parameters.generate_audio !== "boolean") {
     return fail("DELIVERY_INVALID");
   }
+  const openingPolicy = promptFieldPolicy(contract.fieldSchema, true);
   return {
-    schemaVersion: contract.fieldSchema, titleCard: contract.fieldCount === 30, createdAt: contract.createdAt,
+    schemaVersion: contract.fieldSchema, titleCard: contract.fieldCount === openingPolicy.fieldCount, createdAt: contract.createdAt,
     delivery: {
       aspectRatio: parameters.aspect_ratio, resolution: parameters.resolution, fps: parameters.fps as number,
       format: "mp4", generateAudio: parameters.generate_audio, ...(contract.request.inputMode === "first-frame" ? { firstFrame: true } : {}),
@@ -200,7 +201,8 @@ export function recoverContractFields(input: RecoverContractFieldsInput): Recove
     || Object.keys(duration).some(key => !["min", "max"].includes(key))
     || (model.cameraFixedSupported !== undefined && typeof model.cameraFixedSupported !== "boolean")) return fail("CONTRACT_SCHEMA_INVALID");
   const contract = parsed as unknown as PromptContract;
-  const policy = promptFieldPolicy(contract.fieldSchema, contract.fieldCount === 30);
+  const openingPolicy = promptFieldPolicy(contract.fieldSchema, true);
+  const policy = promptFieldPolicy(contract.fieldSchema, contract.fieldCount === openingPolicy.fieldCount);
   if (!isDeepStrictEqual(contract.sceneReference, input.verifiedScene)) return fail("SCENE_UNVERIFIED");
   if (!isDeepStrictEqual(contract.productReference, input.verifiedProduct)) return fail("PRODUCT_UNVERIFIED");
   const extras = Number(!!contract.sceneReference) + Number(!!contract.productReference);

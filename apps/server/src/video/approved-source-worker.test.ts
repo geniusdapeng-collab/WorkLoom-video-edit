@@ -89,6 +89,9 @@ beforeEach(async () => {
       } else if (sql.includes("FROM biz_events") && sql.includes("video.scene_policy.selected")) {
         const event = boundary.events.filter(event => event.decision.action === "video.scene_policy.selected").at(-1);
         found = event ? [{ after: event.decision.after }] : [];
+      } else if (sql.includes("FROM production_qualifications")) {
+        // No persisted G8 rejection exists in this offline fixture.
+        found = [];
       } else if (!["BEGIN", "COMMIT", "ROLLBACK"].includes(sql) && !sql.includes("set_config") && !sql.includes("pg_advisory_xact_lock")) throw new Error(`OFFLINE_UNEXPECTED_SQL:${sql.slice(0, 90)}`);
       return { rows: structuredClone(found), rowCount: found.length };
     };

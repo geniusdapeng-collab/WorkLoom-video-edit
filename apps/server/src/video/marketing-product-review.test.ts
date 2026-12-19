@@ -22,9 +22,9 @@ function fixture(origin: "photo" | "catalog" = "catalog") {
   const pin = productPin(env)!;
   const metadata = productSelectionMetadata({ brief: { product: revision.name } }, pin, false);
   const g1 = JSON.stringify({ facts: { scope }, requestedMetadata: metadata });
-  const draft = ["桌上的茶杯", "雪耳兔摆件"].map((props, index) => {
+  const draft = ["桌上的茶杯", "雪耳兔摆件"].map((productText, index) => {
     const fields = Object.fromEntries(promptFieldPolicy("workloom.video-shot-card/v2", false).fields.map(f => [f.key, f.label + "完整内容"]));
-    Object.assign(fields, { props, character: "无人物出镜", portraits: "NONE", negative: "不出现文字",
+    Object.assign(fields, { composition: productText, character: "无人物出镜", portraits: "NONE", negative: "不出现文字",
       constraint: "16:9画幅，480p，24fps", timeline: "0秒到5秒", dialogue: "无台词" });
     const compile: PromptCompileOptions = {
       model: { modelId: "happywan", provider: "happywan", providerModel: "happywan", version: "test",

@@ -44,8 +44,7 @@ function scenario({ shotId = "chase-alpha", duration = 8, action = firstAction, 
     dialogue: "无台词。", negative: "禁止文字和商标。", consistency: "同一成年主角与护具。",
     composition: "侧向中全景同框。", color_palette: "冷白赛道。", depth_of_field: "车辆与位置清晰。", timeline,
     mood: "专注克制。", bright_constraint: "护具可见。", character_constraint: characterConstraint,
-    costume: "全覆护具。", props: "同向行驶的主车与对手摩托车。", pacing: "连续动作。", audio: "原生引擎与轮胎声。",
-    makeup: "自然妆面。", transition: "零秒硬切，保持同向和原车位。",
+    audio: "原生引擎与轮胎声。",
   };
   const otherId = shotId === "chase-beta" ? "chase-alpha" : "chase-beta";
   const currentScene = { shotId, sceneId: shotId, interval: { startSec: 0, endSec: duration, brief: "前后两段共同完成清楚超车再冲线，保留相对车位。" },
@@ -84,7 +83,7 @@ function nativeReviewer(replacements: Record<string, string>, { secondFailure = 
         value: replacements[field], reason: "落实同版已审事件和原有时钟。" })) };
     } else {
       const fields = Object.fromEntries(context.fields.map(({ field, value }: { field: string; value: string }) => [field, value]));
-      const names = ["action", "props", "camera_movement", "lighting", "scene"];
+      const names = ["action", "scene", "camera_movement", "lighting", "scene"];
       output = { shotId: context.shotId, commonSense: [{ field: "scene", evidence: fields.scene,
         expectation: "同一封闭赛道内的路面应连续，边线与地面透视应一致。", verdict: "plausible" }],
         checks: SEMANTIC_QUALITY_CHECK_IDS.map((id, index) => ({ id, pass: true,

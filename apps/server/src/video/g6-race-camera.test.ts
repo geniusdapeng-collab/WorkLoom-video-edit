@@ -134,8 +134,8 @@ function packageFixture(shape: typeof openingShape, { foreign = false, reviseTim
     character: "穿全覆赛车服的赛车手。", action, portraits: "image://portrait.png", dialogue: "无台词。",
     negative: "无文字和商标。", consistency: "同一角色同一全覆服装。", composition: "两车同框。",
     color_palette: "冷白赛道。", depth_of_field: "两车车位清晰。", timeline, mood: "冷酷克制。",
-    bright_constraint: "全盔轮廓清楚。", character_constraint: "同一赛车手。", costume: "全覆防护服。",
-    props: "两辆虚构对手车。", pacing: "动作连贯。", audio: "原生轮胎声。", makeup: "自然妆面。", transition: "零秒硬切。",
+    bright_constraint: "全盔轮廓清楚。", character_constraint: "同一赛车手。",
+    audio: "原生轮胎声。",
   };
   const startSec = shotId === "opening" ? 0 : 10;
   const upstreamContext = { approvedProductionPlan: { g4ArtifactSha256: "b".repeat(64), requirementContractHash: "c".repeat(64),

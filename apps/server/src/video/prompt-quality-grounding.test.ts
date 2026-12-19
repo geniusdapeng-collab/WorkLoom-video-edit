@@ -28,12 +28,7 @@ const fields: Record<string, unknown> = {
   mood: "安静、克制。",
   bright_constraint: "面部与水面反光清晰。",
   character_constraint: "只出现林夏一个主体。",
-  costume: "浅色亚麻衬衫与深色长裤。",
-  props: "木质栏杆、薄雾、水面落叶。",
-  pacing: "前段慢，后段停稳。",
   audio: "水声、鸟鸣、脚步声。",
-  makeup: "自然裸妆。",
-  transition: "硬切入镜。",
 };
 
 const model: PromptCompileOptions["model"] = {
@@ -69,7 +64,7 @@ const passedReview = (shot: Row) => ({
   shotId: shot.shotId,
   commonSense: [{field:"scene", evidence:String((shot.fields as Row).scene).slice(0,30), expectation:"现场地面与周围环境处于同一重力场，物体保持支撑。", verdict:"plausible"}],
   checks: SEMANTIC_QUALITY_CHECK_IDS.map((id, i) => {
-    const field = ["scene", "props", "camera_movement", "lighting", "action"][i]!;
+    const field = ["scene", "scene", "camera_movement", "lighting", "action"][i]!;
     return { id, pass: true, field, evidence: (shot.fields as Row)[field] };
   }),
 });
@@ -109,26 +104,26 @@ describe("G6 实物、连戏与摄影动作独立复核", () => {
   });
   it.each(["花瓶带有绒毛", "木梁覆盖鳞片", "金属板的分子结构清晰可见", "台灯额外长出一套齿轮"])(
     "模型全票通过也不能把多个字段的重复当作事实 %s", async text => {
-      const result = await evaluate([shot({ props: text, consistency: text })]);
+      const result = await evaluate([shot({ composition: text, consistency: text })]);
       expect(result.g6Eligible).toBe(false);
       expect(result.findings.filter(x => x.code === "PHYSICAL_TRAIT_UNGROUNDED").map(x => x.field).sort())
-        .toEqual(["consistency", "props"]);
+        .toEqual(["composition", "consistency"]);
     });
   it("客户明确要求的幻想特征只在同一个承载物上生效", async () => {
     const request = { description: "幻想世界的花瓶带有绒毛。" };
-    expect((await evaluate([shot({ props: "花瓶带有绒毛" })], request)).g6Eligible).toBe(true);
-    expect((await evaluate([shot({ props: "杯子带有绒毛" })], request)).g6Eligible).toBe(false);
+    expect((await evaluate([shot({ composition: "花瓶带有绒毛" })], request)).g6Eligible).toBe(true);
+    expect((await evaluate([shot({ composition: "杯子带有绒毛" })], request)).g6Eligible).toBe(false);
   });
   it("只改诊断字段，只重试一次，重新引入其他风险仍封锁", async () => {
-    const dirty = shot({ props: "栏杆覆盖鳞片" });
+    const dirty = shot({ composition: "栏杆覆盖鳞片" });
     for (const [value, expected] of [["木质栏杆表面有微弱反光", true], ["栏杆长出一排齿轮", false]] as const) {
       const repair = vi.fn<NonNullable<SemanticQualityReviewer["repair"]>>(async () =>
-        ({ changes: [{ field: "props", value, reason: "更正道具物性" }] }));
+        ({ changes: [{ field: "composition", value, reason: "更正道具物性" }] }));
       const result = await evaluate([dirty], {}, repair);
       expect(repair).toHaveBeenCalledOnce();
-      expect(repair.mock.calls[0]![0].allowedFields).toEqual(["props"]);
+      expect(repair.mock.calls[0]![0].allowedFields).toEqual(["composition"]);
       expect(result.g6Eligible).toBe(expected);
-      expect(dirty.fields.props).toBe("栏杆覆盖鳞片");
+      expect(dirty.fields.composition).toBe("栏杆覆盖鳞片");
     }
   });
   it("同一主体跨镜材质改变仅阻断冲突镜", async () => {
