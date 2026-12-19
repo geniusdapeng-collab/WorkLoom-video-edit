@@ -1415,10 +1415,17 @@ export function bindPriorPromptReview(gate: Record<string, unknown>, runId: stri
   const data = artifact(proof.semanticReportPath, proof.sha256.semanticReport, "semantic-quality-report.json") as {
     schemaVersion: string; reports: PromptQualityResult["semanticReports"]; shotOutcomes: PromptQualityShotOutcome[];
   };
+  // A blocked G6 can still be the seed of a new review after the host has
+  // reconciled it. Its unresolved semantic receipt is unusable for reuse (the
+  // loop below skips that shot), but it must not prevent the deterministic
+  // block from being renewed/repaired. A non-blocked gate keeps the strict
+  // rule that unknown receipts may never be relaunched from here.
+  const blocked = gate.status === "blocked";
   if (data.schemaVersion !== SEMANTIC_QUALITY_POLICY_VERSION || !Array.isArray(data.reports)
-    || !Array.isArray(data.shotOutcomes) || !data.shotOutcomes.length || data.shotOutcomes.some(o =>
+    || !Array.isArray(data.shotOutcomes) || !data.shotOutcomes.length
+    || (!blocked && (data.shotOutcomes.some(o =>
       o.nextAction === "reconcile" || o.status === "unknown_receipt" || unverifiedReceipt(o.reason ?? "")
-      || o.findingCodes.some(unverifiedReceipt)) || data.reports.some(report => report.errors.some(unverifiedReceipt))) {
+      || o.findingCodes.some(unverifiedReceipt)) || data.reports.some(report => report.errors.some(unverifiedReceipt))))) {
     throw new Error("G6_PRIOR_RECONCILE");
   }
   const items = new Map<string, FrozenReview>();
