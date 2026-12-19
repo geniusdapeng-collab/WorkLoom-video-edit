@@ -319,6 +319,36 @@ describe("原生编剧与时长来源", () => {
     expect(events.at(-1)?.shots[0]!.voiceFloorSeconds).toBeGreaterThan(3);
   });
 
+  it("uses the verified dialogue section when fusion prose repeats a neighbouring line", async () => {
+    if (!ProductionEngine) throw new Error("Actual vendor ProductionEngine is required");
+    const engine = "vendor/supermickey/hyperreality-system/engines/production-engine/";
+    const { Phase3PromptFusion } = vendorRequire(resolvePath(repoRoot, engine, "phases/phase-3-prompt-fusion.js"));
+    const { PromptFusionAgent } = vendorRequire(resolvePath(repoRoot, engine, "agents/prompt-fusion-agent.js"));
+    const events: DurationProjectionEvent[] = [];
+    uninstall = installVendorDurationProjectionBridge({
+      speechDirection: { mode: "required", language: "zh", narration: false, dialogue: true, instruction: "中文对白" },
+      onEvent: event => events.push(event), minShotSeconds: 2, maxShotSeconds: 30,
+    });
+    const line = "C区在这边，顺着水景连廊走。";
+    const block = { speaker: "li-dapeng", line, emotion: "firmly", trigger: "抬手指向前方连廊",
+      manner: "笃定，句尾留一拍", type: "monologue" };
+    const display = "李大鹏画内同期，普通合成音色，非仿声：「我先停一下，怕带错路。」"
+      + "停顿后，约T00:03说：「" + line + "」";
+    const rendered = PromptFusionAgent.prototype._renderDialogueBlocks([block], 10);
+    const prompt = "01.【场景】入口\n02." + rendered + "\n03.【时间轴】沿连廊向前。";
+    const shot = { shotId: "shot-2", duration: 10, dialogueText: line, dialogueBlocks: [block],
+      dialogue: display, fields: { dialogue: display }, prompt };
+    const blueprint = { config: { target_duration: 10 } };
+    const phase = (input: unknown) => Phase3PromptFusion.prototype._checkDialogueTiming.call(
+      { log: () => undefined }, [input], blueprint);
+    await expect(phase(shot)).resolves.toHaveLength(1);
+    expect(events.at(-1)?.shots[0]).toMatchObject({ seconds: 10 });
+    expect(events.at(-1)?.shots[0]!.voiceFloorSeconds).toBeGreaterThan(0);
+    expect(events.at(-1)?.shots[0]!.voiceFloorSeconds).toBeLessThan(10);
+    await expect(phase({ ...shot, prompt: prompt.replace(rendered, rendered + " Extra.") }))
+      .rejects.toThrow("DURATION_PROJECTION_INFEASIBLE");
+  });
+
   it("times the native English lines when fusion expands direction notes into the display field", async () => {
     const engine = "vendor/supermickey/hyperreality-system/engines/production-engine/";
     const { Phase3PromptFusion } = vendorRequire(resolvePath(repoRoot, engine, "phases/phase-3-prompt-fusion.js"));

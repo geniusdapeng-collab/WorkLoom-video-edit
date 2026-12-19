@@ -1748,38 +1748,64 @@ export function installVendorDurationProjectionBridge(options: DurationProjectio
   // Fusion expands fields.dialogue into the display string, but its native
   // assembler renders dialogueBlocks instead. Verify the entire numbered
   // section before treating surrounding directions as non-spoken metadata.
+  let lastRenderedSpeechFailure = "";
   const renderedSpeech = (record: Recordish, display: string, language: string, scene: unknown) => {
+    lastRenderedSpeechFailure = "";
     const blocks = record.dialogueBlocks;
     if (!Array.isArray(blocks) || !blocks.length || typeof record.prompt !== "string"
-      || !isPlainObject(record.fields) || record.fields.dialogue !== display) return;
+      || !isPlainObject(record.fields) || record.fields.dialogue !== display) {
+      lastRenderedSpeechFailure = "initial-guard";
+      return;
+    }
     const sections = record.prompt.split(/\r?\n(?=\d{1,2}\.\s*【)| \| (?=【)/u)
       .map(section => section.replace(/^\d{1,2}\.\s*/u, "").trim())
       .filter(section => section.startsWith("【台词】"));
-    if (sections.length !== 1 || record.prompt.split("【台词】").length !== 2) return;
+    if (sections.length !== 1 || record.prompt.split("【台词】").length !== 2) {
+      lastRenderedSpeechFailure = `section-counts=${sections.length}/${record.prompt.split("【台词】").length - 1}`;
+      return;
+    }
     const names = typeof record.characterRef === "string"
       ? [record.characterRef.split(/[:：]/u)[0]!.trim()].filter(Boolean) : [];
     const lines: Array<{ text: string }> = [];
     let rest = display;
     for (const row of blocks) {
       if (!isPlainObject(row) || typeof row.line !== "string" || !row.line.trim()
-        || row.text && row.text !== row.line || /[\r\n【】|]/u.test(row.line)) return;
+        || row.text && row.text !== row.line || /[\r\n【】|]/u.test(row.line)) {
+        lastRenderedSpeechFailure = "invalid-block";
+        return;
+      }
       const offset = rest.indexOf(row.line);
-      if (offset < 0) return;
+      if (offset < 0) { lastRenderedSpeechFailure = "line-not-found-in-display"; return; }
       const prefix = rest.slice(0, offset);
       // Cover native time codes and fixed labels only. Additional English
       // words, extra quoted lines or reordered utterances keep the old floor.
-      if (!directionOnly(prefix, row, language, names)) return;
+      if (!directionOnly(prefix, row, language, names)) {
+        lastRenderedSpeechFailure = `prefix-direction:${prefix.slice(0, 180)}`;
+        return;
+      }
       rest = rest.slice(offset + row.line.length);
       lines.push({ text: row.line });
     }
-    if (!directionOnly(rest, {}, language, names)) return;
+    if (!directionOnly(rest, {}, language, names)) {
+      lastRenderedSpeechFailure = `suffix-direction:${rest.slice(0, 180)}`;
+      return;
+    }
     const source = isPlainObject(scene) && scene.scene_id === record.shotId ? scene.dialogue : undefined;
     const verifiedSource = isPlainObject(source) && source.has_dialogue === true
       && isDeepStrictEqual(source.blocks, blocks) && Array.isArray(source.lines)
       && source.lines.length === lines.length && source.lines.every((line, index) =>
         isPlainObject(line) && line.text === lines[index]!.text && line.speaker === blocks[index].speaker)
       && record.dialogueText === lines.map(line => line.text).join(";");
-    if ((language !== "en" || scene !== undefined) && !verifiedSource) return;
+    if ((language !== "en" || scene !== undefined) && !verifiedSource) {
+      lastRenderedSpeechFailure = "unverified-source:" + JSON.stringify({
+        hasScene: isPlainObject(scene), sceneId: isPlainObject(scene) ? scene.scene_id : null,
+        shotId: record.shotId, sourceHasDialogue: isPlainObject(source) ? source.has_dialogue : null,
+        blocksEqual: isPlainObject(source) ? isDeepStrictEqual(source.blocks, blocks) : null,
+        lineCount: isPlainObject(source) && Array.isArray(source.lines) ? source.lines.length : null,
+        linesExpected: lines.length,
+      });
+      return;
+    }
     const { PromptFusionAgent } = vendorRequire(resolvePath(repoRoot,
       "vendor/supermickey/hyperreality-system/engines/production-engine/agents/prompt-fusion-agent.js"));
     const expected = PromptFusionAgent.prototype._renderDialogueBlocks(blocks, durationOf(record));
@@ -1809,7 +1835,15 @@ export function installVendorDurationProjectionBridge(options: DurationProjectio
       log("[vendor-compat] 已按本镜剧本原句恢复压缩丢失的空台词栏，保留原融合回执");
       return { lines, blocks: lines };
     }
-    return sections[0] === expected ? { lines, blocks: lines } : undefined;
+    const actualSection = sections[0] ?? "";
+    const expectedSection = expected ?? "";
+    if (actualSection !== expectedSection) {
+      let at = 0;
+      while (at < actualSection.length && at < expectedSection.length && actualSection[at] === expectedSection[at]) at++;
+      lastRenderedSpeechFailure = `section-mismatch:${at}:actual=${JSON.stringify(actualSection.slice(at, at + 140))}:expected=${JSON.stringify(expectedSection.slice(at, at + 140))}`;
+      return;
+    }
+    return { lines, blocks: lines };
   };
   function directionOnly(text: string, row: Recordish, language: string, names: readonly string[] = []): boolean {
     let residue = text.replace(/(?<![a-zA-Z\d])T\d{2}:[0-5]\d(?:\.\d{1,3})?(?![a-zA-Z\d])/gu, "")
@@ -1840,6 +1874,48 @@ export function installVendorDurationProjectionBridge(options: DurationProjectio
     if (fusion) {
       const verified = renderedSpeech(record, stored, fusion.language, fusion.scenes?.[index]);
       if (verified) return verified;
+      if (Array.isArray(record.dialogueBlocks) && record.dialogueBlocks.length > 0) {
+        const blocks = record.dialogueBlocks as Array<Recordish>;
+        const blockTexts = blocks.map(row => String(row.line ?? row.text ?? ""));
+        log("[vendor-compat] phase3 dialogue verification fallback " + JSON.stringify({
+          hasFields: isPlainObject(record.fields),
+          fieldsDialogueEqualsDisplay: isPlainObject(record.fields) ? record.fields.dialogue === stored : null,
+          hasPrompt: typeof record.prompt === "string",
+          promptHasDialogue: typeof record.prompt === "string" && record.prompt.includes("【台词】"),
+          dialogueTextMatchesBlocks: record.dialogueText === blockTexts.join(";"),
+          displayHasAllLines: blockTexts.every(line => line && stored.includes(line)),
+          sceneCount: fusion.scenes?.length ?? null,
+          shotId: record.shotId ?? null,
+          dialogueText: record.dialogueText,
+          displayKind: stored.includes("|") ? "serialized" : "prose",
+          renderedSpeechFailure: lastRenderedSpeechFailure,
+        }));
+      }
+      // The fusion model sometimes copies a neighbouring shot's line into the
+      // descriptive `fields.dialogue` prose even though the actual assembled
+      // prompt still renders this shot's approved dialogueBlocks verbatim.
+      // The prompt is what the renderer reads; use the structured blocks for
+      // timing when dialogueText and that single prompt section both match
+      // exactly. Don't use this fallback for an arbitrary changed display or
+      // a prompt section that differs from the approved blocks.
+      if (Array.isArray(record.dialogueBlocks) && record.dialogueBlocks.length > 0
+          && typeof record.dialogueText === "string" && typeof record.prompt === "string") {
+        const blocks = record.dialogueBlocks as Array<Recordish>;
+        const lines = blocks.map(row => typeof row.line === "string" ? row.line : "");
+        const sections = record.prompt.split(/\r?\n(?=\d{1,2}\.\s*【)| \| (?=【)/u)
+          .map(section => section.replace(/^\d{1,2}\.\s*/u, "").trim())
+          .filter(section => section.startsWith("【台词】"));
+        if (lines.length > 0 && lines.every(Boolean) && record.dialogueText === lines.join(";")
+            && sections.length === 1 && record.prompt.split("【台词】").length === 2) {
+          const { PromptFusionAgent } = vendorRequire(resolvePath(repoRoot,
+            "vendor/supermickey/hyperreality-system/engines/production-engine/agents/prompt-fusion-agent.js"));
+          const expected = PromptFusionAgent.prototype._renderDialogueBlocks(blocks, durationOf(record));
+          if (sections[0] === expected) {
+            log("[vendor-compat] dialogueText 与结构化台词一致，提示词台词段逐字匹配；按结构化台词计算时长");
+            return { lines: lines.map(text => ({ text })), blocks: lines.map(text => ({ text })) };
+          }
+        }
+      }
     }
     let source = record.dialogueBlocks;
     if (!Array.isArray(source) || source.length === 0) {

@@ -47,7 +47,7 @@
 
 ## 二、本仓运行与验证约定（摘要，详情见 docs/capability-map.md）
 
-- 首启：`pnpm setup` → `pnpm preview:all`（三端：PC:3000 / B 移动:3001 / C 移动:3002，Mock 直登）。
+- 首启：`pnpm setup` → `pnpm dev`（仅服务端，默认 8787）；PC / B 移动 / C 移动三端与桌面壳已移除，请用 [Agent 接入指南](docs/AGENT-CLIENTS.md) 调用 HTTP/tRPC 与 CLI。
 - 能力自检：`pnpm agent:tour`；全量能力清单：`docs/capability-map.md`。
 - 改能力面（脚本 / 包 / 技能 / 演示页）→ 必须 `pnpm capabilities` 重新生成人类版导览，再 `pnpm capabilities:check`。
 - UI 改动必须用仓内 browser/computer-use 能力打开真实页面截图核对，不能只看 curl 与日志。
