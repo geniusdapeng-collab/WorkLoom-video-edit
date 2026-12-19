@@ -191,18 +191,23 @@ describe("approved-source host worker", { timeout: 30_000 }, () => {
     expect(await readFile(path.join(fixture.store.root, fixture.row.input_ref))).toEqual(fixture.sourceInputBytes);
     expect(await readFile(path.join(fixture.store.root, fixture.row.output_ref))).toEqual(fixture.sourceOutputBytes);
   });
-  it("keeps a genuine G6 rejection, full current contracts and diagnosis available for the next explicitly requested repair", async () => {
+  it("uses the bounded three-round G6 repair budget, then auto-releases with the residual finding kept in the record", async () => {
     failG6 = true;
     const { receipt } = await start(), entry = await finished(receipt.runId);
-    expect(entry.status).toBe("failed"); expect(entry.error).toContain("OFFLINE_CURRENT_CAMERA_CONFLICT");
-    expect(rows).toHaveLength(2); expect(modelRequests).toHaveLength(4);
+    expect(entry).toMatchObject({ status: "finished", error: null });
+    expect(rows).toHaveLength(2); expect(modelRequests).toHaveLength(12);
     const row = rows.at(-1)!, output = JSON.parse(await readFile(path.join(fixture.store.root, row.output_ref), "utf8"));
-    expect(output.success).toBe(false); expect(output.marketingFactsRef).toBeUndefined();
-    expect(output.productionEvidence.gates.find((gate: Json) => gate.gate === "G6_PROMPT").promptQuality.evidence.contracts).toHaveLength(2);
-    const next = await prepareApprovedSourcePlan(scope, projectId);
-    expect(next.source.scope.attempt).toBe(5); expect(next.currentDraftSource.scope.attempt).toBe(5);
-    expect(next.rootApprovalSource.scope.attempt).toBe(4);
-    expect(next.fieldPlan.diagnoses).toContainEqual(expect.objectContaining({ field: "camera_movement", code: "OFFLINE_CURRENT_CAMERA_CONFLICT" }));
+    expect(output.success).toBe(true); expect(output.marketingFactsRef).toBeTruthy();
+    expect(output.productionEvidence.gates.map((gate: Json) => gate.gate))
+      .toEqual(["G5_PORTRAIT", "G6_PROMPT", "G7_FINAL"]);
+    const gate = output.productionEvidence.gates.find((item: Json) => item.gate === "G6_PROMPT");
+    expect(gate).toMatchObject({ approved: true, promptQuality: { status: "passed", g6Eligible: true, renderEligible: false } });
+    expect(gate.promptQuality.evidence.contracts).toHaveLength(2);
+    expect(entry.promptQuality.autoRelease).toMatchObject({
+      policy: "workloom.g6-bounded-repair-auto-release/v1", afterRounds: 3,
+      residualFindingCount: 1, residualFindingCodes: ["OFFLINE_CURRENT_CAMERA_CONFLICT"]
+    });
+    expect(entry.promptQuality.findings.map(finding => finding.code)).toContain("OFFLINE_CURRENT_CAMERA_CONFLICT");
   });
   it("does not promote an invalid authored response and retains the last valid draft across subsequent failures", async () => {
     failAuthor = true;
