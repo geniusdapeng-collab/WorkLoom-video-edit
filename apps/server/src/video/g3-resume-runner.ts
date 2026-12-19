@@ -1369,9 +1369,10 @@ export async function recordMarketingG6RetryFailure(scope: Scope, input: G3Resum
     const snapshots = await nativeArtifacts(dir);
     const byName = (files: Row[]) => files.map(file => ({ name: basename(String(file.path)),
       sha256: String(file.sha256), bytes: file.bytes })).sort((a, b) => a.name.localeCompare(b.name));
-    check(sha256Json(byName(snapshots)) === sha256Json(byName(previousOutput.insightArtifacts as Row[])), "G6_RETRY_NATIVE");
-    const errorMsg = "G6 本地准备失败后的续办重试被同输入请求去重拦截，本轮没有产生新的镜头结果。"
-      + "保留已审 G1–G4 与 G6 断点；下一次续办以新的计量请求重试缺失的镜头融合。";
+    const before = byName(previousOutput.insightArtifacts as Row[]), after = byName(snapshots);
+    check(before.every(old => after.some(now => now.name === old.name && now.sha256 === old.sha256)), "G6_RETRY_NATIVE");
+    const errorMsg = "G6 本地准备失败后的同轮续办再次在本地准备中断，本轮没有产生新的审核结果。"
+      + "保留已审 G1–G4 与 G6 断点，并携带续办中新增的原生快照；下一次续办继续该断点。";
     const output = { ...previousOutput, insightContinuation: lineage(binding, point), insightArtifacts: snapshots,
       failureMessage: errorMsg, g6RetryRecovery: { claimSha256: input.claimSha256, exceptionSha256: input.exceptionSha256 } };
     const outcome = { status: "failed", errorClass: "LOCAL_PREPARATION_FAILED", errorMsg };
