@@ -30,6 +30,7 @@
 | supplement、replace-view | 输入 draftId 和 views，前者只补实际缺件，后者每次更换一张已存在的候选图。后续使用返回的新 draftId。原始草稿和历史版本保留 |
 | publish、suspend | 发版传 draftId、reviewer、note。缺图、空图、过期、并发旧版被阻断。修订用 previousRevisionId 指向原版本。不同服装、包装或场景状态可并存。暂停传 revisionId、reviewer、reason，可加 view。暂停不自动恢复前版 |
 | search、similar | 按 projectId、purpose、kind 加可选 assetId、revisionId、name、fields、truth 查版本。以图查询额外传 file 和可选 limit。历史精确版本仍需检查授权和暂停 |
+| rank-search | 本地可用正式版本的排序检索：`text`/`q`、`must`、`prefer`、`limit` 与可选 `reference.file`+`regionNormalized`；`kind` 可省略。只用工作区当前可用版本，不访问团队服务或外网。结果带 `score`、`signals`、`ranks` 和 `nearDuplicateOf`；候选必须再走 review/publish/bind |
 | inspect、audit、derive | 单图传 file，套图传 views 和 requiredViews，单项含 id、view、file 和可选 time。加工传 files 和 recipe，输出单个新 PNG。像素坐标从左上起，顺序为左、上、宽、高，支持 crop、cutout、composite 与 protect。配方见 [asset-media-derive.ts](../packages/video-studio/src/asset-media-derive.ts) |
 | coordinate、plan、bind | 用分镜生成建议、预查缺项、明确选择后锁定。两个项目不能共用一个绑定。相同项目和轮次的绑定不可替换。正式服务会单独执行自己的选档，避免预占服务生产轮次 |
 | binding、read、impacts | 前两者用 projectId、bindingId。取件另给 shotId 和从零起的 ordinal，输出到私有新文件。反查传 revisionId，可加 source 和 view |
@@ -37,6 +38,30 @@
 | usage、history、feedback | 以取件的四字段定位。使用事件另传 stage、sha256、evidence。反馈另传 text 及可证实的 archiveCorrect、expectedRevisionId、inputSha256、sourceCorrect、finalCorrect。按证据区分档案、选版、提交、生成、剪辑及待核。纯投诉不自动换版或下单 |
 
 原件 photo、厂商商品目录 catalog、生成图 generated 和加工图 derived 分别登记。目录图须有公开 HTTPS 证据和原图 parentSha256，转换时填写 recipe。只支持商品外观。不能据此推断拍摄事实、效果和广告参数。衍生图要有父摘要、配方，生成与派生图使用 creative。声明 claims 分别保存 field、value 和 evidence，不同来源有冲突时先处理冲突。工作区审核不会授予真人出镜权。
+
+### 文本与参考图排序（rank-search）
+
+`search` 保留原来的精确条件查找。需要按中文描述、`must` 硬条件、偏好或参考图找候选时，用 `rank-search`。它把固定的 Assets `discovery/retrieval.py + language.py` 内核（上游 `15cdeda`）跑在本地可用正式版本上；不联网、不读平台、不修改档案。
+
+```json
+{
+  "purpose": "edit.reference",
+  "projectId": "short-01",
+  "kind": "product",
+  "text": "红色包装 新版本 350mL",
+  "must": {"skuId": "ivory-350", "packId": "B", "view": "front", "origin": "photo"},
+  "prefer": {"clearArea": "right"},
+  "limit": 5
+}
+```
+
+```sh
+pnpm asset:workshop rank-search --input request.json
+```
+
+`must` 按 Assets 的精确匹配规则先过滤（字段值、`view`、`origin`、`truth`、`minWidth`/`minHeight`/`aspect` 等），再做文字/概念/颜色/构图/参考图排序；`signals`、`ranks` 说明每个分数来自哪里，`nearDuplicateOf` 提示重复视角。文字还会检索本地名称、字段和 `claims` 的证据文字。搜索候选仍然只是线索：取用前走原来的 review/publish/bind，原图摘要、版本和用途不变。
+
+带参考图时，`reference.file` 是相对 `EDIT_ASSET_INBOX` 的图片路径，`regionNormalized` 可传 `[左,上,宽,高]` 的 0–1 局部框；同时仍可传 `text` 和 `must`。**带参考图时为了把图片字节交给隔离 Python 引擎，候选窗口最多 23 张**（`bounded:true` 表示只重排了窗口，不是全库召回）；需要更大窗口时先加 `must` 或文字条件，或等本地向量索引。只有文字时不需要图片、候选数不受 23 限制。没有参考图的 `similar` 继续保留原来的 dHash/缩略图近似比较。
 
 ### 批量核对版本影响
 
