@@ -315,6 +315,36 @@ async function validateOutput(store: ArchiveStore, input: ContinuedStageCommit, 
       const fusion = marketing && (result.insightInterruption?.dispatchOutcome === "fusion-invalid"
         || transition.failure.errorClass === "PRODUCTION_FUSION_INVALID");
       const signed = marketing && result.g4ApprovalSha256 !== undefined;
+      const g6Gate = evidence.gates.find((gate: { gate?: string }) => gate.gate === "G6_PROMPT");
+      let autoReleasedG6 = false;
+      if (g6Gate?.approved === true && g6Gate.status === "passed") {
+        let release = g6Gate.promptQuality?.autoRelease;
+        if (release === undefined) {
+          try {
+            const qualityEvidence = g6Gate.promptQuality?.evidence;
+            const decisionPath = qualityEvidence?.decisionPath;
+            const expected = qualityEvidence?.sha256?.decision;
+            if (typeof decisionPath === "string" && typeof expected === "string") {
+              const decisionBytes = await read(decisionPath);
+              if (sha(decisionBytes) === expected) {
+                const decision = JSON.parse(decisionBytes.toString("utf8"));
+                if (decision.status === "passed") release = decision.autoRelease;
+              }
+            }
+          } catch {}
+        }
+        autoReleasedG6 = release?.policy === "workloom.g6-bounded-repair-auto-release/v1"
+          && release?.afterRounds === 2;
+      }
+      const pipelineGuardAfterG7 = autoReleasedG6 && rejected.length === 0
+        && transition.failure.errorClass === "GATE_REJECTED"
+        && transition.failure.errorMsg === result.failureMessage
+        && Array.isArray(result.failures) && result.failures.length === 1
+        && result.failures[0]?.stage === "PipelineGuard"
+        && typeof result.failures[0]?.message === "string"
+        && /渲染管线检查未通过/u.test(result.failures[0].message)
+        && evidence.gates.length === 6
+        && evidence.gates.every((gate: { approved?: boolean; status?: string }) => gate.approved === true && gate.status === "passed");
       if (signed && (local || fusion)) {
         const order = ["G1_DOSSIER", "G2_THEME", "G3_INSIGHT", "G4_PRD"];
         const retained = JSON.parse(previous.toString("utf8")).productionEvidence?.gates;
@@ -334,7 +364,8 @@ async function validateOutput(store: ArchiveStore, input: ContinuedStageCommit, 
           && result.modelCallOutcomes.every((call: { dispatchOutcome?: string }) => call?.dispatchOutcome === "verified-complete"
             || marketing && rejected.length === 1 && rejected[0].gate === "G6_PROMPT"
               && rejected[0].approved === false && rejected[0].status === "blocked"
-              && call?.dispatchOutcome === "unverified"))
+              && call?.dispatchOutcome === "unverified")
+            || autoReleasedG6)
         && evidence.gates.every((gate: { dispatchEvidence?: { receiptUnverified?: boolean } }) =>
           gate.dispatchEvidence === undefined || gate.dispatchEvidence?.receiptUnverified === false)
         && (marketing && isMarketingReportInterruption(result)
@@ -351,6 +382,7 @@ async function validateOutput(store: ArchiveStore, input: ContinuedStageCommit, 
           && result.insightInterruption.refusalSha256 === result.providerRecovery.requestHash
           : local ? rejected.length === 0 && transition.failure.errorClass === "LOCAL_PREPARATION_FAILED"
             && (!signed || result.marketingDispatches?.pending === 0 && result.marketingDispatches.unverified === 0)
+          : pipelineGuardAfterG7 ? true
           : rejected.length === 1 && ["failed", "blocked"].includes(rejected[0].status)), "FAILURE_UNVERIFIED");
       if (!marketing) checkNarrativeRejection(previous, bytes, transition.sourceDecisionId);
       return;
