@@ -171,7 +171,8 @@ async function currentSource(app: AppPool, scope: Scope, projectId: string): Pro
       WHERE tenant_id=$1 AND workspace_id=$2 AND payload->'object'->>'type'='video_project'
         AND payload->'object'->>'id'=$3 AND payload->'decision'->>'action'='video.scene_policy.selected'
         AND payload->'who'->>'type'='system' AND payload->'who'->>'id'='video-studio'
-      ORDER BY seq DESC LIMIT 1`, [scope.tenantId, scope.workspaceId, projectId]);
+        AND payload->'decision'->'after'->>'runId'=$4
+      ORDER BY seq DESC LIMIT 1`, [scope.tenantId, scope.workspaceId, projectId, row.run_id]);
     const after = selection.rows[0]?.after;
     if (!after || after.runId !== row.run_id || typeof after.reason !== "string"
       || !Array.isArray(after.evidence) || after.evidence.some(item => typeof item !== "string")
