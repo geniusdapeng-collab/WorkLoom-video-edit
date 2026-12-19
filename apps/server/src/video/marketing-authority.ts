@@ -729,7 +729,9 @@ async function originalRegionalNote(root: string, bundle: MarketingFactsBundle):
     component(scope.projectId), "attempt-" + scope.attempt);
   const g1Content = (await readBound(gateRoot, "G1_DOSSIER.md", bundle.g1ContentSha256)).toString("utf8");
   const prefix = "stages/preproduction/attempt-" + scope.attempt + ".marketing";
-  const { g1ContentSha256: _digest, ...facts } = bundle;
+  // The user-authorized G7 final-facts waiver lives beside outputReviews;
+  // it is new evidence, not part of the immutable G1 facts it waives.
+  const { g1ContentSha256: _digest, g7AutoRelease: _waiver, ...facts } = bundle;
   if (bundle.approvedSourceAdoption || canonicalRenderJson({ ...facts, outputReviews: [] }) !== canonicalRenderJson(JSON.parse(g1Content).facts)) {
     fail("MARKETING_G1_UNBOUND", "复审必须保留同轮原 G1 事实、身份、来源与使用限制");
   }
