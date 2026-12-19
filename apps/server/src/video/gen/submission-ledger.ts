@@ -76,12 +76,14 @@ function happyWanBudgetError() {
   return new SubmissionError("HAPPYWAN_BUDGET_UNVERIFIED", "HappyWan 报价、限额或已用金额无法核实，未派单。请核对数据库迁移和原任务账目");
 }
 
+export const HAPPYWAN_PROJECT_CAP_FEN = 2000;
+
 /** Only a stricter deployment limit is configurable. Missing and malformed values differ. */
 export function happyWanProjectCapFen(value: string | undefined): number {
-  if (value === undefined) return 1000;
-  if (!/^(?:0|[1-9]|10)(?:\.\d{1,2})?$/.test(value)) throw happyWanBudgetError();
+  if (value === undefined) return HAPPYWAN_PROJECT_CAP_FEN;
+  if (!/^(?:0|[1-9]|1\d|20)(?:\.\d{1,2})?$/.test(value)) throw happyWanBudgetError();
   const fen = Math.round(Number(value) * 100);
-  if (fen < 1 || fen > 1000) throw happyWanBudgetError();
+  if (fen < 1 || fen > HAPPYWAN_PROJECT_CAP_FEN) throw happyWanBudgetError();
   return fen;
 }
 
@@ -199,7 +201,7 @@ export class SubmissionLedger {
         // Beijing 480P text only. Reject missing, discounted or stale catalog
         // quotes before taking the workspace lock. Fixed duration is mandatory.
         if (!Number.isSafeInteger(wan.seconds) || wan.seconds < 2 || wan.seconds > 45
-          || !Number.isSafeInteger(wan.projectCapFen) || wan.projectCapFen < 1 || wan.projectCapFen > 1000
+          || !Number.isSafeInteger(wan.projectCapFen) || wan.projectCapFen < 1 || wan.projectCapFen > HAPPYWAN_PROJECT_CAP_FEN
           || budget.estCny !== wan.seconds * 30 / 100) throw happyWanBudgetError();
       }
       if (budget && (budget.caps.dailyCapCny !== null || budget.caps.monthlyCapCny !== null)) {
