@@ -524,7 +524,7 @@ export async function authorRepairFields(input: AuthorRepairFieldsInput): Promis
         duration: shot.duration, allowedFields: allowed, writableFields: Object.fromEntries(Object.entries(shot.fields).filter(([key]) => writable.has(key))),
         readOnlyFields: Object.fromEntries(Object.entries(shot.fields).filter(([key]) => !writable.has(key))),
         sourceUnboundFields: shot.unboundFields, diagnoses, ...(rivalWitness ? { hostEventWitness: rivalWitness } : {}) }),
-    ].join("\n");
+    ].join("\n") + `\n\n[workloom-field-authoring-attempt ${Date.now()}-${Math.random().toString(36).slice(2)}]`;
     const schema = { shotId: shot.shotId, fields: Object.fromEntries(allowed.map(field => [field,
       Object.hasOwn(shot.fields, field) ? shot.fields[field] : newFieldSchemaExample])) };
     const options: LLMReasonOptions = { scene: "preproduction", temperature: 0 };
