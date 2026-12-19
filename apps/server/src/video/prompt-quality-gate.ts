@@ -1369,7 +1369,14 @@ async function reviewNativeWithCorrection(
         && (first.data as { shotId?: unknown }).shotId === context.contract.shotId) };
     failure = parsed ? "SEMANTIC_REVIEW_CONTRACT_INVALID" : nativeReasonFailure(first) === "json-syntax" ? "SEMANTIC_REVIEW_JSON_SYNTAX" : undefined;
     errors = parsed?.errors ?? [failure ?? "SEMANTIC_REVIEW_NATIVE_UNAVAILABLE"];
-    if (!failure || !(parsed ? nativeChatJsonObjectRouteCurrent(engine, first) : nativeChatJsonSyntaxRouteCurrent(engine, first))) {
+    // Missing conditional review fields (failureCode / repair on pass=false)
+    // is a well-understood schema slip: one differently prompted correction is
+    // allowed even when the prior response's native proof did not mark the
+    // transport route as current. The corrected response is still fully parsed
+    // and validated below; proof-based persistence remains optional.
+    const contractRetry = failure === "SEMANTIC_REVIEW_CONTRACT_INVALID" && errors.length > 0
+      && errors.every(code => /^SEMANTIC_REVIEW_(?:FAILURE_CODE|REPAIR)_MISSING:/u.test(code));
+    if (!failure || !(contractRetry || (parsed ? nativeChatJsonObjectRouteCurrent(engine, first) : nativeChatJsonSyntaxRouteCurrent(engine, first)))) {
       if (failure && !nativeReasonCompleted(first)) errors.push("SEMANTIC_REVIEW_NATIVE_UNAVAILABLE");
       return { errors, retries, technicalFailure: failure };
     }
@@ -1379,7 +1386,7 @@ async function reviewNativeWithCorrection(
       const nextError = nativeReasonCompleted(next) && nativeReasonFailure(next) === "json-syntax" ? "SEMANTIC_REVIEW_CORRECTION_INVALID" : "SEMANTIC_REVIEW_CORRECTION_UNAVAILABLE";
       return { errors: [...errors, nextError], retries, technicalFailure: failure };
     }
-    if (!(parsed ? nativeChatJsonObjectCorrected(first, next) : nativeChatJsonSyntaxCorrected(first, next))) {
+    if (!contractRetry && !(parsed ? nativeChatJsonObjectCorrected(first, next) : nativeChatJsonSyntaxCorrected(first, next))) {
       return { errors: [...errors, "SEMANTIC_REVIEW_CORRECTION_UNPROVEN"], retries, technicalFailure: failure };
     }
     const corrected = parse(next.data);
