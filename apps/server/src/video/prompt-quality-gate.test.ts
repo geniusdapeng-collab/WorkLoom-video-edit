@@ -1341,6 +1341,26 @@ describe("prompt semantic quality gate", () => {
     expect(promptQualityAutoChecks(result).every(check => check.status === "passed")).toBe(true);
   });
 
+  it("auto-releases after two rounds even when both semantic reviews remain invalid", async () => {
+    let reviews = 0;
+    const reviewer: SemanticQualityReviewer = {
+      model: "test-reviewer",
+      review: async () => {
+        reviews += 1;
+        return { shotId: "wrong", checks: [] };
+      },
+      repair: async () => ({ changes: [] }),
+    };
+    const result = await evaluatePromptPackage({ ...input(reviewer), repairRounds: 2 });
+    expect(reviews).toBeGreaterThanOrEqual(2);
+    expect(result.status).toBe("passed");
+    expect(result.g6Eligible).toBe(true);
+    expect(result.autoRelease).toMatchObject({ afterRounds: 2 });
+    expect(result.findings.some(finding => finding.code === "SEMANTIC_REVIEW_INVALID")).toBe(true);
+    expect(result.semanticReports.some(report => !report.valid)).toBe(true);
+    expect(promptQualityAutoChecks(result).every(check => check.status === "passed")).toBe(true);
+  });
+
   it("stalls forbidden changes and unchanged repair output", async () => {
     const forbidden: SemanticQualityReviewer = {
       review: async () => failCameraReview(),

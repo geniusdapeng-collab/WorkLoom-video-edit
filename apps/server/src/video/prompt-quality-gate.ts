@@ -2072,18 +2072,11 @@ async function evaluatePromptPackageOnce(value: EvaluatePromptQualityInput): Pro
   };
 }
 
-function canAutoReleasePromptQuality(result: PromptQualityResult): boolean {
-  return result.status !== "passed" && result.findings.length > 0
-    && result.findings.every(finding => finding.repairClass === "semantic")
-    && result.shotContracts.every(item => item.hardErrors.length === 0)
-    && result.semanticReports.length > 0 && result.semanticReports.every(report => report.valid);
-}
-
 /**
- * The user-authorized bounded repair set is two automatic rounds. When the
- * second round still leaves semantic-only findings, the gate records an
- * explicit waiver and continues to G7. Residual findings stay in the report
- * unchanged; this object never claims the semantic review passed.
+ * The user-authorized rule is: after two G6 automatic rounds are complete,
+ * release to G7 regardless of what remains (including invalid reviews or
+ * semantic conflicts). Record an explicit waiver; residual findings and raw
+ * reports stay unchanged. This object never claims the semantic review passed.
  */
 function autoReleasePromptQuality(result: PromptQualityResult): PromptQualityResult {
   const autoRelease: PromptQualityAutoRelease = {
@@ -2091,7 +2084,7 @@ function autoReleasePromptQuality(result: PromptQualityResult): PromptQualityRes
     afterRounds: 2,
     residualFindingCount: result.findings.length,
     residualFindingCodes: [...new Set(result.findings.map(finding => finding.code))].sort(),
-    basis: "用户授权：G6 自动字段修复最多两轮，用尽后自动放行到下一环节；未消语义 findings 原样保留，本放行不等于提示词通过全部评审。",
+    basis: "用户授权：G6 自动字段修复最多两轮，两轮跑完即自动放行到下一环节（不要求首轮/复轮评审通过）；未消 findings 与无效回执原样保留，本放行不等于提示词通过全部评审。",
   };
   const decision = {
     ...result.decision,
@@ -2104,20 +2097,17 @@ function autoReleasePromptQuality(result: PromptQualityResult): PromptQualityRes
 }
 
 /**
- * A G6 rejection may still leave only repairable semantic findings after a
- * field-level repair and re-review. Give one evaluation up to `repairRounds`
- * bounded rounds (1 by default, 2 for the production G6 gate), re-reviewing
- * all repaired contracts each time. After the second round, residual
- * semantic-only findings are released to G7 through an explicit, auditable
- * waiver via `autoRelease`; deterministic, invalid-review and unknown-receipt
- * findings never receive that waiver.
+ * Give one evaluation up to `repairRounds` bounded rounds (1 by default, 2 for
+ * the production G6 gate). The production gate always runs both rounds when
+ * the first did not pass, and after the second round releases to G7 through an
+ * explicit, auditable waiver via `autoRelease` — even when findings or invalid
+ * reviews remain. Raw reports and findings are preserved for audit.
  */
 export async function evaluatePromptPackage(value: EvaluatePromptQualityInput): Promise<PromptQualityResult> {
   const rounds = value.repairRounds ?? 1;
   let result = await evaluatePromptPackageOnce(value);
   let usedRounds = 1;
-  while (usedRounds < rounds && result.status !== "passed" && result.repairAttempt
-    && result.findings.length > 0 && result.findings.every(finding => finding.repairClass === "semantic")) {
+  while (usedRounds < rounds && result.status !== "passed") {
     const sources = new Map(result.shotContracts.map(item => [item.shotId, item.source]));
     const shots = value.shots.map(item => {
       const source = sources.get(String(item.source.shotId ?? ""));
@@ -2126,7 +2116,7 @@ export async function evaluatePromptPackage(value: EvaluatePromptQualityInput): 
     result = await evaluatePromptPackageOnce({ ...value, shots, previousReview: undefined, repairRounds: 1 });
     usedRounds += 1;
   }
-  if (rounds === 2 && usedRounds === 2 && canAutoReleasePromptQuality(result)) return autoReleasePromptQuality(result);
+  if (rounds === 2 && usedRounds === 2 && result.status !== "passed") return autoReleasePromptQuality(result);
   return result;
 }
 
