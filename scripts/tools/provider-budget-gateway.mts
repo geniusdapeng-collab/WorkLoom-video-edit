@@ -6,16 +6,20 @@ import { BudgetError, check } from "./lib/provider-budget-policy.js";
 
 function parseArgs(args: string[]) {
   const values = new Map<string, string>();
+  const topupDecisions: string[] = [];
+  const topupApprovals: string[] = [];
   for (let i = 0; i < args.length; i += 2) {
     const option = args[i];
     const value = args[i + 1];
-    check(option && ["--port", "--task", "--journal", "--scope", "--profile", "--retain-unknown-cost",
+    check(option && value && !value.startsWith("--"), "BUDGET_GATEWAY_ARGUMENTS_INVALID", 503);
+    if (option === "--topup-text-budget") { topupDecisions.push(value); continue; }
+    if (option === "--topup-approval") { topupApprovals.push(value); continue; }
+    check(["--port", "--task", "--journal", "--scope", "--profile", "--retain-unknown-cost",
       "--flash-weekend-cst", "--serialize-text", "--increase-text-budget", "--increase-approval",
-      "--topup-text-budget", "--topup-approval",
       "--allocate-task-budget", "--allocation-approval", "--rebalance-task-budget", "--rebalance-approval",
       "--final-text-window", "--final-window-approval", "--expired-prompt-review",
       "--review-original-approval", "--review-human-consent", "--camera-evidence", "--camera-consent", "--camera-failure"].includes(option)
-      && value && !value.startsWith("--") && !values.has(option),
+      && !values.has(option),
       "BUDGET_GATEWAY_ARGUMENTS_INVALID", 503);
     values.set(option, value);
   }
@@ -32,12 +36,23 @@ function parseArgs(args: string[]) {
   const increase = decisionPath || approvalPath || sha256 !== undefined
     ? { decisionPath: decisionPath && resolve(decisionPath), approvalPath: approvalPath && resolve(approvalPath), sha256 }
     : undefined;
-  const topupPath = values.get("--topup-text-budget");
-  const topupApproval = values.get("--topup-approval");
   const topupSha256 = process.env.WORKLOOM_BUDGET_TOPUP_SHA256;
-  const topup = topupPath || topupApproval || topupSha256 !== undefined
-    ? { decisionPath: topupPath && resolve(topupPath), approvalPath: topupApproval && resolve(topupApproval), sha256: topupSha256 }
-    : undefined;
+  const topupChain = process.env.WORKLOOM_BUDGET_TOPUP_SHA256S;
+  check(topupDecisions.length === topupApprovals.length, "BUDGET_GATEWAY_ARGUMENTS_INVALID", 503);
+  let topup: Array<{ decisionPath?: string; approvalPath?: string; sha256: string }> | undefined;
+  if (topupDecisions.length || topupSha256 !== undefined || topupChain !== undefined) {
+    const pins = topupChain === undefined
+      ? (topupSha256 === undefined ? [] : [topupSha256])
+      : JSON.parse(topupChain);
+    check(Array.isArray(pins) && pins.length > 0 && pins.every((pin: unknown) =>
+      typeof pin === "string" && /^[a-f0-9]{64}$/u.test(pin)), "BUDGET_GATEWAY_ARGUMENTS_INVALID", 503);
+    if (topupDecisions.length) check(pins.length === topupDecisions.length, "BUDGET_GATEWAY_ARGUMENTS_INVALID", 503);
+    topup = pins.map((sha256: string, index: number) => ({
+      ...(topupDecisions[index] === undefined ? {} : { decisionPath: resolve(topupDecisions[index]!) }),
+      ...(topupApprovals[index] === undefined ? {} : { approvalPath: resolve(topupApprovals[index]!) }),
+      sha256,
+    }));
+  }
   const split = values.get("--allocate-task-budget"), proof = values.get("--allocation-approval");
   const pin = process.env.WORKLOOM_BUDGET_ALLOCATION_SHA256;
   const allocation = split || proof || pin !== undefined

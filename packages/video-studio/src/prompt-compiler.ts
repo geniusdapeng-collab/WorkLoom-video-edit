@@ -217,7 +217,11 @@ function validateCrossFields(shot: PromptCompileShot, fields: Map<string, string
   const errors: string[] = [];
   const timeline = fields.get("timeline") || "";
   const bounds = timelineBounds(timeline);
-  if (bounds.some((value) => value > shot.duration + 0.001)) errors.push("HARD_TIMELINE_EXCEEDS_DURATION");
+  // G4 duration projection rounds fractional seconds to the whole second.
+  // The review may therefore leave a time-axis label on the next tenth (for
+  // example 11.1 for an 11-second shot). Admit that one-tenth rounding edge
+  // only; anything longer is still a real timeline overrun.
+  if (bounds.some((value) => value > shot.duration + 0.100001)) errors.push("HARD_TIMELINE_EXCEEDS_DURATION");
   if (fields.has("dialogue") && !options.delivery.generateAudio) {
     const dialogue = fields.get("dialogue") || "";
     if (dialogue && !/(无台词|无人声|不适用|NONE|无对白)/i.test(dialogue)) errors.push("HARD_DIALOGUE_WITHOUT_AUDIO");
