@@ -434,6 +434,40 @@ describe("原生编剧与时长来源", () => {
       expect(overlong).toEqual(original);
     });
   });
+
+  it("counts only the approved Chinese lines when fusion writes speaker directions and silence notes", async () => {
+    if (!ProductionEngine) throw new Error("Actual vendor ProductionEngine is required");
+    const engine = "vendor/supermickey/hyperreality-system/engines/production-engine/";
+    const { Phase3PromptFusion } = vendorRequire(resolvePath(repoRoot, engine, "phases/phase-3-prompt-fusion.js"));
+    const { PromptFusionAgent } = vendorRequire(resolvePath(repoRoot, engine, "agents/prompt-fusion-agent.js"));
+    const events: DurationProjectionEvent[] = [];
+    uninstall = installVendorDurationProjectionBridge({
+      speechDirection: { mode: "preferred", language: "zh", narration: true, dialogue: true, instruction: "中文对白" },
+      onEvent: event => events.push(event), minShotSeconds: 4, maxShotSeconds: 30,
+    });
+    const line = "钥匙收好了。刚才那副眼镜，哪儿能拆？";
+    const block = { speaker: "li-dapeng", line, emotion: "认真地", trigger: "手掌停在袋口后抬眼停稳，正脸对准镜头",
+      manner: "画内同期，简短自然的普通话，句末留一拍", type: "monologue" };
+    const display = "无画外旁白；李大鹏（画内同期，声源位于画面内正脸，通用合成普通话男声、非仿声、不克隆本人；2.0–6.3秒）：“" + line + "”";
+    const prompt = "01.【语言约束】镜头说明用中文。\n02." + PromptFusionAgent.prototype._renderDialogueBlocks([block], 8)
+      + "\n03.【时间轴】T00:02.0–T00:06.3：正脸说已审第一句。";
+    const said = { shotId: "scene-1", duration: 8, dialogueText: line, dialogueBlocks: [block], dialogue: display,
+      fields: { dialogue: display }, prompt, characterRef: "李大鹏: PENDING_GENERATION" };
+    const silent = { shotId: "opening", duration: 7, dialogueBlocks: [], dialogueText: "",
+      dialogue: "无台词。剧情留白：只有窗外清晨环境声，无对白、无旁白；保留停顿，不添词、不补句、不跨镜重复。", prompt: "01.【场景】窗边桌面。" };
+    const blueprint = { config: { target_duration: 15 }, scenes: [
+      { scene_id: "opening", dialogue: { has_dialogue: false, lines: [], blocks: [] } },
+      { scene_id: "scene-1", dialogue: { has_dialogue: true, lines: [{ speaker: "li-dapeng", text: line }],
+        blocks: [structuredClone(block)] } },
+    ] };
+    const result = await Phase3PromptFusion.prototype._checkDialogueTiming.call(
+      { log: () => undefined }, [silent, said], blueprint);
+    expect(result).toHaveLength(2);
+    expect(events.at(-1)?.shots).toMatchObject([
+      { shotId: "opening", seconds: 7, voiceFloorSeconds: 0 },
+      { shotId: "scene-1", seconds: 8, voiceFloorSeconds: 7 },
+    ]);
+  });
 });
 
 describe("逐镜来源不可臆测", () => {

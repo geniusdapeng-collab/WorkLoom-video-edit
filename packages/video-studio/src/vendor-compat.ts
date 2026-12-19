@@ -1756,6 +1756,8 @@ export function installVendorDurationProjectionBridge(options: DurationProjectio
       .map(section => section.replace(/^\d{1,2}\.\s*/u, "").trim())
       .filter(section => section.startsWith("【台词】"));
     if (sections.length !== 1 || record.prompt.split("【台词】").length !== 2) return;
+    const names = typeof record.characterRef === "string"
+      ? [record.characterRef.split(/[:：]/u)[0]!.trim()].filter(Boolean) : [];
     const lines: Array<{ text: string }> = [];
     let rest = display;
     for (const row of blocks) {
@@ -1766,11 +1768,11 @@ export function installVendorDurationProjectionBridge(options: DurationProjectio
       const prefix = rest.slice(0, offset);
       // Cover native time codes and fixed labels only. Additional English
       // words, extra quoted lines or reordered utterances keep the old floor.
-      if (!directionOnly(prefix, row, language)) return;
+      if (!directionOnly(prefix, row, language, names)) return;
       rest = rest.slice(offset + row.line.length);
       lines.push({ text: row.line });
     }
-    if (!directionOnly(rest, {}, language)) return;
+    if (!directionOnly(rest, {}, language, names)) return;
     const source = isPlainObject(scene) && scene.scene_id === record.shotId ? scene.dialogue : undefined;
     const verifiedSource = isPlainObject(source) && source.has_dialogue === true
       && isDeepStrictEqual(source.blocks, blocks) && Array.isArray(source.lines)
@@ -1809,18 +1811,18 @@ export function installVendorDurationProjectionBridge(options: DurationProjectio
     }
     return sections[0] === expected ? { lines, blocks: lines } : undefined;
   };
-  function directionOnly(text: string, row: Recordish, language: string): boolean {
+  function directionOnly(text: string, row: Recordish, language: string, names: readonly string[] = []): boolean {
     let residue = text.replace(/(?<![a-zA-Z\d])T\d{2}:[0-5]\d(?:\.\d{1,3})?(?![a-zA-Z\d])/gu, "")
       .replace(/(?<![a-zA-Z\d])\d+(?:\.\d+)?s(?![a-zA-Z\d])/gu, "")
       .replace(/\b(?:english|voice[ -]?over|narration|narrator|off[ -]?screen|v\.?o|lip_sync:(?:yes|no))\b/giu, "");
-    for (const label of [row.speaker, row.trigger, row.emotion, row.type, row.manner]) {
+    for (const label of [...names, row.speaker, row.trigger, row.emotion, row.type, row.manner]) {
       if (typeof label === "string" && label) residue = residue.replace(label, "");
     }
     if (/[a-z]|[“「『"][^”」』"]*[\p{L}\p{N}][^”」』"]*[”」』"]/iu.test(residue)) return false;
     if (language === "en") return true;
     // Chinese directions and Chinese speech share a script. Only known
     // non-spoken labels may surround the exact, scene-bound utterance.
-    return !/\p{L}/u.test(residue.replace(/画外旁白|画外音|画外|旁白|中文|普通话|普通合成音色|非仿声|无口型|不对口型|不出镜|无人出镜|无人物对白|角色不开口|声源在画外|时机|逐字|念出|读出|发声|说出|说|秒|保持停顿|保留停顿|不添词|不补句|不跨镜重复/gu, ""));
+    return !/\p{L}/u.test(residue.replace(/无画外旁白|无画外音|画外旁白|画外音|画外|旁白|中文|普通话|普通合成音色|通用合成普通话男声|通用合成男声|通用合成|画内同期|声源位于画面内正脸|声源位于|画面内|正脸|男声|女声|非仿声|不克隆本人|不克隆|本人|无口型|不对口型|不出镜|无人出镜|无人物对白|角色不开口|声源在画外|时机|逐字|念出|读出|发声|说出|说|秒|保持停顿|保留停顿|不添词|不补句|不跨镜重复/gu, ""));
   }
 
   // ProductionEngine._extractScenes serializes speech together with non-spoken
@@ -1828,6 +1830,8 @@ export function installVendorDurationProjectionBridge(options: DurationProjectio
   const spokenDialogue = (record: Recordish, index: number, fusion?: { language: string; scenes?: unknown[] }): unknown => {
     const stored = record.dialogue;
     if (typeof stored !== "string" || !stored) return stored;
+    if (Array.isArray(record.dialogueBlocks) && record.dialogueBlocks.length === 0 && !record.dialogueText
+      && /^无(?:台词|对白|口播|旁白|人声)\s*(?:[。.!！,，；;]\s*)?(?:剧情留白|$)/u.test(stored.trim())) return [];
     if (fusion) {
       const verified = renderedSpeech(record, stored, fusion.language, fusion.scenes?.[index]);
       if (verified) return verified;
