@@ -804,7 +804,9 @@ export function prepareMarketingG3Resume(input: MarketingResume, authority: PrdA
   const verifiedOutcome = (row: unknown) => {
     const call = requirementRecord(row, "模型回执");
     return call.dispatchOutcome === "verified-complete"
-      || (call.dispatchOutcome === "unverified" && blockedG6Shots?.has(call.shotId) === true);
+      || (call.dispatchOutcome === "unverified" && blockedG6Shots?.has(call.shotId) === true)
+      || (call.dispatchOutcome === "unverified" && resumeGate === "G7_FINAL"
+        && portraitCheckpointAllowed(resumeGate, previous));
   };
   if (previous.success !== false || previous.degraded !== false || evidence.schemaVersion !== "workloom.preproduction-authority/v1"
     || evidence.issuer !== "workloom.studio-worker" || evidence.pipelineKind !== "marketing"
