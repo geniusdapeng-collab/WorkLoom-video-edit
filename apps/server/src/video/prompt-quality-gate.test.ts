@@ -1312,7 +1312,7 @@ describe("prompt semantic quality gate", () => {
     });
   });
 
-  it("auto-releases after the third bounded repair round and preserves residual semantic findings", async () => {
+  it("auto-releases after the second bounded repair round and preserves residual semantic findings", async () => {
     let repairs = 0;
     const reviewer: SemanticQualityReviewer = {
       model: "test-reviewer",
@@ -1327,11 +1327,11 @@ describe("prompt semantic quality gate", () => {
         return { changes: [{ field: "camera_movement", value: `固定机位，缓慢推近第${repairs}个动作`, reason: "在时长内可完成" }] };
       },
     };
-    const result = await evaluatePromptPackage({ ...input(reviewer), repairRounds: 3 });
-    expect(repairs).toBe(3);
+    const result = await evaluatePromptPackage({ ...input(reviewer), repairRounds: 2 });
+    expect(repairs).toBe(2);
     expect(result.status).toBe("passed");
     expect(result.g6Eligible).toBe(true);
-    expect(result.autoRelease).toMatchObject({ afterRounds: 3, residualFindingCount: result.findings.length });
+    expect(result.autoRelease).toMatchObject({ afterRounds: 2, residualFindingCount: result.findings.length });
     expect(result.findings.length).toBeGreaterThan(0);
     expect(result.decision.status).toBe("passed");
     expect(result.semanticReports.every(report => report.valid)).toBe(true);

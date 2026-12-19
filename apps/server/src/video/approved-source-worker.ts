@@ -204,7 +204,7 @@ export async function startApprovedSourceRepairWorker(
           receiptUnverified ||= outcome.dispatchOutcome === "unverified";
           await ctx.log("info", "approved-source-semantic-dispatch", { ...outcome });
         }),
-        maxFinalPromptChars: g6FinalPromptMaxChars(), repairRounds: 3,
+        maxFinalPromptChars: g6FinalPromptMaxChars(), repairRounds: 2,
         upstreamContext: { pipelineKind: "marketing", intent: plan.request.intent, brief: plan.request.metadata.brief ?? null,
           approvedProductionPlan: plan.g4.approvedProductionPlan } });
       entry.promptQuality = promptQualityRunProjection(quality);
@@ -222,7 +222,8 @@ export async function startApprovedSourceRepairWorker(
         { decisionId: quality.decision.id, promptContract: summary, promptQuality: { schemaVersion: quality.schemaVersion,
           mode: quality.mode, status: quality.status, checkedAt: quality.checkedAt, decisionId: quality.decision.id,
           g6Eligible: quality.g6Eligible, renderEligible: quality.renderEligible,
-          approvedProductionPlanSha256: quality.approvedProductionPlanSha256 ?? null, evidence: qualityFiles } },
+                    ...(quality.autoRelease ? { autoRelease: quality.autoRelease } : {}),
+approvedProductionPlanSha256: quality.approvedProductionPlanSha256 ?? null, evidence: qualityFiles } },
         qualityEvidence, promptQualityAutoChecks(quality), "llm", quality.decision.reviewer.model ?? llm.model);
       const finalShots = quality.shotContracts.map(item => ({ ...structuredClone(item.source), shotId: item.shotId,
         duration: item.contract.request.parameters.duration_sec, prompt: item.contract.prompt, fields: structuredClone(item.source.fields) }));
