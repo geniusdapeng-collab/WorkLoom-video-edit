@@ -2689,9 +2689,11 @@ p("套件数据自我隔离：他工作区视角查不到套件事件", async ()
 });
 
 p("前后端契约对账：web 全部 trpc 调用点均有后端挂载", async () => {
-  const { readFileSync, readdirSync, statSync } = await import("node:fs");
+  const { existsSync, readFileSync, readdirSync, statSync } = await import("node:fs");
   const { join } = await import("node:path");
   const root = new URL("../", import.meta.url).pathname; // 仓库根（scripts/ 的上一级）
+  // 服务端版已移除 apps/web；没有客户端调用点时无需对账。
+  if (!existsSync(join(root, "apps/web/src"))) return;
   const walk = (dir: string): string[] =>
     readdirSync(dir).flatMap((f) => {
       const fp = join(dir, f);

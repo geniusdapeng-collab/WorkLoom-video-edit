@@ -86,6 +86,8 @@ await check("G-B0", "三端客户端同版分发契约", async () => {
     .find((path) => existsSync(path));
   assert(productPath, "缺少受保护产品身份 product.manifest.json");
   const product = JSON.parse(readFileSync(productPath, "utf8"));
+  // 本仓已收敛为服务端 / Agent CLI 版本，三端与 UI 制品不属于本次发布物。
+  if (!existsSync(join(REPO_ROOT, "apps/web"))) return "服务端版：无客户端制品";
   if (product.role === "base") {
     const capabilities = JSON.parse(readFileSync(join(REPO_ROOT, "sync/base-capabilities.json"), "utf8"));
     const uiPackage = JSON.parse(readFileSync(join(REPO_ROOT, "packages/ui/package.json"), "utf8"));

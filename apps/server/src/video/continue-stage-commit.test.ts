@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { ArchiveStore } from "@hyperreality/video-studio";
 import type { ProjectLease } from "./archive-host.js";
 import { projectRunLockKey } from "./archive-host.js";
-import { bindMarketingG4, commitContinuedStage, commitG6RejectedStage, readContinuationCandidate } from "./continue-stage-commit.js";
+import { bindMarketingG4, commitContinuedStage, commitG6RejectedStage, commitNarrativeGateRejectedStage, readContinuationCandidate } from "./continue-stage-commit.js";
 
 const append = vi.hoisted(() => vi.fn());
 vi.mock("@workloom/base/workdata", () => ({ gatewayAppendOnClient: append }));
@@ -124,6 +124,92 @@ describe("same-attempt narrative G6 rejection", () => {
       "video.preproduction.failure_preserved", "video.preproduction.continuation_failed",
     ]);
     await expect(commitG6RejectedStage(request, transition)).rejects.toThrow("FAILURE_MISMATCH");
+  });
+});
+
+
+async function earlyRejectionFixture(lease: ProjectLease) {
+  const evidence = { ...scope, projectId, runId, attempt, pipelineKind: "narrative",
+    issuer: "workloom.studio-worker", schemaVersion: "workloom.preproduction-authority/v1" };
+  const base = { degraded: false, via: "llm" };
+  const old = [{ ...base, gate: "G2_THEME", status: "passed", approved: true },
+    { ...base, gate: "G3_INSIGHT", status: "failed", approved: false, decisionId: "INS-1", evidence: [{ scope: "complete-text" }] }];
+  const source = { success: false, productionEvidence: { ...evidence, gates: old } };
+  const inputSha256 = (await store.writeJsonAtomic(stem + ".input.json", { attempt, stageId: "preproduction" })).sha256;
+  const expectedOutputSha256 = (await store.writeJsonAtomic(outputRef, source)).sha256;
+  const next = [{ ...old[0] }, { ...base, gate: "G3_INSIGHT", status: "passed", approved: true, supersedesDecisionId: "INS-1" },
+    { ...base, gate: "G4_PRD", status: "failed", approved: false, evidence: [{ scope: "complete-text" }] }];
+  const output = { success: false, productionEvidence: { ...evidence, gates: next },
+    promptContinuation: { runId, stageRunId, attempt, sourceOutputSha256: expectedOutputSha256, sourceDecisionId: "INS-1" } };
+  return { next, source, request: { lease, scope, projectId, stageRunId, runId, attempt, expectedOutputSha256,
+    operatorId: "test-worker", output }, transition: { inputSha256, sourceDecisionId: "INS-1",
+    failure: { errorClass: "GATE_REJECTED", errorMsg: "G4 needs revision" } } };
+}
+
+describe("same-attempt narrative G2–G4 continuation", () => {
+  it("records a later rejection after a re-reviewed gate, preserving the passed predecessor and supersede link", async () => {
+    const lease: ProjectLease = { projectId, withScopedTransaction: fn => fn({ query } as unknown as import("pg").PoolClient), release: vi.fn() };
+    const { request, transition, next } = await earlyRejectionFixture(lease);
+    void next;
+    const original = await store.readBytes(outputRef);
+    await expect(commitNarrativeGateRejectedStage({ ...request, output: { ...request.output, productionEvidence: {
+      ...request.output.productionEvidence, gates: next.map((gate, i) => i === 1 ? { ...gate, supersedesDecisionId: "WRONG" } : gate) } } },
+      transition)).rejects.toThrow("STAGE_CONTINUATION_");
+    const receipt = await commitNarrativeGateRejectedStage(request, transition);
+    expect(await store.readJson(outputRef)).toEqual(request.output);
+    expect(await store.readBytes(receipt.backupRef)).toEqual(original);
+  });
+});
+
+
+async function interruptionFixture(lease: ProjectLease) {
+  const evidence = { ...scope, projectId, runId, attempt, pipelineKind: "narrative",
+    issuer: "workloom.studio-worker", schemaVersion: "workloom.preproduction-authority/v1" };
+  const gates = ["G2_THEME", "G3_INSIGHT", "G4_PRD"].map(gate => (
+    { gate, approved: true, status: "passed", degraded: false, via: "llm" }));
+  const interruption = { schemaVersion: "workloom.narrative-interruption/v1", gate: "G6_PROMPT",
+    dispatchOutcome: "not-dispatched", errorName: "CinematicSkillError", errorCode: "PHASE3_FUSION_UNVERIFIED",
+    errorMessage: "PHASE3_FUSION_UNVERIFIED: phase3 local", dispatchState: { pending: 0, unverified: 0, verified: 3,
+      receiptsSha256: "c".repeat(64) } };
+  const source = { success: false, productionEvidence: { ...evidence, gates }, narrativeInterruption: interruption };
+  const inputSha256 = (await store.writeJsonAtomic(stem + ".input.json", { attempt, stageId: "preproduction" })).sha256;
+  const expectedOutputSha256 = (await store.writeJsonAtomic(outputRef, source)).sha256;
+  const output = { success: false, failureMessage: "PHASE3_FUSION_UNVERIFIED: phase3 local",
+    productionEvidence: { ...evidence, gates: structuredClone(gates) }, narrativeInterruption: structuredClone(interruption),
+    promptContinuation: { runId, stageRunId, attempt, sourceOutputSha256: expectedOutputSha256,
+      sourceDecisionId: "local-" + expectedOutputSha256 } };
+  return { source, request: { lease, scope, projectId, stageRunId, runId, attempt, expectedOutputSha256,
+    operatorId: "test-worker", output }, transition: { inputSha256, sourceDecisionId: "local-" + expectedOutputSha256,
+    failure: { errorClass: "LOCAL_PREPARATION_FAILED", errorMsg: output.failureMessage } } };
+}
+
+describe("same-attempt narrative phase3 interruption", () => {
+  it("accepts an interruption after a resumed gate rejection with the superseding G4 approval", async () => {
+    const lease: ProjectLease = { projectId, withScopedTransaction: fn => fn({ query } as unknown as import("pg").PoolClient), release: vi.fn() };
+    const f = await earlyRejectionFixture(lease);
+    const gates = (f.request.output.productionEvidence.gates as Array<Record<string, unknown>>).map(gate =>
+      gate.gate === "G4_PRD" ? { ...gate, approved: true, status: "passed" } : gate);
+    const output = { ...f.request.output, failureMessage: "PHASE3_FUSION_UNVERIFIED: after resume", productionEvidence: {
+      ...f.request.output.productionEvidence, gates }, narrativeInterruption: {
+      schemaVersion: "workloom.narrative-interruption/v1", gate: "G6_PROMPT", dispatchOutcome: "not-dispatched",
+      errorName: "CinematicSkillError", errorCode: "PHASE3_FUSION_UNVERIFIED",
+      errorMessage: "PHASE3_FUSION_UNVERIFIED: after resume", dispatchState: { pending: 0, unverified: 0, verified: 3,
+        receiptsSha256: "c".repeat(64) } } };
+    const transition = { ...f.transition, failure: { errorClass: "LOCAL_PREPARATION_FAILED",
+      errorMsg: "PHASE3_FUSION_UNVERIFIED: after resume" } };
+    const receipt = await commitNarrativeGateRejectedStage({ ...f.request, output }, transition);
+    expect(await store.readJson(outputRef)).toEqual(output);
+    expect(receipt.backupRef).toMatch(/\.failed-/u);
+  });
+
+  it("records a repeated local interruption without altering the passed G2–G4 proofs", async () => {
+    const lease: ProjectLease = { projectId, withScopedTransaction: fn => fn({ query } as unknown as import("pg").PoolClient), release: vi.fn() };
+    const { request, transition } = await interruptionFixture(lease);
+    const original = await store.readBytes(outputRef);
+    await expect(commitContinuedStage(request)).rejects.toThrow("OUTPUT_UNVERIFIED");
+    const receipt = await commitNarrativeGateRejectedStage(request, transition);
+    expect(await store.readJson(outputRef)).toEqual(request.output);
+    expect(await store.readBytes(receipt.backupRef)).toEqual(original);
   });
 });
 

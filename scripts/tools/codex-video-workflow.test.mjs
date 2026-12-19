@@ -764,17 +764,25 @@ async function boundFixture(t, pipeline = "narrative") {
   const f = await checkpointFixture(t, { start: () => ({ ...normalStart, pipeline }), product: () => product,
     status: () => currentStatus, archive: () => current,
     continuePrompts: () => ({ ...sameAttemptAck, sourceOutputSha256: response }) });
-  const point = (gate, extra = {}, local = false) => {
+  const point = (gate, extra = {}, local = false, interrupted = false) => {
     const order = [...(pipeline === "marketing" ? ["G1_DOSSIER"] : []), "G2_THEME", "G3_INSIGHT", "G4_PRD", "G6_PROMPT", "G7_FINAL"];
-    const gates = order.slice(0, order.indexOf(gate) + (local ? 0 : 1)).map(name => ({ gate: name, approved: gate !== name,
-      reason: "private-review-never-echo" }));
+    const gates = interrupted
+      ? ["G2_THEME", "G3_INSIGHT", "G4_PRD"].map(name => ({ gate: name, approved: true, status: "passed",
+        degraded: false, via: "llm", reason: "private-review-never-echo" }))
+      : order.slice(0, order.indexOf(gate) + (local ? 0 : 1)).map(name => ({ gate: name, approved: gate !== name,
+        reason: "private-review-never-echo" }));
     const proof = { schemaVersion: "workloom.preproduction-authority/v1", issuer: "workloom.studio-worker",
       tenantId: "tenant", workspaceId: "ws", projectId: normalStart.projectId, runId: normalStart.runId, attempt: 1, pipelineKind: pipeline, gates };
     const contents = JSON.stringify({ success: false, productionEvidence: proof,
-      ...(local ? { insightInterruption: { gate, dispatchOutcome: "not-dispatched" } } : {}), ...extra });
+      ...(local && !interrupted ? { insightInterruption: { gate, dispatchOutcome: "not-dispatched" } } : {}),
+      ...(interrupted ? { failureMessage: "PHASE3_FUSION_UNVERIFIED: local", narrativeInterruption: {
+        schemaVersion: "workloom.narrative-interruption/v1", gate: "G6_PROMPT", dispatchOutcome: "not-dispatched",
+        errorName: "CinematicSkillError", errorCode: "PHASE3_FUSION_UNVERIFIED",
+        errorMessage: "PHASE3_FUSION_UNVERIFIED: local", dispatchState: { pending: 0, unverified: 0, verified: 3,
+          receiptsSha256: "c".repeat(64) } } } : {}), ...extra });
     writeFileSync(file, contents, { mode: 0o600 });
     response = hash(contents);
-    current = { ...marketingArchive(response, { errorClass: local ? "LOCAL_PREPARATION_FAILED" : "GATE_REJECTED" }), archiveRoot };
+    current = { ...marketingArchive(response, { errorClass: interrupted || local ? "LOCAL_PREPARATION_FAILED" : "GATE_REJECTED" }), archiveRoot };
     Object.assign(current.manifest, { workspaceId: "ws", projectIdentity: { kind: pipeline }, pipelineKind: pipeline });
     return { source: response, proof, archive: current };
   };
@@ -813,6 +821,36 @@ test("narrative G6 can recover successive same-attempt rejections but cannot reu
   assert.equal(f.mutations().length, 3);
   for (const { file, bytes } of snapshots) assert.deepEqual(readFileSync(file), bytes);
   assert.deepEqual(readFileSync(f.receipt), f.original);
+});
+
+test("narrative G2-G4 rejection is offered as a same-attempt resume only with the early capability", async t => {
+  const f = await boundFixture(t);
+  const { source } = f.point("G4_PRD", { revision: 1 });
+  assert.equal((await f.run(f.status)).checkpoint.action, "inspect");
+  f.product.videoStudio.narrativeEarlyCheckpoint = 1;
+  const status = await f.run(f.status);
+  assert.deepEqual(status.checkpoint, { evidence: "archive", action: "verify-on-service", gate: "G4_PRD",
+    label: "制作规格", outputSha256: source, cause: "rejected", passed: ["G2_THEME", "G3_INSIGHT"] });
+  assert.match(status.next.join(" "), /--resume-preproduction/u);
+  assert.equal((await f.run(f.resume)).state, "preproduction_resumed");
+  assert.equal(f.mutations().at(-1).path, "/trpc/video.studio.continuePrompts");
+  assert.equal(f.mutations().at(-1).input.expectedOutputSha256, source);
+});
+
+test("narrative G4-passed phase3 interruption is offered as a same-attempt resume with its capability", async t => {
+  const f = await boundFixture(t);
+  const { source } = f.point("G6_PROMPT", {}, true, true);
+  assert.equal((await f.run(f.status)).checkpoint.action, "inspect");
+  f.product.videoStudio.narrativeEarlyCheckpoint = 1;
+  const status = await f.run(f.status);
+  assert.equal(status.checkpoint.action, "verify-on-service");
+  assert.equal(status.checkpoint.gate, "G6_PROMPT");
+  assert.equal(status.checkpoint.cause, "local-preparation");
+  assert.equal(status.checkpoint.outputSha256, source);
+  assert.deepEqual(status.checkpoint.passed, ["G2_THEME", "G3_INSIGHT", "G4_PRD"]);
+  assert.match(status.next.join(" "), /--resume-preproduction/u);
+  assert.equal((await f.run(f.resume)).state, "preproduction_resumed");
+  assert.equal(f.mutations().at(-1).input.expectedOutputSha256, source);
 });
 
 test("narrative G6 cannot claim a second source after a mismatched acceptance or a legacy receipt", async t => {

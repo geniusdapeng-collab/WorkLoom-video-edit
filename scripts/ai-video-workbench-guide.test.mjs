@@ -248,8 +248,8 @@ function packGuideBlock(path) {
   return block;
 }
 
-test("三个真实pack脚本的固定资产复制块能运行，载荷CLI/MCP全文与SHA一致", (t) => {
-  for (const script of ["scripts/pack-electron-payload.sh", "scripts/pack-macos.sh", "scripts/pack-windows.sh"]) {
+test("两个真实pack脚本的固定资产复制块能运行，载荷CLI/MCP全文与SHA一致", (t) => {
+  for (const script of ["scripts/pack-macos.sh", "scripts/pack-windows.sh"]) {
     const payload = temp(t, "workloom installed 中文 空格-");
     copyRuntimeSources(ROOT, payload, CATALOG_ASSETS);
     const block = packGuideBlock(script);
@@ -276,7 +276,7 @@ test("实际pack固定复制块遇到缺指南会非零退出", (t) => {
   copyRuntimeSources(ROOT, root, ["scripts/pack-workspace-modules.mjs", "scripts/payload-policy.mjs", "scripts/product-runtime.mjs"]);
   rmSync(join(root, GUIDE_PATH));
   const payload = temp(t, "workloom incomplete payload-");
-  const result = spawnSync("/bin/bash", ["-eu", "-c", packGuideBlock("scripts/pack-electron-payload.sh")], {
+  const result = spawnSync("/bin/bash", ["-eu", "-c", packGuideBlock("scripts/pack-macos.sh")], {
     cwd: root, encoding: "utf8",
     env: { ...process.env, R: payload, PATH: `${dirname(process.execPath)}:${process.env.PATH ?? ""}` },
   });

@@ -282,6 +282,7 @@ export function checkpointDiagnosis({ service, archive, result, acknowledged = f
       && rejected[0].approved === false && rejected[0].status === "blocked";
     const gateDir = join(root, "workspaces", workspace, "gates", projectId, "attempt-" + attempt);
     const interruption = output.insightInterruption;
+    const narrativeInterruption = pipeline === "narrative" ? output.narrativeInterruption : undefined;
     const sequence = pipeline === "marketing" ? ordered : ordered.slice(1);
     const reviews = proof.gates.filter(g => g.gate !== "G5_PORTRAIT");
     if (reviews.some((g, i) => g.gate !== sequence[i])) return blocked;
@@ -321,6 +322,14 @@ export function checkpointDiagnosis({ service, archive, result, acknowledged = f
         if (calls?.pending !== 0 || calls.unverified !== 0 || !hash(calls.receiptsSha256)
           || !Number.isSafeInteger(calls.verified) || calls.verified < 0) return blocked;
       }
+    } else if (narrativeInterruption !== undefined) {
+      const calls = narrativeInterruption?.dispatchState;
+      if (pipeline !== "narrative" || rejected.length || stage.errorClass !== "LOCAL_PREPARATION_FAILED"
+        || narrativeInterruption?.gate !== "G6_PROMPT" || narrativeInterruption?.dispatchOutcome !== "not-dispatched"
+        || proof.gates.length !== 3 || proof.gates.some(g => g.approved !== true)
+        || !["PHASE3_FUSION_UNVERIFIED", "PHASE3_SKILL_QC_FAILED", "PHASE3_CONTRACT_INVALID"].includes(narrativeInterruption?.errorCode)
+        || calls?.pending !== 0 || calls.unverified !== 0 || !hash(calls.receiptsSha256)
+        || !Number.isSafeInteger(calls.verified) || calls.verified < 0) return blocked;
     } else if (!rejected.length && pipeline === "marketing" && stage.errorClass === "BUG") {
       checkReportOriginals(output, gateDir);
     } else if (!rejected.length && pipeline === "marketing" && stage.errorClass === "GATE_REJECTED"
@@ -331,9 +340,9 @@ export function checkpointDiagnosis({ service, archive, result, acknowledged = f
       // All gates (including G7) approved; only the vendor post-G7 guard
       // refused. After the guard rule is aligned, G7_FINAL is the resume gate.
     } else if (rejected.length !== 1 || (rejected[0].gate !== "G5_PORTRAIT" && rejected[0] !== reviews.at(-1))) return blocked;
-    const gate = interruption?.gate ?? rejected[0]?.gate ?? "G7_FINAL";
+    const gate = interruption?.gate ?? narrativeInterruption?.gate ?? rejected[0]?.gate ?? "G7_FINAL";
     const info = { evidence: "archive", gate, label: labels.get(gate), outputSha256: stage.outputSha256,
-      cause: !interruption && !rejected.length ? "report" : signedFusion ? "fusion-recovered" : fusion ? "fusion-invalid" : refused ? "provider-refused" : interruption ? "local-preparation" : "rejected",
+      cause: !interruption && !narrativeInterruption && !rejected.length ? "report" : signedFusion ? "fusion-recovered" : fusion ? "fusion-invalid" : refused ? "provider-refused" : (interruption || narrativeInterruption) ? "local-preparation" : "rejected",
       ...(interruption ? { dispatchOutcome: interruption.dispatchOutcome } : {}),
       passed: proof.gates.filter(g => g.approved).map(g => g.gate) };
     let autoReleasedG6 = false;
@@ -356,8 +365,12 @@ export function checkpointDiagnosis({ service, archive, result, acknowledged = f
       if (continuation) return { evidence: "archive", action: "inspect", outputSha256: info.outputSha256,
         sourceGate: gate, passed: info.passed, cause: "continuation", continuation, requiresReconciliation: true };
     }
+    const narrativeCapable = service?.videoStudio?.narrativeEarlyCheckpoint === 1;
+    const narrativeEarly = pipeline === "narrative" && narrativeCapable
+      && ["G2_THEME", "G3_INSIGHT", "G4_PRD"].includes(gate);
+    const narrativeInterruptionEligible = pipeline === "narrative" && narrativeInterruption !== undefined && narrativeCapable;
     const eligible = pipeline === "marketing" ? ["G2_THEME", "G3_INSIGHT", "G4_PRD", "G6_PROMPT", "G7_FINAL"].includes(gate)
-      : gate === "G6_PROMPT";
+      : (gate === "G6_PROMPT" && (narrativeInterruption === undefined || narrativeInterruptionEligible)) || narrativeEarly;
     return { ...info, action: eligible ? "verify-on-service" : "inspect" };
   } catch {
     // Missing, mismatched or unsafe files are never surfaced as a resumable checkpoint.

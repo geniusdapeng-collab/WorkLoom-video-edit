@@ -20,7 +20,7 @@ it("advertises bound preproduction operations separately from service Film and a
     expect(response.headers.get("cache-control")).toBe("no-store");
     expect(await response.json()).toMatchObject({
       schemaVersion: "workloom.service-product/v1", productId: "workloom-ai-video-edit",
-      videoStudio: { preproductionCheckpoint: 1, serviceFilm: 1, deferRender: true, renderSigning: { ready: false } },
+      videoStudio: { preproductionCheckpoint: 1, narrativeEarlyCheckpoint: 1, serviceFilm: 1, deferRender: true, renderSigning: { ready: false } },
     });
   } finally {
     vi.unstubAllEnvs();

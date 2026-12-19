@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 import type { Identity, PartnerSessionIdentity } from "@workloom/base/tenancy";
@@ -78,6 +78,7 @@ describe("三端访问权威", () => {
     const repoRoot = fileURLToPath(new URL("../../../../", import.meta.url));
     const consumed = new Set<string>();
     for (const clientRoot of [`${repoRoot}apps/web/src`, `${repoRoot}apps/webb/src`]) {
+      if (!existsSync(clientRoot)) continue;
       for (const file of sourceFiles(clientRoot)) {
         const source = readFileSync(file, "utf8");
         const matcher = /(?:canAction|actionPermissions\.has)\(\s*["']([^"']+)["']/g;

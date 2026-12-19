@@ -5,7 +5,6 @@
  *      本卡只保证「起得来、握得上、查得到 DB」。
  */
 import { serve } from "@hono/node-server";
-import { serveStatic } from "@hono/node-server/serve-static";
 import { fetchRequestHandler } from "@trpc/server/adapters/fetch";
 import { Hono } from "hono";
 import type { Context } from "hono";
@@ -76,7 +75,7 @@ app.get("/health/product", async (c) => {
     if (typeof manifest?.productId === "string" && manifest.productId.trim()
       && typeof manifest.repository === "string" && manifest.repository.trim()) {
       const studioRoot = await realpath(archiveWorkDir()).catch(() => null);
-      const videoStudio = { serviceFilm: 1, preproductionCheckpoint: 1, narrativeCheckpoint: 1,
+      const videoStudio = { serviceFilm: 1, preproductionCheckpoint: 1, narrativeCheckpoint: 1, narrativeEarlyCheckpoint: 1,
         renderSigning: renderSigningReadiness(), deferRender: (process.env.HR_DEFER_RENDER ?? "1") !== "0",
         workDirSha256: studioRoot === null ? null : createHash("sha256").update(studioRoot).digest("hex") };
       let videoPolicy;
@@ -364,14 +363,6 @@ if (process.env.SKILL_OPS_MODE === "official") {
     }
   });
   console.log("官方运营台端点已挂载：GET /skill-dist/manifest.json · POST /skill-ops/reflux");
-}
-
-/** apps/webc 静态托管（C 端小程序/H5 演示壳；dist 不存在则跳过不报错） */
-const webcDist = join(dirname(fileURLToPath(import.meta.url)), "../../webc/dist");
-if (existsSync(webcDist)) {
-  app.use("/app/c/*", serveStatic({ root: webcDist, rewriteRequestPath: (p) => p.replace(/^\/app\/c/, "") || "/" }));
-  app.get("/app/c", (c) => c.redirect("/app/c/"));
-  console.log(`apps/webc 静态托管已挂载：/app/c → ${webcDist}`);
 }
 
 // 桌面自包含默认仅本机回环（D-SEC1 交付审计实证：@hono/node-server 缺省绑 0.0.0.0，
