@@ -390,4 +390,19 @@ describe("HappyWan ordered portrait sets", () => {
       expect(() => compileProviderRequest("happywan", { ...request, prompt: invalid }, options)).toThrow("HAPPYWAN_REFERENCE_INVALID");
     }
   });
+
+  it("numbers a product reference after portraits and stops portrait glasses from being copied", () => {
+    const product = { sha256: renderSha256(photos[11]!), bindingSha256: renderSha256("product/v1") };
+    const source = prompt(refs.slice(0, 4)) + "\n【商品参考】千问 AI 眼镜 N1 Pro（front）";
+    const request = { ...req, prompt: source, params: { ...req.params,
+      referenceImageUrls: [...urls.slice(0, 4), urls[11]!], productReference: product } };
+    const approved = compileProviderRequest("happywan", request, options);
+    const wirePrompt = verifiedProviderPrompt(approved, approved.payloadHash, source);
+    expect(wirePrompt).toContain("09.【定妆照】@图1、@图2、@图3、@图4");
+    expect(wirePrompt).toContain("【商品参考】@图5 千问 AI 眼镜 N1 Pro（front）");
+    expect(wirePrompt).toContain("不采用定妆照中的眼镜等随身物件，商品外观以商品参考图为准");
+    expect(wirePrompt).not.toContain("只参考人物身份和造型");
+    expect(JSON.parse(approved.bodyJson).input.media).toEqual(
+      request.params.referenceImageUrls.map(url => ({ type: "reference_image", url })));
+  });
 });

@@ -12,4 +12,4 @@
 - [腾讯新闻：千问AI眼镜N1系列上市](https://news.qq.com/rain/a/20261013A0ALO200)
 - [InfoQ：拍照和翻译救不了AI眼镜](https://www.infoq.cn/article/wMMAbsA4UOtYlAl1fH4T)
 
-图片检索覆盖不足：仅有 3 张可明确对应 N1 Pro 的产品图，缺少多角度及场景实拍，因此记为 `documented-shortfall`，没有拿 N1 或其他型号的照片凑数。
+图片检索覆盖不足：仅有 4 张可明确对应 N1 Pro 的产品图，缺少多角度及场景实拍，因此记为 `documented-shortfall`，没有拿 N1 或其他型号的照片凑数。
