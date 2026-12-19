@@ -11,6 +11,7 @@ function parseArgs(args: string[]) {
     const value = args[i + 1];
     check(option && ["--port", "--task", "--journal", "--scope", "--profile", "--retain-unknown-cost",
       "--flash-weekend-cst", "--serialize-text", "--increase-text-budget", "--increase-approval",
+      "--topup-text-budget", "--topup-approval",
       "--allocate-task-budget", "--allocation-approval", "--rebalance-task-budget", "--rebalance-approval",
       "--final-text-window", "--final-window-approval", "--expired-prompt-review",
       "--review-original-approval", "--review-human-consent", "--camera-evidence", "--camera-consent", "--camera-failure"].includes(option)
@@ -30,6 +31,12 @@ function parseArgs(args: string[]) {
   const sha256 = process.env.WORKLOOM_BUDGET_INCREASE_SHA256;
   const increase = decisionPath || approvalPath || sha256 !== undefined
     ? { decisionPath: decisionPath && resolve(decisionPath), approvalPath: approvalPath && resolve(approvalPath), sha256 }
+    : undefined;
+  const topupPath = values.get("--topup-text-budget");
+  const topupApproval = values.get("--topup-approval");
+  const topupSha256 = process.env.WORKLOOM_BUDGET_TOPUP_SHA256;
+  const topup = topupPath || topupApproval || topupSha256 !== undefined
+    ? { decisionPath: topupPath && resolve(topupPath), approvalPath: topupApproval && resolve(topupApproval), sha256: topupSha256 }
     : undefined;
   const split = values.get("--allocate-task-budget"), proof = values.get("--allocation-approval");
   const pin = process.env.WORKLOOM_BUDGET_ALLOCATION_SHA256;
@@ -56,12 +63,12 @@ function parseArgs(args: string[]) {
   const correction = camera || consent || failure || cameraPin !== undefined
     ? { decisionPath: camera && resolve(camera), approvalPath: consent && resolve(consent),
       failurePath: failure && resolve(failure), sha256: cameraPin } : undefined;
-  if (decision || flashWeekendCst || increase || allocation || rebalance || finalWindow || renewal || correction) check(
+  if (decision || flashWeekendCst || increase || topup || allocation || rebalance || finalWindow || renewal || correction) check(
     values.has("--task") && scopePath && values.get("--profile") === "workflow-v2",
     "BUDGET_GATEWAY_ARGUMENTS_INVALID", 503);
   const serial = values.get("--serialize-text");
   check(serial === undefined || serial === "1", "BUDGET_GATEWAY_ARGUMENTS_INVALID", 503);
-  return { port, increase, allocation, rebalance, finalWindow, renewal, correction, serializeText: serial === "1", flashWeekendCst, ...(decision ? { retainUnknownCostPath: resolve(decision) } : {}), task: values.get("--task") ?? "local-task", journalPath: resolve(journal), scope, profile: values.get("--profile") };
+  return { port, increase, topup, allocation, rebalance, finalWindow, renewal, correction, serializeText: serial === "1", flashWeekendCst, ...(decision ? { retainUnknownCostPath: resolve(decision) } : {}), task: values.get("--task") ?? "local-task", journalPath: resolve(journal), scope, profile: values.get("--profile") };
 }
 
 async function main() {
@@ -71,6 +78,8 @@ async function main() {
     console.log("With separate approval only: --retain-unknown-cost PRIVATE_DECISION_JSON (existing capped text-only workflow-v2 journal).");
     console.log("With new approval only: --increase-text-budget PRIVATE_DECISION --increase-approval PRIVATE_EVIDENCE");
     console.log("Pin WORKLOOM_BUDGET_INCREASE_SHA256 on increase and recovery. Keep the original 11000000 micro-CNY limit.");
+    console.log("With separate instruction only: --topup-text-budget PRIVATE_DECISION --topup-approval PRIVATE_EVIDENCE");
+    console.log("Keep WORKLOOM_BUDGET_TOPUP_SHA256 and the original approved amount on topup and recovery.");
     console.log("Explicit task allocation: --allocate-task-budget PRIVATE_DECISION --allocation-approval ORIGINAL_EVIDENCE");
     console.log("Keep the prior increase pin and WORKLOOM_BUDGET_ALLOCATION_SHA256 on allocation and recovery.");
     console.log("Once within the prior approved total: --rebalance-task-budget PRIVATE_DECISION --rebalance-approval ORIGINAL_EVIDENCE");
