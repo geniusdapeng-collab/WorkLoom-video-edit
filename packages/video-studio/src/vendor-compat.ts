@@ -1822,7 +1822,12 @@ export function installVendorDurationProjectionBridge(options: DurationProjectio
     if (language === "en") return true;
     // Chinese directions and Chinese speech share a script. Only known
     // non-spoken labels may surround the exact, scene-bound utterance.
-    return !/\p{L}/u.test(residue.replace(/无画外旁白|无画外音|画外旁白|画外音|画外|旁白|中文|普通话|普通合成音色|通用合成普通话男声|通用合成男声|通用合成|画内同期|声源位于画面内正脸|声源位于|画面内|正脸|男声|女声|非仿声|不克隆本人|不克隆|本人|无口型|不对口型|不出镜|无人出镜|无人物对白|角色不开口|声源在画外|时机|逐字|念出|读出|发声|说出|说|秒|保持停顿|保留停顿|不添词|不补句|不跨镜重复/gu, ""));
+    // Parenthesized performance notes (timing, lip-sync, source, negative
+    // reminders) are metadata even when their wording is not in the fixed
+    // vocabulary above. The blocks and the byte-exact 【台词】 section still
+    // decide what is spoken; an unparenthesized extra line is still rejected.
+    const withoutNotes = residue.replace(/（[^（）]*）|\([^()]*\)/gu, "");
+    return !/\p{L}/u.test(withoutNotes.replace(/无画外旁白|无画外音|画外旁白|画外音|画外|旁白|中文|普通话|普通合成音色|通用合成普通话男声|通用合成男声|通用合成|画内同期|声源位于画面内正脸|声源位于|画面内|正脸|男声|女声|非仿声|不克隆本人|不克隆|本人|无口型|不对口型|不出镜|无人出镜|无人物对白|角色不开口|声源在画外|时机|逐字|念出|读出|发声|说出|说|秒|保持停顿|保留停顿|不添词|不补句|不跨镜重复/gu, ""));
   }
 
   // ProductionEngine._extractScenes serializes speech together with non-spoken

@@ -1364,7 +1364,8 @@ export async function recordMarketingG6RetryFailure(scope: Scope, input: G3Resum
       && equal(claim, { ...original, ...tenant, inputSha256: saved.inputSha256, resumeGate: point.resumeGate,
         previousFailure: saved.failure, claimedAt: claim.claimedAt })
       && equal(error, { ...original, failedAt: error.failedAt, errorClass: "BUG", message: error.message, artifacts: {} })
-      && typeof error.message === "string" && error.message.startsWith("PRD_PRODUCTION_MODEL_UNVERIFIED:"), "G6_RETRY_SCOPE");
+      && typeof error.message === "string"
+      && /^(?:PRD_PRODUCTION_MODEL_UNVERIFIED|PHASE3_EXECUTION_FAILED):/u.test(error.message), "G6_RETRY_SCOPE");
     const snapshots = await nativeArtifacts(dir);
     const byName = (files: Row[]) => files.map(file => ({ name: basename(String(file.path)),
       sha256: String(file.sha256), bytes: file.bytes })).sort((a, b) => a.name.localeCompare(b.name));
