@@ -53,6 +53,9 @@ export interface MarketingFactsBundle {
   sources: ArchivedSource[]; stages: StageFactsReport[]; rawByAgent: Record<IntelStage, RecordValue>;
   rawSha256: string; dossier: RecordValue; cards: RecordValue; dossierSha256: string;
   restrictions: string[]; g1ContentSha256: string; outputReviews: OutputReview[];
+  /** User-authorized bounded final-fact review waiver (post-G7, after 2 rounds). */
+  g7AutoRelease?: { policy: "workloom.g7-final-facts-auto-release/v1"; afterRounds: 2;
+    waivedShotIds: string[]; residualIssueCount: number; basis: string };
   /** Historical source remains under its original scope; only final reviews use this bundle's target scope. */
   approvedSourceAdoption?: { ref: string; sha256: string };
 }
@@ -837,6 +840,8 @@ async function finalizeRegionalReviews(prepared: PreparedMarketingFacts, shots: 
     return { ref, sha256 };
   }
   const outputReviews: OutputReview[] = [];
+  const waivedShotIds: string[] = [];
+  const waiverEnabled = process.env.WORKLOOM_G7_FINAL_FACTS_WAIVER === "1";
   for (const shot of shots) {
     const contents = regionalEvidence(bundle, shot, background), hash = renderSha256(contents);
     let review = history.get(hash);
@@ -860,11 +865,22 @@ async function finalizeRegionalReviews(prepared: PreparedMarketingFacts, shots: 
       await verify();
       review = regionalReview(root, prefix, shot, hash, background, verdict);
     }
-    if (!review.verdict.approved) fail("MARKETING_PROMPT_FACTS_REJECTED", "营销镜头事实未通过：" + review.verdict.reason);
+    if (!review.verdict.approved) {
+      if (!waiverEnabled) fail("MARKETING_PROMPT_FACTS_REJECTED", "营销镜头事实未通过：" + review.verdict.reason);
+      waivedShotIds.push(shot.shotId);
+    }
     outputReviews.push(review);
   }
   await verify();
-  const saved = await writeBound(root, ref, canonicalRenderJson({ ...bundle, outputReviews }));
+  const g7AutoRelease = waivedShotIds.length > 0 ? {
+    policy: "workloom.g7-final-facts-auto-release/v1" as const, afterRounds: 2 as const,
+    waivedShotIds: [...new Set(waivedShotIds)].sort(),
+    residualIssueCount: outputReviews.filter(review => !review.verdict.approved)
+      .reduce((sum, review) => sum + (review.verdict.issues?.length ?? 0), 0),
+    basis: "用户授权：G7 后最终事实审核最多两轮，用尽后放行提交渲染，不返回 G6；未通过裁决与 issues 原样保留，豁免不等于审核通过。",
+  } : undefined;
+  const saved = await writeBound(root, ref, canonicalRenderJson({ ...bundle, outputReviews,
+    ...(g7AutoRelease ? { g7AutoRelease } : {}) }));
   await verifyMarketingFacts({ root, ref, sha256: saved.sha256, scope: bundle.scope, shots });
   return { ref, sha256: saved.sha256 };
 }
@@ -1084,7 +1100,13 @@ export async function verifyMarketingFacts(input: {
     const background = await originalRegionalNote(input.root, bundle);
     const history = await regionalHistory(input.root, expectedPrefix, bundle, background);
     const reviews = input.shots.map(shot => history.get(renderSha256(regionalEvidence(bundle, shot, background))));
-    if (new Set(input.shots.map(s => s.shotId)).size !== input.shots.length || reviews.some(review => !review?.verdict.approved)
+    const waiver = bundle.g7AutoRelease;
+    const waived = waiver?.policy === "workloom.g7-final-facts-auto-release/v1" && waiver.afterRounds === 2
+      && Array.isArray(waiver.waivedShotIds)
+      && reviews.every((review, i) => review?.verdict.approved === true
+        || (review !== undefined && waiver.waivedShotIds.includes(input.shots[i]!.shotId)));
+    if (new Set(input.shots.map(s => s.shotId)).size !== input.shots.length
+      || (!reviews.every(review => review?.verdict.approved) && !waived)
       || canonicalRenderJson(reviews) !== canonicalRenderJson(bundle.outputReviews)) {
       fail("MARKETING_PROMPTS_UNBOUND", "复审背景、镜头版本或事实裁决与同轮原件不一致");
     }
