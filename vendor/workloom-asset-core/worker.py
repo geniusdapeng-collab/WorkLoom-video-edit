@@ -38,10 +38,51 @@ def execute(request):
                   reviewRequired=True, files=[])
     if op == "self-check":
         ensure(not blobs and not params, "CHECK")
-        return dict(result, operations=sorted(allowed | {"extract", "frames", "catalog-jpeg"}))
+        return dict(result, operations=sorted(allowed | {"extract", "frames", "catalog-jpeg", "rank"}))
     if op == "extract":
         ensure(len(blobs) == 1 and set(params) <= {"mime", "ocr"} and type(params.get("ocr", False)) is bool, "INVALID")
         return dict(result, analysis=discovery.extract(blobs[0], params["mime"], ocr=params.get("ocr", False)))
+    if op == "rank":
+        # Optional image inputs are only used after the caller's local scope/field
+        # prefilter. The ranker consumes metadata plus (when supplied) the exact
+        # candidate bytes; it never fetches a URL or opens a path.
+        from assets.discovery.retrieval import rank as rank_candidates
+
+        ensure(set(params) <= {"query", "candidates", "referenceInput"}, "INVALID")
+        query, candidates = params.get("query"), params.get("candidates")
+        ensure(type(query) is dict and type(candidates) is list and 0 < len(candidates) <= 500, "INVALID")
+        reference = None
+        if "referenceInput" in params:
+            reference = params["referenceInput"]
+            ensure(type(reference) is int and 0 <= reference < len(blobs), "INVALID")
+            reference = blobs[reference]
+        if query.get("reference") is not None:
+            ensure(reference is not None, "INVALID")
+        prepared = []
+        for candidate in candidates:
+            ensure(type(candidate) is dict, "INVALID")
+            item = dict(candidate)
+            image_input = item.pop("_input", None)
+            if image_input is not None:
+                ensure(type(image_input) is int and 0 <= image_input < len(blobs), "INVALID")
+                mime = item.get("mime")
+                if mime not in ("image/jpeg", "image/png", "image/webp"):
+                    data = blobs[image_input]
+                    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+                        mime = "image/png"
+                    elif data.startswith(b"\xff\xd8\xff"):
+                        mime = "image/jpeg"
+                    elif data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+                        mime = "image/webp"
+                    else:
+                        raise ValueError("unsupported image")
+                item["mime"] = mime
+                item["analysis"] = discovery.extract(blobs[image_input], mime, ocr=False)
+                item["load"] = lambda blob=blobs[image_input]: blob
+            elif type(item.get("analysis")) is not dict:
+                item["analysis"] = {}
+            prepared.append(item)
+        return dict(result, results=rank_candidates(query, prepared, reference))
     if op == "frames":
         ensure(len(blobs) == 1 and set(params) == {"count"}, "INVALID")
         outputs = discovery.keyframes(blobs[0], params["count"])

@@ -11,6 +11,7 @@ const hash=(b:Buffer) => createHash("sha256").update(b).digest("hex");
 interface Reply {
   upstream:string; operation:string; reviewRequired:true; inputSha256:string[];
   files:Array<{sha256:string;role:string;mime:string;encoded:string}>;
+  results?: unknown[];
 }
 
 export function assetEngine(operation:unknown,params:unknown,files:Buffer[],output?:string) {

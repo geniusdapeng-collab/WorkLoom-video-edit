@@ -20,6 +20,9 @@
     "tests/test_studio.py": "2e5abfcef8f59ba9ef3a1f94336fd63326ae7ef9e5ecb486b0668eb08bae5717",
     "tests/test_studio_continuity.py": "aa373a757ac6e963b9278c9a0e05d885fe1d7fc3e7f4f44f74c84f3ae705f793",
     "tests/test_studio_crop.py": "0a9d7cf5b5342355bf400d5eecffef43ed9ca73aefbbb9fb3a794b007f3f0b39",
-    "tests/test_discovery_documents.py": "bb239eae3a9c8ddc89c5dc7f537da9f2f430e93b2a7b078980a4178dce30e25f"
+    "tests/test_discovery_documents.py": "bb239eae3a9c8ddc89c5dc7f537da9f2f430e93b2a7b078980a4178dce30e25f",
+    "assets/discovery/retrieval.py": "9472c33643ff020a52e87a8ff4bb292b87a2486028ed984b643c06d0969d0f6d",
+    "assets/discovery/language.py": "5750759054bf5c9ea5836b0d2ef04007048f661a176d1af39b5e28f3423f0329",
+    "assets/discovery/cluster.py": "4aefb64f274853dabc276322883d1209212bb1e0b37adc6b7182dcfec3723cd1"
   }
 }

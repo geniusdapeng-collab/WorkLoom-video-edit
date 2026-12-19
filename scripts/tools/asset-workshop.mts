@@ -13,7 +13,7 @@ import { EditAssetSupply } from "../../packages/video-studio/src/asset-supply.js
 import { coordinateAssets, missingWork } from "../../packages/video-studio/src/asset-director.js";
 import { assetEngine } from "./lib/asset-engine.mjs";
 
-const commands = ["coordinate","replace-view","engine","draft","candidate","candidates","supplement","publish","suspend","search","similar","plan","bind",
+const commands = ["coordinate","replace-view","engine","draft","candidate","candidates","supplement","publish","suspend","search","rank-search","similar","plan","bind",
   "binding","read","impacts","impact-report","usage","feedback","history","inspect","derive","audit","team-search","team-supplement","team-replies","team-report","receive-film"];
 function required(name: string) {
   const value = process.env[name]?.trim();
@@ -113,6 +113,66 @@ export async function runWorkshop(command:string, input:Record<string,unknown>, 
     if (!result) throw new WorkshopError("REMOTE_NOT_VERIFIED");
     return result;
   }});
+  if (command === "rank-search") {
+    // Text / reference search over already usable local revisions only. Exact
+    // permissions and publication scope still come from AssetWorkshop.search.
+    const kk = ["character","product","scene"] as const;
+    const purpose = input.purpose, projectId = input.projectId;
+    const kind = input.kind;
+    if (typeof purpose !== "string" || typeof projectId !== "string" ||
+      (kind !== undefined && !kk.includes(kind as typeof kk[number])))
+      throw new WorkshopError("WORKSHOP_INVALID");
+    const kinds = kind === undefined ? [...kk] : [kind as typeof kk[number]];
+    const found = kinds.flatMap(k => workshop.search({kind:k,purpose,projectId} as Parameters<AssetWorkshop["search"]>[0]));
+    const query:Record<string,unknown> = {};
+    for(const k of ["text","q","intent","must","prefer","diverseViews","limit"]) if(input[k]!==undefined) query[k]=input[k];
+    if(query.limit===undefined) query.limit=20;
+    const reference = input.reference as {file?:unknown;regionNormalized?:unknown}|undefined;
+    if(reference!==undefined) {
+      if(!reference || typeof reference!=="object" || Array.isArray(reference) || typeof reference.file!=="string")
+        throw new WorkshopError("WORKSHOP_INVALID");
+      query.reference = reference.regionNormalized===undefined ? {} : {regionNormalized:reference.regionNormalized};
+    }
+    if(query.text===undefined && query.q===undefined && reference===undefined)
+      throw new WorkshopError("WORKSHOP_INVALID");
+    const candidates = found.flatMap(revision => revision.views.map(view => {
+      const claims = (revision as {claims?:Array<{field?:string;value?:string;evidence?:string}>}).claims ?? [];
+      return {
+        renditionId: createHash("sha256").update(JSON.stringify([revision.revisionId,view.view,view.sha256])).digest("hex"),
+        assetId: revision.assetId, revisionId: revision.revisionId, kind: revision.kind, name: revision.name,
+        role: view.view, view: view.view, origin: view.origin, sha256: view.sha256,
+        width: view.width, height: view.height, truth: revision.truth,
+        metadata: {...revision.fields, view:view.view, origin:view.origin, truth:revision.truth},
+        analysis: {text: [revision.name,...claims.map(x=>[x.field,x.value,x.evidence].filter(Boolean).join(" "))].join(" "),
+          width:view.width, height:view.height}
+      };
+    }));
+    let finalCandidates = candidates;
+    let inputs:Buffer[] = [];
+    let bounded = false;
+    if(reference!==undefined) {
+      const pre:Record<string,unknown> = {...query};
+      delete pre.reference;
+      pre.limit=100;
+      const preRank = assetEngine("rank",{query:pre,candidates},[]).results as Array<{renditionId:string}>;
+      const foundIds = new Set(preRank.map(x=>x.renditionId));
+      if(preRank.length>=100) bounded = true;
+      finalCandidates = candidates.filter(c=>foundIds.has(c.renditionId));
+      if(finalCandidates.length>23) bounded = true;
+      finalCandidates = finalCandidates.slice(0,23);
+      if(!finalCandidates.length) return {schema:"workloom.asset-rank-search/v1",upstream:null,
+        candidates:candidates.length,candidateWindow:0,bounded,results:[]};
+      inputs = [read(reference.file as string), ...finalCandidates.map(c=>workshop.preview({
+        purpose,projectId,revisionId:c.revisionId,view:c.view
+      }))];
+      finalCandidates = finalCandidates.map((c,i)=>({...c,_input:i+1}));
+    }
+    const reply = reference===undefined
+      ? assetEngine("rank",{query,candidates:finalCandidates},[])
+      : assetEngine("rank",{query,candidates:finalCandidates,referenceInput:0},inputs);
+    return {schema:"workloom.asset-rank-search/v1",upstream:reply.upstream,engine:reply.operation,
+      candidates:candidates.length,candidateWindow:finalCandidates.length,bounded,results:reply.results};
+  }
   async function fetchOne(q:WorkshopRemoteRequest) {
     const key = remoteKey(q);
     if (!live.has(key)) {
