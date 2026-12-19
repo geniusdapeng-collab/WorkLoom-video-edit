@@ -571,12 +571,16 @@ export async function authorRepairFields(input: AuthorRepairFieldsInput): Promis
       const authoredAt = new Date().toISOString();
       const compiled = compilePromptShot(shot, { ...shot.compileOptions, createdAt: authoredAt });
       if (compiled.hardErrors.length || !isDeepStrictEqual(compiled.fieldValues, shot.fields)) return fail("AUTHORING_COMPILE_INVALID");
-      const mutableRequestTextPaths = [...(timelineDiagnosed ? ["technical.timeline"] : []),
-        ...(rivalWitness ? ["technical.character_constraint"] : [])];
+      const g8MutableTextPaths = input.plan.g8ReviewRepair
+        ? allowed.filter(field => Object.hasOwn(shot.sourceContract.request.technical, field)).map(field => `technical.${field}`) : [];
+      const mutableRequestTextPaths = [...new Set([...(timelineDiagnosed ? ["technical.timeline"] : []),
+        ...(rivalWitness ? ["technical.character_constraint"] : []), ...g8MutableTextPaths])];
       const immutableRequest = (contract: PromptContract) => {
         const request = structuredClone(contract.request);
-        if (timelineDiagnosed) delete request.technical.timeline;
-        if (rivalWitness) delete request.technical.character_constraint;
+        for (const path of mutableRequestTextPaths) {
+          const field = path.slice("technical.".length);
+          delete request.technical[field];
+        }
         return request;
       };
       const sourcePortrait = shot.sourceContract.bindings.find(binding => binding.field === "portraits")!;
